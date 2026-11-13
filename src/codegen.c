@@ -96,6 +96,8 @@ static const char *mangle(Gen *g, const char *prefix, const char *name) {
 }
 
 static const char *struct_name(Gen *g, StructDecl *sd) { return mangle(g, "S_", sd->name); }
+static const char *enum_name(Gen *g, EnumDecl *ed) { return mangle(g, "E_", ed->name); }
+static const char *variant_member(Gen *g, Variant *v) { return mangle(g, "v_", v->name); }
 static const char *field_name(Gen *g, const char *name) { return mangle(g, "m_", name); }
 static const char *local_name(Gen *g, Local *l) { return mangle(g, "v_", l->name); }
 static const char *const_name(Gen *g, ConstDecl *c) { return mangle(g, "c_", c->name); }
@@ -116,6 +118,7 @@ static const char *ctype(Gen *g, Type *t) {
     case TY_FLOAT: return t->bits == 32 ? "float" : "double";
     case TY_INT: return F("%sint%d_t", t->is_signed ? "" : "u", t->bits);
     case TY_STRUCT: return struct_name(g, t->decl);
+    case TY_ENUM: return enum_name(g, t->enum_decl);
     default: return "int";
     }
 }
@@ -136,6 +139,7 @@ static const char *list_name(Gen *g, Type *t) {
     case TY_TXT: return "L_txt";
     case TY_STRUCT: return F("L_%s", struct_name(g, e->decl));
     case TY_LIST: return F("L_%s", list_name(g, e));
+    case TY_ENUM: return F("L_%s", enum_name(g, e->enum_decl));
     default: return "L_unknown";
     }
 }
@@ -200,12 +204,14 @@ static void emit_retain(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT) emit(g, "msr_txt_retain(%s);", lv);
     else if (t->kind == TY_LIST) emit(g, "%s__retain(&%s);", list_name(g, t), lv);
     else if (t->kind == TY_STRUCT && t->decl->is_managed) emit(g, "%s__retain(&%s);", struct_name(g, t->decl), lv);
+    else if (t->kind == TY_ENUM && t->enum_decl->is_managed) emit(g, "%s__retain(&%s);", enum_name(g, t->enum_decl), lv);
 }
 
 static void emit_release(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT) emit(g, "msr_txt_release(%s);", lv);
     else if (t->kind == TY_LIST) emit(g, "%s__release(&%s);", list_name(g, t), lv);
     else if (t->kind == TY_STRUCT && t->decl->is_managed) emit(g, "%s__release(&%s);", struct_name(g, t->decl), lv);
+    else if (t->kind == TY_ENUM && t->enum_decl->is_managed) emit(g, "%s__release(&%s);", enum_name(g, t->enum_decl), lv);
 }
 
 /* C expression for a == b (both addressable when they're structs or lists). */
@@ -214,6 +220,7 @@ static const char *eq_code(Gen *g, Type *t, const char *a, const char *b) {
     case TY_TXT: return F("msr_txt_eq(%s, %s)", a, b);
     case TY_STRUCT: return F("%s__eq(&%s, &%s)", struct_name(g, t->decl), a, b);
     case TY_LIST: return F("%s__eq(&%s, &%s)", list_name(g, t), a, b);
+    case TY_ENUM: return F("%s__eq(&%s, &%s)", enum_name(g, t->enum_decl), a, b);
     default: return F("(%s == %s)", a, b);
     }
 }
@@ -427,6 +434,7 @@ static void gen_append(Gen *g, const char *sbp, const char *code, Type *t, const
     case TY_TXT: emit(g, repr ? "msr_sb_txt_repr(%s, %s);" : "msr_sb_txt(%s, %s);", sbp, code); break;
     case TY_STRUCT: emit(g, "%s__repr(%s, &%s);", struct_name(g, t->decl), sbp, code); break;
     case TY_LIST: emit(g, "%s__repr(%s, &%s);", list_name(g, t), sbp, code); break;
+    case TY_ENUM: emit(g, "%s__repr(%s, &%s);", enum_name(g, t->enum_decl), sbp, code); break;
     default: break;
     }
     if (start) {
@@ -503,18 +511,17 @@ static CVal gen_user_call(Gen *g, Expr *e) {
     return hoist(g, fn->ret, call, true);
 }
 
-static CVal gen_construct(Gen *g, Expr *e) {
-    StructDecl *sd = e->as.call.strukt;
-    if (sd->fields.len == 0) return hoist(g, sd->type, F("(%s){0}", struct_name(g, sd)), true);
+/* "{ .m_a = x, .m_b = y }" for a constructor's fields, evaluated in field
+   order; owned values move into the new value. */
+static const char *gen_field_inits(Gen *g, FieldList *fields, Expr **vals) {
     StrBuf init = {0};
-    sb_printf(&init, "(%s){", struct_name(g, sd));
-    /* evaluate in field order; owned values move into the struct */
-    for (int f = 0; f < sd->fields.len; f++) {
-        Field *fd = &sd->fields.items[f];
-        Expr *v = e->as.call.field_values[f] ? e->as.call.field_values[f] : fd->default_value;
+    sb_putc(&init, '{');
+    for (int f = 0; f < fields->len; f++) {
+        Field *fd = &fields->items[f];
+        Expr *v = vals[f] ? vals[f] : fd->default_value;
         bool later_calls = false;
-        for (int k = f + 1; k < sd->fields.len; k++) {
-            Expr *w = e->as.call.field_values[k] ? e->as.call.field_values[k] : sd->fields.items[k].default_value;
+        for (int k = f + 1; k < fields->len; k++) {
+            Expr *w = vals[k] ? vals[k] : fields->items[k].default_value;
             if (has_call(w)) later_calls = true;
         }
         const char *code;
@@ -528,9 +535,26 @@ static CVal gen_construct(Gen *g, Expr *e) {
         sb_printf(&init, "%s.%s = %s", f ? ", " : "", field_name(g, fd->name), code);
     }
     sb_putc(&init, '}');
-    CVal r = hoist(g, sd->type, F("%s", sb_cstr(&init)), true);
+    const char *r = arena_strndup(g->arena, sb_cstr(&init), init.len);
     sb_free(&init);
     return r;
+}
+
+static CVal gen_construct(Gen *g, Expr *e) {
+    StructDecl *sd = e->as.call.strukt;
+    if (sd->fields.len == 0) return hoist(g, sd->type, F("(%s){0}", struct_name(g, sd)), true);
+    return hoist(g, sd->type, F("(%s)%s", struct_name(g, sd), gen_field_inits(g, &sd->fields, e->as.call.field_values)),
+                 true);
+}
+
+/* Shape.Circle(2.0) -> (E_Shape){ .tag = 0, .u.v_Circle = { .m_r = 2.0 } } */
+static CVal gen_variant(Gen *g, Expr *e) {
+    EnumDecl *ed = e->as.call.enum_decl;
+    Variant *v = &ed->variants.items[e->as.call.variant];
+    const char *inits = gen_field_inits(g, &v->fields, e->as.call.field_values);
+    return hoist(g, ed->type,
+                 F("(%s){ .tag = %d, .u.%s = %s }", enum_name(g, ed), e->as.call.variant, variant_member(g, v), inits),
+                 true);
 }
 
 static CVal gen_to_txt(Gen *g, Expr *arg) {
@@ -706,6 +730,7 @@ static CVal gen_call(Gen *g, Expr *e) {
     case CALL_CONSTRUCT: return gen_construct(g, e);
     case CALL_BUILTIN: return gen_builtin(g, e);
     case CALL_CONVERT: return gen_convert(g, e);
+    case CALL_VARIANT: return gen_variant(g, e);
     }
     return val("0", true);
 }
@@ -826,7 +851,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
         }
         if (ot->kind == TY_LIST && op == TOK_PLUS)
             return hoist(g, ot, F("%s__concat(%s, %s)", list_name(g, ot), lv.code, rv.code), true);
-        if ((ot->kind == TY_LIST || ot->kind == TY_STRUCT) && (op == TOK_EQEQ || op == TOK_BANGEQ)) {
+        if ((ot->kind == TY_LIST || ot->kind == TY_STRUCT || ot->kind == TY_ENUM) && (op == TOK_EQEQ || op == TOK_BANGEQ)) {
             const char *eq = eq_code(g, ot, lv.code, rv.code);
             return val(op == TOK_EQEQ ? eq : F("(!%s)", eq), false);
         }
@@ -841,6 +866,8 @@ static CVal gen_expr(Gen *g, Expr *e) {
     case EX_CALL:
         return gen_call(g, e);
     case EX_FIELD: {
+        if (e->as.field.variant_of) /* Color.Red */
+            return val(F("((%s){ .tag = %d })", enum_name(g, e->as.field.variant_of), e->as.field.field), true);
         CVal o = gen_expr(g, e->as.field.object);
         return val(F("(%s).%s", o.code, field_name(g, e->as.field.name)), false);
     }
@@ -1087,8 +1114,61 @@ static void gen_assign(Gen *g, Stmt *s) {
     stmt_end(g, m);
 }
 
+static void gen_match(Gen *g, Stmt *s) {
+    Expr *subj = s->as.match.subject;
+    Type *t = subj->type;
+    EnumDecl *ed = t->kind == TY_ENUM ? t->enum_decl : NULL;
+    emit(g, "{");
+    g->indent++;
+    scope_push(g);
+    int m = stmt_begin(g);
+    const char *src = type_is_managed(t) ? gen_owned(g, subj) : gen_expr(g, subj).code;
+    const char *snap = new_tmp(g);
+    emit(g, "%s %s = %s;", ctype(g, t), snap, src);
+    stmt_end(g, m);
+    add_local(g, snap, t);
+
+    bool first = true;
+    for (int a = 0; a < s->as.match.arms.len; a++) {
+        MatchArm *arm = &s->as.match.arms.items[a];
+        StrBuf cond = {0};
+        bool always = false;
+        for (int k = 0; k < arm->patterns.len; k++) {
+            Pattern *p = &arm->patterns.items[k];
+            const char *c = "1";
+            if (p->kind == PAT_WILD) always = true;
+            else if (p->kind == PAT_VARIANT) c = F("%s.tag == %d", snap, p->variant_index);
+            else c = eq_code(g, t, snap, cast(g, gen_expr(g, p->literal).code, p->literal->type, t));
+            sb_printf(&cond, "%s%s", k ? " || " : "", c);
+        }
+        emit(g, first ? "if (%s) {" : "} else if (%s) {", always ? "1" : sb_cstr(&cond));
+        sb_free(&cond);
+        first = false;
+        g->indent++;
+        if (ed && arm->patterns.len == 1 && arm->patterns.items[0].kind == PAT_VARIANT) {
+            Pattern *p = &arm->patterns.items[0];
+            Variant *v = &ed->variants.items[p->variant_index];
+            for (int b = 0; b < p->bind_locals.len; b++) {
+                Local *l = p->bind_locals.items[b];
+                if (!l) continue;
+                emit(g, "%s %s = %s.u.%s.%s;", ctype(g, l->type), local_name(g, l), snap, variant_member(g, v),
+                     field_name(g, v->fields.items[b].name));
+            }
+        }
+        gen_block_body(g, &arm->body);
+        g->indent--;
+    }
+    if (!first) emit(g, "}");
+    scope_pop(g, true);
+    g->indent--;
+    emit(g, "}");
+}
+
 static void gen_stmt(Gen *g, Stmt *s) {
     switch (s->kind) {
+    case ST_MATCH:
+        gen_match(g, s);
+        break;
     case ST_EXPR: {
         int m = stmt_begin(g);
         CVal v = gen_expr(g, s->as.expr.expr);
@@ -1199,19 +1279,152 @@ static void gen_fn(Gen *g, FnDecl *fn) {
     emit(g, "");
 }
 
-static void emit_struct_def(Gen *g, StructDecl *sd, StructList *done) {
+typedef Vec(Type *) TypeList;
+
+static void emit_type_def(Gen *g, Type *t, TypeList *done);
+
+static void emit_field_deps(Gen *g, FieldList *fields, TypeList *done) {
+    for (int i = 0; i < fields->len; i++) {
+        Type *ft = fields->items[i].type;
+        if (ft->kind == TY_STRUCT || ft->kind == TY_ENUM) emit_type_def(g, ft, done);
+    }
+}
+
+static void emit_fields(Gen *g, FieldList *fields) {
+    for (int i = 0; i < fields->len; i++)
+        emit(g, "%s %s;", ctype(g, fields->items[i].type), field_name(g, fields->items[i].name));
+}
+
+/* Define a struct or enum after everything it holds by value. An enum is a
+   tag plus a union with one struct per variant that carries data. */
+static void emit_type_def(Gen *g, Type *t, TypeList *done) {
     for (int i = 0; i < done->len; i++)
-        if (done->items[i] == sd) return;
-    for (int i = 0; i < sd->fields.len; i++)
-        if (sd->fields.items[i].type->kind == TY_STRUCT) emit_struct_def(g, sd->fields.items[i].type->decl, done);
-    vec_push(done, sd);
-    emit(g, "struct %s {", struct_name(g, sd));
+        if (done->items[i] == t) return;
+    vec_push(done, t);
+    if (t->kind == TY_STRUCT) {
+        StructDecl *sd = t->decl;
+        emit_field_deps(g, &sd->fields, done);
+        emit(g, "struct %s {", struct_name(g, sd));
+        g->indent++;
+        emit_fields(g, &sd->fields);
+        if (sd->fields.len == 0) emit(g, "char unused_;");
+        g->indent--;
+        emit(g, "};");
+        return;
+    }
+    EnumDecl *ed = t->enum_decl;
+    bool any_data = false;
+    for (int v = 0; v < ed->variants.len; v++) {
+        emit_field_deps(g, &ed->variants.items[v].fields, done);
+        if (ed->variants.items[v].fields.len) any_data = true;
+    }
+    emit(g, "struct %s {", enum_name(g, ed));
     g->indent++;
-    for (int i = 0; i < sd->fields.len; i++)
-        emit(g, "%s %s;", ctype(g, sd->fields.items[i].type), field_name(g, sd->fields.items[i].name));
-    if (sd->fields.len == 0) emit(g, "char unused_;");
+    emit(g, "int32_t tag;");
+    if (any_data) {
+        emit(g, "union {");
+        g->indent++;
+        for (int v = 0; v < ed->variants.len; v++) {
+            Variant *var = &ed->variants.items[v];
+            if (!var->fields.len) continue;
+            emit(g, "struct {");
+            g->indent++;
+            emit_fields(g, &var->fields);
+            g->indent--;
+            emit(g, "} %s;", variant_member(g, var));
+        }
+        g->indent--;
+        emit(g, "} u;");
+    }
     g->indent--;
     emit(g, "};");
+}
+
+static void emit_enum_protos(Gen *g, EnumDecl *ed) {
+    const char *en = enum_name(g, ed);
+    if (ed->is_managed) {
+        emit(g, "static void %s__retain(%s *p);", en, en);
+        emit(g, "static void %s__release(%s *p);", en, en);
+    }
+    emit(g, "static void %s__repr(msr_sb *sb, const %s *p);", en, en);
+    if (type_is_comparable(ed->type)) emit(g, "static bool %s__eq(const %s *a, const %s *b);", en, en, en);
+}
+
+static void emit_enum_helpers(Gen *g, EnumDecl *ed) {
+    const char *en = enum_name(g, ed);
+    if (ed->is_managed) {
+        const char *ops[2] = {"retain", "release"};
+        for (int k = 0; k < 2; k++) {
+            emit(g, "static void %s__%s(%s *p) {", en, ops[k], en);
+            g->indent++;
+            emit(g, "switch (p->tag) {");
+            for (int v = 0; v < ed->variants.len; v++) {
+                Variant *var = &ed->variants.items[v];
+                bool any = false;
+                for (int f = 0; f < var->fields.len; f++) any |= type_is_managed(var->fields.items[f].type);
+                if (!any) continue;
+                emit(g, "case %d:", v);
+                g->indent++;
+                for (int f = 0; f < var->fields.len; f++) {
+                    const char *lv = F("p->u.%s.%s", variant_member(g, var), field_name(g, var->fields.items[f].name));
+                    if (k == 0) emit_retain(g, var->fields.items[f].type, lv);
+                    else emit_release(g, var->fields.items[f].type, lv);
+                }
+                emit(g, "break;");
+                g->indent--;
+            }
+            emit(g, "default: break;");
+            emit(g, "}");
+            g->indent--;
+            emit(g, "}");
+        }
+    }
+    /* Shape.Circle(r=2.0) / Color.Red */
+    emit(g, "static void %s__repr(msr_sb *sb, const %s *p) {", en, en);
+    g->indent++;
+    emit(g, "switch (p->tag) {");
+    for (int v = 0; v < ed->variants.len; v++) {
+        Variant *var = &ed->variants.items[v];
+        emit(g, "case %d:", v);
+        g->indent++;
+        const char *head = F("%s.%s%s", ed->name, var->name, var->fields.len ? "(" : "");
+        emit(g, "msr_sb_cstr(sb, %s);", c_string(g, head, (int)strlen(head)));
+        for (int f = 0; f < var->fields.len; f++) {
+            Field *fd = &var->fields.items[f];
+            const char *label = F("%s%s=", f ? ", " : "", fd->name);
+            emit(g, "msr_sb_cstr(sb, %s);", c_string(g, label, (int)strlen(label)));
+            gen_append(g, "sb", F("p->u.%s.%s", variant_member(g, var), field_name(g, fd->name)), fd->type, NULL, true);
+        }
+        if (var->fields.len) emit(g, "msr_sb_putc(sb, ')');");
+        emit(g, "break;");
+        g->indent--;
+    }
+    emit(g, "default: break;");
+    emit(g, "}");
+    g->indent--;
+    emit(g, "}");
+    if (type_is_comparable(ed->type)) {
+        emit(g, "static bool %s__eq(const %s *a, const %s *b) {", en, en, en);
+        g->indent++;
+        emit(g, "if (a->tag != b->tag) return false;");
+        emit(g, "switch (a->tag) {");
+        for (int v = 0; v < ed->variants.len; v++) {
+            Variant *var = &ed->variants.items[v];
+            if (!var->fields.len) continue;
+            StrBuf sb = {0};
+            sb_puts(&sb, "return true");
+            for (int f = 0; f < var->fields.len; f++) {
+                const char *fm = F("u.%s.%s", variant_member(g, var), field_name(g, var->fields.items[f].name));
+                sb_printf(&sb, " && %s", eq_code(g, var->fields.items[f].type, F("a->%s", fm), F("b->%s", fm)));
+            }
+            emit(g, "case %d: %s;", v, sb_cstr(&sb));
+            sb_free(&sb);
+        }
+        emit(g, "default: return true;");
+        emit(g, "}");
+        g->indent--;
+        emit(g, "}");
+    }
 }
 
 static void emit_struct_helpers(Gen *g, StructDecl *sd) {
@@ -1512,14 +1725,17 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
        pointer, so structs can hold lists of themselves: trees work) */
     for (int i = 0; i < m->structs.len; i++)
         emit(g, "typedef struct %s %s;", struct_name(g, m->structs.items[i]), struct_name(g, m->structs.items[i]));
+    for (int i = 0; i < m->enums.len; i++)
+        emit(g, "typedef struct %s %s;", enum_name(g, m->enums.items[i]), enum_name(g, m->enums.items[i]));
     int nlists = list_type_count();
     for (int i = 0; i < nlists; i++) {
         const char *L = list_name(g, list_type_at(i));
         emit(g, "typedef struct %s_buf %s_buf;", L, L);
         emit(g, "typedef struct { %s_buf *b; } %s;", L, L);
     }
-    StructList done = {0};
-    for (int i = 0; i < m->structs.len; i++) emit_struct_def(g, m->structs.items[i], &done);
+    TypeList done = {0};
+    for (int i = 0; i < m->structs.len; i++) emit_type_def(g, m->structs.items[i]->type, &done);
+    for (int i = 0; i < m->enums.len; i++) emit_type_def(g, m->enums.items[i]->type, &done);
     vec_free(&done);
     for (int i = 0; i < nlists; i++) {
         Type *lt = list_type_at(i);
@@ -1539,6 +1755,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
         if (type_is_comparable(sd->type)) emit(g, "static bool %s__eq(const %s *a, const %s *b);", sn, sn, sn);
         for (int k = 0; k < sd->methods.len; k++) emit(g, "static %s;", fn_signature(g, sd->methods.items[k]));
     }
+    for (int i = 0; i < m->enums.len; i++) emit_enum_protos(g, m->enums.items[i]);
     for (int i = 0; i < nlists; i++) emit_list_protos(g, list_type_at(i));
     for (int i = 0; i < m->fns.len; i++) emit(g, "static %s;", fn_signature(g, m->fns.items[i]));
     for (int i = 0; i < m->consts.len; i++)
@@ -1546,6 +1763,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     emit(g, "");
 
     for (int i = 0; i < m->structs.len; i++) emit_struct_helpers(g, m->structs.items[i]);
+    for (int i = 0; i < m->enums.len; i++) emit_enum_helpers(g, m->enums.items[i]);
     for (int i = 0; i < nlists; i++) emit_list_helpers(g, list_type_at(i));
     emit(g, "");
 

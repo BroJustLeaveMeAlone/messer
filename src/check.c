@@ -21,26 +21,37 @@
 /* Built-in types                                                      */
 /* ------------------------------------------------------------------ */
 
-Type type_error = {TY_ERROR, "<error>", 0, false, NULL, NULL};
-Type type_void = {TY_VOID, "none", 0, false, NULL, NULL};
-Type type_bool = {TY_BOOL, "bool", 0, false, NULL, NULL};
-Type type_txt = {TY_TXT, "txt", 0, false, NULL, NULL};
-Type type_i8 = {TY_INT, "i8", 8, true, NULL, NULL};
-Type type_i16 = {TY_INT, "i16", 16, true, NULL, NULL};
-Type type_i32 = {TY_INT, "i32", 32, true, NULL, NULL};
-Type type_i64 = {TY_INT, "int", 64, true, NULL, NULL};
-Type type_u8 = {TY_INT, "u8", 8, false, NULL, NULL};
-Type type_u16 = {TY_INT, "u16", 16, false, NULL, NULL};
-Type type_u32 = {TY_INT, "u32", 32, false, NULL, NULL};
-Type type_u64 = {TY_INT, "u64", 64, false, NULL, NULL};
-Type type_f32 = {TY_FLOAT, "f32", 32, true, NULL, NULL};
-Type type_f64 = {TY_FLOAT, "float", 64, true, NULL, NULL};
+Type type_error = {TY_ERROR, "<error>", 0, false, NULL, NULL, NULL};
+Type type_void = {TY_VOID, "none", 0, false, NULL, NULL, NULL};
+Type type_bool = {TY_BOOL, "bool", 0, false, NULL, NULL, NULL};
+Type type_txt = {TY_TXT, "txt", 0, false, NULL, NULL, NULL};
+Type type_i8 = {TY_INT, "i8", 8, true, NULL, NULL, NULL};
+Type type_i16 = {TY_INT, "i16", 16, true, NULL, NULL, NULL};
+Type type_i32 = {TY_INT, "i32", 32, true, NULL, NULL, NULL};
+Type type_i64 = {TY_INT, "int", 64, true, NULL, NULL, NULL};
+Type type_u8 = {TY_INT, "u8", 8, false, NULL, NULL, NULL};
+Type type_u16 = {TY_INT, "u16", 16, false, NULL, NULL, NULL};
+Type type_u32 = {TY_INT, "u32", 32, false, NULL, NULL, NULL};
+Type type_u64 = {TY_INT, "u64", 64, false, NULL, NULL, NULL};
+Type type_f32 = {TY_FLOAT, "f32", 32, true, NULL, NULL, NULL};
+Type type_f64 = {TY_FLOAT, "float", 64, true, NULL, NULL, NULL};
 
 bool type_is_int(const Type *t) { return t->kind == TY_INT; }
 bool type_is_float(const Type *t) { return t->kind == TY_FLOAT; }
 bool type_is_numeric(const Type *t) { return t->kind == TY_INT || t->kind == TY_FLOAT; }
 bool type_is_managed(const Type *t) {
-    return t->kind == TY_TXT || t->kind == TY_LIST || (t->kind == TY_STRUCT && t->decl->is_managed);
+    return t->kind == TY_TXT || t->kind == TY_LIST || (t->kind == TY_STRUCT && t->decl->is_managed) ||
+           (t->kind == TY_ENUM && t->enum_decl->is_managed);
+}
+
+static bool fields_comparable(FieldList *fields, int *visit) {
+    if (*visit == 3) return true; /* recursion through a list: assume yes */
+    int saved = *visit;
+    *visit = 3;
+    bool ok = true;
+    for (int i = 0; i < fields->len && ok; i++) ok = type_is_comparable(fields->items[i].type);
+    *visit = saved;
+    return ok;
 }
 
 bool type_is_comparable(const Type *t) {
@@ -50,15 +61,19 @@ bool type_is_comparable(const Type *t) {
     case TY_LIST:
         return type_is_comparable(t->elem);
     case TY_STRUCT:
-        if (t->decl->visit == 3) return true; /* recursion through a list: assume yes */
-        for (int i = 0; i < t->decl->fields.len; i++) {
-            int saved = t->decl->visit;
-            t->decl->visit = 3;
-            bool ok = type_is_comparable(t->decl->fields.items[i].type);
-            t->decl->visit = saved;
-            if (!ok) return false;
+        return fields_comparable(&t->decl->fields, &t->decl->visit);
+    case TY_ENUM: {
+        EnumDecl *ed = t->enum_decl;
+        if (ed->visit == 3) return true;
+        int saved = ed->visit;
+        bool ok = true;
+        for (int i = 0; i < ed->variants.len && ok; i++) {
+            ed->visit = 3;
+            ok = fields_comparable(&ed->variants.items[i].fields, &(int){0});
         }
-        return true;
+        ed->visit = saved;
+        return ok;
+    }
     default:
         return false;
     }
@@ -251,6 +266,12 @@ static Resolved resolve_global(Checker *c, const char *name) {
             r.strukt = m->structs.items[i];
             return r;
         }
+    for (int i = 0; i < m->enums.len; i++)
+        if (m->enums.items[i]->name == name) {
+            r.ref = REF_ENUM;
+            r.conv = m->enums.items[i]->type;
+            return r;
+        }
     for (int i = 0; i < COUNT(builtin_fns); i++)
         if (intern_cstr(builtin_fns[i].name) == name) {
             r.ref = REF_BUILTIN;
@@ -390,6 +411,8 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
         if (intern_cstr(type_names[i].name) == te->name) return type_names[i].type;
     for (int i = 0; i < c->mod->structs.len; i++)
         if (c->mod->structs.items[i]->name == te->name) return c->mod->structs.items[i]->type;
+    for (int i = 0; i < c->mod->enums.len; i++)
+        if (c->mod->enums.items[i]->name == te->name) return c->mod->enums.items[i]->type;
     if (te->name == intern_cstr("dict")) {
         err(c, te->line, te->col, "%s arrives in phase 2", te->name);
         return &type_error;
@@ -623,7 +646,21 @@ static bool mentions(Expr *e, Local *l, bool want_self) {
 
 static bool is_printable(const Type *t) {
     return t->kind == TY_BOOL || t->kind == TY_INT || t->kind == TY_FLOAT || t->kind == TY_TXT ||
-           t->kind == TY_STRUCT || t->kind == TY_ERROR || t->kind == TY_LIST;
+           t->kind == TY_STRUCT || t->kind == TY_ERROR || t->kind == TY_LIST || t->kind == TY_ENUM;
+}
+
+static int find_variant(EnumDecl *ed, const char *name) {
+    for (int i = 0; i < ed->variants.len; i++)
+        if (ed->variants.items[i].name == name) return i;
+    return -1;
+}
+
+static const char *field_list_text(Checker *c, FieldList *f) {
+    StrBuf sb = {0};
+    for (int i = 0; i < f->len; i++) sb_printf(&sb, "%s%s", i ? ", " : "", f->items[i].name);
+    const char *r = arena_strndup(c->arena, sb_cstr(&sb), sb.len);
+    sb_free(&sb);
+    return r;
 }
 
 static Type *set(Expr *e, Type *t) {
@@ -1054,22 +1091,22 @@ static void check_fn_args(Checker *c, Expr *e, FnDecl *fn, const char *what) {
     (void)var_self;
 }
 
-static Type *check_constructor(Checker *c, Expr *e, StructDecl *sd) {
-    e->as.call.kind = CALL_CONSTRUCT;
-    e->as.call.strukt = sd;
-    int nf = sd->fields.len;
+/* Match a call's arguments (positional, then keyword) to a list of fields.
+   Used by struct constructors and enum variants. */
+static Expr **check_field_args(Checker *c, Expr *e, FieldList *fields, const char *owner) {
+    int nf = fields->len;
     Expr **vals = arena_alloc(c->arena, sizeof(Expr *) * (size_t)(nf ? nf : 1));
-    e->as.call.field_values = vals;
     int pos = 0;
     bool seen_keyword = false;
     for (int i = 0; i < e->as.call.args.len; i++) {
         Arg *a = &e->as.call.args.items[i];
-        int f;
+        int f = -1;
         if (a->name) {
             seen_keyword = true;
-            f = find_field(sd, a->name);
+            for (int k = 0; k < nf; k++)
+                if (fields->items[k].name == a->name) f = k;
             if (f < 0) {
-                err(c, a->line, a->col, "%s has no field '%s'", sd->name, a->name);
+                err(c, a->line, a->col, "%s has no field '%s'", owner, a->name);
                 check_expr(c, a->value, NULL);
                 continue;
             }
@@ -1081,27 +1118,52 @@ static Type *check_constructor(Checker *c, Expr *e, StructDecl *sd) {
             }
             f = pos++;
             if (f >= nf) {
-                err(c, a->line, a->col, "%s has only %d field%s", sd->name, nf, nf == 1 ? "" : "s");
+                err(c, a->line, a->col, "%s has only %d field%s", owner, nf, nf == 1 ? "" : "s");
                 check_expr(c, a->value, NULL);
                 continue;
             }
         }
         if (vals[f]) {
-            err(c, a->line, a->col, "field '%s' is given twice", sd->fields.items[f].name);
+            err(c, a->line, a->col, "field '%s' is given twice", fields->items[f].name);
             continue;
         }
-        Field *fd = &sd->fields.items[f];
+        Field *fd = &fields->items[f];
         check_expr(c, a->value, fd->type);
         expect_type(c, a->value, fd->type, arena_printf(c->arena, "field '%s'", fd->name));
         vals[f] = a->value;
     }
     for (int f = 0; f < nf; f++) {
-        if (!vals[f] && !sd->fields.items[f].default_value) {
-            err(c, e->line, e->col, "missing value for field '%s' of %s", sd->fields.items[f].name, sd->name);
+        if (!vals[f] && !fields->items[f].default_value) {
+            err(c, e->line, e->col, "missing value for field '%s' of %s", fields->items[f].name, owner);
             break;
         }
     }
+    return vals;
+}
+
+static Type *check_constructor(Checker *c, Expr *e, StructDecl *sd) {
+    e->as.call.kind = CALL_CONSTRUCT;
+    e->as.call.strukt = sd;
+    e->as.call.field_values = check_field_args(c, e, &sd->fields, sd->name);
     return sd->type;
+}
+
+static Type *check_variant_call(Checker *c, Expr *e, EnumDecl *ed, const char *name) {
+    int v = find_variant(ed, name);
+    if (v < 0) {
+        err(c, e->line, e->col, "%s has no variant '%s'", ed->name, name);
+        return &type_error;
+    }
+    Variant *var = &ed->variants.items[v];
+    if (var->fields.len == 0) {
+        err(c, e->line, e->col, "%s.%s carries no data; write %s.%s without ()", ed->name, name, ed->name, name);
+        return ed->type;
+    }
+    e->as.call.kind = CALL_VARIANT;
+    e->as.call.enum_decl = ed;
+    e->as.call.variant = v;
+    e->as.call.field_values = check_field_args(c, e, &var->fields, arena_printf(c->arena, "%s.%s", ed->name, name));
+    return ed->type;
 }
 
 static void record_method_call(Checker *c, Expr *e, FnDecl *m, Expr *recv) {
@@ -1159,6 +1221,10 @@ static Type *check_call(Checker *c, Expr *e) {
             return check_builtin(c, e, r.builtin, NULL);
         case REF_TYPE:
             return check_convert(c, e, r.conv);
+        case REF_ENUM:
+            err(c, callee->line, callee->col, "'%s' is an enum; make a value with %s.<variant>",
+                callee->as.name.name, callee->as.name.name);
+            return &type_error;
         case REF_LOCAL:
             err(c, callee->line, callee->col, "'%s' is a variable, not a function", callee->as.name.name);
             return &type_error;
@@ -1185,8 +1251,13 @@ static Type *check_call(Checker *c, Expr *e) {
         if (obj->kind == EX_NAME) {
             Resolved r = resolve(c, obj->as.name.name);
             if (r.ref == REF_STRUCT) {
-                err(c, e->line, e->col, "calling functions on a type (%s.%s()) arrives in phase 2", r.strukt->name, name);
+                err(c, e->line, e->col, "calling functions on a type (%s.%s()) isn't supported yet", r.strukt->name, name);
                 return &type_error;
+            }
+            if (r.ref == REF_ENUM) {
+                store_resolved(obj, r);
+                obj->type = &type_void;
+                return check_variant_call(c, e, r.conv->enum_decl, name);
             }
         }
         Type *ot = check_expr(c, obj, NULL);
@@ -1264,6 +1335,7 @@ static Type *check_name(Checker *c, Expr *e) {
         return &type_error;
     case REF_STRUCT:
     case REF_TYPE:
+    case REF_ENUM:
         err(c, e->line, e->col, "'%s' is a type, not a value", e->as.name.name);
         return &type_error;
     case REF_NONE:
@@ -1442,6 +1514,24 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
                     e->as.field.name);
                 return set(e, &type_error);
             }
+            if (r.ref == REF_ENUM) { /* Color.Red */
+                EnumDecl *ed = r.conv->enum_decl;
+                store_resolved(obj, r);
+                obj->type = &type_void;
+                int v = find_variant(ed, e->as.field.name);
+                if (v < 0) {
+                    err(c, e->line, e->col, "%s has no variant '%s'", ed->name, e->as.field.name);
+                    return set(e, &type_error);
+                }
+                if (ed->variants.items[v].fields.len > 0) {
+                    err(c, e->line, e->col, "%s.%s carries data: write %s.%s(%s)", ed->name, e->as.field.name, ed->name,
+                        e->as.field.name, field_list_text(c, &ed->variants.items[v].fields));
+                    return set(e, &type_error);
+                }
+                e->as.field.variant_of = ed;
+                e->as.field.field = v;
+                return set(e, ed->type);
+            }
         }
         Type *ot = check_expr(c, obj, NULL);
         if (is_error(ot)) return set(e, &type_error);
@@ -1573,6 +1663,9 @@ static bool has_break(const Block *b) {
                 if (has_break(&s->as.if_.blocks.items[j])) return true;
             if (s->as.if_.has_else && has_break(&s->as.if_.else_block)) return true;
         }
+        if (s->kind == ST_MATCH)
+            for (int j = 0; j < s->as.match.arms.len; j++)
+                if (has_break(&s->as.match.arms.items[j].body)) return true;
     }
     return false;
 }
@@ -1589,9 +1682,124 @@ static bool stmt_returns(const Stmt *s) {
     case ST_WHILE: /* while true: without break never falls through */
         return s->as.while_.cond->kind == EX_BOOL && s->as.while_.cond->as.bool_lit &&
                !has_break(&s->as.while_.body);
+    case ST_MATCH:
+        if (!s->as.match.exhaustive) return false;
+        for (int i = 0; i < s->as.match.arms.len; i++)
+            if (!block_returns(&s->as.match.arms.items[i].body)) return false;
+        return true;
     default:
         return false;
     }
+}
+
+/* match: every case is checked, bindings become immutable locals, and the
+   cases must cover every possibility (all variants, or a `_` case). */
+static void check_match(Checker *c, Stmt *s) {
+    Expr *subj = s->as.match.subject;
+    Type *t = check_expr(c, subj, NULL);
+    s->as.match.exhaustive = true;
+    if (is_error(t)) return;
+    EnumDecl *ed = t->kind == TY_ENUM ? t->enum_decl : NULL;
+    if (!ed && t->kind != TY_INT && t->kind != TY_TXT && t->kind != TY_BOOL) {
+        err(c, subj->line, subj->col, "can't match on %s; match works on enums, integers, txt and bools", t->name);
+        return;
+    }
+    bool *covered = ed ? arena_alloc(c->arena, sizeof(bool) * (size_t)(ed->variants.len + 1)) : NULL;
+    bool wildcard = false, seen_true = false, seen_false = false;
+
+    for (int a = 0; a < s->as.match.arms.len; a++) {
+        MatchArm *arm = &s->as.match.arms.items[a];
+        if (wildcard) err(c, arm->line, arm->col, "this case can never run: an earlier _ matches everything");
+        push_scope(c);
+        for (int k = 0; k < arm->patterns.len; k++) {
+            Pattern *p = &arm->patterns.items[k];
+            p->variant_index = -1;
+            switch (p->kind) {
+            case PAT_WILD:
+                wildcard = true;
+                break;
+            case PAT_VARIANT: {
+                if (!ed) {
+                    err(c, p->line, p->col, "'%s' isn't a value of %s; use a literal like 1 or \"text\", or _",
+                        p->variant, t->name);
+                    break;
+                }
+                if (p->qualifier && p->qualifier != ed->name) {
+                    err(c, p->line, p->col, "this match is on %s, not %s", ed->name, p->qualifier);
+                    break;
+                }
+                int v = find_variant(ed, p->variant);
+                if (v < 0) {
+                    err(c, p->line, p->col, "%s has no variant '%s'", ed->name, p->variant);
+                    break;
+                }
+                p->variant_index = v;
+                if (covered[v]) err(c, p->line, p->col, "%s.%s is already handled above", ed->name, p->variant);
+                covered[v] = true;
+                Variant *var = &ed->variants.items[v];
+                if (p->has_parens && var->fields.len == 0) {
+                    err(c, p->line, p->col, "%s.%s carries no data; write just %s", ed->name, p->variant, p->variant);
+                    break;
+                }
+                if (!p->has_parens) break; /* `Rect:` matches without looking at the data */
+                if (p->binds.len != var->fields.len) {
+                    err(c, p->line, p->col, "%s.%s carries %d value%s (%s), but the pattern names %d", ed->name,
+                        p->variant, var->fields.len, var->fields.len == 1 ? "" : "s",
+                        field_list_text(c, &var->fields), p->binds.len);
+                    break;
+                }
+                for (int b = 0; b < p->binds.len; b++) {
+                    const char *bn = p->binds.items[b];
+                    Local *l = NULL;
+                    if (bn != intern_cstr("_")) {
+                        if (arm->patterns.len > 1) {
+                            err(c, p->line, p->col, "a case with several patterns can't name values; use _");
+                        } else if (can_declare(c, bn, p->line, p->col)) {
+                            l = new_local(c, bn, var->fields.items[b].type, false, p->line, p->col);
+                        }
+                    }
+                    vec_push(&p->bind_locals, l);
+                }
+                break;
+            }
+            case PAT_LITERAL: {
+                if (ed) {
+                    err(c, p->line, p->col, "this match is on %s; use its variants as patterns", ed->name);
+                    break;
+                }
+                Type *lt = check_expr(c, p->literal, t);
+                if (lt->kind == TY_FLOAT) {
+                    err(c, p->line, p->col, "floats can't be matched exactly; use if/elif with comparisons");
+                    break;
+                }
+                expect_type(c, p->literal, t, "pattern");
+                if (p->literal->kind == EX_BOOL) {
+                    if (p->literal->as.bool_lit) seen_true = true;
+                    else seen_false = true;
+                }
+                break;
+            }
+            }
+        }
+        check_block(c, &arm->body);
+        pop_scope(c);
+    }
+
+    bool exhaustive = wildcard || (t->kind == TY_BOOL && seen_true && seen_false);
+    if (ed && !exhaustive) {
+        StrBuf missing = {0};
+        int n = 0;
+        for (int v = 0; v < ed->variants.len; v++)
+            if (!covered[v]) sb_printf(&missing, "%s%s.%s", n++ ? ", " : "", ed->name, ed->variants.items[v].name);
+        if (n == 0) exhaustive = true;
+        else err(c, s->line, s->col, "match doesn't handle %s; add %s or a _ case", sb_cstr(&missing),
+                 n == 1 ? "it" : "them");
+        sb_free(&missing);
+    } else if (!exhaustive) {
+        err(c, s->line, s->col, "a match on %s needs a _ case for the values not listed", t->name);
+    }
+    s->as.match.exhaustive = true; /* errors were reported; don't add "missing return" on top */
+    if (!exhaustive) s->as.match.exhaustive = false;
 }
 
 static bool block_returns(const Block *b) {
@@ -1835,6 +2043,9 @@ static void check_stmt(Checker *c, Stmt *s) {
     }
     case ST_PASS:
         break;
+    case ST_MATCH:
+        check_match(c, s);
+        break;
     }
 }
 
@@ -1878,25 +2089,47 @@ static void check_const(Checker *c, ConstDecl *cd) {
     cd->visit = 2;
 }
 
+static void check_struct_layout(Checker *c, StructDecl *sd);
+static void check_enum_layout(Checker *c, EnumDecl *ed);
+
+/* Do these fields need retain/release? Also checks the types they hold by
+   value (a struct or enum can't contain itself, except through a list). */
+static bool fields_managed(Checker *c, FieldList *fields) {
+    bool managed = false;
+    for (int i = 0; i < fields->len; i++) {
+        Type *t = fields->items[i].type;
+        if (t->kind == TY_STRUCT) check_struct_layout(c, t->decl);
+        if (t->kind == TY_ENUM) check_enum_layout(c, t->enum_decl);
+        if (type_is_managed(t)) managed = true;
+    }
+    return managed;
+}
+
 static void check_struct_layout(Checker *c, StructDecl *sd) {
     if (sd->visit == 2) return;
     if (sd->visit == 1) {
         err(c, sd->line, sd->col, "struct %s contains itself, so it would be infinitely large", sd->name);
-        diag_note(c->diags, sd->line, sd->col, "references between structs arrive in a later phase");
+        diag_note(c->diags, sd->line, sd->col, "hold it in a list instead, e.g. children: list[%s]", sd->name);
         return;
     }
     sd->visit = 1;
-    bool managed = false;
-    for (int i = 0; i < sd->fields.len; i++) {
-        Type *t = sd->fields.items[i].type;
-        if (t->kind == TY_STRUCT) {
-            check_struct_layout(c, t->decl);
-            if (t->decl->is_managed) managed = true;
-        }
-        if (t->kind == TY_TXT || t->kind == TY_LIST) managed = true; /* lists add indirection: no cycle */
-    }
-    sd->is_managed = managed;
+    sd->is_managed = fields_managed(c, &sd->fields);
     sd->visit = 2;
+}
+
+static void check_enum_layout(Checker *c, EnumDecl *ed) {
+    if (ed->visit == 2) return;
+    if (ed->visit == 1) {
+        err(c, ed->line, ed->col, "enum %s contains itself, so it would be infinitely large", ed->name);
+        diag_note(c->diags, ed->line, ed->col, "hold it in a list instead, e.g. items: list[%s]", ed->name);
+        return;
+    }
+    ed->visit = 1;
+    bool managed = false;
+    for (int i = 0; i < ed->variants.len; i++)
+        if (fields_managed(c, &ed->variants.items[i].fields)) managed = true;
+    ed->is_managed = managed;
+    ed->visit = 2;
 }
 
 static void check_signature(Checker *c, FnDecl *fn) {
@@ -1957,6 +2190,7 @@ static void check_duplicates(Checker *c) {
     for (int i = 0; i < m->consts.len; i++) vec_push(&seen, ((G){m->consts.items[i]->name, m->consts.items[i]->line, m->consts.items[i]->col}));
     for (int i = 0; i < m->structs.len; i++) vec_push(&seen, ((G){m->structs.items[i]->name, m->structs.items[i]->line, m->structs.items[i]->col}));
     for (int i = 0; i < m->fns.len; i++) vec_push(&seen, ((G){m->fns.items[i]->name, m->fns.items[i]->line, m->fns.items[i]->col}));
+    for (int i = 0; i < m->enums.len; i++) vec_push(&seen, ((G){m->enums.items[i]->name, m->enums.items[i]->line, m->enums.items[i]->col}));
     for (int i = 0; i < seen.len; i++) {
         G *g = &seen.items[i];
         for (int j = 0; j < i; j++)
@@ -1973,6 +2207,22 @@ static void check_duplicates(Checker *c) {
                 err(c, g->line, g->col, "'%s' is a built-in function name", g->name);
     }
     vec_free(&seen);
+
+    for (int i = 0; i < m->enums.len; i++) {
+        EnumDecl *ed = m->enums.items[i];
+        for (int a = 0; a < ed->variants.len; a++) {
+            Variant *v = &ed->variants.items[a];
+            for (int b = 0; b < a; b++)
+                if (v->name == ed->variants.items[b].name)
+                    err(c, v->line, v->col, "variant '%s' is defined twice", v->name);
+            for (int f = 0; f < v->fields.len; f++)
+                for (int g = 0; g < f; g++)
+                    if (v->fields.items[f].name == v->fields.items[g].name)
+                        err(c, v->fields.items[f].line, v->fields.items[f].col, "field '%s' is defined twice",
+                            v->fields.items[f].name);
+        }
+        if (ed->variants.len == 0) err(c, ed->line, ed->col, "enum %s needs at least one variant", ed->name);
+    }
 
     for (int i = 0; i < m->structs.len; i++) {
         StructDecl *sd = m->structs.items[i];
@@ -2015,6 +2265,14 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
         t->decl = sd;
         sd->type = t;
     }
+    for (int i = 0; i < m->enums.len; i++) {
+        EnumDecl *ed = m->enums.items[i];
+        Type *t = arena_new(arena, Type);
+        t->kind = TY_ENUM;
+        t->name = ed->name;
+        t->enum_decl = ed;
+        ed->type = t;
+    }
     check_duplicates(c);
 
     /* 2. signatures */
@@ -2022,6 +2280,13 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
         StructDecl *sd = m->structs.items[i];
         for (int f = 0; f < sd->fields.len; f++) sd->fields.items[f].type = resolve_type(c, sd->fields.items[f].type_expr);
         for (int k = 0; k < sd->methods.len; k++) check_signature(c, sd->methods.items[k]);
+    }
+    for (int i = 0; i < m->enums.len; i++) {
+        EnumDecl *ed = m->enums.items[i];
+        for (int v = 0; v < ed->variants.len; v++) {
+            FieldList *fl = &ed->variants.items[v].fields;
+            for (int f = 0; f < fl->len; f++) fl->items[f].type = resolve_type(c, fl->items[f].type_expr);
+        }
     }
     for (int i = 0; i < m->fns.len; i++) check_signature(c, m->fns.items[i]);
     if (m->main && m->main->is_script) m->main->ret = &type_void;
@@ -2034,6 +2299,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
 
     /* 3. layouts */
     for (int i = 0; i < m->structs.len; i++) check_struct_layout(c, m->structs.items[i]);
+    for (int i = 0; i < m->enums.len; i++) check_enum_layout(c, m->enums.items[i]);
 
     /* 4. constants and field defaults */
     for (int i = 0; i < m->consts.len; i++) check_const(c, m->consts.items[i]);

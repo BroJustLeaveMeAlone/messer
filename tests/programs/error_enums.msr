@@ -1,0 +1,23 @@
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Empty
+
+fn area(s: Shape) -> float:
+    match s:
+        Circle(r): return r
+        Circle(x): return x
+        Rect(w): return w
+
+c = Shape.Circle
+d = Shape.Empty()
+e = Shape.Square(1.0)
+match 5:
+    1: pass
+# expect-error: Shape.Circle is already handled above
+# expect-error: Shape.Rect carries 2 values (w, h), but the pattern names 1
+# expect-error: match doesn't handle Shape.Empty; add it or a _ case
+# expect-error: Shape.Circle carries data: write Shape.Circle(r)
+# expect-error: Shape.Empty carries no data; write Shape.Empty without ()
+# expect-error: Shape has no variant 'Square'
+# expect-error: a match on int needs a _ case

@@ -60,7 +60,10 @@ int run_process(const char *const *argv, const char *stdout_path, const char *st
         si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
         si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
         if (stdout_path) si.hStdOutput = out = open_for_child(stdout_path);
-        if (stderr_path) si.hStdError = err = open_for_child(stderr_path);
+        if (stderr_path && stdout_path && strcmp(stderr_path, stdout_path) == 0)
+            si.hStdError = out; /* same file: share one handle (a second open would fail) */
+        else if (stderr_path)
+            si.hStdError = err = open_for_child(stderr_path);
     }
 
     PROCESS_INFORMATION pi;

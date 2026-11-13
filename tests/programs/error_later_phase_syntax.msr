@@ -1,6 +1,5 @@
-match x:
-    pass
-enum Color:
-    Red
-# expect-error: 'match' is not supported yet (planned for phase 2)
-# expect-error: enums are not supported yet
+import math
+interface Shape:
+    fn area() -> float
+# expect-error: imports are not supported yet
+# expect-error: interfaces are not supported yet

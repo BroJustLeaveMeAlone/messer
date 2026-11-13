@@ -214,6 +214,34 @@ static void dump_stmt(const Stmt *s, FILE *out, int depth) {
         dump_expr(s->as.ret.value, out);
         fputs(")\n", out);
         break;
+    case ST_MATCH:
+        fputs("(match ", out);
+        dump_expr(s->as.match.subject, out);
+        fputc('\n', out);
+        for (int i = 0; i < s->as.match.arms.len; i++) {
+            const MatchArm *arm = &s->as.match.arms.items[i];
+            indent(out, depth + 1);
+            for (int k = 0; k < arm->patterns.len; k++) {
+                const Pattern *p = &arm->patterns.items[k];
+                if (k) fputs(" | ", out);
+                if (p->kind == PAT_WILD) fputc('_', out);
+                else if (p->kind == PAT_LITERAL) dump_expr(p->literal, out);
+                else {
+                    if (p->qualifier) fprintf(out, "%s.", p->qualifier);
+                    fputs(p->variant, out);
+                    if (p->has_parens) {
+                        fputc('(', out);
+                        for (int b = 0; b < p->binds.len; b++) fprintf(out, "%s%s", b ? ", " : "", p->binds.items[b]);
+                        fputc(')', out);
+                    }
+                }
+            }
+            fputs(":\n", out);
+            dump_block(&arm->body, out, depth + 2);
+        }
+        indent(out, depth);
+        fputs(")\n", out);
+        break;
     }
 }
 
@@ -245,6 +273,20 @@ void ast_dump(const Module *m, FILE *out) {
         dump_type(c->ann, out);
         fputc(' ', out);
         dump_expr(c->value, out);
+        fputs(")\n", out);
+    }
+    for (int i = 0; i < m->enums.len; i++) {
+        const EnumDecl *e = m->enums.items[i];
+        fprintf(out, "(enum %s\n", e->name);
+        for (int j = 0; j < e->variants.len; j++) {
+            const Variant *v = &e->variants.items[j];
+            fprintf(out, "  (%s", v->name);
+            for (int k = 0; k < v->fields.len; k++) {
+                fprintf(out, " %s:", v->fields.items[k].name);
+                dump_type(v->fields.items[k].type_expr, out);
+            }
+            fputs(")\n", out);
+        }
         fputs(")\n", out);
     }
     for (int i = 0; i < m->structs.len; i++) {

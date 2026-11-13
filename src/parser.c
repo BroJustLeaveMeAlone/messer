@@ -739,6 +739,84 @@ static Stmt *parse_for(Parser *p) {
     return s;
 }
 
+/* _   Circle(r, _)   Shape.Circle(r)   Empty   42   -1   "quit"   true */
+static bool parse_pattern(Parser *p, Pattern *pat) {
+    Token *t = cur(p);
+    memset(pat, 0, sizeof *pat);
+    pat->line = t->line;
+    pat->col = t->col;
+    if (t->kind == TOK_IDENT) {
+        advance(p);
+        const char *name = tok_name(t);
+        if (name == intern_cstr("_")) {
+            pat->kind = PAT_WILD;
+            return true;
+        }
+        pat->kind = PAT_VARIANT;
+        pat->variant = name;
+        if (accept(p, TOK_DOT)) {
+            Token *v = expect(p, TOK_IDENT, "a variant name");
+            if (!v) return false;
+            pat->qualifier = name;
+            pat->variant = tok_name(v);
+        }
+        if (accept(p, TOK_LPAREN)) {
+            pat->has_parens = true;
+            if (!check(p, TOK_RPAREN)) {
+                do {
+                    Token *b = expect(p, TOK_IDENT, "a name for the variant's value (or _)");
+                    if (!b) return false;
+                    vec_push(&pat->binds, tok_name(b));
+                } while (accept(p, TOK_COMMA));
+            }
+            if (!expect(p, TOK_RPAREN, "')' to close the pattern")) return false;
+        }
+        return true;
+    }
+    if (t->kind == TOK_INT || t->kind == TOK_FLOAT || t->kind == TOK_STRING || t->kind == TOK_TRUE ||
+        t->kind == TOK_FALSE || t->kind == TOK_MINUS) {
+        pat->kind = PAT_LITERAL;
+        pat->literal = parse_prefix(p);
+        return true;
+    }
+    error_tok(p, t, "expected a pattern (a variant like Circle(r), a literal like 42, or _), found %s",
+              describe(p, t));
+    return false;
+}
+
+static Stmt *parse_match(Parser *p) {
+    Token *t = advance(p); /* match */
+    Stmt *s = new_stmt(p, ST_MATCH, t->line, t->col);
+    s->as.match.subject = parse_expr(p);
+    if (!expect(p, TOK_COLON, "':' after the value to match")) return NULL;
+    if (!expect(p, TOK_NEWLINE, "a new line after 'match ...:'")) return NULL;
+    if (!expect(p, TOK_INDENT, "indented cases")) return NULL;
+    while (!check(p, TOK_DEDENT) && !check(p, TOK_EOF)) {
+        p->panicking = false;
+        int start = p->pos;
+        MatchArm arm = {0};
+        arm.line = cur(p)->line;
+        arm.col = cur(p)->col;
+        bool ok = true;
+        do {
+            Pattern pat;
+            if (!parse_pattern(p, &pat)) {
+                ok = false;
+                break;
+            }
+            vec_push(&arm.patterns, pat);
+        } while (accept(p, TOK_PIPE));
+        if (ok && expect(p, TOK_COLON, "':' after the pattern")) {
+            parse_block(p, &arm.body);
+            vec_push(&s->as.match.arms, arm);
+        }
+        if (p->panicking) sync(p);
+        if (p->pos == start) advance(p);
+    }
+    accept(p, TOK_DEDENT);
+    return s;
+}
+
 static void parse_statement(Parser *p, Block *out) {
     p->panicking = false;
     int start = p->pos;
@@ -750,7 +828,7 @@ static void parse_statement(Parser *p, Block *out) {
     case TOK_IF: s = parse_if(p); compound = true; break;
     case TOK_WHILE: s = parse_while(p); compound = true; break;
     case TOK_FOR: s = parse_for(p); compound = true; break;
-    case TOK_MATCH: unsupported(p, t, "'match'", 2); break;
+    case TOK_MATCH: s = parse_match(p); compound = true; break;
     case TOK_WITH: unsupported(p, t, "'with' blocks", 3); break;
     case TOK_UNSAFE: unsupported(p, t, "'unsafe' blocks", 4); break;
     case TOK_DEFER: unsupported(p, t, "'defer'", 3); break;
@@ -887,6 +965,61 @@ static StructDecl *parse_struct(Parser *p) {
     return sd;
 }
 
+static EnumDecl *parse_enum(Parser *p) {
+    advance(p); /* enum */
+    Token *name = expect(p, TOK_IDENT, "an enum name");
+    if (!name) return NULL;
+    EnumDecl *ed = arena_new(p->arena, EnumDecl);
+    ed->name = tok_name(name);
+    ed->line = name->line;
+    ed->col = name->col;
+    if (!expect(p, TOK_COLON, "':' after the enum name")) return NULL;
+    if (!expect(p, TOK_NEWLINE, "a new line after 'enum ...:'")) return NULL;
+    if (!expect(p, TOK_INDENT, "indented variants")) return NULL;
+
+    while (!check(p, TOK_DEDENT) && !check(p, TOK_EOF)) {
+        p->panicking = false;
+        int start = p->pos;
+        Token *t = cur(p);
+        if (t->kind == TOK_IDENT) {
+            advance(p);
+            Variant v = {0};
+            v.name = tok_name(t);
+            v.line = t->line;
+            v.col = t->col;
+            if (accept(p, TOK_LPAREN) && !check(p, TOK_RPAREN)) {
+                do {
+                    Token *fname = expect(p, TOK_IDENT, "a field name");
+                    if (!fname) break;
+                    Field f = {0};
+                    f.name = tok_name(fname);
+                    f.line = fname->line;
+                    f.col = fname->col;
+                    if (!expect(p, TOK_COLON, "':' and a type, e.g. Circle(r: float)")) break;
+                    f.type_expr = parse_type(p);
+                    vec_push(&v.fields, f);
+                } while (accept(p, TOK_COMMA));
+                expect(p, TOK_RPAREN, "')'");
+            } else if (check(p, TOK_RPAREN)) {
+                advance(p);
+            }
+            if (!p->panicking && expect(p, TOK_NEWLINE, "end of line after the variant")) vec_push(&ed->variants, v);
+        } else if (t->kind == TOK_PASS) {
+            advance(p);
+            expect(p, TOK_NEWLINE, "end of line");
+        } else if (t->kind == TOK_FN) {
+            unsupported(p, t, "methods on enums", 3);
+        } else {
+            error_tok(p, t, "expected a variant (e.g. Circle(r: float) or Empty) in enum %s, found %s", ed->name,
+                      describe(p, t));
+        }
+        if (p->panicking) sync(p);
+        if (p->pos == start) advance(p);
+    }
+    accept(p, TOK_DEDENT);
+    return ed;
+}
+
 static ConstDecl *parse_const(Parser *p) {
     advance(p); /* const */
     Token *name = expect(p, TOK_IDENT, "a constant name");
@@ -961,9 +1094,11 @@ bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out) {
         case TOK_FROM:
             unsupported(p, t, "imports", 2);
             break;
-        case TOK_ENUM:
-            unsupported(p, t, "enums", 2);
+        case TOK_ENUM: {
+            EnumDecl *ed = parse_enum(p);
+            if (ed) vec_push(&out->enums, ed);
             break;
+        }
         case TOK_INTERFACE:
             unsupported(p, t, "interfaces", 2);
             break;

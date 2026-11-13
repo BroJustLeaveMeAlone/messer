@@ -17,6 +17,7 @@ typedef struct Stmt Stmt;
 typedef struct FnDecl FnDecl;
 typedef struct StructDecl StructDecl;
 typedef struct ConstDecl ConstDecl;
+typedef struct EnumDecl EnumDecl;
 typedef struct Local Local;
 
 typedef Vec(Expr *) ExprList;
@@ -24,6 +25,7 @@ typedef Vec(Stmt *) Block;
 typedef Vec(const char *) NameList;
 typedef Vec(StructDecl *) StructList;
 typedef Vec(ConstDecl *) ConstList;
+typedef Vec(EnumDecl *) EnumList;
 
 /* ------------------------------------------------------------------ */
 /* Semantic types                                                      */
@@ -38,6 +40,7 @@ typedef enum {
     TY_TXT,
     TY_STRUCT,
     TY_LIST,
+    TY_ENUM,
 } TypeKind;
 
 struct Type {
@@ -47,6 +50,7 @@ struct Type {
     bool is_signed;   /* TY_INT */
     StructDecl *decl; /* TY_STRUCT */
     Type *elem;       /* TY_LIST: element type */
+    EnumDecl *enum_decl; /* TY_ENUM */
 };
 
 /* ------------------------------------------------------------------ */
@@ -132,6 +136,7 @@ typedef enum {
     REF_STRUCT,
     REF_BUILTIN,
     REF_TYPE,   /* a built-in type name used as a conversion: int(x) */
+    REF_ENUM,   /* an enum's name, as in Shape.Circle(...) */
 } RefKind;
 
 typedef enum {
@@ -140,6 +145,7 @@ typedef enum {
     CALL_CONSTRUCT,
     CALL_BUILTIN,
     CALL_CONVERT,
+    CALL_VARIANT, /* Shape.Circle(2.0) */
 } CallKind;
 
 typedef enum {
@@ -225,11 +231,14 @@ struct Expr {
             Expr *receiver;     /* CALL_METHOD / txt methods; NULL = implicit self */
             Expr **field_values; /* CALL_CONSTRUCT: one per field, NULL = use default */
             bool has_var_arg;   /* some argument is passed `var` (or a mutating receiver) */
+            EnumDecl *enum_decl; /* CALL_VARIANT */
+            int variant;
         } call;
         struct {
             Expr *object;
             const char *name;
-            int field; /* set by the checker */
+            int field;           /* set by the checker */
+            EnumDecl *variant_of; /* set by the checker: Color.Red (a variant without data) */
         } field;
         struct {
             Expr *object, *index;
@@ -267,7 +276,34 @@ typedef enum {
     ST_CONTINUE,
     ST_RETURN,
     ST_PASS,
+    ST_MATCH,
 } StmtKind;
+
+/* match patterns:  _   Circle(r)   Shape.Circle(_)   Empty   42   -1   "quit"   true */
+typedef enum {
+    PAT_WILD,
+    PAT_VARIANT,
+    PAT_LITERAL,
+} PatternKind;
+
+typedef struct {
+    PatternKind kind;
+    int line, col;
+    const char *qualifier; /* PAT_VARIANT: "Shape" in Shape.Circle, or NULL */
+    const char *variant;   /* PAT_VARIANT */
+    NameList binds;        /* PAT_VARIANT: names for the payload fields ("_" skips) */
+    bool has_parens;
+    Expr *literal;         /* PAT_LITERAL */
+    /* set by the checker */
+    int variant_index;
+    Vec(Local *) bind_locals; /* parallel to binds; NULL for "_" */
+} Pattern;
+
+typedef struct {
+    Vec(Pattern) patterns; /* a | b | c */
+    Block body;
+    int line, col;
+} MatchArm;
 
 struct Stmt {
     StmtKind kind;
@@ -315,6 +351,11 @@ struct Stmt {
         struct {
             Expr *value;
         } ret;
+        struct {
+            Expr *subject;
+            Vec(MatchArm) arms;
+            bool exhaustive; /* set by the checker */
+        } match;
     } as;
 };
 
@@ -356,15 +397,33 @@ typedef struct {
     Type *type;          /* set by the checker */
 } Field;
 
+typedef Vec(Field) FieldList;
+
 struct StructDecl {
     const char *name;
     int line, col;
-    Vec(Field) fields;
+    FieldList fields;
     Vec(FnDecl *) methods;
     /* set by the checker */
     Type *type;
     bool is_managed; /* contains txt (directly or nested): needs retain/release */
     int visit;       /* cycle detection */
+};
+
+typedef struct {
+    const char *name;
+    int line, col;
+    FieldList fields; /* the data the variant carries (may be empty) */
+} Variant;
+
+struct EnumDecl {
+    const char *name;
+    int line, col;
+    Vec(Variant) variants;
+    /* set by the checker */
+    Type *type;
+    bool is_managed;
+    int visit;
 };
 
 struct ConstDecl {
@@ -380,6 +439,7 @@ typedef struct {
     Vec(FnDecl *) fns;
     Vec(StructDecl *) structs;
     Vec(ConstDecl *) consts;
+    EnumList enums;
     FnDecl *main;   /* `fn main` or the implicit script main; may be NULL */
     Block script;   /* top-level statements */
     int script_line;

@@ -1,0 +1,103 @@
+# Enums with data, exhaustive match, literal patterns.
+
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Empty
+
+fn area(s: Shape) -> float:
+    match s:
+        Circle(r): return 3.0 * r * r
+        Rect(w, h): return w * h
+        Empty: return 0.0
+
+shapes = [Shape.Circle(2.0), Shape.Rect(3.0, 4.0), Shape.Empty]
+var total = 0.0
+for s in shapes:
+    total += area(s)
+print(total)
+print(shapes)
+
+enum Color:
+    Red
+    Green
+    Blue
+
+fn name(c: Color) -> txt:
+    match c:
+        Color.Red: return "red"
+        Green | Blue: return "cool"
+
+print(name(Color.Red), name(Color.Blue), Color.Green == Color.Green, Color.Red != Color.Blue)
+
+enum Token:
+    Num(value: int)
+    Word(text: txt)
+    End
+
+fn describe(t: Token) -> txt:
+    match t:
+        Num(v):
+            if v < 0:
+                return "negative number"
+            return "number {v}"
+        Word(w): return "word '{w}' ({len(w)} chars)"
+        End: return "end"
+
+tokens = [Token.Num(42), Token.Word("hello"), Token.Num(-1), Token.End]
+for t in tokens:
+    print(describe(t))
+print(Token.Word("a") == Token.Word("a"), Token.Num(1) == Token.Num(2))
+
+fn kind(n: int) -> txt:
+    match n:
+        0: return "zero"
+        1 | 2 | 3: return "small"
+        -1: return "minus one"
+        _: return "other"
+
+print(kind(0), kind(2), kind(-1), kind(99))
+
+fn command(c: txt) -> txt:
+    var out = "?"
+    match c:
+        "quit": out = "bye"
+        "help":
+            out = "commands: quit, help"
+        _: pass
+    return out
+
+print(command("quit"), command("help"), command("x"))
+
+match true:
+    true: print("yes")
+    false: print("no")
+
+var found = 0
+for t in tokens:
+    match t:
+        End: break
+        Word: continue
+        Num(v): found += v
+print(found)
+
+struct Item:
+    label: txt
+    shape: Shape
+
+it = Item("box", Shape.Rect(1.0, 2.5))
+print(it, area(it.shape))
+
+# expect: 24.0
+# expect: [Shape.Circle(r=2.0), Shape.Rect(w=3.0, h=4.0), Shape.Empty]
+# expect: red cool true true
+# expect: number 42
+# expect: word 'hello' (5 chars)
+# expect: negative number
+# expect: end
+# expect: true false
+# expect: zero small minus one other
+# expect: bye commands: quit, help ?
+# expect: yes
+# expect: 41
+# expect: Item(label="box", shape=Shape.Rect(w=1.0, h=2.5)) 2.5
