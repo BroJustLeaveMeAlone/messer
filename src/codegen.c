@@ -119,7 +119,8 @@ static const char *ctype(Gen *g, Type *t) {
     case TY_LIST: return list_name(g, t);
     case TY_OPTIONAL: return opt_name(g, t);
     case TY_RESULT: return type_tag(g, t);
-    case TY_DICT: return type_tag(g, t);
+    case TY_DICT:
+    case TY_INTERFACE: return type_tag(g, t);
     case TY_ERRVAL: return "msr_txt";
     case TY_VOID: return "void";
     case TY_BOOL: return "bool";
@@ -153,6 +154,7 @@ static const char *type_tag(Gen *g, Type *t) {
     case TY_RESULT: return t->elem->kind == TY_VOID ? "R_void" : F("R_%s", type_tag(g, t->elem));
     case TY_ERRVAL: return "err";
     case TY_DICT: return F("D_%s__%s", type_tag(g, t->key), type_tag(g, t->elem));
+    case TY_INTERFACE: return mangle(g, "I_", t->iface->name);
     default: return "unknown";
     }
 }
@@ -223,7 +225,7 @@ static const char *c_string(Gen *g, const char *s, int n) {
 
 static void emit_retain(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT || t->kind == TY_ERRVAL) emit(g, "msr_txt_retain(%s);", lv);
-    else if (t->kind == TY_RESULT || t->kind == TY_DICT) emit(g, "%s__retain(&%s);", ctype(g, t), lv);
+    else if (t->kind == TY_RESULT || t->kind == TY_DICT || t->kind == TY_INTERFACE) emit(g, "%s__retain(&%s);", ctype(g, t), lv);
     else if (t->kind == TY_LIST) emit(g, "%s__retain(&%s);", list_name(g, t), lv);
     else if (t->kind == TY_OPTIONAL && type_is_managed(t)) emit(g, "%s__retain(&%s);", opt_name(g, t), lv);
     else if (t->kind == TY_STRUCT && t->decl->is_managed) emit(g, "%s__retain(&%s);", struct_name(g, t->decl), lv);
@@ -232,7 +234,7 @@ static void emit_retain(Gen *g, Type *t, const char *lv) {
 
 static void emit_release(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT || t->kind == TY_ERRVAL) emit(g, "msr_txt_release(%s);", lv);
-    else if (t->kind == TY_RESULT || t->kind == TY_DICT) emit(g, "%s__release(&%s);", ctype(g, t), lv);
+    else if (t->kind == TY_RESULT || t->kind == TY_DICT || t->kind == TY_INTERFACE) emit(g, "%s__release(&%s);", ctype(g, t), lv);
     else if (t->kind == TY_LIST) emit(g, "%s__release(&%s);", list_name(g, t), lv);
     else if (t->kind == TY_OPTIONAL && type_is_managed(t)) emit(g, "%s__release(&%s);", opt_name(g, t), lv);
     else if (t->kind == TY_STRUCT && t->decl->is_managed) emit(g, "%s__release(&%s);", struct_name(g, t->decl), lv);
@@ -357,6 +359,7 @@ static bool has_call(Expr *e) {
     case EX_BINARY: return has_call(e->as.binary.left) || has_call(e->as.binary.right);
     case EX_COND: return has_call(e->as.cond.cond) || has_call(e->as.cond.then) || has_call(e->as.cond.els);
     case EX_FIELD: return has_call(e->as.field.object);
+    case EX_BOX: return has_call(e->as.box.operand);
     case EX_INDEX: return has_call(e->as.index.object) || has_call(e->as.index.index);
     case EX_RANGE: return has_call(e->as.range.lo) || has_call(e->as.range.hi);
     case EX_LIST:
@@ -485,7 +488,8 @@ static void gen_append(Gen *g, const char *sbp, const char *code, Type *t, const
     case TY_STRUCT: emit(g, "%s__repr(%s, &%s);", struct_name(g, t->decl), sbp, code); break;
     case TY_LIST: emit(g, "%s__repr(%s, &%s);", list_name(g, t), sbp, code); break;
     case TY_ENUM: emit(g, "%s__repr(%s, &%s);", enum_name(g, t->enum_decl), sbp, code); break;
-    case TY_DICT: emit(g, "%s__repr(%s, &%s);", ctype(g, t), sbp, code); break;
+    case TY_DICT:
+    case TY_INTERFACE: emit(g, "%s__repr(%s, &%s);", ctype(g, t), sbp, code); break;
     case TY_OPTIONAL:
         emit(g, "if ((%s).has) {", code);
         g->indent++;
@@ -527,8 +531,18 @@ static CVal gen_user_call(Gen *g, Expr *e) {
     FnDecl *fn = e->as.call.fn;
     int n = e->as.call.args.len;
     StrBuf args = {0};
+    const char *callee = NULL;
 
-    if (fn->owner) {
+    if (e->as.call.kind == CALL_IFACE) { /* shape.area() -> shape.vt->m_area(shape.box) */
+        Expr *recv = e->as.call.receiver;
+        CVal o = gen_expr(g, recv);
+        bool later_calls = false;
+        for (int i = 0; i < n; i++) later_calls |= has_call(e->as.call.args.items[i].value);
+        if (later_calls) o = materialize(g, o, recv->type);
+        else if (!o.stable) o = hoist(g, recv->type, o.code, false);
+        sb_printf(&args, "(%s).box", o.code);
+        callee = F("(%s).vt->%s", o.code, mangle(g, "m_", fn->name));
+    } else if (fn->owner) {
         Expr *recv = e->as.call.receiver;
         if (!recv) {
             sb_puts(&args, "self");
@@ -562,7 +576,7 @@ static CVal gen_user_call(Gen *g, Expr *e) {
             sb_puts(&args, cast(g, vals[i].code, a->type, p->local->type));
         }
     }
-    const char *call = F("%s(%s)", fn_name(g, fn), sb_cstr(&args));
+    const char *call = F("%s(%s)", callee ? callee : fn_name(g, fn), sb_cstr(&args));
     sb_free(&args);
     if (fn->ret->kind == TY_VOID) {
         emit(g, "%s;", call);
@@ -810,7 +824,8 @@ static CVal gen_builtin(Gen *g, Expr *e) {
 static CVal gen_call(Gen *g, Expr *e) {
     switch (e->as.call.kind) {
     case CALL_FN:
-    case CALL_METHOD: return gen_user_call(g, e);
+    case CALL_METHOD:
+    case CALL_IFACE: return gen_user_call(g, e);
     case CALL_CONSTRUCT: return gen_construct(g, e);
     case CALL_BUILTIN: return gen_builtin(g, e);
     case CALL_CONVERT: return gen_convert(g, e);
@@ -965,6 +980,11 @@ static CVal gen_expr(Gen *g, Expr *e) {
         emit(g, "}");
         if (e->type->kind == TY_VOID) return val("", true);
         return val(F("(%s).val", r.code), true); /* borrowed from the result temporary */
+    }
+    case EX_BOX: { /* Circle -> Shape: copy the struct into a shared box */
+        Expr *x = e->as.box.operand;
+        CVal v = gen_expr(g, x);
+        return hoist(g, e->type, F("%s__from_%s(&%s)", ctype(g, e->type), struct_name(g, x->type->decl), v.code), true);
     }
     case EX_SAFE_FIELD: { /* p?.hp */
         Expr *obj = e->as.field.object;
@@ -2316,6 +2336,94 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "");
 }
 
+/* ------------------------------------------------------------------ */
+/* Interfaces                                                          */
+/*                                                                     */
+/* An interface value is { box, vtable }. The box is a reference-      */
+/* counted copy of the struct; the vtable points at small "thunk"      */
+/* functions that call the struct's methods. Boxes are read-only, so   */
+/* sharing them is safe.                                               */
+/* ------------------------------------------------------------------ */
+
+static const char *box_name(Gen *g, StructDecl *sd) { return F("B_%s", struct_name(g, sd)); }
+
+/* "void *box, double p0, S_Point *p1" (with names) or just the types */
+static const char *iface_params(Gen *g, FnDecl *m, bool names) {
+    StrBuf sb = {0};
+    sb_puts(&sb, names ? "void *box" : "void *");
+    for (int i = 0; i < m->params.len; i++) {
+        Local *l = m->params.items[i].local;
+        sb_printf(&sb, ", %s%s", ctype(g, l->type), l->by_ref ? " *" : "");
+        if (names) sb_printf(&sb, "%sp%d", l->by_ref ? "" : " ", i);
+    }
+    const char *r = arena_strndup(g->arena, sb_cstr(&sb), sb.len);
+    sb_free(&sb);
+    return r;
+}
+
+static void emit_iface_vtable_type(Gen *g, IfaceDecl *id) {
+    const char *I = ctype(g, id->type);
+    emit(g, "struct %s_vt {", I);
+    g->indent++;
+    emit(g, "void (*drop)(void *box);");
+    emit(g, "void (*repr)(msr_sb *sb, const void *box);");
+    for (int k = 0; k < id->methods.len; k++) {
+        FnDecl *m = id->methods.items[k];
+        emit(g, "%s (*%s)(%s);", ctype(g, m->ret), mangle(g, "m_", m->name), iface_params(g, m, false));
+    }
+    g->indent--;
+    emit(g, "};");
+}
+
+static void emit_iface_helpers(Gen *g, IfaceDecl *id) {
+    const char *I = ctype(g, id->type);
+    emit(g, "static void %s__retain(%s *p) { (*(int64_t *)p->box)++; }", I, I);
+    emit(g, "static void %s__release(%s *p) { if (--(*(int64_t *)p->box) == 0) p->vt->drop(p->box); }", I, I);
+    emit(g, "static void %s__repr(msr_sb *sb, const %s *p) { p->vt->repr(sb, p->box); }", I, I);
+}
+
+static void emit_box_helpers(Gen *g, StructDecl *sd) {
+    const char *B = box_name(g, sd), *S = struct_name(g, sd);
+    emit(g, "static void %s__drop(void *b) {", B);
+    if (sd->is_managed) emit(g, "    %s__release(&((%s *)b)->val);", S, B);
+    emit(g, "    free(b);");
+    emit(g, "    msr_live_bufs--;");
+    emit(g, "}");
+    emit(g, "static void %s__repr(msr_sb *sb, const void *b) { %s__repr(sb, &((const %s *)b)->val); }", B, S, B);
+}
+
+static void emit_impl(Gen *g, StructDecl *sd, IfaceDecl *id) {
+    const char *I = ctype(g, id->type), *S = struct_name(g, sd), *B = box_name(g, sd);
+    StrBuf vt = {0};
+    sb_printf(&vt, "static const %s_vt %s__%s__vt = { %s__drop, %s__repr", I, I, S, B, B);
+    for (int k = 0; k < id->methods.len; k++) {
+        FnDecl *m = id->methods.items[k];
+        FnDecl *have = NULL;
+        for (int j = 0; j < sd->methods.len; j++)
+            if (sd->methods.items[j]->name == m->name) have = sd->methods.items[j];
+        const char *thunk = F("%s__%s__%s", I, S, mangle(g, "", m->name));
+        StrBuf call = {0};
+        sb_printf(&call, "%s(&((%s *)box)->val", fn_name(g, have), B);
+        for (int i = 0; i < m->params.len; i++) sb_printf(&call, ", p%d", i);
+        sb_putc(&call, ')');
+        emit(g, "static %s %s(%s) { %s%s; }", ctype(g, m->ret), thunk, iface_params(g, m, true),
+             m->ret->kind == TY_VOID ? "" : "return ", sb_cstr(&call));
+        sb_free(&call);
+        sb_printf(&vt, ", %s", thunk);
+    }
+    sb_puts(&vt, " };");
+    emit(g, "%s", sb_cstr(&vt));
+    sb_free(&vt);
+    emit(g, "static %s %s__from_%s(const %s *v) {", I, I, S, S);
+    emit(g, "    %s *b = msr_alloc(sizeof(%s));", B, B);
+    emit(g, "    b->rc = 1;");
+    emit(g, "    b->val = *v;");
+    if (sd->is_managed) emit(g, "    %s__retain(&b->val);", S);
+    emit(g, "    msr_live_bufs++;");
+    emit(g, "    return (%s){ b, &%s__%s__vt };", I, I, S);
+    emit(g, "}");
+}
+
 /* Constants are initialized in dependency order. */
 static void collect_const_deps(Expr *e, ConstList *out) {
     if (!e) return;
@@ -2379,6 +2487,11 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     int nopts = option_type_count();
     int nres = result_type_count();
     int ndicts = dict_type_count();
+    for (int i = 0; i < m->ifaces.len; i++) {
+        const char *I = ctype(g, m->ifaces.items[i]->type);
+        emit(g, "typedef struct %s_vt %s_vt;", I, I);
+        emit(g, "typedef struct { void *box; const %s_vt *vt; } %s;", I, I);
+    }
     for (int i = 0; i < ndicts; i++) {
         const char *D = ctype(g, dict_type_at(i));
         emit(g, "typedef struct %s_buf %s_buf;", D, D);
@@ -2401,6 +2514,18 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < nlists; i++) {
         Type *lt = list_type_at(i);
         emit(g, "struct %s_buf { int64_t rc, len, cap; %s data[]; };", list_name(g, lt), ctype(g, lt->elem));
+    }
+    for (int i = 0; i < m->ifaces.len; i++) emit_iface_vtable_type(g, m->ifaces.items[i]);
+    StructList boxed = {0};
+    for (int i = 0; i < iface_impl_count(); i++) {
+        StructDecl *sd;
+        IfaceDecl *id;
+        iface_impl_at(i, &sd, &id);
+        bool seen = false;
+        for (int k = 0; k < boxed.len; k++) seen |= boxed.items[k] == sd;
+        if (seen) continue;
+        vec_push(&boxed, sd);
+        emit(g, "typedef struct { int64_t rc; %s val; } %s;", struct_name(g, sd), box_name(g, sd));
     }
     for (int i = 0; i < ndicts; i++) {
         Type *dt = dict_type_at(i);
@@ -2427,6 +2552,12 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < nres; i++) emit_result_helpers(g, result_type_at(i), true);
     for (int i = 0; i < nlists; i++) emit_list_protos(g, list_type_at(i));
     for (int i = 0; i < ndicts; i++) emit_dict_protos(g, dict_type_at(i));
+    for (int i = 0; i < m->ifaces.len; i++) {
+        const char *I = ctype(g, m->ifaces.items[i]->type);
+        emit(g, "static void %s__retain(%s *p);", I, I);
+        emit(g, "static void %s__release(%s *p);", I, I);
+        emit(g, "static void %s__repr(msr_sb *sb, const %s *p);", I, I);
+    }
     for (int i = 0; i < m->fns.len; i++) emit(g, "static %s;", fn_signature(g, m->fns.items[i]));
     for (int i = 0; i < m->consts.len; i++)
         emit(g, "static %s %s;", ctype(g, m->consts.items[i]->type), const_name(g, m->consts.items[i]));
@@ -2438,6 +2569,15 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < nres; i++) emit_result_helpers(g, result_type_at(i), false);
     for (int i = 0; i < nlists; i++) emit_list_helpers(g, list_type_at(i));
     for (int i = 0; i < ndicts; i++) emit_dict_helpers(g, dict_type_at(i));
+    for (int i = 0; i < m->ifaces.len; i++) emit_iface_helpers(g, m->ifaces.items[i]);
+    for (int i = 0; i < boxed.len; i++) emit_box_helpers(g, boxed.items[i]);
+    for (int i = 0; i < iface_impl_count(); i++) {
+        StructDecl *sd;
+        IfaceDecl *id;
+        iface_impl_at(i, &sd, &id);
+        emit_impl(g, sd, id);
+    }
+    vec_free(&boxed);
     emit(g, "");
 
     /* functions */

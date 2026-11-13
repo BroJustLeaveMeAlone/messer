@@ -1,0 +1,28 @@
+interface Shape:
+    fn area() -> float
+
+struct Blob:
+    size: int
+    fn area() -> int:
+        return size
+
+struct Counter:
+    n: float = 0.0
+    fn area() -> float:
+        n += 1.0
+        return n
+
+struct Empty:
+    pass
+
+a: Shape = Blob(1)
+b: Shape = Counter()
+c: Shape = Empty()
+d: Shape = 5
+s: Shape = Counter()
+print(s.size)
+# expect-error: Blob can't be used as Shape: area() returns int, but Shape needs float
+# expect-error: Counter can't be used as Shape: its area() changes the Counter
+# expect-error: Empty can't be used as Shape: it has no method area()
+# expect-error: expected Shape, got int
+# expect-error: Shape is an interface: it only has methods

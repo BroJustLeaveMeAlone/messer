@@ -33,6 +33,10 @@ int dict_type_count(void);
 Type *dict_type_at(int i);
 bool type_is_hashable(const Type *t);
 
+/* Every (struct, interface) pair the program converts between. */
+int iface_impl_count(void);
+void iface_impl_at(int i, StructDecl **s, IfaceDecl **f);
+
 /* T! types (T may be the void type, for functions declared `-> !`). */
 Type *result_of(Type *inner);
 int result_type_count(void);

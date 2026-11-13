@@ -1,5 +1,3 @@
 import math
-interface Shape:
-    fn area() -> float
+from x import y
 # expect-error: imports are not supported yet
-# expect-error: interfaces are not supported yet

@@ -884,7 +884,7 @@ static void parse_statement(Parser *p, Block *out) {
 /* Declarations                                                        */
 /* ------------------------------------------------------------------ */
 
-static FnDecl *parse_fn(Parser *p, StructDecl *owner) {
+static FnDecl *parse_fn(Parser *p, StructDecl *owner, bool header_only) {
     advance(p); /* fn */
     Token *name = expect(p, TOK_IDENT, "a function name");
     if (!name) return NULL;
@@ -919,6 +919,14 @@ static FnDecl *parse_fn(Parser *p, StructDecl *owner) {
     }
     if (!expect(p, TOK_RPAREN, "')' after the parameters")) return NULL;
     if (accept(p, TOK_ARROW)) fn->ret_expr = parse_type(p);
+    if (header_only) { /* interface methods: a signature, no body */
+        if (check(p, TOK_COLON)) {
+            error_tok(p, cur(p), "interface methods have no body; end the line after the signature");
+            return NULL;
+        }
+        expect(p, TOK_NEWLINE, "end of line after the method signature");
+        return fn;
+    }
     if (!expect(p, TOK_COLON, "':' to start the function body")) return NULL;
 
     p->fn_depth++;
@@ -957,7 +965,7 @@ static StructDecl *parse_struct(Parser *p) {
             NameList decos = {0};
             parse_decorators(p, &decos);
             if (!p->panicking && check(p, TOK_FN)) {
-                FnDecl *m = parse_fn(p, sd);
+                FnDecl *m = parse_fn(p, sd, false);
                 if (m) {
                     m->decorators = decos;
                     vec_push(&sd->methods, m);
@@ -988,6 +996,38 @@ static StructDecl *parse_struct(Parser *p) {
     }
     accept(p, TOK_DEDENT);
     return sd;
+}
+
+static IfaceDecl *parse_interface(Parser *p) {
+    advance(p); /* interface */
+    Token *name = expect(p, TOK_IDENT, "an interface name");
+    if (!name) return NULL;
+    IfaceDecl *id = arena_new(p->arena, IfaceDecl);
+    id->name = tok_name(name);
+    id->line = name->line;
+    id->col = name->col;
+    if (!expect(p, TOK_COLON, "':' after the interface name")) return NULL;
+    if (!expect(p, TOK_NEWLINE, "a new line after 'interface ...:'")) return NULL;
+    if (!expect(p, TOK_INDENT, "indented method signatures")) return NULL;
+    while (!check(p, TOK_DEDENT) && !check(p, TOK_EOF)) {
+        p->panicking = false;
+        int start = p->pos;
+        Token *t = cur(p);
+        if (t->kind == TOK_FN) {
+            FnDecl *m = parse_fn(p, NULL, true);
+            if (m) vec_push(&id->methods, m);
+        } else if (t->kind == TOK_PASS) {
+            advance(p);
+            expect(p, TOK_NEWLINE, "end of line");
+        } else {
+            error_tok(p, t, "expected a method signature (fn name(...) -> type) in interface %s, found %s", id->name,
+                      describe(p, t));
+        }
+        if (p->panicking) sync(p);
+        if (p->pos == start) advance(p);
+    }
+    accept(p, TOK_DEDENT);
+    return id;
 }
 
 static EnumDecl *parse_enum(Parser *p) {
@@ -1097,7 +1137,7 @@ bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out) {
                 error_tok(p, cur(p), "expected 'fn' after decorators");
                 break;
             }
-            FnDecl *fn = parse_fn(p, NULL);
+            FnDecl *fn = parse_fn(p, NULL, false);
             if (!fn) break;
             fn->decorators = decos;
 
@@ -1124,9 +1164,11 @@ bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out) {
             if (ed) vec_push(&out->enums, ed);
             break;
         }
-        case TOK_INTERFACE:
-            unsupported(p, t, "interfaces", 2);
+        case TOK_INTERFACE: {
+            IfaceDecl *id = parse_interface(p);
+            if (id) vec_push(&out->ifaces, id);
             break;
+        }
         case TOK_INDENT:
             error_tok(p, t, "unexpected indentation");
             skip_block(p);

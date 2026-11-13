@@ -21,21 +21,21 @@
 /* Built-in types                                                      */
 /* ------------------------------------------------------------------ */
 
-Type type_error = {TY_ERROR, "<error>", 0, false, NULL, NULL, NULL, NULL};
-Type type_void = {TY_VOID, "none", 0, false, NULL, NULL, NULL, NULL};
-Type type_bool = {TY_BOOL, "bool", 0, false, NULL, NULL, NULL, NULL};
-Type type_txt = {TY_TXT, "txt", 0, false, NULL, NULL, NULL, NULL};
-Type type_i8 = {TY_INT, "i8", 8, true, NULL, NULL, NULL, NULL};
-Type type_i16 = {TY_INT, "i16", 16, true, NULL, NULL, NULL, NULL};
-Type type_i32 = {TY_INT, "i32", 32, true, NULL, NULL, NULL, NULL};
-Type type_i64 = {TY_INT, "int", 64, true, NULL, NULL, NULL, NULL};
-Type type_u8 = {TY_INT, "u8", 8, false, NULL, NULL, NULL, NULL};
-Type type_u16 = {TY_INT, "u16", 16, false, NULL, NULL, NULL, NULL};
-Type type_u32 = {TY_INT, "u32", 32, false, NULL, NULL, NULL, NULL};
-Type type_u64 = {TY_INT, "u64", 64, false, NULL, NULL, NULL, NULL};
-Type type_f32 = {TY_FLOAT, "f32", 32, true, NULL, NULL, NULL, NULL};
-Type type_f64 = {TY_FLOAT, "float", 64, true, NULL, NULL, NULL, NULL};
-Type type_errval = {TY_ERRVAL, "Error", 0, false, NULL, NULL, NULL, NULL};
+Type type_error = {TY_ERROR, "<error>", 0, false, NULL, NULL, NULL, NULL, NULL};
+Type type_void = {TY_VOID, "none", 0, false, NULL, NULL, NULL, NULL, NULL};
+Type type_bool = {TY_BOOL, "bool", 0, false, NULL, NULL, NULL, NULL, NULL};
+Type type_txt = {TY_TXT, "txt", 0, false, NULL, NULL, NULL, NULL, NULL};
+Type type_i8 = {TY_INT, "i8", 8, true, NULL, NULL, NULL, NULL, NULL};
+Type type_i16 = {TY_INT, "i16", 16, true, NULL, NULL, NULL, NULL, NULL};
+Type type_i32 = {TY_INT, "i32", 32, true, NULL, NULL, NULL, NULL, NULL};
+Type type_i64 = {TY_INT, "int", 64, true, NULL, NULL, NULL, NULL, NULL};
+Type type_u8 = {TY_INT, "u8", 8, false, NULL, NULL, NULL, NULL, NULL};
+Type type_u16 = {TY_INT, "u16", 16, false, NULL, NULL, NULL, NULL, NULL};
+Type type_u32 = {TY_INT, "u32", 32, false, NULL, NULL, NULL, NULL, NULL};
+Type type_u64 = {TY_INT, "u64", 64, false, NULL, NULL, NULL, NULL, NULL};
+Type type_f32 = {TY_FLOAT, "f32", 32, true, NULL, NULL, NULL, NULL, NULL};
+Type type_f64 = {TY_FLOAT, "float", 64, true, NULL, NULL, NULL, NULL, NULL};
+Type type_errval = {TY_ERRVAL, "Error", 0, false, NULL, NULL, NULL, NULL, NULL};
 
 bool type_is_int(const Type *t) { return t->kind == TY_INT; }
 bool type_is_float(const Type *t) { return t->kind == TY_FLOAT; }
@@ -43,7 +43,7 @@ bool type_is_numeric(const Type *t) { return t->kind == TY_INT || t->kind == TY_
 bool type_is_managed(const Type *t) {
     return t->kind == TY_TXT || t->kind == TY_LIST || (t->kind == TY_STRUCT && t->decl->is_managed) ||
            (t->kind == TY_ENUM && t->enum_decl->is_managed) || (t->kind == TY_OPTIONAL && type_is_managed(t->elem)) ||
-           t->kind == TY_RESULT || t->kind == TY_ERRVAL || t->kind == TY_DICT;
+           t->kind == TY_RESULT || t->kind == TY_ERRVAL || t->kind == TY_DICT || t->kind == TY_INTERFACE;
 }
 
 static bool fields_comparable(FieldList *fields, int *visit) {
@@ -119,6 +119,25 @@ Type *option_of(Type *inner) {
     t->name = name;
     vec_push(&option_types, t);
     return t;
+}
+
+typedef struct {
+    StructDecl *s;
+    IfaceDecl *f;
+} IfaceImpl;
+static Vec(IfaceImpl) iface_impls;
+
+int iface_impl_count(void) { return iface_impls.len; }
+void iface_impl_at(int i, StructDecl **s, IfaceDecl **f) {
+    *s = iface_impls.items[i].s;
+    *f = iface_impls.items[i].f;
+}
+
+static void record_impl(StructDecl *s, IfaceDecl *f) {
+    for (int i = 0; i < iface_impls.len; i++)
+        if (iface_impls.items[i].s == s && iface_impls.items[i].f == f) return;
+    IfaceImpl im = {s, f};
+    vec_push(&iface_impls, im);
 }
 
 static Vec(Type *) dict_types;
@@ -273,6 +292,12 @@ typedef struct {
 } Deferred;
 
 typedef struct {
+    StructDecl *s;
+    IfaceDecl *f;
+    int line, col;
+} ConvSite;
+
+typedef struct {
     Arena *arena;
     Diags *diags;
     Module *mod;
@@ -284,6 +309,7 @@ typedef struct {
     int loop_depth;
     Vec(Deferred) deferred;
     Expr *allow_result_for; /* the call whose T! result is being handled (try / except) */
+    Vec(ConvSite) conversions;
     const char *n_self, *n_step, *n_main;
 } Checker;
 
@@ -351,6 +377,12 @@ static Resolved resolve_global(Checker *c, const char *name) {
         if (m->enums.items[i]->name == name) {
             r.ref = REF_ENUM;
             r.conv = m->enums.items[i]->type;
+            return r;
+        }
+    for (int i = 0; i < m->ifaces.len; i++)
+        if (m->ifaces.items[i]->name == name) {
+            r.ref = REF_TYPE; /* Shape(circle) converts explicitly */
+            r.conv = m->ifaces.items[i]->type;
             return r;
         }
     for (int i = 0; i < COUNT(builtin_fns); i++)
@@ -443,8 +475,8 @@ static bool can_declare(Checker *c, const char *name, int line, int col) {
         return false;
     }
     Resolved g = resolve_global(c, name);
-    if (g.ref == REF_FN || g.ref == REF_STRUCT || g.ref == REF_BUILTIN || g.ref == REF_TYPE ||
-        g.ref == REF_CONST) {
+    /* a local may shadow a built-in function (sum, max, input...), like in Python */
+    if (g.ref == REF_FN || g.ref == REF_STRUCT || g.ref == REF_TYPE || g.ref == REF_CONST || g.ref == REF_ENUM) {
         const char *what = g.ref == REF_FN ? "a function" : g.ref == REF_STRUCT ? "a struct"
                          : g.ref == REF_CONST ? "a constant" : g.ref == REF_TYPE ? "a type" : "a built-in function";
         err(c, line, col, "'%s' is already %s; pick another name for the variable", name, what);
@@ -530,6 +562,8 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
         if (c->mod->structs.items[i]->name == te->name) return c->mod->structs.items[i]->type;
     for (int i = 0; i < c->mod->enums.len; i++)
         if (c->mod->enums.items[i]->name == te->name) return c->mod->enums.items[i]->type;
+    for (int i = 0; i < c->mod->ifaces.len; i++)
+        if (c->mod->ifaces.items[i]->name == te->name) return c->mod->ifaces.items[i]->type;
     if (te->name == intern_cstr("str") || te->name == intern_cstr("string")) {
         err(c, te->line, te->col, "unknown type '%s'; Messer's text type is 'txt'", te->name);
         return &type_error;
@@ -640,11 +674,59 @@ static bool coerce(Checker *c, Expr *e, Type *t, bool negative) {
     }
 }
 
+/* Why sd doesn't satisfy id (NULL if it does). Mutation is checked later,
+   once we know which methods change their struct. */
+static const char *satisfy_problem(Checker *c, StructDecl *sd, IfaceDecl *id) {
+    for (int i = 0; i < id->methods.len; i++) {
+        FnDecl *want = id->methods.items[i];
+        FnDecl *have = find_method(sd, want->name);
+        if (!have) return arena_printf(c->arena, "it has no method %s()", want->name);
+        if (have->params.len != want->params.len)
+            return arena_printf(c->arena, "%s() takes %d argument%s, but %s needs %d", want->name, have->params.len,
+                                have->params.len == 1 ? "" : "s", id->name, want->params.len);
+        for (int k = 0; k < want->params.len; k++) {
+            Param *hp = &have->params.items[k], *wp = &want->params.items[k];
+            if (!hp->local || !wp->local) continue;
+            if (hp->local->type != wp->local->type || hp->is_var)
+                return arena_printf(c->arena, "parameter %d of %s() is %s%s, but %s needs %s", k + 1, want->name,
+                                    hp->is_var ? "var " : "", hp->local->type->name, id->name, wp->local->type->name);
+        }
+        if (have->ret != want->ret)
+            return arena_printf(c->arena, "%s() returns %s, but %s needs %s", want->name, have->ret->name, id->name,
+                                want->ret->name);
+    }
+    return NULL;
+}
+
+/* Turn e (a struct value) into an interface value, in place. */
+static void box_expr(Checker *c, Expr *e, Type *iface) {
+    Expr *inner = arena_new(c->arena, Expr);
+    *inner = *e;
+    StructDecl *sd = e->type->decl;
+    memset(&e->as, 0, sizeof e->as);
+    e->kind = EX_BOX;
+    e->as.box.operand = inner;
+    e->type = iface;
+    record_impl(sd, iface->iface);
+    ConvSite cs = {sd, iface->iface, e->line, e->col};
+    vec_push(&c->conversions, cs);
+}
+
 /* Make sure an already-checked expression can be used where `want` is expected. */
 static bool expect_type(Checker *c, Expr *e, Type *want, const char *context) {
     Type *got = e->type;
     if (is_error(got) || is_error(want)) return true;
     if (got == want) return true;
+    Type *core = (want->kind == TY_OPTIONAL || want->kind == TY_RESULT) ? want->elem : want;
+    if (got->kind == TY_STRUCT && core->kind == TY_INTERFACE) { /* Circle -> Shape */
+        const char *why = satisfy_problem(c, got->decl, core->iface);
+        if (why) {
+            err(c, e->line, e->col, "%s: %s can't be used as %s: %s", context, got->name, core->name, why);
+            return false;
+        }
+        box_expr(c, e, core);
+        return true; /* any remaining T? / T! wrapping is a plain widening */
+    }
     if (is_untyped(e) && coerce(c, e, want, false)) return true;
     if (widens(got, want)) return true;
     if (got->kind == TY_VOID) {
@@ -740,6 +822,7 @@ static bool mentions(Expr *e, Local *l, bool want_self) {
                mentions(e->as.cond.els, l, want_self);
     case EX_FIELD: return mentions(e->as.field.object, l, want_self);
     case EX_INDEX: return mentions(e->as.index.object, l, want_self) || mentions(e->as.index.index, l, want_self);
+    case EX_BOX: return mentions(e->as.box.operand, l, want_self);
     case EX_RANGE: return mentions(e->as.range.lo, l, want_self) || mentions(e->as.range.hi, l, want_self);
     case EX_LIST:
         for (int i = 0; i < e->as.list.items.len; i++)
@@ -767,7 +850,7 @@ static bool mentions(Expr *e, Local *l, bool want_self) {
 static bool is_printable(const Type *t) {
     return t->kind == TY_BOOL || t->kind == TY_INT || t->kind == TY_FLOAT || t->kind == TY_TXT ||
            t->kind == TY_STRUCT || t->kind == TY_ERROR || t->kind == TY_LIST || t->kind == TY_ENUM ||
-           t->kind == TY_OPTIONAL || t->kind == TY_ERRVAL || t->kind == TY_DICT;
+           t->kind == TY_OPTIONAL || t->kind == TY_ERRVAL || t->kind == TY_DICT || t->kind == TY_INTERFACE;
 }
 
 static int find_variant(EnumDecl *ed, const char *name) {
@@ -1168,6 +1251,18 @@ static Type *check_convert(Checker *c, Expr *e, Type *to) {
         if (!is_printable(from)) err(c, a->line, a->col, "can't turn %s into txt", from->name);
         return to;
     }
+    if (to->kind == TY_INTERFACE) {
+        if (from == to) return to;
+        if (from->kind != TY_STRUCT) {
+            err(c, a->line, a->col, "only structs can become %s, not %s", to->name, from->name);
+            return to;
+        }
+        if (expect_type(c, a, to, arena_printf(c->arena, "%s(...)", to->name))) {
+            Expr *boxed = e->as.call.args.items[0].value; /* now an EX_BOX */
+            *e = *boxed;
+        }
+        return to;
+    }
     if (to->kind == TY_ERRVAL) {
         if (from->kind != TY_TXT && from->kind != TY_ERRVAL)
             err(c, a->line, a->col, "Error(...) takes a message (txt), got %s", from->name);
@@ -1435,6 +1530,21 @@ static Type *check_call(Checker *c, Expr *e) {
             e->as.call.receiver = obj;
             check_fn_args(c, e, m, arena_printf(c->arena, "%s.%s()", ot->name, name));
             record_method_call(c, e, m, obj);
+            return m->ret ? m->ret : &type_error;
+        }
+        if (ot->kind == TY_INTERFACE) {
+            IfaceDecl *id = ot->iface;
+            FnDecl *m = NULL;
+            for (int i = 0; i < id->methods.len; i++)
+                if (id->methods.items[i]->name == name) m = id->methods.items[i];
+            if (!m) {
+                err(c, callee->line, callee->col, "%s has no method '%s'", id->name, name);
+                return &type_error;
+            }
+            e->as.call.kind = CALL_IFACE;
+            e->as.call.fn = m;
+            e->as.call.receiver = obj;
+            check_fn_args(c, e, m, arena_printf(c->arena, "%s.%s()", id->name, name));
             return m->ret ? m->ret : &type_error;
         }
         if (ot->kind == TY_LIST || ot->kind == TY_DICT) {
@@ -1713,6 +1823,11 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
         Type *ot = check_expr(c, obj, NULL);
         if (is_error(ot)) return set(e, &type_error);
         if (ot->kind == TY_ERRVAL && e->as.field.name == intern_cstr("message")) return set(e, &type_txt);
+        if (ot->kind == TY_INTERFACE) {
+            err(c, e->line, e->col, "%s is an interface: it only has methods, so call %s() instead of reading a field", ot->name,
+                e->as.field.name);
+            return set(e, &type_error);
+        }
         if (ot->kind != TY_STRUCT) {
             err(c, e->line, e->col, "%s has no field '%s'", ot->name, e->as.field.name);
             return set(e, &type_error);
@@ -1868,6 +1983,8 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
         }
         return set(e, dict_of(kt, vt));
     }
+    case EX_BOX:
+        return e->type;
     case EX_TRY: {
         Expr *x = e->as.try_.operand;
         FnDecl *fn = c->fn;
@@ -2197,8 +2314,16 @@ static void check_assign(Checker *c, Stmt *s) {
             target->as.name.local = l;
             return;
         }
-        if (r.ref == REF_FN || r.ref == REF_STRUCT || r.ref == REF_BUILTIN || r.ref == REF_TYPE ||
-            r.ref == REF_METHOD) {
+        if (r.ref == REF_BUILTIN) { /* shadowing a built-in: declare the variable */
+            Type *t = s->except ? check_except_value(c, s, value, NULL, true) : check_expr(c, value, NULL);
+            Local *l = new_local(c, target->as.name.name, t, false, target->line, target->col);
+            s->as.assign.declares = l;
+            target->type = t;
+            target->as.name.ref = REF_LOCAL;
+            target->as.name.local = l;
+            return;
+        }
+        if (r.ref == REF_FN || r.ref == REF_STRUCT || r.ref == REF_TYPE || r.ref == REF_METHOD || r.ref == REF_ENUM) {
             err(c, target->line, target->col, "'%s' is already a %s; pick another name for the variable",
                 target->as.name.name, r.ref == REF_STRUCT || r.ref == REF_TYPE ? "type" : "function");
             check_expr(c, value, NULL);
@@ -2571,6 +2696,7 @@ static void check_duplicates(Checker *c) {
     for (int i = 0; i < m->structs.len; i++) vec_push(&seen, ((G){m->structs.items[i]->name, m->structs.items[i]->line, m->structs.items[i]->col}));
     for (int i = 0; i < m->fns.len; i++) vec_push(&seen, ((G){m->fns.items[i]->name, m->fns.items[i]->line, m->fns.items[i]->col}));
     for (int i = 0; i < m->enums.len; i++) vec_push(&seen, ((G){m->enums.items[i]->name, m->enums.items[i]->line, m->enums.items[i]->col}));
+    for (int i = 0; i < m->ifaces.len; i++) vec_push(&seen, ((G){m->ifaces.items[i]->name, m->ifaces.items[i]->line, m->ifaces.items[i]->col}));
     for (int i = 0; i < seen.len; i++) {
         G *g = &seen.items[i];
         for (int j = 0; j < i; j++)
@@ -2632,6 +2758,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     option_types.len = 0;
     result_types.len = 0;
     dict_types.len = 0;
+    iface_impls.len = 0;
     c->arena = arena;
     c->diags = diags;
     c->mod = m;
@@ -2647,6 +2774,14 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
         t->name = sd->name;
         t->decl = sd;
         sd->type = t;
+    }
+    for (int i = 0; i < m->ifaces.len; i++) {
+        IfaceDecl *id = m->ifaces.items[i];
+        Type *t = arena_new(arena, Type);
+        t->kind = TY_INTERFACE;
+        t->name = id->name;
+        t->iface = id;
+        id->type = t;
     }
     for (int i = 0; i < m->enums.len; i++) {
         EnumDecl *ed = m->enums.items[i];
@@ -2669,6 +2804,18 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
         for (int v = 0; v < ed->variants.len; v++) {
             FieldList *fl = &ed->variants.items[v].fields;
             for (int f = 0; f < fl->len; f++) fl->items[f].type = resolve_value_type(c, fl->items[f].type_expr);
+        }
+    }
+    for (int i = 0; i < m->ifaces.len; i++) {
+        IfaceDecl *id = m->ifaces.items[i];
+        for (int k = 0; k < id->methods.len; k++) {
+            FnDecl *md = id->methods.items[k];
+            for (int j = 0; j < k; j++)
+                if (id->methods.items[j]->name == md->name) err(c, md->line, md->col, "method '%s' is listed twice", md->name);
+            check_signature(c, md);
+            for (int p = 0; p < md->params.len; p++)
+                if (md->params.items[p].is_var)
+                    err(c, md->params.items[p].line, md->params.items[p].col, "interface methods can't take var parameters");
         }
     }
     for (int i = 0; i < m->fns.len; i++) check_signature(c, m->fns.items[i]);
@@ -2727,6 +2874,19 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
         }
     }
     vec_free(&methods);
+    /* An interface value is shared and read-only, so its methods can't change the struct. */
+    for (int i = 0; i < c->conversions.len; i++) {
+        ConvSite *cs = &c->conversions.items[i];
+        for (int k = 0; k < cs->f->methods.len; k++) {
+            FnDecl *have = find_method(cs->s, cs->f->methods.items[k]->name);
+            if (have && have->is_mutating) {
+                err(c, cs->line, cs->col, "%s can't be used as %s: its %s() changes the %s, and interface values are read-only",
+                    cs->s->name, cs->f->name, have->name, cs->s->name);
+                break;
+            }
+        }
+    }
+    vec_free(&c->conversions);
     for (int i = 0; i < c->deferred.len; i++) {
         Deferred *d = &c->deferred.items[i];
         if (!d->method->is_mutating) continue;

@@ -143,6 +143,11 @@ static void dump_expr(const Expr *e, FILE *out) {
         }
         fputc(')', out);
         break;
+    case EX_BOX:
+        fputs("(box ", out);
+        dump_expr(e->as.box.operand, out);
+        fputc(')', out);
+        break;
     case EX_TRY:
         fputs("(try ", out);
         dump_expr(e->as.try_.operand, out);

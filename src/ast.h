@@ -18,6 +18,7 @@ typedef struct FnDecl FnDecl;
 typedef struct StructDecl StructDecl;
 typedef struct ConstDecl ConstDecl;
 typedef struct EnumDecl EnumDecl;
+typedef struct IfaceDecl IfaceDecl;
 typedef struct Local Local;
 
 typedef Vec(Expr *) ExprList;
@@ -26,6 +27,7 @@ typedef Vec(const char *) NameList;
 typedef Vec(StructDecl *) StructList;
 typedef Vec(ConstDecl *) ConstList;
 typedef Vec(EnumDecl *) EnumList;
+typedef Vec(IfaceDecl *) IfaceList;
 
 /* ------------------------------------------------------------------ */
 /* Semantic types                                                      */
@@ -45,6 +47,7 @@ typedef enum {
     TY_RESULT,   /* T! : elem is T (or the void type for `-> !`) */
     TY_ERRVAL,   /* the built-in Error type (holds a message) */
     TY_DICT,     /* dict[key, elem] */
+    TY_INTERFACE,
 } TypeKind;
 
 struct Type {
@@ -56,6 +59,7 @@ struct Type {
     Type *elem;       /* TY_LIST: element type; TY_OPTIONAL: the wrapped type */
     EnumDecl *enum_decl; /* TY_ENUM */
     Type *key;           /* TY_DICT: key type (elem is the value type) */
+    IfaceDecl *iface;    /* TY_INTERFACE */
 };
 
 /* ------------------------------------------------------------------ */
@@ -115,6 +119,7 @@ typedef enum {
     EX_LIST,
     EX_DICT,
     EX_TRY,
+    EX_BOX, /* added by the checker: a struct value used as an interface */
 } ExprKind;
 
 typedef struct {
@@ -152,6 +157,7 @@ typedef enum {
     CALL_BUILTIN,
     CALL_CONVERT,
     CALL_VARIANT, /* Shape.Circle(2.0) */
+    CALL_IFACE,   /* shape.area() where shape is an interface value */
 } CallKind;
 
 typedef enum {
@@ -267,6 +273,9 @@ struct Expr {
         struct {
             Expr *operand;
         } try_;
+        struct {
+            Expr *operand; /* the struct value */
+        } box;
     } as;
 };
 
@@ -453,6 +462,13 @@ struct EnumDecl {
     int visit;
 };
 
+struct IfaceDecl {
+    const char *name;
+    int line, col;
+    Vec(FnDecl *) methods; /* signatures only */
+    Type *type; /* set by the checker */
+};
+
 struct ConstDecl {
     const char *name;
     int line, col;
@@ -467,6 +483,7 @@ typedef struct {
     Vec(StructDecl *) structs;
     Vec(ConstDecl *) consts;
     EnumList enums;
+    IfaceList ifaces;
     FnDecl *main;   /* `fn main` or the implicit script main; may be NULL */
     Block script;   /* top-level statements */
     int script_line;
