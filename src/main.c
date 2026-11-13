@@ -9,24 +9,9 @@
 #endif
 
 #include "lexer.h"
+#include "parser.h"
 
 #define MESSER_VERSION "0.0.1"
-
-static char *read_file(const char *path, size_t *out_len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
-    long size = ftell(f);
-    if (size < 0) { fclose(f); return NULL; }
-    rewind(f);
-    char *buf = malloc((size_t)size + 1);
-    if (!buf) { fclose(f); return NULL; }
-    size_t got = fread(buf, 1, (size_t)size, f);
-    fclose(f);
-    buf[got] = '\0';
-    *out_len = got;
-    return buf;
-}
 
 /* path:line:col: error: msg, then the source line with a caret under the spot. */
 static void report_error(const char *path, const char *src, size_t len, const LexError *e) {
@@ -103,6 +88,27 @@ static int cmd_lex(const char *path) {
     return L.error_count ? 1 : 0;
 }
 
+static int cmd_parse(const char *path) {
+    size_t len;
+    char *text = read_file(path, &len);
+    if (!text) {
+        fprintf(stderr, "messer: cannot read '%s'\n", path);
+        return 1;
+    }
+    Source src = {path, text, len};
+    Diags diags = {0};
+    diags.src = &src;
+    Arena arena = {0};
+    Module m;
+    bool ok = parse_module(&src, &arena, &diags, &m);
+    ast_dump(&m, stdout);
+    if (!ok) diags_print(&diags, stderr);
+    diags_free(&diags);
+    arena_free(&arena);
+    free(text);
+    return ok ? 0 : 1;
+}
+
 static void usage(void) {
     puts("Messer " MESSER_VERSION "\n"
          "\n"
@@ -124,6 +130,7 @@ int main(int argc, char **argv) {
         puts("messer " MESSER_VERSION);
         return 0;
     }
+    if (strcmp(argv[1], "parse") == 0 && argc == 3) return cmd_parse(argv[2]);
     if (strcmp(argv[1], "lex") == 0) {
         if (argc != 3) {
             fputs("usage: messer lex <file.msr>\n", stderr);

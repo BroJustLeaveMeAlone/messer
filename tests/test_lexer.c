@@ -222,6 +222,15 @@ int main(void) {
     expect_error("interpolation not closed", "\"a {x\ny\n", "not closed",
                  "INTERP_START(a ) IDENT(x) NEWLINE IDENT(y) NEWLINE EOF");
 
+    expect_error("bracket never closed at EOF", "x = (1 +\n2\n", "'(' was never closed", NULL);
+    expect_error("unclosed bracket recovers at next statement", "fn f(x: int:\n    return 1\nfn g():\n",
+                 "'(' was never closed",
+                 "FN IDENT(f) LPAREN IDENT(x) COLON IDENT(int) COLON RETURN INT(1) NEWLINE "
+                 "FN IDENT(g) LPAREN RPAREN COLON NEWLINE EOF");
+    expect_error("unmatched closer", "x = 1)\n", "unmatched ')'", NULL);
+    expect_error("mismatched closer", "x = (1]\n", "doesn't match the '('", NULL);
+    expect_error("closer inside interpolation", "\"{x)}\"\n", "unmatched ')'", NULL);
+
     printf("%d/%d lexer tests passed\n", tests_run - tests_failed, tests_run);
     return tests_failed ? 1 : 0;
 }

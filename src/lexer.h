@@ -20,6 +20,7 @@
 #define LEXER_MAX_INDENT 128 /* nested block depth */
 #define LEXER_MAX_INTERP 32  /* nested "{...}" inside strings */
 #define LEXER_MAX_ERRORS 64  /* errors stored (error_count keeps counting) */
+#define LEXER_MAX_OPEN 256   /* open brackets whose positions are remembered */
 
 typedef struct {
     int line, col;
@@ -44,6 +45,10 @@ typedef struct {
     bool at_line_start;
     bool line_has_tokens; /* a NEWLINE is owed at the end of this line */
     int nesting;          /* depth of open ( [ { */
+    struct {
+        char ch;
+        int line, col;
+    } open[LEXER_MAX_OPEN]; /* where each open bracket is (first LEXER_MAX_OPEN) */
 
     InterpFrame interp[LEXER_MAX_INTERP];
     int interp_top;

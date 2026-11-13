@@ -1,0 +1,986 @@
+/*
+ * Recursive-descent parser with Pratt-style precedence climbing for
+ * expressions. Works on the full token array from the lexer.
+ *
+ * Error recovery: the first error in a statement is reported, later ones in
+ * the same statement are suppressed ("panic mode"), and parsing resumes at
+ * the next line. A statement that opens a block skips the whole block.
+ */
+
+#include "parser.h"
+
+#include <string.h>
+
+#include "lexer.h"
+
+typedef Vec(Token) TokenList;
+
+typedef struct {
+    Token *toks;
+    int count, pos;
+    Arena *arena;
+    Diags *diags;
+    bool panicking;
+    int fn_depth; /* > 0 inside a function body */
+} Parser;
+
+/* ------------------------------------------------------------------ */
+/* Token helpers                                                       */
+/* ------------------------------------------------------------------ */
+
+static Token *cur(Parser *p) { return &p->toks[p->pos]; }
+static Token *peek_n(Parser *p, int n) {
+    int i = p->pos + n;
+    return &p->toks[i < p->count ? i : p->count - 1];
+}
+static bool check(Parser *p, TokenKind k) { return cur(p)->kind == k; }
+static Token *advance(Parser *p) {
+    Token *t = cur(p);
+    if (t->kind != TOK_EOF) p->pos++;
+    return t;
+}
+static bool accept(Parser *p, TokenKind k) {
+    if (!check(p, k)) return false;
+    advance(p);
+    return true;
+}
+
+static const char *describe(Parser *p, const Token *t) {
+    switch (t->kind) {
+    case TOK_EOF: return "end of file";
+    case TOK_NEWLINE: return "end of line";
+    case TOK_INDENT: return "an indented block";
+    case TOK_DEDENT: return "end of block";
+    case TOK_IDENT: return arena_printf(p->arena, "name '%.*s'", t->length, t->start);
+    case TOK_INT: case TOK_FLOAT: return arena_printf(p->arena, "number %.*s", t->length, t->start);
+    case TOK_STRING: case TOK_INTERP_START: return "a string";
+    default: return arena_printf(p->arena, "'%.*s'", t->length, t->start);
+    }
+}
+
+static void error_at(Parser *p, int line, int col, const char *fmt, ...) {
+    if (p->panicking) return;
+    p->panicking = true;
+    va_list ap;
+    va_start(ap, fmt);
+    StrBuf sb = {0};
+    sb_vprintf(&sb, fmt, ap);
+    va_end(ap);
+    diag_error(p->diags, line, col, "%s", sb_cstr(&sb));
+    sb_free(&sb);
+}
+
+#define error_tok(p, t, ...) error_at((p), (t)->line, (t)->col, __VA_ARGS__)
+
+static Token *expect(Parser *p, TokenKind k, const char *what) {
+    if (check(p, k)) return advance(p);
+    error_tok(p, cur(p), "expected %s, found %s", what, describe(p, cur(p)));
+    return NULL;
+}
+
+static void skip_block(Parser *p) {
+    int depth = 0;
+    do {
+        if (check(p, TOK_INDENT)) depth++;
+        else if (check(p, TOK_DEDENT)) depth--;
+        advance(p);
+    } while (depth > 0 && !check(p, TOK_EOF));
+}
+
+/* Skip to the start of the next statement (and over a block it opened). */
+static void sync(Parser *p) {
+    while (!check(p, TOK_NEWLINE) && !check(p, TOK_EOF) && !check(p, TOK_DEDENT) &&
+           !check(p, TOK_INDENT))
+        advance(p);
+    accept(p, TOK_NEWLINE);
+    if (check(p, TOK_INDENT)) skip_block(p);
+    p->panicking = false;
+}
+
+static void unsupported(Parser *p, Token *t, const char *what, int phase) {
+    error_tok(p, t, "%s is not supported yet (planned for phase %d)", what, phase);
+}
+
+static const char *tok_name(Token *t) { return intern(t->start, (size_t)t->length); }
+
+/* ------------------------------------------------------------------ */
+/* Node constructors                                                   */
+/* ------------------------------------------------------------------ */
+
+static Expr *new_expr(Parser *p, ExprKind k, int line, int col) {
+    Expr *e = arena_new(p->arena, Expr);
+    e->kind = k;
+    e->line = line;
+    e->col = col;
+    return e;
+}
+
+static Stmt *new_stmt(Parser *p, StmtKind k, int line, int col) {
+    Stmt *s = arena_new(p->arena, Stmt);
+    s->kind = k;
+    s->line = line;
+    s->col = col;
+    return s;
+}
+
+/* ------------------------------------------------------------------ */
+/* Literals                                                            */
+/* ------------------------------------------------------------------ */
+
+static uint64_t parse_int_text(const char *s, int n, bool *overflow) {
+    int base = 10, i = 0;
+    if (n > 2 && s[0] == '0') {
+        char b = s[1];
+        if (b == 'x' || b == 'X') base = 16, i = 2;
+        else if (b == 'b' || b == 'B') base = 2, i = 2;
+        else if (b == 'o' || b == 'O') base = 8, i = 2;
+    }
+    uint64_t v = 0;
+    *overflow = false;
+    for (; i < n; i++) {
+        char c = s[i];
+        if (c == '_') continue;
+        int d = (c >= '0' && c <= '9') ? c - '0'
+              : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+              : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : 99;
+        if (d >= base) break; /* the lexer already reported it */
+        if (v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base) *overflow = true;
+        v = v * (uint64_t)base + (uint64_t)d;
+    }
+    return v;
+}
+
+static void put_utf8(StrBuf *sb, uint32_t cp) {
+    if (cp < 0x80) {
+        sb_putc(sb, (char)cp);
+    } else if (cp < 0x800) {
+        sb_putc(sb, (char)(0xC0 | (cp >> 6)));
+        sb_putc(sb, (char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        sb_putc(sb, (char)(0xE0 | (cp >> 12)));
+        sb_putc(sb, (char)(0x80 | ((cp >> 6) & 0x3F)));
+        sb_putc(sb, (char)(0x80 | (cp & 0x3F)));
+    } else {
+        sb_putc(sb, (char)(0xF0 | (cp >> 18)));
+        sb_putc(sb, (char)(0x80 | ((cp >> 12) & 0x3F)));
+        sb_putc(sb, (char)(0x80 | ((cp >> 6) & 0x3F)));
+        sb_putc(sb, (char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+/* Decode escapes and {{ }} in string text. The lexer already validated it. */
+static const char *decode_string(Parser *p, const char *s, int n, int *out_len) {
+    StrBuf sb = {0};
+    for (int i = 0; i < n; i++) {
+        char c = s[i];
+        if ((c == '{' || c == '}') && i + 1 < n && s[i + 1] == c) {
+            sb_putc(&sb, c);
+            i++;
+        } else if (c == '\\' && i + 1 < n) {
+            char e = s[++i];
+            switch (e) {
+            case 'n': sb_putc(&sb, '\n'); break;
+            case 't': sb_putc(&sb, '\t'); break;
+            case 'r': sb_putc(&sb, '\r'); break;
+            case '0': sb_putc(&sb, '\0'); break;
+            case '\n': break;                       /* line continuation */
+            case '\r': if (i + 1 < n && s[i + 1] == '\n') i++; break;
+            case 'u': {
+                uint32_t cp = 0;
+                int j = i + 1;
+                if (j < n && s[j] == '{') {
+                    for (j++; j < n && s[j] != '}'; j++) {
+                        char h = s[j];
+                        cp = cp * 16 + (uint32_t)((h >= '0' && h <= '9') ? h - '0'
+                                                : (h >= 'a' && h <= 'f') ? h - 'a' + 10
+                                                : (h >= 'A' && h <= 'F') ? h - 'A' + 10 : 0);
+                    }
+                    i = j;
+                }
+                if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
+                put_utf8(&sb, cp);
+                break;
+            }
+            default: sb_putc(&sb, e); break;        /* \\ \" \' */
+            }
+        } else {
+            sb_putc(&sb, c);
+        }
+    }
+    *out_len = (int)sb.len;
+    const char *r = arena_strndup(p->arena, sb_cstr(&sb), sb.len);
+    sb_free(&sb);
+    return r;
+}
+
+/* ------------------------------------------------------------------ */
+/* Types                                                               */
+/* ------------------------------------------------------------------ */
+
+static TypeExpr *parse_type(Parser *p) {
+    Token *t = cur(p);
+    TypeExpr *te = arena_new(p->arena, TypeExpr);
+    te->line = t->line;
+    te->col = t->col;
+
+    if (accept(p, TOK_AMP)) {
+        te->kind = TE_REF;
+        te->inner = parse_type(p);
+        return te;
+    }
+    if (check(p, TOK_LPAREN)) {
+        unsupported(p, t, "tuple types", 3);
+        te->kind = TE_NAME;
+        te->name = intern_cstr("?");
+        return te;
+    }
+    Token *name = expect(p, TOK_IDENT, "a type");
+    te->kind = TE_NAME;
+    te->name = name ? tok_name(name) : intern_cstr("?");
+    if (name && accept(p, TOK_LBRACKET)) {
+        do {
+            vec_push(&te->args, parse_type(p));
+        } while (accept(p, TOK_COMMA));
+        expect(p, TOK_RBRACKET, "']'");
+    }
+    for (;;) {
+        Token *q = cur(p);
+        TypeExprKind k;
+        if (q->kind == TOK_QUESTION) k = TE_OPTIONAL;
+        else if (q->kind == TOK_BANG) k = TE_RESULT;
+        else break;
+        advance(p);
+        TypeExpr *outer = arena_new(p->arena, TypeExpr);
+        outer->kind = k;
+        outer->line = q->line;
+        outer->col = q->col;
+        outer->inner = te;
+        te = outer;
+    }
+    return te;
+}
+
+/* ------------------------------------------------------------------ */
+/* Expressions                                                         */
+/* ------------------------------------------------------------------ */
+
+enum {
+    PREC_NONE = 0,
+    PREC_OR = 1,
+    PREC_AND = 2,
+    PREC_NOT = 3,
+    PREC_COMPARE = 4,
+    PREC_RANGE = 5,
+    PREC_COALESCE = 6,
+    PREC_BITOR = 7,
+    PREC_BITXOR = 8,
+    PREC_BITAND = 9,
+    PREC_SHIFT = 10,
+    PREC_ADD = 11,
+    PREC_MUL = 12,
+    PREC_UNARY = 13,
+    PREC_POWER = 14,
+};
+
+static int infix_prec(TokenKind k) {
+    switch (k) {
+    case TOK_OR: return PREC_OR;
+    case TOK_AND: return PREC_AND;
+    case TOK_EQEQ: case TOK_BANGEQ: case TOK_LT: case TOK_LE: case TOK_GT: case TOK_GE:
+        return PREC_COMPARE;
+    case TOK_DOTDOT: case TOK_DOTDOTEQ: return PREC_RANGE;
+    case TOK_QQ: return PREC_COALESCE;
+    case TOK_PIPE: return PREC_BITOR;
+    case TOK_CARET: return PREC_BITXOR;
+    case TOK_AMP: return PREC_BITAND;
+    case TOK_SHL: case TOK_SHR: return PREC_SHIFT;
+    case TOK_PLUS: case TOK_MINUS: return PREC_ADD;
+    case TOK_STAR: case TOK_SLASH: case TOK_SLASHSLASH: case TOK_PERCENT: return PREC_MUL;
+    case TOK_STARSTAR: return PREC_POWER;
+    default: return PREC_NONE;
+    }
+}
+
+static Expr *parse_expr(Parser *p);
+static Expr *parse_binary(Parser *p, int min_prec);
+
+static Expr *error_expr(Parser *p, Token *t) {
+    error_tok(p, t, "expected an expression, found %s", describe(p, t));
+    Expr *e = new_expr(p, EX_NONE, t->line, t->col);
+    return e;
+}
+
+static void parse_args(Parser *p, Expr *call) {
+    /* the '(' is already consumed */
+    if (!check(p, TOK_RPAREN)) {
+        do {
+            if (check(p, TOK_RPAREN)) break; /* trailing comma */
+            Token *t = cur(p);
+            Arg a = {0};
+            a.line = t->line;
+            a.col = t->col;
+            if (t->kind == TOK_IDENT && peek_n(p, 1)->kind == TOK_EQ) {
+                a.name = tok_name(t);
+                advance(p);
+                advance(p);
+            }
+            a.value = parse_expr(p);
+            vec_push(&call->as.call.args, a);
+        } while (accept(p, TOK_COMMA));
+    }
+    expect(p, TOK_RPAREN, "')' to close the call");
+}
+
+static Expr *parse_interp(Parser *p) {
+    Token *start = advance(p); /* INTERP_START */
+    Expr *e = new_expr(p, EX_INTERP, start->line, start->col);
+    InterpPart text = {0};
+    text.text = decode_string(p, start->start, start->length, &text.len);
+    text.line = start->line;
+    text.col = start->col;
+    vec_push(&e->as.interp.parts, text);
+    for (;;) {
+        InterpPart part = {0};
+        part.line = cur(p)->line;
+        part.col = cur(p)->col;
+        part.expr = parse_expr(p);
+        if (check(p, TOK_FORMAT_SPEC)) {
+            Token *spec = advance(p);
+            part.spec = arena_strndup(p->arena, spec->start, (size_t)spec->length);
+        }
+        vec_push(&e->as.interp.parts, part);
+        Token *t = cur(p);
+        if (t->kind == TOK_INTERP_MID || t->kind == TOK_INTERP_END) {
+            advance(p);
+            InterpPart tp = {0};
+            tp.text = decode_string(p, t->start, t->length, &tp.len);
+            tp.line = t->line;
+            tp.col = t->col;
+            vec_push(&e->as.interp.parts, tp);
+            if (t->kind == TOK_INTERP_END) break;
+        } else {
+            error_tok(p, t, "expected '}' to close the {...} in the string, found %s", describe(p, t));
+            break;
+        }
+    }
+    return e;
+}
+
+static Expr *parse_primary(Parser *p) {
+    Token *t = cur(p);
+    Expr *e;
+    switch (t->kind) {
+    case TOK_INT: {
+        advance(p);
+        e = new_expr(p, EX_INT, t->line, t->col);
+        bool overflow;
+        e->as.int_lit.value = parse_int_text(t->start, t->length, &overflow);
+        if (overflow) error_tok(p, t, "integer literal is too large (max is 18446744073709551615)");
+        return e;
+    }
+    case TOK_FLOAT: {
+        advance(p);
+        e = new_expr(p, EX_FLOAT, t->line, t->col);
+        char buf[128];
+        int n = 0;
+        for (int i = 0; i < t->length && n < (int)sizeof buf - 1; i++)
+            if (t->start[i] != '_') buf[n++] = t->start[i];
+        buf[n] = '\0';
+        e->as.float_lit.value = strtod(buf, NULL);
+        return e;
+    }
+    case TOK_STRING:
+        advance(p);
+        e = new_expr(p, EX_STRING, t->line, t->col);
+        e->as.str.bytes = decode_string(p, t->start, t->length, &e->as.str.len);
+        return e;
+    case TOK_INTERP_START:
+        return parse_interp(p);
+    case TOK_TRUE:
+    case TOK_FALSE:
+        advance(p);
+        e = new_expr(p, EX_BOOL, t->line, t->col);
+        e->as.bool_lit = t->kind == TOK_TRUE;
+        return e;
+    case TOK_NONE:
+        advance(p);
+        return new_expr(p, EX_NONE, t->line, t->col);
+    case TOK_IDENT:
+        advance(p);
+        e = new_expr(p, EX_NAME, t->line, t->col);
+        e->as.name.name = tok_name(t);
+        return e;
+    case TOK_LPAREN: {
+        advance(p);
+        e = parse_expr(p);
+        if (check(p, TOK_COMMA)) unsupported(p, cur(p), "tuples", 3);
+        expect(p, TOK_RPAREN, "')'");
+        return e;
+    }
+    case TOK_LBRACKET: {
+        advance(p);
+        e = new_expr(p, EX_LIST, t->line, t->col);
+        if (!check(p, TOK_RBRACKET)) {
+            do {
+                if (check(p, TOK_RBRACKET)) break;
+                vec_push(&e->as.list.items, parse_expr(p));
+            } while (accept(p, TOK_COMMA));
+        }
+        if (check(p, TOK_FOR)) unsupported(p, cur(p), "list comprehensions", 3);
+        expect(p, TOK_RBRACKET, "']' to close the list");
+        return e;
+    }
+    case TOK_LBRACE: {
+        advance(p);
+        e = new_expr(p, EX_DICT, t->line, t->col);
+        if (!check(p, TOK_RBRACE)) {
+            do {
+                if (check(p, TOK_RBRACE)) break;
+                vec_push(&e->as.dict.keys, parse_expr(p));
+                expect(p, TOK_COLON, "':' between key and value");
+                vec_push(&e->as.dict.values, parse_expr(p));
+            } while (accept(p, TOK_COMMA));
+        }
+        expect(p, TOK_RBRACE, "'}' to close the dict");
+        return e;
+    }
+    case TOK_FN:
+        unsupported(p, t, "lambdas (fn(x) => ...)", 3);
+        return new_expr(p, EX_NONE, t->line, t->col);
+    default:
+        return error_expr(p, t);
+    }
+}
+
+static Expr *parse_postfix(Parser *p, Expr *e) {
+    for (;;) {
+        Token *t = cur(p);
+        if (t->kind == TOK_LPAREN) {
+            advance(p);
+            Expr *call = new_expr(p, EX_CALL, t->line, t->col);
+            call->as.call.callee = e;
+            parse_args(p, call);
+            e = call;
+        } else if (t->kind == TOK_DOT || t->kind == TOK_QDOT) {
+            advance(p);
+            Token *name = expect(p, TOK_IDENT, "a field or method name after '.'");
+            if (!name) return e;
+            Expr *f = new_expr(p, t->kind == TOK_DOT ? EX_FIELD : EX_SAFE_FIELD, name->line, name->col);
+            f->as.field.object = e;
+            f->as.field.name = tok_name(name);
+            e = f;
+        } else if (t->kind == TOK_LBRACKET) {
+            advance(p);
+            Expr *ix = new_expr(p, EX_INDEX, t->line, t->col);
+            ix->as.index.object = e;
+            ix->as.index.index = parse_expr(p);
+            expect(p, TOK_RBRACKET, "']'");
+            e = ix;
+        } else {
+            return e;
+        }
+    }
+}
+
+static Expr *parse_unary_operand(Parser *p) { return parse_postfix(p, parse_primary(p)); }
+
+static Expr *parse_prefix(Parser *p) {
+    Token *t = cur(p);
+    switch (t->kind) {
+    case TOK_NOT: {
+        advance(p);
+        Expr *e = new_expr(p, EX_UNARY, t->line, t->col);
+        e->as.unary.op = TOK_NOT;
+        e->as.unary.operand = parse_binary(p, PREC_COMPARE);
+        return e;
+    }
+    case TOK_MINUS:
+    case TOK_PLUS:
+    case TOK_TILDE: {
+        advance(p);
+        Expr *e = new_expr(p, EX_UNARY, t->line, t->col);
+        e->as.unary.op = t->kind;
+        e->as.unary.operand = parse_binary(p, PREC_UNARY);
+        return e;
+    }
+    case TOK_TRY: {
+        advance(p);
+        Expr *e = new_expr(p, EX_TRY, t->line, t->col);
+        e->as.try_.operand = parse_binary(p, PREC_UNARY);
+        return e;
+    }
+    case TOK_BANG:
+        error_tok(p, t, "use 'not' for logical negation");
+        advance(p);
+        return parse_binary(p, PREC_COMPARE);
+    case TOK_AMP:
+        error_tok(p, t, "'&' borrows are written in types only, e.g. fn f(x: &list[int])");
+        advance(p);
+        return parse_binary(p, PREC_UNARY);
+    default:
+        return parse_unary_operand(p);
+    }
+}
+
+static bool is_compare(TokenKind k) { return infix_prec(k) == PREC_COMPARE; }
+
+static Expr *parse_binary(Parser *p, int min_prec) {
+    Expr *left = parse_prefix(p);
+    for (;;) {
+        Token *op = cur(p);
+        int prec = infix_prec(op->kind);
+        if (prec == PREC_NONE || prec < min_prec) return left;
+        advance(p);
+
+        if (op->kind == TOK_DOTDOT || op->kind == TOK_DOTDOTEQ) {
+            Expr *r = new_expr(p, EX_RANGE, op->line, op->col);
+            r->as.range.lo = left;
+            r->as.range.hi = parse_binary(p, prec + 1);
+            r->as.range.inclusive = op->kind == TOK_DOTDOTEQ;
+            left = r;
+            continue;
+        }
+
+        Expr *right;
+        if (op->kind == TOK_STARSTAR) right = parse_binary(p, PREC_UNARY); /* right-assoc, allows 2 ** -1 */
+        else if (op->kind == TOK_QQ) right = parse_binary(p, prec);       /* right-assoc */
+        else right = parse_binary(p, prec + 1);
+
+        Expr *b = new_expr(p, EX_BINARY, op->line, op->col);
+        b->as.binary.op = op->kind;
+        b->as.binary.left = left;
+        b->as.binary.right = right;
+        left = b;
+
+        if (is_compare(op->kind) && is_compare(cur(p)->kind))
+            error_tok(p, cur(p), "chained comparisons like a < b < c aren't supported; write a < b and b < c");
+    }
+}
+
+static Expr *parse_expr(Parser *p) {
+    Expr *e = parse_binary(p, PREC_OR);
+    if (check(p, TOK_IF)) { /* a if cond else b */
+        Token *t = advance(p);
+        Expr *c = new_expr(p, EX_COND, t->line, t->col);
+        c->as.cond.then = e;
+        c->as.cond.cond = parse_binary(p, PREC_OR);
+        if (expect(p, TOK_ELSE, "'else' in 'a if condition else b'"))
+            c->as.cond.els = parse_expr(p);
+        else
+            c->as.cond.els = new_expr(p, EX_NONE, t->line, t->col);
+        return c;
+    }
+    return e;
+}
+
+/* ------------------------------------------------------------------ */
+/* Statements                                                          */
+/* ------------------------------------------------------------------ */
+
+static void parse_statement(Parser *p, Block *out);
+
+static void parse_block(Parser *p, Block *out) {
+    if (accept(p, TOK_NEWLINE)) {
+        if (!expect(p, TOK_INDENT, "an indented block")) return;
+        while (!check(p, TOK_DEDENT) && !check(p, TOK_EOF)) parse_statement(p, out);
+        accept(p, TOK_DEDENT);
+        return;
+    }
+    /* `if x: return 1` â€” one simple statement on the same line */
+    Token *t = cur(p);
+    if (t->kind == TOK_IF || t->kind == TOK_WHILE || t->kind == TOK_FOR) {
+        error_tok(p, t, "put '%.*s' on its own line, in an indented block", t->length, t->start);
+        return;
+    }
+    parse_statement(p, out);
+}
+
+static bool is_assign_op(TokenKind k) {
+    switch (k) {
+    case TOK_EQ: case TOK_PLUS_EQ: case TOK_MINUS_EQ: case TOK_STAR_EQ: case TOK_SLASH_EQ:
+    case TOK_SLASHSLASH_EQ: case TOK_PERCENT_EQ: case TOK_AMP_EQ: case TOK_PIPE_EQ:
+    case TOK_CARET_EQ: case TOK_SHL_EQ: case TOK_SHR_EQ:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static Stmt *parse_let(Parser *p, bool is_var) {
+    Token *start = cur(p);
+    if (is_var) advance(p);
+    Token *name = expect(p, TOK_IDENT, "a variable name");
+    if (!name) return NULL;
+    Stmt *s = new_stmt(p, ST_LET, start->line, start->col);
+    s->as.let.name = tok_name(name);
+    s->as.let.name_line = name->line;
+    s->as.let.name_col = name->col;
+    s->as.let.is_var = is_var;
+    if (accept(p, TOK_COLON)) s->as.let.ann = parse_type(p);
+    if (!accept(p, TOK_EQ)) {
+        error_tok(p, cur(p), "'%s' needs an initial value: write %s = ...", s->as.let.name,
+                  s->as.let.name);
+        return NULL;
+    }
+    s->as.let.init = parse_expr(p);
+    return s;
+}
+
+/* Statements that fit on one line. */
+static Stmt *parse_simple(Parser *p) {
+    Token *t = cur(p);
+    switch (t->kind) {
+    case TOK_PASS:
+        advance(p);
+        return new_stmt(p, ST_PASS, t->line, t->col);
+    case TOK_BREAK:
+        advance(p);
+        return new_stmt(p, ST_BREAK, t->line, t->col);
+    case TOK_CONTINUE:
+        advance(p);
+        return new_stmt(p, ST_CONTINUE, t->line, t->col);
+    case TOK_RETURN: {
+        advance(p);
+        Stmt *s = new_stmt(p, ST_RETURN, t->line, t->col);
+        if (!check(p, TOK_NEWLINE)) s->as.ret.value = parse_expr(p);
+        return s;
+    }
+    case TOK_VAR:
+        return parse_let(p, true);
+    case TOK_RAISE:
+        unsupported(p, t, "'raise'", 2);
+        return NULL;
+    case TOK_IDENT:
+        if (peek_n(p, 1)->kind == TOK_COLON) return parse_let(p, false); /* x: int = 5 */
+        break;
+    default:
+        break;
+    }
+
+    Expr *e = parse_expr(p);
+    Token *op = cur(p);
+    if (is_assign_op(op->kind)) {
+        advance(p);
+        if (e->kind != EX_NAME && e->kind != EX_FIELD && e->kind != EX_INDEX)
+            error_at(p, e->line, e->col, "can't assign to this; the left side must be a name or a field");
+        Stmt *s = new_stmt(p, ST_ASSIGN, e->line, e->col);
+        s->as.assign.target = e;
+        s->as.assign.op = op->kind;
+        s->as.assign.value = parse_expr(p);
+        if (check(p, TOK_EXCEPT)) unsupported(p, cur(p), "'except'", 2);
+        return s;
+    }
+    if (check(p, TOK_EXCEPT)) unsupported(p, cur(p), "'except'", 2);
+    Stmt *s = new_stmt(p, ST_EXPR, e->line, e->col);
+    s->as.expr.expr = e;
+    return s;
+}
+
+static Stmt *parse_if(Parser *p) {
+    Token *t = advance(p); /* if */
+    Stmt *s = new_stmt(p, ST_IF, t->line, t->col);
+    for (;;) {
+        vec_push(&s->as.if_.conds, parse_expr(p));
+        if (!expect(p, TOK_COLON, "':' after the condition")) return NULL;
+        Block b = {0};
+        parse_block(p, &b);
+        vec_push(&s->as.if_.blocks, b);
+        if (!accept(p, TOK_ELIF)) break;
+    }
+    if (accept(p, TOK_ELSE)) {
+        if (!expect(p, TOK_COLON, "':' after else")) return NULL;
+        s->as.if_.has_else = true;
+        parse_block(p, &s->as.if_.else_block);
+    }
+    return s;
+}
+
+static Stmt *parse_while(Parser *p) {
+    Token *t = advance(p);
+    Stmt *s = new_stmt(p, ST_WHILE, t->line, t->col);
+    s->as.while_.cond = parse_expr(p);
+    if (!expect(p, TOK_COLON, "':' after the condition")) return NULL;
+    parse_block(p, &s->as.while_.body);
+    return s;
+}
+
+static Stmt *parse_for(Parser *p) {
+    Token *t = advance(p);
+    Token *name = expect(p, TOK_IDENT, "a loop variable name");
+    if (!name) return NULL;
+    if (check(p, TOK_COMMA)) {
+        unsupported(p, cur(p), "multiple loop variables", 2);
+        return NULL;
+    }
+    Stmt *s = new_stmt(p, ST_FOR, t->line, t->col);
+    s->as.for_.var = tok_name(name);
+    s->as.for_.var_line = name->line;
+    s->as.for_.var_col = name->col;
+    if (!expect(p, TOK_IN, "'in'")) return NULL;
+    s->as.for_.iter = parse_expr(p);
+    if (!expect(p, TOK_COLON, "':'")) return NULL;
+    parse_block(p, &s->as.for_.body);
+    return s;
+}
+
+static void parse_statement(Parser *p, Block *out) {
+    p->panicking = false;
+    int start = p->pos;
+    Token *t = cur(p);
+    Stmt *s = NULL;
+    bool compound = false;
+
+    switch (t->kind) {
+    case TOK_IF: s = parse_if(p); compound = true; break;
+    case TOK_WHILE: s = parse_while(p); compound = true; break;
+    case TOK_FOR: s = parse_for(p); compound = true; break;
+    case TOK_MATCH: unsupported(p, t, "'match'", 2); break;
+    case TOK_WITH: unsupported(p, t, "'with' blocks", 3); break;
+    case TOK_UNSAFE: unsupported(p, t, "'unsafe' blocks", 4); break;
+    case TOK_DEFER: unsupported(p, t, "'defer'", 3); break;
+    case TOK_FN: unsupported(p, t, "nested functions", 3); break;
+    case TOK_STRUCT: case TOK_CONST: case TOK_IMPORT: case TOK_FROM: case TOK_ENUM:
+    case TOK_INTERFACE: case TOK_AT:
+        error_tok(p, t, "'%.*s' must be at the top level of the file, not inside a block", t->length, t->start);
+        break;
+    case TOK_INDENT:
+        error_tok(p, t, "unexpected indentation");
+        skip_block(p);
+        p->panicking = false;
+        return;
+    default:
+        s = parse_simple(p);
+        if (s && !p->panicking && !check(p, TOK_NEWLINE))
+            error_tok(p, cur(p), "expected end of line, found %s", describe(p, cur(p)));
+        if (!p->panicking) accept(p, TOK_NEWLINE);
+        break;
+    }
+    (void)compound;
+    if (s) vec_push(out, s);
+    if (p->panicking) sync(p);
+    if (p->pos == start) advance(p); /* always make progress */
+}
+
+/* ------------------------------------------------------------------ */
+/* Declarations                                                        */
+/* ------------------------------------------------------------------ */
+
+static FnDecl *parse_fn(Parser *p, StructDecl *owner) {
+    advance(p); /* fn */
+    Token *name = expect(p, TOK_IDENT, "a function name");
+    if (!name) return NULL;
+    FnDecl *fn = arena_new(p->arena, FnDecl);
+    fn->name = tok_name(name);
+    fn->line = name->line;
+    fn->col = name->col;
+    fn->owner = owner;
+
+    if (!expect(p, TOK_LPAREN, "'(' after the function name")) return NULL;
+    if (!check(p, TOK_RPAREN)) {
+        do {
+            if (check(p, TOK_RPAREN)) break;
+            Param prm = {0};
+            prm.is_var = accept(p, TOK_VAR);
+            Token *pn = expect(p, TOK_IDENT, "a parameter name");
+            if (!pn) return NULL;
+            prm.name = tok_name(pn);
+            prm.line = pn->line;
+            prm.col = pn->col;
+            if (prm.name == intern_cstr("self")) {
+                error_tok(p, pn, "'self' is implicit in methods; leave it out of the parameter list");
+                return NULL;
+            }
+            if (accept(p, TOK_COLON)) prm.type_expr = parse_type(p);
+            if (check(p, TOK_EQ)) {
+                unsupported(p, cur(p), "default parameter values", 2);
+                return NULL;
+            }
+            vec_push(&fn->params, prm);
+        } while (accept(p, TOK_COMMA));
+    }
+    if (!expect(p, TOK_RPAREN, "')' after the parameters")) return NULL;
+    if (accept(p, TOK_ARROW)) fn->ret_expr = parse_type(p);
+    if (!expect(p, TOK_COLON, "':' to start the function body")) return NULL;
+
+    p->fn_depth++;
+    parse_block(p, &fn->body);
+    p->fn_depth--;
+    return fn;
+}
+
+static void parse_decorators(Parser *p, NameList *out) {
+    while (check(p, TOK_AT)) {
+        advance(p);
+        Token *name = expect(p, TOK_IDENT, "a decorator name after '@'");
+        if (!name) return;
+        vec_push(out, tok_name(name));
+        if (!expect(p, TOK_NEWLINE, "end of line after the decorator")) return;
+    }
+}
+
+static StructDecl *parse_struct(Parser *p) {
+    advance(p); /* struct */
+    Token *name = expect(p, TOK_IDENT, "a struct name");
+    if (!name) return NULL;
+    StructDecl *sd = arena_new(p->arena, StructDecl);
+    sd->name = tok_name(name);
+    sd->line = name->line;
+    sd->col = name->col;
+    if (!expect(p, TOK_COLON, "':' after the struct name")) return NULL;
+    if (!expect(p, TOK_NEWLINE, "a new line after 'struct ...:'")) return NULL;
+    if (!expect(p, TOK_INDENT, "indented fields and methods")) return NULL;
+
+    while (!check(p, TOK_DEDENT) && !check(p, TOK_EOF)) {
+        p->panicking = false;
+        int start = p->pos;
+        Token *t = cur(p);
+        if (t->kind == TOK_FN || t->kind == TOK_AT) {
+            NameList decos = {0};
+            parse_decorators(p, &decos);
+            if (!p->panicking && check(p, TOK_FN)) {
+                FnDecl *m = parse_fn(p, sd);
+                if (m) {
+                    m->decorators = decos;
+                    vec_push(&sd->methods, m);
+                }
+            } else if (!p->panicking) {
+                error_tok(p, cur(p), "expected 'fn' after decorators");
+            }
+        } else if (t->kind == TOK_PASS) {
+            advance(p);
+            expect(p, TOK_NEWLINE, "end of line");
+        } else if (t->kind == TOK_IDENT) {
+            advance(p);
+            Field f = {0};
+            f.name = tok_name(t);
+            f.line = t->line;
+            f.col = t->col;
+            if (expect(p, TOK_COLON, "':' and a type after the field name")) {
+                f.type_expr = parse_type(p);
+                if (accept(p, TOK_EQ)) f.default_value = parse_expr(p);
+                if (expect(p, TOK_NEWLINE, "end of line after the field")) vec_push(&sd->fields, f);
+            }
+        } else {
+            error_tok(p, t, "expected a field (name: type) or a method (fn ...) in struct %s, found %s",
+                      sd->name, describe(p, t));
+        }
+        if (p->panicking) sync(p);
+        if (p->pos == start) advance(p);
+    }
+    accept(p, TOK_DEDENT);
+    return sd;
+}
+
+static ConstDecl *parse_const(Parser *p) {
+    advance(p); /* const */
+    Token *name = expect(p, TOK_IDENT, "a constant name");
+    if (!name) return NULL;
+    ConstDecl *c = arena_new(p->arena, ConstDecl);
+    c->name = tok_name(name);
+    c->line = name->line;
+    c->col = name->col;
+    if (accept(p, TOK_COLON)) c->ann = parse_type(p);
+    if (!expect(p, TOK_EQ, "'=' and a value")) return NULL;
+    c->value = parse_expr(p);
+    if (!expect(p, TOK_NEWLINE, "end of line")) return NULL;
+    return c;
+}
+
+bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out) {
+    memset(out, 0, sizeof *out);
+
+    /* Lex everything up front: simple lookahead, and lexer errors in order. */
+    static Lexer L;
+    lexer_init(&L, src->text, src->len);
+    TokenList toks = {0};
+    for (;;) {
+        Token t = lexer_next(&L);
+        vec_push(&toks, t);
+        if (t.kind == TOK_EOF) break;
+    }
+    int nerr = L.error_count < LEXER_MAX_ERRORS ? L.error_count : LEXER_MAX_ERRORS;
+    for (int i = 0; i < nerr; i++) diag_error(diags, L.errors[i].line, L.errors[i].col, "%s", L.errors[i].msg);
+
+    Parser P = {0};
+    Parser *p = &P;
+    p->toks = toks.items;
+    p->count = toks.len;
+    p->arena = arena;
+    p->diags = diags;
+
+    FnDecl *explicit_main = NULL;
+    while (!check(p, TOK_EOF)) {
+        p->panicking = false;
+        int start = p->pos;
+        Token *t = cur(p);
+        switch (t->kind) {
+        case TOK_FN:
+        case TOK_AT: {
+            NameList decos = {0};
+            parse_decorators(p, &decos);
+            if (p->panicking) break;
+            if (!check(p, TOK_FN)) {
+                error_tok(p, cur(p), "expected 'fn' after decorators");
+                break;
+            }
+            FnDecl *fn = parse_fn(p, NULL);
+            if (!fn) break;
+            fn->decorators = decos;
+
+            vec_push(&out->fns, fn);
+            if (fn->name == intern_cstr("main")) explicit_main = fn;
+            break;
+        }
+        case TOK_STRUCT: {
+            StructDecl *sd = parse_struct(p);
+            if (sd) vec_push(&out->structs, sd);
+            break;
+        }
+        case TOK_CONST: {
+            ConstDecl *c = parse_const(p);
+            if (c) vec_push(&out->consts, c);
+            break;
+        }
+        case TOK_IMPORT:
+        case TOK_FROM:
+            unsupported(p, t, "imports", 2);
+            break;
+        case TOK_ENUM:
+            unsupported(p, t, "enums", 2);
+            break;
+        case TOK_INTERFACE:
+            unsupported(p, t, "interfaces", 2);
+            break;
+        case TOK_INDENT:
+            error_tok(p, t, "unexpected indentation");
+            skip_block(p);
+            p->panicking = false;
+            break;
+        default:
+            if (out->script.len == 0) out->script_line = t->line;
+            parse_statement(p, &out->script);
+            break;
+        }
+        if (p->panicking) sync(p);
+        if (p->pos == start) advance(p);
+    }
+
+    if (explicit_main && out->script.len > 0) {
+        diag_error(diags, out->script_line, 1,
+                   "top-level statements can't be mixed with 'fn main'; move them into main");
+    }
+    if (explicit_main) {
+        out->main = explicit_main;
+    } else if (out->script.len > 0) {
+        FnDecl *m = arena_new(arena, FnDecl);
+        m->name = intern_cstr("main");
+        m->line = out->script_line;
+        m->col = 1;
+        m->is_script = true;
+        m->body = out->script;
+        out->main = m;
+    }
+
+    vec_free(&toks); /* tokens point into the source, not this array */
+    return diags->errors == 0;
+}

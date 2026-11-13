@@ -54,6 +54,59 @@ static bool is_alpha(char c) {
 }
 static bool is_alnum(char c) { return is_alpha(c) || is_digit(c); }
 
+/* ------------------------------------------------------------------ */
+/* Bracket tracking                                                    */
+/* ------------------------------------------------------------------ */
+
+static void open_bracket(Lexer *L, char ch, int line, int col) {
+    if (L->nesting < LEXER_MAX_OPEN) {
+        L->open[L->nesting].ch = ch;
+        L->open[L->nesting].line = line;
+        L->open[L->nesting].col = col;
+    }
+    L->nesting++;
+}
+
+static void close_bracket(Lexer *L, char ch, int line, int col) {
+    /* never close past the '{' of a string interpolation we're inside */
+    int floor = L->interp_top > 0 ? L->interp[L->interp_top - 1].nesting : 0;
+    if (L->nesting <= floor) {
+        error_at(L, line, col, "unmatched '%c'", ch);
+        return;
+    }
+    L->nesting--;
+    if (L->nesting < LEXER_MAX_OPEN) {
+        char o = L->open[L->nesting].ch;
+        char want = o == '(' ? ')' : o == '[' ? ']' : '}';
+        if (want != ch)
+            error_at(L, line, col, "'%c' doesn't match the '%c' opened at line %d, column %d", ch, o,
+                     L->open[L->nesting].line, L->open[L->nesting].col);
+    }
+}
+
+static void report_unclosed(Lexer *L) {
+    int i = L->nesting - 1;
+    if (i >= 0 && i < LEXER_MAX_OPEN)
+        error_at(L, L->open[i].line, L->open[i].col, "'%c' was never closed", L->open[i].ch);
+    else
+        error_at(L, L->line, col_of(L, L->cur), "a bracket was never closed");
+}
+
+/* Does the text at p (the start of a line, no indentation) begin with a
+   keyword that starts a declaration or statement? Used to detect a bracket
+   left open on an earlier line. */
+static bool starts_statement(const char *p, const char *end) {
+    static const char *const words[] = {"fn", "struct", "const", "if", "for", "while", "return",
+                                        "var", "import", "from", "enum", "interface", "match"};
+    for (size_t i = 0; i < sizeof words / sizeof words[0]; i++) {
+        size_t n = strlen(words[i]);
+        if ((size_t)(end - p) >= n && memcmp(p, words[i], n) == 0 &&
+            ((size_t)(end - p) == n || !is_alnum(p[n])))
+            return true;
+    }
+    return false;
+}
+
 static Token make(TokenKind kind, const char *start, int length, int line, int col) {
     Token t = {kind, start, length, line, col};
     return t;
@@ -208,6 +261,12 @@ static void skip_space(Lexer *L) {
                          "string interpolation '{' was not closed before the end of the line");
                 continue;
             }
+            if (L->interp_top == 0 && starts_statement(L->cur + 1, L->end)) {
+                /* a new statement at column 1: an earlier bracket was left open */
+                report_unclosed(L);
+                L->nesting = 0;
+                return;
+            }
             L->cur++;
             new_line(L);
         } else {
@@ -351,8 +410,8 @@ static Token lex_string_body(Lexer *L, char quote, bool triple, bool first, int 
                 continue;
             }
             const char *stop = L->cur;
+            open_bracket(L, '{', L->line, col_of(L, L->cur));
             L->cur++;
-            L->nesting++;
             InterpFrame f = {quote, triple, L->nesting};
             L->interp[L->interp_top++] = f;
             return emit(L, first ? TOK_INTERP_START : TOK_INTERP_MID, text, stop, line, col);
@@ -414,6 +473,10 @@ Token lexer_next(Lexer *L) {
                 L->interp_top = 0;
                 L->nesting = 0;
             }
+            if (L->nesting > 0) {
+                report_unclosed(L);
+                L->nesting = 0;
+            }
             if (L->line_has_tokens) {
                 L->line_has_tokens = false;
                 return make(TOK_NEWLINE, start, 0, line, col);
@@ -466,12 +529,12 @@ Token lexer_next(Lexer *L) {
         }
 
         switch (c) {
-        case '(': L->nesting++; TOK(TOK_LPAREN);
-        case '[': L->nesting++; TOK(TOK_LBRACKET);
-        case '{': L->nesting++; TOK(TOK_LBRACE);
-        case ')': if (L->nesting > 0) L->nesting--; TOK(TOK_RPAREN);
-        case ']': if (L->nesting > 0) L->nesting--; TOK(TOK_RBRACKET);
-        case '}': if (L->nesting > 0) L->nesting--; TOK(TOK_RBRACE);
+        case '(': open_bracket(L, c, line, col); TOK(TOK_LPAREN);
+        case '[': open_bracket(L, c, line, col); TOK(TOK_LBRACKET);
+        case '{': open_bracket(L, c, line, col); TOK(TOK_LBRACE);
+        case ')': close_bracket(L, c, line, col); TOK(TOK_RPAREN);
+        case ']': close_bracket(L, c, line, col); TOK(TOK_RBRACKET);
+        case '}': close_bracket(L, c, line, col); TOK(TOK_RBRACE);
         case ',': TOK(TOK_COMMA);
         case ':': TOK(TOK_COLON);
         case '~': TOK(TOK_TILDE);
