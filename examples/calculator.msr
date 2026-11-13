@@ -1,0 +1,91 @@
+# A tiny calculator: tokenizer + evaluator using enums, match, lists,
+# dicts, optionals and errors.
+#   messer run examples/calculator.msr
+
+enum Token:
+    Num(value: float)
+    Op(symbol: txt)
+    Name(text: txt)
+
+fn tokenize(src: txt) -> list[Token]!:
+    var tokens: list[Token] = []
+    var number = ""
+    var word = ""
+    for ch in src + " ":
+        if ch >= "0" and ch <= "9" or ch == ".":
+            number += ch
+            continue
+        if number != "":
+            tokens.append(Token.Num(try parse_float(number)))
+            number = ""
+        if ch >= "a" and ch <= "z":
+            word += ch
+            continue
+        if word != "":
+            tokens.append(Token.Name(word))
+            word = ""
+        if ch in "+-*/":
+            tokens.append(Token.Op(ch))
+        elif ch != " ":
+            raise "unexpected character '{ch}'"
+    return tokens
+
+fn parse_float(s: txt) -> float!:
+    var whole = 0.0
+    var scale = 0.0
+    for ch in s:
+        if ch == ".":
+            if scale > 0.0:
+                raise "too many dots in '{s}'"
+            scale = 1.0
+            continue
+        var digit = 0
+        for d in 0..10:
+            if ch == txt(d):
+                digit = d
+        if scale > 0.0:
+            scale /= 10.0
+            whole += float(digit) * scale
+        else:
+            whole = whole * 10.0 + float(digit)
+    return whole
+
+fn value_of(t: Token, vars: dict[txt, float]) -> float!:
+    match t:
+        Num(v): return v
+        Name(n):
+            found = vars.get(n)
+            if found:
+                return found
+            raise "unknown variable '{n}'"
+        Op(s): raise "expected a number, got '{s}'"
+
+# evaluates left to right (no precedence, to keep it short)
+fn evaluate(src: txt, vars: dict[txt, float]) -> float!:
+    tokens = try tokenize(src)
+    if len(tokens) == 0:
+        raise "empty expression"
+    var result = try value_of(tokens[0], vars)
+    var i = 1
+    while i + 1 < len(tokens):
+        rhs = try value_of(tokens[i + 1], vars)
+        match tokens[i]:
+            Op(s):
+                match s:
+                    "+": result += rhs
+                    "-": result -= rhs
+                    "*": result *= rhs
+                    _:
+                        if rhs == 0.0:
+                            raise "division by zero"
+                        result /= rhs
+            _: raise "expected an operator"
+        i += 2
+    return result
+
+vars = {"pi": 3.14159, "r": 2.0}
+for src in ["1 + 2 * 3", "pi * r * r", "10 / 4", "2 * x", "1 / 0", "3 $ 4", "1.2.3 + 1"]:
+    answer = evaluate(src, vars) except e:
+        print("{src:<12} -> error: {e}")
+        continue
+    print("{src:<12} = {answer:.3}")

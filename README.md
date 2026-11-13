@@ -31,6 +31,7 @@ GNU make.
 mingw32-make            # or: make   (builds build/messer)
 build/messer run examples/hello.msr
 build/messer run examples/shop.msr
+build/messer run examples/calculator.msr
 build/messer build examples/fib.msr --release    # -> examples/fib.exe
 ```
 
@@ -56,7 +57,7 @@ Naive recursive `fib(35)` on the development machine:
 | hand-written C, `gcc -O2` | ~0.20 s |
 | Python 3 | ~1.36 s |
 
-## What works today (phase 1)
+## What works today (phases 1 and 2)
 
 - **Python-style syntax:** indentation blocks, `#` comments, `and`/`or`/`not`,
   `x if cond else y`, `for i in 0..10` / `1..=10` / `(10..0).step(-2)`
@@ -77,16 +78,30 @@ Naive recursive `fib(35)` on the development machine:
 - **Mutation is checked:** the compiler infers which methods change their struct
   and only allows calling them on `var` values
 - **Constants:** `const SIZE = 4`
+- **Lists:** `[1, 2, 3]`, `xs[-1]`, `xs[1..3]`, `append`/`pop`/`insert`/`sort`/
+  `reverse`, `in`, `+`, `==`, `sum`, `for x in xs`. Copying is cheap and safe:
+  copies share memory until one side changes (copy on write)
+- **Dicts:** `{"amos": 30}`, `d[k]`, `d[k] = v`, `get` (returns `V?`), `keys`,
+  `values`, `remove`, `in`; ordered by insertion like Python
+- **Enums and `match`:** variants that carry data, `Shape.Circle(2.0)`, and a
+  `match` the compiler checks for missing cases; literal patterns (`1 | 2:`,
+  `"quit":`) and `_`
+- **Optionals:** `Player?` and `none`; `if p:` unwraps `p` inside the block;
+  `p?.hp` and `p?.hp ?? 0`. No null crashes: a `none` can't sneak into a `Player`
+- **Errors as values:** `fn load() -> Config!`, `raise "msg"`, `try load()` to pass an
+  error up, `load() except e: fallback` to handle it. A call that can fail can't be
+  ignored, and errors cost a flag check, not stack unwinding
 - **Helpful errors:** every error points at the code and many suggest the fix
 
-Coming next (see [DESIGN.md](DESIGN.md) §9): lists, dicts, enums and `match`,
-optional `T?` and error `T!` types, interfaces, modules, generics, and
-the smarter memory tiers (regions, reuse analysis, struct-of-arrays layout).
+Coming next (see [DESIGN.md](DESIGN.md) §9): interfaces, modules, generic
+functions, lambdas and comprehensions, and the smarter memory tiers (regions,
+reuse analysis, struct-of-arrays layout).
 
 ## How memory works
 
-Numbers, bools and structs of them live on the stack. Text (and structs
-containing text) is reference counted, and the **compiler** writes every
+Numbers, bools, optionals and structs of them live on the stack. Text, lists
+and dicts (and anything holding them) are reference counted, and the
+**compiler** writes every
 retain/release: temporaries are freed at the end of their statement, variables
 at the end of their block, and `return`/`break`/`continue` free everything
 they leave. Nothing is left for a garbage collector. The test suite checks that

@@ -1,6 +1,6 @@
 # Messer — Language Design Document
 
-> **Status:** v0.2 · 2026-11-13 · phase 1 implemented (see §9.1)
+> **Status:** v0.3 · 2026-11-13 · phase 1 done, phase 2 mostly done (see §9.1, §9.2)
 > **Name:** Messer — from Hebrew מֶסֶר (*meser*, "message"): a language is a message to the machine.
 > Pronounced **MEH-ser**, stress on the first syllable. File extension: `.msr`. Compiler command: `messer`.
 
@@ -415,7 +415,7 @@ Every phase produces a working language.
 | Phase | Goal | Memory | Output |
 |---|---|---|---|
 | **1** ✅ | Lexer, parser, type inference, functions, structs, control flow, `int/float/bool/txt` | Stack + compiler-inserted refcounting for text | C |
-| **2** | `list`, `dict`, enums + `match`, `T?`, `T!`, interfaces, modules | + Ownership and moves (fewer refcount operations) | C |
+| **2** 🟡 | `list` ✅, `dict` ✅, enums + `match` ✅, `T?` ✅, `T!` ✅, interfaces, modules | Copy-on-write for lists and dicts ✅; + ownership and moves (fewer refcount operations) | C |
 | **3** | Generics by default, comprehensions, lambdas, standard library basics | + Inferred regions, `with arena` | C |
 | **4** | `--explain`, compile-time execution, `unsafe` | + Reuse analysis | C |
 | **5** | Automatic SoA layout, field reordering, SIMD | | C |
@@ -442,13 +442,32 @@ Every phase produces a working language.
 - **Speed:** recursive `fib(35)` runs within ~10–20% of hand-written `gcc -O2` C,
   ~6× faster than Python.
 
-### 9.2 Not in phase 1 (clear "planned for phase N" errors today)
+### 9.2 Phase 2 so far: what was built
 
-Lists, dicts, indexing, `match`, enums, interfaces, imports, `T?` / `none`,
-`T!` / `try` / `except` / `raise`, generic functions (every parameter needs a
-type), lambdas, comprehensions, tuples, `with`, `defer`, `unsafe`, borrows
-(`&T`), comparing structs with `==`, calling `Type.method()`, parsing text into
-numbers.
+- **Lists** `list[T]`: specialized C helpers per element type (no boxing),
+  negative indexes and slices like Python, `append`/`pop`/`insert`/`clear`/
+  `reverse`/`sort`/`contains`, `in`, `+`, `==`, `sum`, `for x in xs`.
+  **Copy on write:** `b = a` shares the buffer; the first write to either side
+  copies it, so value semantics cost nothing until they matter. A list adds
+  indirection, so a struct can hold a list of itself (trees).
+- **Dicts** `dict[K, V]`: insertion-ordered (an entry array plus an
+  open-addressing index), copy on write, `get` → `V?`, `keys`/`values`/
+  `remove`/`clear`, `in`, `==`, `for k in d`.
+- **Enums** with data, compiled to tagged unions, and an exhaustive `match`
+  (variant patterns with bindings, literal patterns, `|`, `_`).
+- **Optionals** `T?`: a `{has, value}` struct; `if p:` unwrapping; `?.`, `??`.
+- **Errors** `T!`: a `{ok, value | error}` struct; `raise`, `try`, `except`.
+  `try` frees every pending value on the way out.
+- txt indexing and slicing by character (views that share the buffer), struct
+  and enum `==`.
+- 39 test programs, all leak-checked; `examples/calculator.msr` uses all of it.
+
+### 9.3 Not built yet (clear "planned for phase N" errors today)
+
+Interfaces, imports/modules, generic functions (every parameter needs a type),
+lambdas, comprehensions, tuples, methods on enums, `with`, `defer`, `unsafe`,
+borrows (`&T`), calling `Type.method()`, parsing text into numbers, `except`
+inside a larger expression, flow-sensitive unwrapping (`if not p: return`).
 
 ---
 
@@ -503,3 +522,15 @@ numbers.
 | 30 | Printing structs | `Player(name="Amos", hp=100)`: valid Messer that would construct the same value | Readable and copy-pasteable |
 | 31 | Constants | Numbers, bools and txt computed from literals and other constants (no function calls) | Keeps them compile-time-able (phase 4 evaluates them in the compiler) |
 | 32 | `upper()` / `lower()` | ASCII letters only for now | Full Unicode case mapping needs tables; later |
+| 33 | List and dict copies | Copy on write: copies share memory until one side writes | Value semantics (no aliasing surprises) at reference speed |
+| 34 | `for x in xs` | Iterates a snapshot; changing `xs` inside the loop doesn't affect it | Follows from value semantics; no "changed during iteration" errors |
+| 35 | Indexing | Python-style: `xs[-1]`, slices `xs[a..b]` that clamp; txt indexes and slices count characters and share the buffer | Familiar; correct for Hebrew/emoji; no copies |
+| 36 | Enum values | `Shape.Circle(2.0)` / `Color.Red`; patterns may drop the enum name (`Circle(r):`); `Rect:` matches without binding | Unambiguous construction, concise patterns |
+| 37 | `match` | A statement; must cover every case (or `_`); literal patterns for ints/txt/bool, not floats | Exhaustiveness catches bugs; float equality is a trap |
+| 38 | Unwrapping `T?` | `if p:` / `if p != none:` on a variable; `p` can't be reassigned inside | Safe without `if let` syntax; field access needs a variable first |
+| 39 | Error values | Built-in `Error` with a `message`; `raise "text"` is shorthand | Simple now; typed error enums (`T!E`) can come later |
+| 40 | `except` | Statement-level only; the block's last line is the fallback value, or it must leave | Keeps expressions simple; reads top to bottom |
+| 41 | Unhandled errors | At the top level: print `error: ...`, exit code 1 (panics use 101) | Like an uncaught Python exception |
+| 42 | `T!` placement | Only as a return type | Errors must be handled before a value is stored |
+| 43 | Dict keys | Integers, txt, bool; insertion-ordered | Hashable and predictable; Python's ordering |
+| 44 | `d[k]` on a missing key | Panics showing the key; use `d.get(k)` (`V?`) or `k in d` | Same as Python's KeyError, but `get` is type-safe |
