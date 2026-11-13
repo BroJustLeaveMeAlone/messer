@@ -289,12 +289,14 @@ typedef struct {
     FnDecl *method;
     Mutability recv;
     const char *recv_name;
+    ModuleInfo *mod;
 } Deferred;
 
 typedef struct {
     StructDecl *s;
     IfaceDecl *f;
     int line, col;
+    ModuleInfo *mod;
 } ConvSite;
 
 typedef struct {
@@ -310,10 +312,18 @@ typedef struct {
     Vec(Deferred) deferred;
     Expr *allow_result_for; /* the call whose T! result is being handled (try / except) */
     Vec(ConvSite) conversions;
+    ModuleInfo *cur_mod; /* the file whose code is being checked */
     const char *n_self, *n_step, *n_main;
 } Checker;
 
 #define err(c, line, col, ...) diag_error((c)->diags, (line), (col), __VA_ARGS__)
+
+/* Switch to checking code in module m (errors are then reported in its file). */
+static void enter_module(Checker *c, ModuleInfo *m) {
+    if (!m) return;
+    c->cur_mod = m;
+    c->diags->src = m->src;
+}
 
 static Type *check_expr(Checker *c, Expr *e, Type *expected);
 static void check_block(Checker *c, Block *b);
@@ -332,6 +342,7 @@ typedef struct {
     int field;
     Builtin builtin;
     Type *conv;
+    ModuleInfo *module; /* REF_MODULE */
 } Resolved;
 
 static Local *find_local(Checker *c, const char *name) {
@@ -352,39 +363,73 @@ static FnDecl *find_method(StructDecl *sd, const char *name) {
     return NULL;
 }
 
-static Resolved resolve_global(Checker *c, const char *name) {
+/* A top-level declaration named 
+ame in module mi. */
+static Resolved lookup_decl(Checker *c, ModuleInfo *mi, const char *name) {
     Resolved r = {0};
     Module *m = c->mod;
     for (int i = 0; i < m->consts.len; i++)
-        if (m->consts.items[i]->name == name) {
+        if (m->consts.items[i]->mod == mi && m->consts.items[i]->name == name) {
             r.ref = REF_CONST;
             r.cnst = m->consts.items[i];
             return r;
         }
     for (int i = 0; i < m->fns.len; i++)
-        if (m->fns.items[i]->name == name) {
+        if (m->fns.items[i]->mod == mi && m->fns.items[i]->name == name) {
             r.ref = REF_FN;
             r.fn = m->fns.items[i];
             return r;
         }
     for (int i = 0; i < m->structs.len; i++)
-        if (m->structs.items[i]->name == name) {
+        if (m->structs.items[i]->mod == mi && m->structs.items[i]->name == name) {
             r.ref = REF_STRUCT;
             r.strukt = m->structs.items[i];
             return r;
         }
     for (int i = 0; i < m->enums.len; i++)
-        if (m->enums.items[i]->name == name) {
+        if (m->enums.items[i]->mod == mi && m->enums.items[i]->name == name) {
             r.ref = REF_ENUM;
             r.conv = m->enums.items[i]->type;
             return r;
         }
     for (int i = 0; i < m->ifaces.len; i++)
-        if (m->ifaces.items[i]->name == name) {
+        if (m->ifaces.items[i]->mod == mi && m->ifaces.items[i]->name == name) {
             r.ref = REF_TYPE; /* Shape(circle) converts explicitly */
             r.conv = m->ifaces.items[i]->type;
             return r;
         }
+    return r;
+}
+
+static bool is_private(const char *name) { return name[0] == '_' && name[1] != '\0'; }
+
+/* geometry.area: a public declaration of an imported module. */
+static Resolved lookup_member(Checker *c, ModuleInfo *mi, const char *name, int line, int col) {
+    Resolved r = lookup_decl(c, mi, name);
+    if (r.ref != REF_NONE && is_private(name) && mi != c->cur_mod) /* reported; keep going with it */
+        err(c, line, col, "'%s' is private to module %s (names starting with _ aren't exported)", name, mi->name);
+    return r;
+}
+
+static Resolved resolve_global(Checker *c, const char *name) {
+    Resolved r = lookup_decl(c, c->cur_mod, name);
+    if (r.ref != REF_NONE) return r;
+    ModuleInfo *mi = c->cur_mod;
+    for (int i = 0; mi && i < mi->imports.len; i++) {
+        ImportDecl *im = &mi->imports.items[i];
+        if (!im->target) continue;
+        if (im->is_from) {
+            for (int k = 0; k < im->names.len; k++)
+                if (im->names.items[k] == name && !is_private(name)) {
+                    r = lookup_decl(c, im->target, name);
+                    if (r.ref != REF_NONE) return r;
+                }
+        } else if (im->alias == name) {
+            r.ref = REF_MODULE;
+            r.module = im->target;
+            return r;
+        }
+    }
     for (int i = 0; i < COUNT(builtin_fns); i++)
         if (intern_cstr(builtin_fns[i].name) == name) {
             r.ref = REF_BUILTIN;
@@ -433,6 +478,28 @@ static Resolved resolve(Checker *c, const char *name) {
         }
     }
     return resolve_global(c, name);
+}
+
+/* Resolve a name expression, honoring a module qualifier (geometry.area). */
+static Resolved resolve_ref(Checker *c, Expr *e) {
+    if (e->as.name.module) return lookup_member(c, e->as.name.module, e->as.name.name, e->line, e->col);
+    return resolve(c, e->as.name.name);
+}
+
+/* geometry.area (a field access on a module name) becomes the name rea
+   looked up in geometry. Rewrites e in place; returns true if it did. */
+static bool qualify(Checker *c, Expr *e) {
+    if (e->kind != EX_FIELD) return false;
+    Expr *obj = e->as.field.object;
+    if (obj->kind != EX_NAME || obj->as.name.module) return false;
+    Resolved r = resolve(c, obj->as.name.name);
+    if (r.ref != REF_MODULE) return false;
+    const char *member = e->as.field.name;
+    memset(&e->as, 0, sizeof e->as);
+    e->kind = EX_NAME;
+    e->as.name.name = member;
+    e->as.name.module = r.module;
+    return true;
 }
 
 static void store_resolved(Expr *e, Resolved r) {
@@ -490,6 +557,19 @@ static bool can_declare(Checker *c, const char *name, int line, int col) {
 /* ------------------------------------------------------------------ */
 
 static Type *resolve_type(Checker *c, TypeExpr *te);
+
+/* A struct, enum or interface named 
+ame declared in module m. */
+static Type *lookup_type(Checker *c, ModuleInfo *m, const char *name) {
+    Module *mod = c->mod;
+    for (int i = 0; i < mod->structs.len; i++)
+        if (mod->structs.items[i]->mod == m && mod->structs.items[i]->name == name) return mod->structs.items[i]->type;
+    for (int i = 0; i < mod->enums.len; i++)
+        if (mod->enums.items[i]->mod == m && mod->enums.items[i]->name == name) return mod->enums.items[i]->type;
+    for (int i = 0; i < mod->ifaces.len; i++)
+        if (mod->ifaces.items[i]->mod == m && mod->ifaces.items[i]->name == name) return mod->ifaces.items[i]->type;
+    return NULL;
+}
 
 /* A type for a value that's stored (variable, field, parameter, element). */
 static Type *resolve_value_type(Checker *c, TypeExpr *te) {
@@ -556,14 +636,36 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
         err(c, te->line, te->col, "'%s' doesn't take type arguments", te->name);
         return &type_error;
     }
+    if (te->qualifier) { /* geometry.Circle */
+        Resolved q = resolve_global(c, te->qualifier);
+        if (q.ref != REF_MODULE) {
+            err(c, te->line, te->col, "unknown module '%s' in %s.%s (import it first)", te->qualifier, te->qualifier, te->name);
+            return &type_error;
+        }
+        Type *t = lookup_type(c, q.module, te->name);
+        if (!t) {
+            err(c, te->line, te->col, "module %s has no type '%s'", q.module->name, te->name);
+            return &type_error;
+        }
+        if (is_private(te->name))
+            err(c, te->line, te->col, "'%s' is private to module %s (names starting with _ aren't exported)", te->name,
+                q.module->name);
+        return t;
+    }
     for (int i = 0; i < COUNT(type_names); i++)
         if (intern_cstr(type_names[i].name) == te->name) return type_names[i].type;
-    for (int i = 0; i < c->mod->structs.len; i++)
-        if (c->mod->structs.items[i]->name == te->name) return c->mod->structs.items[i]->type;
-    for (int i = 0; i < c->mod->enums.len; i++)
-        if (c->mod->enums.items[i]->name == te->name) return c->mod->enums.items[i]->type;
-    for (int i = 0; i < c->mod->ifaces.len; i++)
-        if (c->mod->ifaces.items[i]->name == te->name) return c->mod->ifaces.items[i]->type;
+    {
+        Type *t = lookup_type(c, c->cur_mod, te->name);
+        if (t) return t;
+        ModuleInfo *mi = c->cur_mod;
+        for (int i = 0; mi && i < mi->imports.len; i++) { /* from geometry import Circle */
+            ImportDecl *im = &mi->imports.items[i];
+            if (!im->is_from || !im->target) continue;
+            for (int k = 0; k < im->names.len; k++)
+                if (im->names.items[k] == te->name && !is_private(te->name) && (t = lookup_type(c, im->target, te->name)))
+                    return t;
+        }
+    }
     if (te->name == intern_cstr("str") || te->name == intern_cstr("string")) {
         err(c, te->line, te->col, "unknown type '%s'; Messer's text type is 'txt'", te->name);
         return &type_error;
@@ -708,7 +810,7 @@ static void box_expr(Checker *c, Expr *e, Type *iface) {
     e->as.box.operand = inner;
     e->type = iface;
     record_impl(sd, iface->iface);
-    ConvSite cs = {sd, iface->iface, e->line, e->col};
+    ConvSite cs = {sd, iface->iface, e->line, e->col, c->cur_mod};
     vec_push(&c->conversions, cs);
 }
 
@@ -1421,6 +1523,7 @@ static void record_method_call(Checker *c, Expr *e, FnDecl *m, Expr *recv) {
     Deferred d = {0};
     d.call = e;
     d.method = m;
+    d.mod = c->cur_mod;
     if (!recv) { /* implicit self */
         d.recv = MUT_YES;
         if (c->fn) vec_push(&c->fn->self_calls, m);
@@ -1436,9 +1539,10 @@ static void record_method_call(Checker *c, Expr *e, FnDecl *m, Expr *recv) {
 
 static Type *check_call(Checker *c, Expr *e) {
     Expr *callee = e->as.call.callee;
+    qualify(c, callee); /* geometry.area(...) */
 
     if (callee->kind == EX_NAME) {
-        Resolved r = resolve(c, callee->as.name.name);
+        Resolved r = resolve_ref(c, callee);
         store_resolved(callee, r);
         callee->type = &type_void;
         switch (r.ref) {
@@ -1472,6 +1576,9 @@ static Type *check_call(Checker *c, Expr *e) {
             return check_builtin(c, e, r.builtin, NULL);
         case REF_TYPE:
             return check_convert(c, e, r.conv);
+        case REF_MODULE:
+            err(c, callee->line, callee->col, "'%s' is a module, not a function", callee->as.name.name);
+            return &type_error;
         case REF_ENUM:
             err(c, callee->line, callee->col, "'%s' is an enum; make a value with %s.<variant>",
                 callee->as.name.name, callee->as.name.name);
@@ -1485,7 +1592,10 @@ static Type *check_call(Checker *c, Expr *e) {
             err(c, callee->line, callee->col, "'%s' is not a function", callee->as.name.name);
             return &type_error;
         case REF_NONE:
-            err(c, callee->line, callee->col, "undefined function '%s'", callee->as.name.name);
+            if (callee->as.name.module)
+                err(c, callee->line, callee->col, "module %s has no '%s'", callee->as.name.module->name, callee->as.name.name);
+            else
+                err(c, callee->line, callee->col, "undefined function '%s'", callee->as.name.name);
             for (int i = 0; i < e->as.call.args.len; i++) check_expr(c, e->as.call.args.items[i].value, NULL);
             return &type_error;
         }
@@ -1499,8 +1609,9 @@ static Type *check_call(Checker *c, Expr *e) {
             err(c, e->line, e->col, "ranges with .step() can only be used in for loops (for now)");
             return &type_error;
         }
+        qualify(c, obj); /* geometry.Shape.Circle(...) */
         if (obj->kind == EX_NAME) {
-            Resolved r = resolve(c, obj->as.name.name);
+            Resolved r = resolve_ref(c, obj);
             if (r.ref == REF_STRUCT) {
                 err(c, e->line, e->col, "calling functions on a type (%s.%s()) isn't supported yet", r.strukt->name, name);
                 return &type_error;
@@ -1586,7 +1697,7 @@ static Type *check_call(Checker *c, Expr *e) {
 }
 
 static Type *check_name(Checker *c, Expr *e) {
-    Resolved r = resolve(c, e->as.name.name);
+    Resolved r = resolve_ref(c, e);
     store_resolved(e, r);
     switch (r.ref) {
     case REF_LOCAL:
@@ -1609,8 +1720,15 @@ static Type *check_name(Checker *c, Expr *e) {
     case REF_ENUM:
         err(c, e->line, e->col, "'%s' is a type, not a value", e->as.name.name);
         return &type_error;
+    case REF_MODULE:
+        err(c, e->line, e->col, "'%s' is a module; use one of its names, e.g. %s.something", e->as.name.name, e->as.name.name);
+        return &type_error;
     case REF_NONE:
         break;
+    }
+    if (e->as.name.module) {
+        err(c, e->line, e->col, "module %s has no '%s'", e->as.name.module->name, e->as.name.name);
+        return &type_error;
     }
     if (c->in_const && find_local(c, e->as.name.name))
         err(c, e->line, e->col, "constants can't use variables");
@@ -1627,7 +1745,7 @@ static Type *check_name(Checker *c, Expr *e) {
 
 static bool fn_can_fail(Checker *c) {
     FnDecl *fn = c->fn;
-    return fn && ((fn->ret && fn->ret->kind == TY_RESULT) || fn->is_script || (fn->name == c->n_main && !fn->owner));
+    return fn && ((fn->ret && fn->ret->kind == TY_RESULT) || fn->is_script || fn == c->mod->main);
 }
 
 static Type *check_expr(Checker *c, Expr *e, Type *expected) {
@@ -1793,9 +1911,11 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
     }
 
     case EX_FIELD: {
+        if (qualify(c, e)) return set(e, check_name(c, e)); /* geometry.PI */
         Expr *obj = e->as.field.object;
+        qualify(c, obj); /* geometry.Color.Red */
         if (obj->kind == EX_NAME) {
-            Resolved r = resolve(c, obj->as.name.name);
+            Resolved r = resolve_ref(c, obj);
             if (r.ref == REF_STRUCT) {
                 err(c, e->line, e->col, "use a value of %s to read '%s' (static fields arrive later)", r.strukt->name,
                     e->as.field.name);
@@ -2296,11 +2416,12 @@ static void check_declaration(Checker *c, Stmt *s) {
 static void check_assign(Checker *c, Stmt *s) {
     Expr *target = s->as.assign.target, *value = s->as.assign.value;
     TokenKind op = s->as.assign.op;
+    qualify(c, target);
 
     /* `x = value` with a new name declares x (immutable). */
     if (target->kind == EX_NAME && op == TOK_EQ) {
-        Resolved r = resolve(c, target->as.name.name);
-        if (r.ref == REF_NONE) {
+        Resolved r = resolve_ref(c, target);
+        if (r.ref == REF_NONE && !target->as.name.module) {
             Type *t = s->except ? check_except_value(c, s, value, NULL, true) : check_expr(c, value, NULL);
             if (t->kind == TY_VOID) {
                 err(c, value->line, value->col, "this doesn't produce a value to store in '%s'", target->as.name.name);
@@ -2571,6 +2692,8 @@ static void check_const(Checker *c, ConstDecl *cd) {
         return;
     }
     cd->visit = 1;
+    ModuleInfo *saved_mod = c->cur_mod;
+    enter_module(c, cd->mod);
     FnDecl *saved_fn = c->fn;
     bool saved_const = c->in_const;
     c->fn = NULL;
@@ -2590,6 +2713,7 @@ static void check_const(Checker *c, ConstDecl *cd) {
     cd->type = t;
     c->fn = saved_fn;
     c->in_const = saved_const;
+    enter_module(c, saved_mod);
     cd->visit = 2;
 }
 
@@ -2611,6 +2735,7 @@ static bool fields_managed(Checker *c, FieldList *fields) {
 
 static void check_struct_layout(Checker *c, StructDecl *sd) {
     if (sd->visit == 2) return;
+    enter_module(c, sd->mod);
     if (sd->visit == 1) {
         err(c, sd->line, sd->col, "struct %s contains itself, so it would be infinitely large", sd->name);
         diag_note(c->diags, sd->line, sd->col, "hold it in a list instead, e.g. children: list[%s]", sd->name);
@@ -2623,6 +2748,7 @@ static void check_struct_layout(Checker *c, StructDecl *sd) {
 
 static void check_enum_layout(Checker *c, EnumDecl *ed) {
     if (ed->visit == 2) return;
+    enter_module(c, ed->mod);
     if (ed->visit == 1) {
         err(c, ed->line, ed->col, "enum %s contains itself, so it would be infinitely large", ed->name);
         diag_note(c->diags, ed->line, ed->col, "hold it in a list instead, e.g. items: list[%s]", ed->name);
@@ -2637,6 +2763,7 @@ static void check_enum_layout(Checker *c, EnumDecl *ed) {
 }
 
 static void check_signature(Checker *c, FnDecl *fn) {
+    enter_module(c, fn->mod);
     for (int i = 0; i < fn->params.len; i++) {
         Param *p = &fn->params.items[i];
         for (int j = 0; j < i; j++)
@@ -2665,6 +2792,7 @@ static void check_signature(Checker *c, FnDecl *fn) {
 
 static void check_fn_body(Checker *c, FnDecl *fn) {
     c->fn = fn;
+    enter_module(c, fn->mod);
     c->locals.len = 0;
     c->scopes.len = 0;
     c->loop_depth = 0;
@@ -2690,17 +2818,19 @@ static void check_duplicates(Checker *c) {
     typedef struct {
         const char *name;
         int line, col;
+        ModuleInfo *mod;
     } G;
     Vec(G) seen = {0};
-    for (int i = 0; i < m->consts.len; i++) vec_push(&seen, ((G){m->consts.items[i]->name, m->consts.items[i]->line, m->consts.items[i]->col}));
-    for (int i = 0; i < m->structs.len; i++) vec_push(&seen, ((G){m->structs.items[i]->name, m->structs.items[i]->line, m->structs.items[i]->col}));
-    for (int i = 0; i < m->fns.len; i++) vec_push(&seen, ((G){m->fns.items[i]->name, m->fns.items[i]->line, m->fns.items[i]->col}));
-    for (int i = 0; i < m->enums.len; i++) vec_push(&seen, ((G){m->enums.items[i]->name, m->enums.items[i]->line, m->enums.items[i]->col}));
-    for (int i = 0; i < m->ifaces.len; i++) vec_push(&seen, ((G){m->ifaces.items[i]->name, m->ifaces.items[i]->line, m->ifaces.items[i]->col}));
+    for (int i = 0; i < m->consts.len; i++) vec_push(&seen, ((G){m->consts.items[i]->name, m->consts.items[i]->line, m->consts.items[i]->col, m->consts.items[i]->mod}));
+    for (int i = 0; i < m->structs.len; i++) vec_push(&seen, ((G){m->structs.items[i]->name, m->structs.items[i]->line, m->structs.items[i]->col, m->structs.items[i]->mod}));
+    for (int i = 0; i < m->fns.len; i++) vec_push(&seen, ((G){m->fns.items[i]->name, m->fns.items[i]->line, m->fns.items[i]->col, m->fns.items[i]->mod}));
+    for (int i = 0; i < m->enums.len; i++) vec_push(&seen, ((G){m->enums.items[i]->name, m->enums.items[i]->line, m->enums.items[i]->col, m->enums.items[i]->mod}));
+    for (int i = 0; i < m->ifaces.len; i++) vec_push(&seen, ((G){m->ifaces.items[i]->name, m->ifaces.items[i]->line, m->ifaces.items[i]->col, m->ifaces.items[i]->mod}));
     for (int i = 0; i < seen.len; i++) {
         G *g = &seen.items[i];
+        enter_module(c, g->mod);
         for (int j = 0; j < i; j++)
-            if (seen.items[j].name == g->name) {
+            if (seen.items[j].mod == g->mod && seen.items[j].name == g->name) {
                 err(c, g->line, g->col, "'%s' is already defined", g->name);
                 diag_note(c->diags, seen.items[j].line, seen.items[j].col, "first defined here");
                 break;
@@ -2714,8 +2844,33 @@ static void check_duplicates(Checker *c) {
     }
     vec_free(&seen);
 
+    /* imports: names must exist, be public, and not clash with this file's own names */
+    for (int i = 0; i < m->modules.len; i++) {
+        ModuleInfo *mi = m->modules.items[i];
+        enter_module(c, mi);
+        for (int k = 0; k < mi->imports.len; k++) {
+            ImportDecl *im = &mi->imports.items[k];
+            if (!im->target) continue;
+            if (!im->is_from) {
+                if (lookup_decl(c, mi, im->alias).ref != REF_NONE)
+                    err(c, im->line, im->col, "'%s' is both an imported module and a name in this file", im->alias);
+                continue;
+            }
+            for (int n = 0; n < im->names.len; n++) {
+                const char *name = im->names.items[n];
+                int col = im->name_cols.items[n];
+                if (lookup_decl(c, im->target, name).ref == REF_NONE)
+                    err(c, im->line, col, "module %s has no '%s'", im->module, name);
+                else if (is_private(name))
+                    err(c, im->line, col, "'%s' is private to module %s (names starting with _ aren't exported)", name, im->module);
+                else if (lookup_decl(c, mi, name).ref != REF_NONE)
+                    err(c, im->line, col, "'%s' is imported from %s but also defined in this file", name, im->module);
+            }
+        }
+    }
     for (int i = 0; i < m->enums.len; i++) {
         EnumDecl *ed = m->enums.items[i];
+        enter_module(c, ed->mod);
         for (int a = 0; a < ed->variants.len; a++) {
             Variant *v = &ed->variants.items[a];
             for (int b = 0; b < a; b++)
@@ -2732,6 +2887,7 @@ static void check_duplicates(Checker *c) {
 
     for (int i = 0; i < m->structs.len; i++) {
         StructDecl *sd = m->structs.items[i];
+        enter_module(c, sd->mod);
         for (int a = 0; a < sd->fields.len; a++) {
             for (int b = 0; b < a; b++)
                 if (sd->fields.items[a].name == sd->fields.items[b].name)
@@ -2765,6 +2921,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     c->n_self = intern_cstr("self");
     c->n_step = intern_cstr("step");
     c->n_main = intern_cstr("main");
+    enter_module(c, m->modules.len ? m->modules.items[0] : NULL);
 
     /* 1. names */
     for (int i = 0; i < m->structs.len; i++) {
@@ -2796,11 +2953,13 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     /* 2. signatures */
     for (int i = 0; i < m->structs.len; i++) {
         StructDecl *sd = m->structs.items[i];
+        enter_module(c, sd->mod);
         for (int f = 0; f < sd->fields.len; f++) sd->fields.items[f].type = resolve_value_type(c, sd->fields.items[f].type_expr);
         for (int k = 0; k < sd->methods.len; k++) check_signature(c, sd->methods.items[k]);
     }
     for (int i = 0; i < m->enums.len; i++) {
         EnumDecl *ed = m->enums.items[i];
+        enter_module(c, ed->mod);
         for (int v = 0; v < ed->variants.len; v++) {
             FieldList *fl = &ed->variants.items[v].fields;
             for (int f = 0; f < fl->len; f++) fl->items[f].type = resolve_value_type(c, fl->items[f].type_expr);
@@ -2822,6 +2981,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     if (m->main && m->main->is_script) m->main->ret = &type_void;
     if (m->main && !m->main->is_script) {
         FnDecl *mn = m->main;
+        enter_module(c, mn->mod);
         if (mn->params.len > 0) err(c, mn->line, mn->col, "main takes no parameters");
         if (mn->ret && mn->ret->kind != TY_VOID && mn->ret != &type_i64 && mn->ret != result_of(&type_void) &&
             !is_error(mn->ret))
@@ -2836,6 +2996,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     for (int i = 0; i < m->consts.len; i++) check_const(c, m->consts.items[i]);
     for (int i = 0; i < m->structs.len; i++) {
         StructDecl *sd = m->structs.items[i];
+        enter_module(c, sd->mod);
         for (int f = 0; f < sd->fields.len; f++) {
             Field *fd = &sd->fields.items[f];
             if (!fd->default_value) continue;
@@ -2877,6 +3038,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     /* An interface value is shared and read-only, so its methods can't change the struct. */
     for (int i = 0; i < c->conversions.len; i++) {
         ConvSite *cs = &c->conversions.items[i];
+        enter_module(c, cs->mod);
         for (int k = 0; k < cs->f->methods.len; k++) {
             FnDecl *have = find_method(cs->s, cs->f->methods.items[k]->name);
             if (have && have->is_mutating) {
@@ -2892,6 +3054,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
         if (!d->method->is_mutating) continue;
         d->call->as.call.has_var_arg = true;
         if (d->recv == MUT_YES) continue;
+        enter_module(c, d->mod);
         Expr *at = d->call->as.call.receiver ? d->call->as.call.receiver : d->call;
         const char *action = arena_printf(arena, "call '%s()' on", d->method->name);
         explain_immutable(c, d->recv, d->recv_name ? d->recv_name : "", at->line, at->col, action);

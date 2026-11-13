@@ -9,7 +9,7 @@ else
     EXE =
 endif
 
-CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/check.c src/codegen.c src/process.c
+CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/loader.c src/check.c src/codegen.c src/process.c
 HDR  = $(wildcard src/*.h)
 
 MESSER  = build/messer$(EXE)

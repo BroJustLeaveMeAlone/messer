@@ -22,6 +22,7 @@ typedef struct {
     Diags *diags;
     bool panicking;
     int fn_depth; /* > 0 inside a function body */
+    ModuleInfo *mod; /* stamped on every declaration */
 } Parser;
 
 /* ------------------------------------------------------------------ */
@@ -244,6 +245,14 @@ static TypeExpr *parse_type(Parser *p) {
     Token *name = expect(p, TOK_IDENT, "a type");
     te->kind = TE_NAME;
     te->name = name ? tok_name(name) : intern_cstr("?");
+    if (name && check(p, TOK_DOT)) { /* geometry.Circle */
+        advance(p);
+        Token *member = expect(p, TOK_IDENT, "a type name after '.'");
+        if (member) {
+            te->qualifier = te->name;
+            te->name = tok_name(member);
+        }
+    }
     if (name && accept(p, TOK_LBRACKET)) {
         do {
             vec_push(&te->args, parse_type(p));
@@ -889,6 +898,7 @@ static FnDecl *parse_fn(Parser *p, StructDecl *owner, bool header_only) {
     Token *name = expect(p, TOK_IDENT, "a function name");
     if (!name) return NULL;
     FnDecl *fn = arena_new(p->arena, FnDecl);
+    fn->mod = p->mod;
     fn->name = tok_name(name);
     fn->line = name->line;
     fn->col = name->col;
@@ -950,6 +960,7 @@ static StructDecl *parse_struct(Parser *p) {
     Token *name = expect(p, TOK_IDENT, "a struct name");
     if (!name) return NULL;
     StructDecl *sd = arena_new(p->arena, StructDecl);
+    sd->mod = p->mod;
     sd->name = tok_name(name);
     sd->line = name->line;
     sd->col = name->col;
@@ -1003,6 +1014,7 @@ static IfaceDecl *parse_interface(Parser *p) {
     Token *name = expect(p, TOK_IDENT, "an interface name");
     if (!name) return NULL;
     IfaceDecl *id = arena_new(p->arena, IfaceDecl);
+    id->mod = p->mod;
     id->name = tok_name(name);
     id->line = name->line;
     id->col = name->col;
@@ -1035,6 +1047,7 @@ static EnumDecl *parse_enum(Parser *p) {
     Token *name = expect(p, TOK_IDENT, "an enum name");
     if (!name) return NULL;
     EnumDecl *ed = arena_new(p->arena, EnumDecl);
+    ed->mod = p->mod;
     ed->name = tok_name(name);
     ed->line = name->line;
     ed->col = name->col;
@@ -1085,11 +1098,45 @@ static EnumDecl *parse_enum(Parser *p) {
     return ed;
 }
 
+/* import geometry [as geo]   /   from geometry import Circle, area */
+static void parse_import(Parser *p, ModuleInfo *mi) {
+    Token *t = advance(p);
+    ImportDecl im = {0};
+    im.line = t->line;
+    im.col = t->col;
+    im.is_from = t->kind == TOK_FROM;
+    Token *name = expect(p, TOK_IDENT, "a module name");
+    if (!name) return;
+    if (check(p, TOK_DOT)) {
+        error_tok(p, cur(p), "modules are files next to this one: write import %.*s (folders aren't supported yet)",
+                  name->length, name->start);
+        return;
+    }
+    im.module = tok_name(name);
+    im.alias = im.module;
+    if (im.is_from) {
+        if (!expect(p, TOK_IMPORT, "'import' after 'from <module>'")) return;
+        do {
+            Token *n = expect(p, TOK_IDENT, "a name to import");
+            if (!n) return;
+            vec_push(&im.names, tok_name(n));
+            vec_push(&im.name_cols, n->col);
+        } while (accept(p, TOK_COMMA));
+    } else if (accept(p, TOK_AS)) {
+        Token *alias = expect(p, TOK_IDENT, "a name after 'as'");
+        if (!alias) return;
+        im.alias = tok_name(alias);
+    }
+    if (!expect(p, TOK_NEWLINE, "end of line after the import")) return;
+    vec_push(&mi->imports, im);
+}
+
 static ConstDecl *parse_const(Parser *p) {
     advance(p); /* const */
     Token *name = expect(p, TOK_IDENT, "a constant name");
     if (!name) return NULL;
     ConstDecl *c = arena_new(p->arena, ConstDecl);
+    c->mod = p->mod;
     c->name = tok_name(name);
     c->line = name->line;
     c->col = name->col;
@@ -1100,8 +1147,8 @@ static ConstDecl *parse_const(Parser *p) {
     return c;
 }
 
-bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out) {
-    memset(out, 0, sizeof *out);
+bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out, ModuleInfo *mi) {
+    int errors_before = diags->errors;
 
     /* Lex everything up front: simple lookahead, and lexer errors in order. */
     static Lexer L;
@@ -1121,8 +1168,11 @@ bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out) {
     p->count = toks.len;
     p->arena = arena;
     p->diags = diags;
+    p->mod = mi;
 
     FnDecl *explicit_main = NULL;
+    Block script = {0};
+    int script_line = 0;
     while (!check(p, TOK_EOF)) {
         p->panicking = false;
         int start = p->pos;
@@ -1142,7 +1192,7 @@ bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out) {
             fn->decorators = decos;
 
             vec_push(&out->fns, fn);
-            if (fn->name == intern_cstr("main")) explicit_main = fn;
+            if (fn->name == intern_cstr("main") && mi->is_root) explicit_main = fn;
             break;
         }
         case TOK_STRUCT: {
@@ -1157,7 +1207,7 @@ bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out) {
         }
         case TOK_IMPORT:
         case TOK_FROM:
-            unsupported(p, t, "imports", 2);
+            parse_import(p, mi);
             break;
         case TOK_ENUM: {
             EnumDecl *ed = parse_enum(p);
@@ -1175,30 +1225,36 @@ bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out) {
             p->panicking = false;
             break;
         default:
-            if (out->script.len == 0) out->script_line = t->line;
-            parse_statement(p, &out->script);
+            if (!mi->is_root) {
+                error_tok(p, t, "an imported module can only declare things (fn, struct, enum, interface, const); put this code in a function");
+                break;
+            }
+            if (script.len == 0) script_line = t->line;
+            parse_statement(p, &script);
             break;
         }
         if (p->panicking) sync(p);
         if (p->pos == start) advance(p);
     }
 
-    if (explicit_main && out->script.len > 0) {
-        diag_error(diags, out->script_line, 1,
-                   "top-level statements can't be mixed with 'fn main'; move them into main");
+    if (explicit_main && script.len > 0) {
+        diag_error(diags, script_line, 1, "top-level statements can't be mixed with 'fn main'; move them into main");
     }
     if (explicit_main) {
         out->main = explicit_main;
-    } else if (out->script.len > 0) {
+    } else if (script.len > 0) {
         FnDecl *m = arena_new(arena, FnDecl);
+        m->mod = mi;
         m->name = intern_cstr("main");
-        m->line = out->script_line;
+        m->line = script_line;
         m->col = 1;
         m->is_script = true;
-        m->body = out->script;
+        m->body = script;
         out->main = m;
+        out->script = script;
+        out->script_line = script_line;
     }
 
     vec_free(&toks); /* tokens point into the source, not this array */
-    return diags->errors == 0;
+    return diags->errors == errors_before;
 }

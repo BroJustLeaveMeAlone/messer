@@ -3,9 +3,13 @@
 
 #include "ast.h"
 
-/* Lex and parse a whole source file into `out`. All nodes live in `arena`.
-   Errors (from the lexer and the parser) go to `diags`. Returns true when
-   there were no errors. */
-bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out);
+/* Lex and parse one source file, adding its declarations to `out` and its
+   imports to `mi`. All nodes live in `arena`. Errors go to `diags`.
+   Returns true when this file had no errors. */
+bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out, ModuleInfo *mi);
+
+/* Load a program: the main file and every module it imports (recursively).
+   Returns true when everything parsed without errors. */
+bool load_program(const char *path, Arena *arena, Diags *diags, Module *out);
 
 #endif

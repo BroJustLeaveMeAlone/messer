@@ -76,6 +76,7 @@ typedef struct {
     const char *path;
     const char *text;
     size_t len;
+    int order; /* files print their errors in load order */
 } Source;
 
 typedef struct {
@@ -84,10 +85,11 @@ typedef struct {
     int seq;
     bool is_note;
     char *msg;
+    const Source *src; /* the file it's in */
 } Diagnostic;
 
 typedef struct {
-    const Source *src;
+    const Source *src; /* the file new diagnostics belong to */
     Vec(Diagnostic) items;
     int errors;
 } Diags;

@@ -19,6 +19,7 @@ typedef struct StructDecl StructDecl;
 typedef struct ConstDecl ConstDecl;
 typedef struct EnumDecl EnumDecl;
 typedef struct IfaceDecl IfaceDecl;
+typedef struct ModuleInfo ModuleInfo;
 typedef struct Local Local;
 
 typedef Vec(Expr *) ExprList;
@@ -77,6 +78,7 @@ struct TypeExpr {
     TypeExprKind kind;
     int line, col;
     const char *name;       /* TE_NAME */
+    const char *qualifier;  /* TE_NAME: geometry in geometry.Circle, or NULL */
     Vec(TypeExpr *) args;   /* TE_NAME generic arguments */
     TypeExpr *inner;        /* TE_OPTIONAL / TE_RESULT / TE_REF */
 };
@@ -148,6 +150,7 @@ typedef enum {
     REF_BUILTIN,
     REF_TYPE,   /* a built-in type name used as a conversion: int(x) */
     REF_ENUM,   /* an enum's name, as in Shape.Circle(...) */
+    REF_MODULE, /* an imported module's name, as in geometry.area() */
 } RefKind;
 
 typedef enum {
@@ -214,6 +217,7 @@ struct Expr {
         } interp;
         struct {
             const char *name; /* interned */
+            ModuleInfo *module; /* geometry.area: the module it's looked up in (set by the checker) */
             /* set by the checker */
             RefKind ref;
             Local *local;
@@ -410,6 +414,7 @@ typedef struct {
 struct FnDecl {
     const char *name;
     int line, col;
+    ModuleInfo *mod;
     Vec(Param) params;
     TypeExpr *ret_expr; /* NULL: returns nothing */
     Block body;
@@ -438,6 +443,7 @@ typedef Vec(Field) FieldList;
 struct StructDecl {
     const char *name;
     int line, col;
+    ModuleInfo *mod;
     FieldList fields;
     Vec(FnDecl *) methods;
     /* set by the checker */
@@ -455,6 +461,7 @@ typedef struct {
 struct EnumDecl {
     const char *name;
     int line, col;
+    ModuleInfo *mod;
     Vec(Variant) variants;
     /* set by the checker */
     Type *type;
@@ -465,6 +472,7 @@ struct EnumDecl {
 struct IfaceDecl {
     const char *name;
     int line, col;
+    ModuleInfo *mod;
     Vec(FnDecl *) methods; /* signatures only */
     Type *type; /* set by the checker */
 };
@@ -472,10 +480,30 @@ struct IfaceDecl {
 struct ConstDecl {
     const char *name;
     int line, col;
+    ModuleInfo *mod;
     TypeExpr *ann;
     Expr *value;
     Type *type; /* set by the checker */
     int visit;  /* 0 = unchecked, 1 = in progress, 2 = done */
+};
+
+/* import geometry [as geo]   /   from geometry import Circle, area */
+typedef struct {
+    const char *module; /* the module's name (its file is <name>.msr next to the importer) */
+    const char *alias;  /* the name it's used by: module, or the s name */
+    int line, col;
+    bool is_from;
+    NameList names; /* from ... import names */
+    Vec(int) name_cols;
+    ModuleInfo *target; /* set by the loader */
+} ImportDecl;
+
+struct ModuleInfo {
+    const char *name;   /* "geometry"; the main file's base name for the root */
+    const char *prefix; /* added to C names: "" for the main file, "geometry__" otherwise */
+    Source *src;
+    Vec(ImportDecl) imports;
+    bool is_root;
 };
 
 typedef struct {
@@ -484,6 +512,7 @@ typedef struct {
     Vec(ConstDecl *) consts;
     EnumList enums;
     IfaceList ifaces;
+    Vec(ModuleInfo *) modules; /* every file in the program; [0] is the main file */
     FnDecl *main;   /* `fn main` or the implicit script main; may be NULL */
     Block script;   /* top-level statements */
     int script_line;

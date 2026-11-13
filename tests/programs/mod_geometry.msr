@@ -1,0 +1,26 @@
+# A module imported by modules.msr and mod_shapes.msr (no top-level code).
+
+const PI = 3.14159
+
+struct Circle:
+    r: float
+    fn area() -> float:
+        return PI * r * r
+
+enum Unit:
+    Cm
+    Inch
+
+fn circle_area(r: float) -> float:
+    return Circle(r).area()
+
+fn describe(c: Circle, u: Unit) -> txt:
+    return "circle r={c.r} {_unit_name(u)}"
+
+fn _unit_name(u: Unit) -> txt:
+    match u:
+        Cm: return "cm"
+        Inch: return "in"
+
+fn area(x: float) -> float:
+    return x * 2.0

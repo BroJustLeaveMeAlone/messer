@@ -1,0 +1,13 @@
+import mod_geometry
+from mod_geometry import _unit_name, missing
+x = mod_geometry._unit_name(mod_geometry.Unit.Cm)
+y = mod_geometry.nothing
+z: mod_geometry.Square = 1
+mod_geometry.PI = 3.0
+print(mod_geometry)
+# expect-error: '_unit_name' is private to module mod_geometry
+# expect-error: module mod_geometry has no 'missing'
+# expect-error: module mod_geometry has no 'nothing'
+# expect-error: module mod_geometry has no type 'Square'
+# expect-error: can't change constant 'PI'
+# expect-error: 'mod_geometry' is a module

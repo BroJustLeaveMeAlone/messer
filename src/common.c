@@ -213,6 +213,7 @@ static void diag_add(Diags *d, bool note, int line, int col, const char *fmt, va
     dg.is_note = note;
     dg.seq = d->items.len;
     dg.msg = sb.data ? sb.data : xstrdup("");
+    dg.src = d->src;
     if (note && d->items.len > 0) {
         dg.sort_line = vec_last(&d->items).sort_line;
         dg.sort_col = vec_last(&d->items).sort_col;
@@ -240,6 +241,8 @@ void diag_note(Diags *d, int line, int col, const char *fmt, ...) {
 
 static int diag_cmp(const void *a, const void *b) {
     const Diagnostic *x = a, *y = b;
+    int fx = x->src ? x->src->order : 0, fy = y->src ? y->src->order : 0;
+    if (fx != fy) return fx < fy ? -1 : 1;
     if (x->sort_line != y->sort_line) return x->sort_line < y->sort_line ? -1 : 1;
     if (x->sort_col != y->sort_col) return x->sort_col < y->sort_col ? -1 : 1;
     return x->seq < y->seq ? -1 : x->seq > y->seq;
@@ -262,7 +265,6 @@ static void print_source_line(const Source *src, int line, int col, FILE *out) {
 
 void diags_print(Diags *d, FILE *out) {
     qsort(d->items.items, (size_t)d->items.len, sizeof(Diagnostic), diag_cmp);
-    const char *path = d->src && d->src->path ? d->src->path : "<input>";
     int shown = 0;
     for (int i = 0; i < d->items.len; i++) {
         Diagnostic *dg = &d->items.items[i];
@@ -270,8 +272,10 @@ void diags_print(Diags *d, FILE *out) {
             fprintf(out, "... stopping after 50 errors\n");
             break;
         }
+        const Source *src = dg->src ? dg->src : d->src;
+        const char *path = src && src->path ? src->path : "<input>";
         fprintf(out, "%s:%d:%d: %s: %s\n", path, dg->line, dg->col, dg->is_note ? "note" : "error", dg->msg);
-        if (dg->line > 0) print_source_line(d->src, dg->line, dg->col, out);
+        if (dg->line > 0) print_source_line(src, dg->line, dg->col, out);
     }
     if (d->errors)
         fprintf(out, "%d error%s\n", d->errors, d->errors == 1 ? "" : "s");

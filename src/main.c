@@ -62,19 +62,14 @@ typedef struct {
 
 /* Source -> C. Returns malloc'd C code, or NULL after printing errors. */
 static char *compile_to_c(const char *path, const CompileOpts *o) {
-    size_t len;
-    char *text = read_file(path, &len);
-    if (!text) {
-        fprintf(o->diag_out, "messer: cannot read '%s'\n", path);
-        return NULL;
-    }
-    Source src = {path, text, len};
     Diags diags = {0};
-    diags.src = &src;
     Arena arena = {0};
     Module m;
     char *c = NULL;
-    if (parse_module(&src, &arena, &diags, &m) && check_module(&m, &arena, &diags)) {
+    bool loaded = load_program(path, &arena, &diags, &m);
+    if (m.modules.len == 0) {
+        fprintf(o->diag_out, "messer: cannot read '%s'\n", path);
+    } else if (loaded && check_module(&m, &arena, &diags)) {
         CodegenOptions co = {!o->release, base_name(path)};
         c = codegen_c(&m, &arena, &co);
     } else {
@@ -82,7 +77,6 @@ static char *compile_to_c(const char *path, const CompileOpts *o) {
     }
     diags_free(&diags);
     arena_free(&arena);
-    free(text);
     return c;
 }
 
@@ -130,7 +124,7 @@ static int cmd_lex(const char *path) {
         putchar('\n');
         if (t.kind == TOK_EOF) break;
     }
-    Source s = {path, src, len};
+    Source s = {path, src, len, 0};
     Diags d = {0};
     d.src = &s;
     int n = L.error_count < LEXER_MAX_ERRORS ? L.error_count : LEXER_MAX_ERRORS;
@@ -143,18 +137,14 @@ static int cmd_lex(const char *path) {
 }
 
 static int cmd_parse(const char *path, bool check_only) {
-    size_t len;
-    char *text = read_file(path, &len);
-    if (!text) {
+    Diags diags = {0};
+    Arena arena = {0};
+    Module m;
+    bool ok = load_program(path, &arena, &diags, &m);
+    if (m.modules.len == 0) {
         fprintf(stderr, "messer: cannot read '%s'\n", path);
         return 1;
     }
-    Source src = {path, text, len};
-    Diags diags = {0};
-    diags.src = &src;
-    Arena arena = {0};
-    Module m;
-    bool ok = parse_module(&src, &arena, &diags, &m);
     if (check_only) {
         if (ok) ok = check_module(&m, &arena, &diags);
         if (ok) printf("%s: no errors\n", path);
@@ -164,7 +154,6 @@ static int cmd_parse(const char *path, bool check_only) {
     if (!ok) diags_print(&diags, stderr);
     diags_free(&diags);
     arena_free(&arena);
-    free(text);
     return ok ? 0 : 1;
 }
 

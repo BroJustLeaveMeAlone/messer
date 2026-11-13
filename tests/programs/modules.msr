@@ -1,0 +1,23 @@
+# Modules: import, import as, from ... import, qualified names and types.
+import mod_geometry
+import mod_shapes
+from mod_geometry import Circle, Unit, circle_area
+
+fn area(x: float) -> float:    # mod_geometry has an area() too: no clash
+    return x
+
+c = Circle(2.0)
+print(c.area(), circle_area(1.0), mod_geometry.PI)
+print(mod_geometry.describe(c, Unit.Cm), mod_geometry.describe(mod_shapes.unit_circle(), mod_geometry.Unit.Inch))
+print(area(3.0), mod_geometry.area(3.0))
+shapes: list[mod_shapes.Shaped] = [Circle(1.0), mod_shapes.unit_circle()]
+print(mod_shapes.total(shapes))
+var cs: list[mod_geometry.Circle] = [c]
+cs.append(mod_geometry.Circle(0.5))
+print(cs)
+
+# expect: 12.56636 3.14159 3.14159
+# expect: circle r=2.0 cm circle r=1.0 in
+# expect: 3.0 6.0
+# expect: 6.28318
+# expect: [Circle(r=2.0), Circle(r=0.5)]

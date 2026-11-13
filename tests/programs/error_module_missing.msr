@@ -1,0 +1,2 @@
+import nowhere
+# expect-error: can't find module 'nowhere'

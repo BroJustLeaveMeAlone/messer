@@ -1,0 +1,14 @@
+# Imports mod_geometry too: both importers share one copy of it.
+import mod_geometry as geo
+
+interface Shaped:
+    fn area() -> float
+
+fn total(shapes: list[Shaped]) -> float:
+    var t = 0.0
+    for s in shapes:
+        t += s.area()
+    return t
+
+fn unit_circle() -> geo.Circle:
+    return geo.Circle(1.0)

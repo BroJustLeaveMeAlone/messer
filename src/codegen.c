@@ -95,19 +95,24 @@ static const char *mangle(Gen *g, const char *prefix, const char *name) {
     return r;
 }
 
-static const char *struct_name(Gen *g, StructDecl *sd) { return mangle(g, "S_", sd->name); }
-static const char *enum_name(Gen *g, EnumDecl *ed) { return mangle(g, "E_", ed->name); }
+/* Names from imported modules carry the module as a prefix: geometry__area */
+static const char *qual(Gen *g, ModuleInfo *m, const char *name) {
+    return m && m->prefix[0] ? F("%s%s", m->prefix, name) : name;
+}
+
+static const char *struct_name(Gen *g, StructDecl *sd) { return mangle(g, "S_", qual(g, sd->mod, sd->name)); }
+static const char *enum_name(Gen *g, EnumDecl *ed) { return mangle(g, "E_", qual(g, ed->mod, ed->name)); }
 static const char *variant_member(Gen *g, Variant *v) { return mangle(g, "v_", v->name); }
 static const char *field_name(Gen *g, const char *name) { return mangle(g, "m_", name); }
 static const char *local_name(Gen *g, Local *l) {
     const char *n = mangle(g, "v_", l->name);
     return l->narrowed_from ? F("%s__%d", n, l->id) : n; /* the unwrapped p in `if p:` */
 }
-static const char *const_name(Gen *g, ConstDecl *c) { return mangle(g, "c_", c->name); }
+static const char *const_name(Gen *g, ConstDecl *c) { return mangle(g, "c_", qual(g, c->mod, c->name)); }
 
 static const char *fn_name(Gen *g, FnDecl *fn) {
     if (fn->owner) return F("%s__%s", struct_name(g, fn->owner), mangle(g, "", fn->name));
-    return mangle(g, "fn_", fn->name);
+    return mangle(g, "fn_", qual(g, fn->mod, fn->name));
 }
 
 static const char *list_name(Gen *g, Type *t);
@@ -154,7 +159,7 @@ static const char *type_tag(Gen *g, Type *t) {
     case TY_RESULT: return t->elem->kind == TY_VOID ? "R_void" : F("R_%s", type_tag(g, t->elem));
     case TY_ERRVAL: return "err";
     case TY_DICT: return F("D_%s__%s", type_tag(g, t->key), type_tag(g, t->elem));
-    case TY_INTERFACE: return mangle(g, "I_", t->iface->name);
+    case TY_INTERFACE: return mangle(g, "I_", qual(g, t->iface->mod, t->iface->name));
     default: return "unknown";
     }
 }

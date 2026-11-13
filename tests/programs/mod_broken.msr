@@ -1,0 +1,3 @@
+fn bad() -> int:
+    return "text"
+# expect-error: mod_broken.msr:2:12: error: return value: expected int, got txt

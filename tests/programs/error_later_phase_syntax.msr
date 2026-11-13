@@ -1,3 +1,0 @@
-import math
-from x import y
-# expect-error: imports are not supported yet
