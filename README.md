@@ -57,7 +57,7 @@ Naive recursive `fib(35)` on the development machine:
 | hand-written C, `gcc -O2` | ~0.20 s |
 | Python 3 | ~1.36 s |
 
-## What works today (phases 1 and 2)
+## What works today (phases 1 and 2 are complete)
 
 - **Python-style syntax:** indentation blocks, `#` comments, `and`/`or`/`not`,
   `x if cond else y`, `for i in 0..10` / `1..=10` / `(10..0).step(-2)`
@@ -91,11 +91,16 @@ Naive recursive `fib(35)` on the development machine:
 - **Errors as values:** `fn load() -> Config!`, `raise "msg"`, `try load()` to pass an
   error up, `load() except e: fallback` to handle it. A call that can fail can't be
   ignored, and errors cost a flag check, not stack unwinding
-- **Helpful errors:** every error points at the code and many suggest the fix
+- **Interfaces:** `interface Shape: fn area() -> float`. Any struct with matching
+  methods fits automatically, checked at compile time; `list[Shape]` holds mixed shapes
+- **Modules:** `import geometry` (loads `geometry.msr` next to your file),
+  `import geometry as geo`, `from geometry import Circle`; `_names` are private
+- **Helpful errors:** every error points at the code (in the right file) and many
+  suggest the fix
 
-Coming next (see [DESIGN.md](DESIGN.md) §9): interfaces, modules, generic
-functions, lambdas and comprehensions, and the smarter memory tiers (regions,
-reuse analysis, struct-of-arrays layout).
+Coming next (phase 3, see [DESIGN.md](DESIGN.md) §9): generic functions,
+lambdas, comprehensions, tuples, a standard library, and the smarter memory
+tiers (regions with `with arena`, reuse analysis, struct-of-arrays layout).
 
 ## How memory works
 
@@ -113,6 +118,7 @@ every program ends with zero live allocations.
 src/
   lexer.c     text -> tokens (INDENT/DEDENT, interpolated strings)
   parser.c    tokens -> syntax tree, with error recovery
+  loader.c    the main file plus every module it imports
   check.c     names, type inference, mutability, errors
   codegen.c   syntax tree -> C, including all memory management
   process.c   running gcc and programs (Windows + POSIX)

@@ -1,7 +1,7 @@
 # A preview of the full Messer syntax from DESIGN.md.
-# Much of this needs later phases (imports, enums, match, lists, optionals,
-# errors), so it doesn't compile yet. See hello.msr, fib.msr and shop.msr for
-# programs that run today.
+# A few parts still need phase 3 (generic functions like add(a, b), list
+# comprehensions) and a standard library (math, io), so it doesn't compile
+# yet. See hello.msr, shop.msr and calculator.msr for programs that run today.
 
 import math
 from io import read_file

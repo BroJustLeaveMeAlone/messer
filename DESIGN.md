@@ -1,6 +1,6 @@
 # Messer — Language Design Document
 
-> **Status:** v0.3 · 2026-11-13 · phase 1 done, phase 2 mostly done (see §9.1, §9.2)
+> **Status:** v0.4 · 2026-11-13 · phases 1 and 2 done (see §9.1, §9.2)
 > **Name:** Messer — from Hebrew מֶסֶר (*meser*, "message"): a language is a message to the machine.
 > Pronounced **MEH-ser**, stress on the first syllable. File extension: `.msr`. Compiler command: `messer`.
 
@@ -415,7 +415,7 @@ Every phase produces a working language.
 | Phase | Goal | Memory | Output |
 |---|---|---|---|
 | **1** ✅ | Lexer, parser, type inference, functions, structs, control flow, `int/float/bool/txt` | Stack + compiler-inserted refcounting for text | C |
-| **2** 🟡 | `list` ✅, `dict` ✅, enums + `match` ✅, `T?` ✅, `T!` ✅, interfaces, modules | Copy-on-write for lists and dicts ✅; + ownership and moves (fewer refcount operations) | C |
+| **2** ✅ | `list`, `dict`, enums + `match`, `T?`, `T!`, interfaces, modules | Copy-on-write for lists and dicts ✅; + ownership and moves (fewer refcount operations) | C |
 | **3** | Generics by default, comprehensions, lambdas, standard library basics | + Inferred regions, `with arena` | C |
 | **4** | `--explain`, compile-time execution, `unsafe` | + Reuse analysis | C |
 | **5** | Automatic SoA layout, field reordering, SIMD | | C |
@@ -442,7 +442,7 @@ Every phase produces a working language.
 - **Speed:** recursive `fib(35)` runs within ~10–20% of hand-written `gcc -O2` C,
   ~6× faster than Python.
 
-### 9.2 Phase 2 so far: what was built
+### 9.2 Phase 2: what was built
 
 - **Lists** `list[T]`: specialized C helpers per element type (no boxing),
   negative indexes and slices like Python, `append`/`pop`/`insert`/`clear`/
@@ -460,11 +460,17 @@ Every phase produces a working language.
   `try` frees every pending value on the way out.
 - txt indexing and slicing by character (views that share the buffer), struct
   and enum `==`.
-- 39 test programs, all leak-checked; `examples/calculator.msr` uses all of it.
+- **Interfaces** (implicit, Go-style): a struct fits when its methods match by
+  name, parameter types and return type. An interface value is a box (a
+  reference-counted copy of the struct) plus a vtable of generated thunks.
+- **Modules**: one file = one module, `import x` / `import x as y` /
+  `from x import a, b`, qualified names in expressions and types, `_private`
+  names, shared loading, cycle detection, errors reported in the right file.
+- 50 test programs, all leak-checked; `examples/calculator.msr` uses most of it.
 
 ### 9.3 Not built yet (clear "planned for phase N" errors today)
 
-Interfaces, imports/modules, generic functions (every parameter needs a type),
+Generic functions (every parameter needs a type),
 lambdas, comprehensions, tuples, methods on enums, `with`, `defer`, `unsafe`,
 borrows (`&T`), calling `Type.method()`, parsing text into numbers, `except`
 inside a larger expression, flow-sensitive unwrapping (`if not p: return`).
@@ -534,3 +540,9 @@ inside a larger expression, flow-sensitive unwrapping (`if not p: return`).
 | 42 | `T!` placement | Only as a return type | Errors must be handled before a value is stored |
 | 43 | Dict keys | Integers, txt, bool; insertion-ordered | Hashable and predictable; Python's ordering |
 | 44 | `d[k]` on a missing key | Panics showing the key; use `d.get(k)` (`V?`) or `k in d` | Same as Python's KeyError, but `get` is type-safe |
+| 45 | Interface values | A shared, read-only box holding a copy of the struct; converting copies, so later changes to the original don't show | Matches value semantics; sharing the box is safe because it never changes |
+| 46 | Mutating methods and interfaces | A method that changes its struct can't satisfy an interface | Follows from read-only boxes; keeps interface calls side-effect-free on the value |
+| 47 | Interface conversion | Implicit wherever a value is stored or passed, or explicit `Shape(x)` | Duck typing feel, checked at compile time |
+| 48 | Modules | One file = one module, found next to the importing file; only the main file has top-level code and `fn main` | Simple mental model, no search paths |
+| 49 | Privacy | Names starting with `_` aren't exported | Python's convention, now enforced |
+| 50 | Built-in names | Local variables may shadow built-in functions (`sum`, `max`, `input`) | Python allows it; these are common variable names |
