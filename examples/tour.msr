@@ -1,0 +1,71 @@
+# A quick tour of Messer syntax (see DESIGN.md).
+
+import math
+from io import read_file
+
+const MAX_HP = 100
+
+struct Player:
+    name: txt
+    hp: int = MAX_HP
+
+    fn heal(amount: int):
+        hp += amount
+
+    fn is_alive() -> bool:
+        return hp > 0
+
+interface Shape:
+    fn area() -> float
+
+enum Shape2:
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Empty
+
+fn area(s: Shape2) -> float:
+    match s:
+        Circle(r): return 3.14159 * r * r
+        Rect(w, h): return w * h
+        Empty: return 0.0
+
+fn find(players: list[Player], name: txt) -> Player?:
+    for p in players:
+        if p.name == name:
+            return p
+    return none
+
+fn load(path: txt) -> Config!:
+    text = try read_file(path)
+    return parse(text)
+
+fn add(a, b):                   # generic by default
+    return a + b
+
+var hero = Player("Amos")
+hero.heal(20)
+
+scores = [90, 85, 77]
+ages = {"amos": 30, "dana": 28}
+squares = [x * x for x in 0..10 if x % 2 == 0]
+
+var total = 0
+for i in 1..=10:
+    total += i
+
+hp = find([hero], "Amos")?.hp ?? 0
+cfg = load("app.cfg") except e:
+    print("error: {e}")
+    Config.default()
+
+if total > 50 and not hero.is_alive():
+    print("hi {hero.name}, total is {total}, pi is {math.pi:.2}")
+
+message = """
+    Multi-line text
+    with {total} inside
+"""
+
+big = 1_000_000
+mask = 0xFF & 0b1010
+ratio = 2.5e-3

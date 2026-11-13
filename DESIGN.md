@@ -1,0 +1,456 @@
+# Messer — Language Design Document
+
+> **Status:** Draft v0.1 · 2026-11-13
+> **Name:** Messer — from Hebrew מֶסֶר (*meser*, "message"): a language is a message to the machine.
+> Pronounced **MEH-ser**, stress on the first syllable. File extension: `.msr`. Compiler command: `messer`.
+
+---
+
+## 1. Vision
+
+**Write like Python. Run like C. Never manage memory unless you want to.**
+
+Most languages make you pick a side:
+
+| Language | Who does the work | Cost |
+|---|---|---|
+| C | The programmer | Effort, bugs |
+| Python | The runtime, while the program runs | Speed |
+| Rust | The programmer proves safety to the compiler | Learning curve |
+
+Messer takes a fourth path: **the compiler is the expert.** The programmer states *intent*;
+the compiler decides memory strategy, data layout and specialization — always choosing the
+cheapest strategy it can *prove* is safe — and reports what it chose.
+
+### Why Python syntax doesn't have to be slow
+
+Python is slow because of its *runtime model*, not its syntax:
+dynamic typing (type checks on every operation), boxed values (every int is a heap object),
+dictionary-backed objects (field access = hash lookup), and reference counting/GC everywhere.
+
+Messer keeps Python's *look* and adopts C's *model*: static types (inferred), flat structs at
+fixed offsets, values on the stack by default, no hidden runtime work.
+
+---
+
+## 2. Core principles
+
+1. **Easy by default, fast by default, control on demand.** The comfortable layer covers ~95% of code; the control layer (`with arena`, `unsafe`, explicit layout) is there for the hot 5%.
+2. **No user-visible references by default (mutable value semantics).** Everything behaves like a value. This means no hidden aliasing — the single decision that unlocks most of the compiler's optimizations (§6).
+3. **No hidden costs.** Every allocation strategy the compiler picks can be shown with `--explain`.
+4. **Nothing silently fails.** No null crashes (`T?`), no ignored errors (`T!`).
+5. **Every compiler phase ships a working language.** Build in layers; never a big-bang rewrite.
+
+---
+
+## 3. Syntax — decided
+
+### 3.1 Blocks and comments
+Indentation + colon, exactly like Python. `#` starts a comment.
+
+```msr
+if score > 90:
+    print("A")
+elif score > 80:
+    print("B")
+else:
+    print("C")
+```
+
+### 3.2 Variables
+Bare assignment declares an **immutable** binding. `var` declares a mutable one.
+
+```msr
+count = 10          # immutable
+name = "Amos"
+var total = 0       # mutable
+total += count
+
+count = 11          # compile error: count is immutable
+totl = 5            # declares a new binding (unused-variable warning catches typos)
+```
+
+Immutable-by-default gives the compiler freedom to share, move and place values optimally.
+
+### 3.3 Basic types
+
+| Type | Meaning | Notes |
+|---|---|---|
+| `int` | 64-bit signed integer | Overflow panics in debug builds |
+| `float` | 64-bit IEEE float | |
+| `bool` | `true` / `false` | |
+| `txt` | UTF-8 text | Immutable, cheap to copy (shared buffer) |
+| `list[T]` | Growable contiguous array | Like Python list, but one element type |
+| `dict[K, V]` | Hash map | |
+
+Sized types for control: `i8 i16 i32 i64`, `u8 u16 u32 u64`, `f32 f64`.
+Fixed-size arrays: `[T; N]` (stack-allocated).
+
+```msr
+age: int = 30           # annotation optional — inferred anyway
+price = 9.99            # float
+name: txt = "Amos"
+scores = [90, 85]       # list[int]
+ages = {"amos": 30}     # dict[txt, int]
+pixel: u8 = 255
+```
+
+Division: `/` always returns `float`; `//` is integer (floor) division — same as Python 3.
+
+### 3.4 Functions
+Keyword `fn`. Parameter and return types may be omitted — the function is then
+**generic by default** and specialized per call site (see §5.2).
+
+```msr
+fn area(w: float, h: float) -> float:
+    return w * h
+
+fn add(a, b):           # generic: add_int, add_float... generated as needed
+    return a + b
+```
+
+Parameters are read-only. A `var` parameter is passed *in-out*: the caller sees the changes.
+
+```msr
+fn reset(var p: Player):
+    p.hp = 100
+
+var hero = Player("Amos")
+reset(hero)             # caller can see `var` in the signature — no surprises
+```
+
+### 3.5 Structs with methods
+Data and methods in one block. `self` is implicit. **No inheritance.**
+Memory layout is a flat C struct (and may be optimized further — §6.3).
+
+```msr
+struct Player:
+    name: txt
+    hp: int = 100
+
+    fn heal(amount: int):
+        hp += amount            # modifies self → method is "mutating" (inferred)
+
+    fn is_alive() -> bool:
+        return hp > 0
+
+var p = Player("Amos")          # constructor generated from fields
+p.heal(20)                      # OK: p is var
+q = Player("Dana")
+q.heal(5)                       # compile error: q is immutable, heal mutates
+```
+
+### 3.6 Interfaces (implicit)
+Any type with the right methods satisfies an interface automatically — Go-style,
+checked at compile time.
+
+```msr
+interface Shape:
+    fn area() -> float
+
+struct Circle:
+    r: float
+    fn area() -> float:
+        return 3.14159 * r * r
+
+fn total(shapes: list[Shape]) -> float:     # Circle fits Shape automatically
+    var sum = 0.0
+    for s in shapes:
+        sum += s.area()
+    return sum
+```
+
+Calls through an interface are statically dispatched whenever the compiler can prove the
+concrete type; otherwise via a small vtable.
+
+### 3.7 Optional values: `T?`
+Only `T?` can be `none`. The compiler forces a check before use. Zero runtime cost
+(`Player?` is a nullable pointer; `int?` adds a flag only where used).
+
+```msr
+fn find(name: txt) -> Player?:
+    ...
+
+p = find("Amos")
+if p:
+    print(p.hp)         # p is narrowed to Player here
+hp = p?.hp ?? 0         # safe access + default
+```
+
+### 3.8 Errors as values: `T!`
+**`?` = might be missing. `!` = might fail.**
+
+```msr
+fn load(path: txt) -> Config!:
+    text = try read_file(path)      # on error: return it to the caller
+    return parse(text)
+
+cfg = load("app.cfg") except e:     # handle inline; block's value is the fallback
+    print("error: {e}")
+    Config.default()
+
+fn fail_example() -> int!:
+    raise Error("bad input")        # produce an error value
+```
+
+- Errors cannot be ignored: using a `T!` without `try` / `except` is a compile error.
+- Cost: a returned flag — no stack unwinding, no hidden control flow.
+- **Bugs panic** (out-of-range index, failed assertion, overflow in debug): the program stops with a clear message and stack trace.
+
+### 3.9 Enums and pattern matching
+Enums can carry data. `match` must be exhaustive (compiler-checked) and compiles to a jump table.
+
+```msr
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Empty
+
+fn area(s: Shape) -> float:
+    match s:
+        Circle(r): return 3.14159 * r * r
+        Rect(w, h): return w * h
+        Empty: return 0.0
+```
+
+### 3.10 Loops and ranges
+
+```msr
+for i in 0..10:             # 0 to 9
+    print(i)
+for i in 1..=10:            # 1 to 10
+    print(i)
+for i in (0..100).step(5):
+    ...
+for i, item in items.enumerate():
+    ...
+while running:
+    ...
+
+middle = items[2..5]        # slicing (a view, no copy)
+```
+
+`break`, `continue` as in Python. Range loops compile to plain C `for` loops.
+
+### 3.11 Logic and literals
+`and`, `or`, `not`; literals `true`, `false`, `none` (all lowercase).
+
+```msr
+if ready and not paused:
+    start()
+```
+
+### 3.12 Strings
+Every string interpolates `{expr}`; `{{` / `}}` for literal braces. Format specs after `:`.
+Interpolation is lowered at compile time — no runtime format parsing.
+
+```msr
+print("hi {name}, you have {count + 1} msgs")
+print("pi is {pi:.2}")
+print("literal {{braces}}")
+```
+
+---
+
+## 4. Syntax — proposed defaults (not yet confirmed)
+
+| Feature | Proposal | Example |
+|---|---|---|
+| Modules | One file = one module | `import math`, `from math import sqrt` |
+| Visibility | Public by default; `_name` is module-private (Python convention, but enforced) | `fn _helper():` |
+| Lambdas | `fn(x) => expr` | `items.map(fn(x) => x * 2)` |
+| Explicit generics | Square brackets, constraints via interfaces | `fn max[T: Comparable](a: T, b: T) -> T:` |
+| Constants | `const` = compile-time constant | `const MAX_HP = 100` |
+| Compile-time code | `const` functions / blocks run at compile time | `const TABLE = build_table()` |
+| Entry point | Top-level statements in the main file form `main` (script feel); `fn main()` also allowed | |
+| Comprehensions | Python-style | `sq = [x * x for x in 0..10 if x % 2 == 0]` |
+| Tuples | Parentheses, destructuring | `(a, b) = (1, 2)`, `fn divmod(a, b) -> (int, int):` |
+| `defer` | Run at scope exit | `defer file.close()` |
+
+---
+
+## 5. Type system
+
+### 5.1 Static, inferred
+Every expression has a type known at compile time. Annotations are only *required* where
+inference can't decide (e.g. an empty list: `var xs: list[int] = []`).
+
+### 5.2 Generic by default (monomorphization)
+Un-annotated parameters make a function generic. The compiler generates one specialized copy
+per distinct combination of argument types actually used — the same machine code as
+hand-written C, at the cost of compile time. Errors are reported at the call site with the
+inferred types shown.
+
+### 5.3 What's deliberately excluded (to stay fast)
+- Runtime dynamism: no `eval`, no adding fields at runtime, no monkey-patching.
+- Heterogeneous lists without a declared type: `[1, "a"]` needs an `enum`.
+- Arbitrary-precision ints by default (use a `BigInt` library type when needed).
+- Inheritance (use interfaces + composition).
+
+---
+
+## 6. Memory model
+
+### 6.1 Mutable value semantics
+In the default layer there are no pointers or references. Assignment and passing behave like
+copies; the compiler turns them into **moves** or **shares** whenever the original is not
+used again or not modified. Because two names can never alias the same mutable memory,
+the compiler may freely move, reorder, vectorize and re-layout data.
+
+### 6.2 Automatic memory tiers
+For every allocation, the compiler picks the **cheapest tier it can prove safe**:
+
+| Tier | Strategy | Runtime cost | Chosen when |
+|---|---|---|---|
+| 0 | Registers / stack | Free | Value never escapes (escape analysis) |
+| 1 | Inferred regions | ~Free (bulk-freed) | Values that die together, e.g. all temps of one loop iteration |
+| 2 | Unique ownership + move | Free | Exactly one owner at a time |
+| 3 | Reference counting + in-place reuse | Small | Value is genuinely shared |
+| 4 | Manual | Your call | Only inside `unsafe` |
+
+Tier 3 uses **reuse analysis** (from Koka/Lean 4's Perceus): when a refcount is 1, an
+"immutable-looking" update like `xs = xs.map(f)` reuses the memory in place.
+
+Tier 3 is also the **safety net**: anything the compiler can't place in a cheaper tier still
+works correctly — it's just slightly slower, and `--explain` says so.
+
+The user never writes `free`.
+
+### 6.3 Control layer — opt in when you want
+
+```msr
+with arena:                     # everything allocated here is freed in one shot at block end
+    tree = parse(file)
+    process(tree)
+
+with layout(soa):               # override the compiler's layout choice
+    var particles = [...]
+
+fn dot(a: &list[f32], b: &list[f32]) -> f32:    # explicit borrow (no copy, read-only)
+    ...
+
+unsafe:                         # full C: raw pointers, manual alloc/free
+    buf = alloc[u8](4096)
+    defer free(buf)
+```
+
+---
+
+## 7. Performance features
+
+### 7.1 Whole-program compilation
+The compiler sees the entire program at once, enabling cross-function ownership inference,
+full specialization, devirtualization and aggressive inlining. (Large projects will need
+incremental caching — later phase.)
+
+### 7.2 Compiler-chosen data layout
+Because there's no aliasing, the compiler may:
+- store `list[Struct]` as **struct-of-arrays** when loops access fields independently (cache- and SIMD-friendly) — something C programmers do by hand;
+- reorder struct fields to minimize padding;
+- split rarely-used ("cold") fields away from hot ones.
+
+### 7.3 Compile-time execution
+Any pure function can run at compile time (`const`), e.g. to precompute lookup tables.
+
+### 7.4 `--explain`
+The compiler reports every decision that affects performance:
+
+```
+$ messer build main.msr --explain
+main.msr:14  `report`     → region (freed per loop iteration)
+main.msr:22  `cache`      → refcounted (shared by 2 owners)  ← in hot loop
+main.msr:30  `[Particle]` → struct-of-arrays, loop vectorized (AVX2)
+```
+
+### 7.5 Everything together
+
+```msr
+struct Particle:
+    pos: Vec3
+    vel: Vec3
+    mass: f32
+
+fn step(var particles, dt):
+    for p in particles:
+        p.pos += p.vel * dt
+
+var ps = [Particle.random() for _ in 0..1_000_000]
+for frame in 0..1000:
+    step(ps, 0.016)
+    report = summarize(ps)      # temps → region, freed each iteration
+    print(report)
+```
+
+No types, pointers or frees written — the compiler: stores `ps` as SoA, vectorizes `step`,
+passes `ps` without copying, and bulk-frees `summarize`'s temporaries every frame.
+
+---
+
+## 8. Compiler architecture
+
+- **Implementation language:** C (C11), no external dependencies beyond a C compiler.
+- **Backend (initial):** emit C, then call `gcc` / `clang -O2`. We get decades of optimizer work for free and C-level speed immediately.
+- **Backend (later):** native x86-64 assembly via NASM, for full independence.
+
+### Pipeline
+
+```
+source (.msr)
+  → Lexer          text → tokens; emits INDENT / DEDENT / NEWLINE for Python-style blocks
+  → Parser         tokens → AST (recursive descent + Pratt parsing for expressions)
+  → Resolver       names → declarations, module imports
+  → Type checker   inference, generic specialization, T? / T! checks, interface conformance
+  → Ownership pass escape analysis, moves, memory tier selection
+  → IR             simple typed intermediate representation
+  → Optimizer      layout decisions, inlining, reuse analysis
+  → Backend        C code (phase 1) / NASM assembly (later)
+```
+
+---
+
+## 9. Roadmap
+
+Every phase produces a working language.
+
+| Phase | Goal | Memory | Output |
+|---|---|---|---|
+| **1** | Lexer, parser, type inference, functions, structs, control flow, `int/float/bool/txt` | Stack + scope-based freeing | C |
+| **2** | `list`, `dict`, enums + `match`, `T?`, `T!`, interfaces, modules | + Ownership, moves, refcounting | C |
+| **3** | Generics by default, comprehensions, lambdas, standard library basics | + Inferred regions, `with arena` | C |
+| **4** | `--explain`, compile-time execution, `unsafe` | + Reuse analysis | C |
+| **5** | Automatic SoA layout, field reordering, SIMD | | C |
+| **6** | Native backend | | NASM x86-64 |
+| **7** | Self-hosting: rewrite the compiler in Messer | | |
+
+---
+
+## 10. Open questions
+
+- **Concurrency model:** threads + message passing? async/await? data-parallel `for` loops? (Value semantics makes data races much easier to prevent.)
+- **Standard library scope** for v1 (I/O, strings, math, collections).
+- **Package manager / build tool.**
+- **Interop with C:** calling C libraries directly (likely easy given the C backend).
+- Confirm or change the **proposed defaults** in §4.
+
+---
+
+## 11. Decision log
+
+| # | Decision | Chosen | Rejected | Reason |
+|---|---|---|---|---|
+| 1 | Execution model | Compiled | Interpreted | Speed |
+| 2 | Variables | Bare = immutable, `var` = mutable | Pure Python, `let`/`var`, `:=` | Python feel + optimizer freedom |
+| 3 | Function keyword | `fn` | `def`, `func` | Short, modern |
+| 4 | Blocks | Indentation + colon | No colon, `end` | Python familiarity |
+| 5 | Type names | `int float bool txt list dict` | `num`/`dec` | `num` implies decimals; `dec` implies exact decimal math |
+| 6 | User types | `struct` with methods inside, implicit `self`, no inheritance | `class`, separate `impl` | Comfy + flat memory layout |
+| 7 | Polymorphism | Implicit interfaces | Explicit traits | Duck-typing feel, compile-time checked |
+| 8 | Errors | Values (`T!`, `try`, `except`) + panics for bugs | Exceptions | Visible, cheap, no unwinding vs. automatic memory |
+| 9 | Null | `T?` + `none` | Anything nullable | No null crashes; no hidden overhead on plain values |
+| 10 | Ranges | `0..10`, `0..=10` | `range()` | Short; doubles as slice syntax |
+| 11 | Logic | `and/or/not`, `true/false` | `True/False`, `&&` | Python words, consistent lowercase |
+| 12 | Strings | Always interpolate `{x}` | f-strings only | Less noise; compile-time lowering |
+| 13 | Enums | Data-carrying + exhaustive `match` | Plain constants | Safe, fast jump tables |
+| 14 | Compiler language | C | NASM | Asm compiler doesn't make *output* faster; C is far more productive |
+| 15 | Initial backend | Emit C | LLVM, native | Fastest path to C-level speed; native comes in phase 6 |
+| 16 | Name | Messer (`.msr`) | Kal, Keter | Hebrew "message", first-syllable stress; Kal is an existing language, Keter a known Haskell tool |
