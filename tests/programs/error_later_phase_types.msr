@@ -1,8 +1,5 @@
 d = {"a": 1}
-fn f(x: int?) -> int:
-    return 1
 fn g(r: txt) -> int!:
     return 1
 # expect-error: dicts arrive in phase 2
-# expect-error: optional types (T?) arrive in phase 2
 # expect-error: error types (T!) arrive in phase 2

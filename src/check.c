@@ -41,7 +41,7 @@ bool type_is_float(const Type *t) { return t->kind == TY_FLOAT; }
 bool type_is_numeric(const Type *t) { return t->kind == TY_INT || t->kind == TY_FLOAT; }
 bool type_is_managed(const Type *t) {
     return t->kind == TY_TXT || t->kind == TY_LIST || (t->kind == TY_STRUCT && t->decl->is_managed) ||
-           (t->kind == TY_ENUM && t->enum_decl->is_managed);
+           (t->kind == TY_ENUM && t->enum_decl->is_managed) || (t->kind == TY_OPTIONAL && type_is_managed(t->elem));
 }
 
 static bool fields_comparable(FieldList *fields, int *visit) {
@@ -59,6 +59,7 @@ bool type_is_comparable(const Type *t) {
     case TY_BOOL: case TY_INT: case TY_FLOAT: case TY_TXT: case TY_ERROR:
         return true;
     case TY_LIST:
+    case TY_OPTIONAL:
         return type_is_comparable(t->elem);
     case TY_STRUCT:
         return fields_comparable(&t->decl->fields, &t->decl->visit);
@@ -99,6 +100,26 @@ Type *list_of(Type *elem) {
     vec_push(&list_types, t);
     return t;
 }
+
+static Vec(Type *) option_types;
+
+Type *option_of(Type *inner) {
+    for (int i = 0; i < option_types.len; i++)
+        if (option_types.items[i]->elem == inner) return option_types.items[i];
+    Type *t = xmalloc(sizeof(Type));
+    memset(t, 0, sizeof *t);
+    t->kind = TY_OPTIONAL;
+    t->elem = inner;
+    size_t n = strlen(inner->name) + 2;
+    char *name = xmalloc(n);
+    snprintf(name, n, "%s?", inner->name);
+    t->name = name;
+    vec_push(&option_types, t);
+    return t;
+}
+
+int option_type_count(void) { return option_types.len; }
+Type *option_type_at(int i) { return option_types.items[i]; }
 
 int list_type_count(void) { return list_types.len; }
 Type *list_type_at(int i) { return list_types.items[i]; }
@@ -183,6 +204,7 @@ typedef enum {
     MUT_LOOPVAR,
     MUT_CONST,
     MUT_RVALUE,    /* a temporary value (call result, literal...) */
+    MUT_NARROWED,  /* p inside `if p:` */
 } Mutability;
 
 typedef struct {
@@ -379,9 +401,15 @@ static bool can_declare(Checker *c, const char *name, int line, int col) {
 static Type *resolve_type(Checker *c, TypeExpr *te) {
     if (!te) return &type_error;
     switch (te->kind) {
-    case TE_OPTIONAL:
-        err(c, te->line, te->col, "optional types (T?) arrive in phase 2");
-        return &type_error;
+    case TE_OPTIONAL: {
+        Type *inner = resolve_type(c, te->inner);
+        if (inner->kind == TY_ERROR) return inner;
+        if (inner->kind == TY_OPTIONAL) {
+            err(c, te->line, te->col, "%s? isn't allowed: a value is either there or not", inner->name);
+            return &type_error;
+        }
+        return option_of(inner);
+    }
     case TE_RESULT:
         err(c, te->line, te->col, "error types (T!) arrive in phase 2");
         return &type_error;
@@ -430,6 +458,7 @@ static bool is_error(const Type *t) { return t->kind == TY_ERROR; }
 /* Implicit, lossless conversion: small int -> bigger int, int -> float, f32 -> f64. */
 static bool widens(const Type *from, const Type *to) {
     if (from == to) return true;
+    if (to->kind == TY_OPTIONAL) return from == to->elem || widens(from, to->elem); /* 5 -> int? */
     if (from->kind == TY_INT && to->kind == TY_INT) {
         if (from->is_signed == to->is_signed) return to->bits > from->bits;
         return !from->is_signed && to->is_signed && to->bits > from->bits;
@@ -566,6 +595,7 @@ static Mutability mutability(Checker *c, Expr *e, Local **root, bool *self_roote
     case REF_LOCAL: {
         Local *l = e->as.name.local;
         *root = l;
+        if (l->narrowed_from) return MUT_NARROWED;
         if (l->is_var) return MUT_YES;
         if (l->is_param) return MUT_PARAM;
         for (int i = 0; i < c->loopvars.len; i++)
@@ -598,6 +628,10 @@ static void explain_immutable(Checker *c, Mutability m, const char *name, int li
         break;
     case MUT_CONST:
         err(c, line, col, "can't %s constant '%s'", action, name);
+        break;
+    case MUT_NARROWED:
+        err(c, line, col, "can't %s '%s' inside 'if %s:', where it's unwrapped", action, name, name);
+        diag_note(c->diags, line, col, "change it after the if, or copy it first: var p2 = ...");
         break;
     default:
         err(c, line, col, "can't %s a temporary value", action);
@@ -646,7 +680,8 @@ static bool mentions(Expr *e, Local *l, bool want_self) {
 
 static bool is_printable(const Type *t) {
     return t->kind == TY_BOOL || t->kind == TY_INT || t->kind == TY_FLOAT || t->kind == TY_TXT ||
-           t->kind == TY_STRUCT || t->kind == TY_ERROR || t->kind == TY_LIST || t->kind == TY_ENUM;
+           t->kind == TY_STRUCT || t->kind == TY_ERROR || t->kind == TY_LIST || t->kind == TY_ENUM ||
+           t->kind == TY_OPTIONAL;
 }
 
 static int find_variant(EnumDecl *ed, const char *name) {
@@ -708,10 +743,8 @@ static Type *unify(Checker *c, Expr *l, Expr *r, TokenKind op, int line, int col
     }
     if (lu && !ru && coerce(c, l, rt, false)) return rt;
     if (ru && !lu && coerce(c, r, lt, false)) return lt;
-    if (type_is_numeric(lt) && type_is_numeric(rt)) {
-        if (widens(lt, rt)) return rt;
-        if (widens(rt, lt)) return lt;
-    }
+    if (widens(lt, rt)) return rt;
+    if (widens(rt, lt)) return lt;
     err(c, line, col, "can't use %s on %s and %s", op_text(op), lt->name, rt->name);
     if (type_is_numeric(lt) && type_is_numeric(rt))
         diag_note(c->diags, line, col, "convert one side explicitly, e.g. %s(x)", lt->bits >= rt->bits ? lt->name : rt->name);
@@ -848,9 +881,17 @@ static Type *binary_type(Checker *c, TokenKind op, Expr *l, Expr *r, int line, i
         *operand_type = lt;
         return lt;
 
-    case TOK_QQ:
-        err(c, line, col, "'?\?' works on optional values, which arrive in phase 2");
+    case TOK_QQ: {
+        if (lt->kind != TY_OPTIONAL) {
+            err(c, l->line, l->col, "'?\?' needs an optional value (T?) on the left, got %s", lt->name);
+            return &type_error;
+        }
+        *operand_type = lt;
+        if (rt == lt) return lt; /* a ?? b where both may be missing */
+        if (rt == lt->elem || widens(rt, lt->elem) || (is_untyped(r) && coerce(c, r, lt->elem, false))) return lt->elem;
+        err(c, r->line, r->col, "the default after ?\? must be %s, got %s", lt->elem->name, rt->name);
         return &type_error;
+    }
 
     default:
         err(c, line, col, "unsupported operator %s", op_text(op));
@@ -1355,6 +1396,8 @@ static Type *check_name(Checker *c, Expr *e) {
 }
 
 static Type *check_expr(Checker *c, Expr *e, Type *expected) {
+    if (expected && expected->kind == TY_OPTIONAL && e->kind != EX_NONE && e->kind != EX_COND)
+        expected = expected->elem; /* x: u8? = 200 */
     switch (e->kind) {
     case EX_INT: {
         uint64_t v = e->as.int_lit.value;
@@ -1374,7 +1417,8 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
     case EX_BOOL:
         return set(e, &type_bool);
     case EX_NONE:
-        err(c, e->line, e->col, "'none' needs optional types (T?), which arrive in phase 2");
+        if (expected && expected->kind == TY_OPTIONAL) return set(e, expected);
+        err(c, e->line, e->col, "'none' needs an optional type here, e.g.  x: int? = none");
         return set(e, &type_error);
     case EX_STRING:
         return set(e, &type_txt);
@@ -1473,6 +1517,7 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
         Type *rhint = hint;
         if (!rhint && type_is_numeric(lt) && op != TOK_SHL && op != TOK_SHR && !is_untyped(l)) rhint = lt;
         if (!rhint && lt->kind == TY_LIST && op != TOK_IN) rhint = lt; /* xs == [], xs + [4] */
+        if (lt->kind == TY_OPTIONAL) rhint = op == TOK_QQ ? lt->elem : lt; /* p == none, p ?? 0 */
         check_expr(c, r, rhint);
         Type *operand;
         Type *t = binary_type(c, op, l, r, e->line, e->col, &operand);
@@ -1551,9 +1596,23 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
         return set(e, ot->decl->fields.items[f].type);
     }
 
-    case EX_SAFE_FIELD:
-        err(c, e->line, e->col, "'?.' works on optional values, which arrive in phase 2");
-        return set(e, &type_error);
+    case EX_SAFE_FIELD: {
+        Type *ot = check_expr(c, e->as.field.object, NULL);
+        if (is_error(ot)) return set(e, ot);
+        if (ot->kind != TY_OPTIONAL) {
+            err(c, e->line, e->col, "'?.' is for optional values; %s always has a value, so use '.'", ot->name);
+            return set(e, &type_error);
+        }
+        Type *st = ot->elem;
+        int f = st->kind == TY_STRUCT ? find_field(st->decl, e->as.field.name) : -1;
+        if (f < 0) {
+            err(c, e->line, e->col, "%s has no field '%s'", st->name, e->as.field.name);
+            return set(e, &type_error);
+        }
+        e->as.field.field = f;
+        Type *ft = st->decl->fields.items[f].type;
+        return set(e, ft->kind == TY_OPTIONAL ? ft : option_of(ft));
+    }
     case EX_INDEX: {
         Expr *ix = e->as.index.index;
         Type *ot = check_expr(c, e->as.index.object, NULL);
@@ -1650,6 +1709,50 @@ static void check_cond(Checker *c, Expr *cond, const char *what) {
         diag_note(c->diags, cond->line, cond->col, "Messer has no truthiness; compare explicitly, e.g. x != 0");
     else if (t->kind == TY_TXT)
         diag_note(c->diags, cond->line, cond->col, "Messer has no truthiness; compare explicitly, e.g. s != \"\"");
+    else if (t->kind == TY_OPTIONAL)
+        diag_note(c->diags, cond->line, cond->col, "to check and unwrap it, store it in a variable first: v = ...; if v:");
+}
+
+/* if p: / if p != none: on an optional local unwraps it inside the
+   block. Returns the unwrapped local (or NULL). Rewrites if p: to
+   if p != none:. */
+static Local *check_if_cond(Checker *c, Expr **slot) {
+    Expr *cond = *slot;
+    Expr *name = NULL;
+    if (cond->kind == EX_NAME) name = cond;
+    else if (cond->kind == EX_BINARY && cond->as.binary.op == TOK_BANGEQ && cond->as.binary.right->kind == EX_NONE &&
+             cond->as.binary.left->kind == EX_NAME)
+        name = cond->as.binary.left;
+    if (name) {
+        Resolved r = resolve(c, name->as.name.name);
+        if (r.ref == REF_LOCAL && r.local->type->kind == TY_OPTIONAL) {
+            if (cond->kind == EX_NAME) {
+                Expr *none = arena_new(c->arena, Expr);
+                none->kind = EX_NONE;
+                none->line = cond->line;
+                none->col = cond->col;
+                Expr *b = arena_new(c->arena, Expr);
+                b->kind = EX_BINARY;
+                b->line = cond->line;
+                b->col = cond->col;
+                b->as.binary.op = TOK_BANGEQ;
+                b->as.binary.left = cond;
+                b->as.binary.right = none;
+                *slot = cond = b;
+            }
+            check_cond(c, cond, "if condition");
+            Local *nl = arena_new(c->arena, Local);
+            nl->name = r.local->name;
+            nl->line = name->line;
+            nl->col = name->col;
+            nl->type = r.local->type->elem;
+            nl->narrowed_from = r.local;
+            nl->id = c->fn ? c->fn->local_count++ : 0;
+            return nl;
+        }
+    }
+    check_cond(c, cond, "if condition");
+    return NULL;
 }
 
 static bool block_returns(const Block *b);
@@ -2000,8 +2103,14 @@ static void check_stmt(Checker *c, Stmt *s) {
         break;
     case ST_IF:
         for (int i = 0; i < s->as.if_.conds.len; i++) {
-            check_cond(c, s->as.if_.conds.items[i], "if condition");
+            Local *nl = check_if_cond(c, &s->as.if_.conds.items[i]);
+            vec_push(&s->as.if_.narrowed, nl);
+            if (nl) {
+                push_scope(c);
+                vec_push(&c->locals, nl);
+            }
             check_block(c, &s->as.if_.blocks.items[i]);
+            if (nl) pop_scope(c);
         }
         if (s->as.if_.has_else) check_block(c, &s->as.if_.else_block);
         break;
@@ -2249,6 +2358,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     Checker C = {0};
     Checker *c = &C;
     list_types.len = 0; /* list types belong to one compilation (they can point at its structs) */
+    option_types.len = 0;
     c->arena = arena;
     c->diags = diags;
     c->mod = m;

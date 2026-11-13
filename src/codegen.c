@@ -99,7 +99,10 @@ static const char *struct_name(Gen *g, StructDecl *sd) { return mangle(g, "S_", 
 static const char *enum_name(Gen *g, EnumDecl *ed) { return mangle(g, "E_", ed->name); }
 static const char *variant_member(Gen *g, Variant *v) { return mangle(g, "v_", v->name); }
 static const char *field_name(Gen *g, const char *name) { return mangle(g, "m_", name); }
-static const char *local_name(Gen *g, Local *l) { return mangle(g, "v_", l->name); }
+static const char *local_name(Gen *g, Local *l) {
+    const char *n = mangle(g, "v_", l->name);
+    return l->narrowed_from ? F("%s__%d", n, l->id) : n; /* the unwrapped p in `if p:` */
+}
 static const char *const_name(Gen *g, ConstDecl *c) { return mangle(g, "c_", c->name); }
 
 static const char *fn_name(Gen *g, FnDecl *fn) {
@@ -108,10 +111,12 @@ static const char *fn_name(Gen *g, FnDecl *fn) {
 }
 
 static const char *list_name(Gen *g, Type *t);
+static const char *opt_name(Gen *g, Type *t);
 
 static const char *ctype(Gen *g, Type *t) {
     switch (t->kind) {
     case TY_LIST: return list_name(g, t);
+    case TY_OPTIONAL: return opt_name(g, t);
     case TY_VOID: return "void";
     case TY_BOOL: return "bool";
     case TY_TXT: return "msr_txt";
@@ -129,23 +134,29 @@ static const char *tsuffix(Gen *g, Type *t) {
     return F("%c%d", t->is_signed ? 'i' : 'u', t->bits);
 }
 
-/* list[int] -> L_i64, list[list[txt]] -> L_L_txt, list[Player] -> L_S_Player */
-static const char *list_name(Gen *g, Type *t) {
-    Type *e = t->elem;
-    switch (e->kind) {
+/* A short name for a type, used to name generated helpers:
+   int -> i64, list[txt] -> L_txt, Player? -> O_S_Player */
+static const char *type_tag(Gen *g, Type *t) {
+    switch (t->kind) {
     case TY_INT:
-    case TY_FLOAT: return F("L_%s", tsuffix(g, e));
-    case TY_BOOL: return "L_bool";
-    case TY_TXT: return "L_txt";
-    case TY_STRUCT: return F("L_%s", struct_name(g, e->decl));
-    case TY_LIST: return F("L_%s", list_name(g, e));
-    case TY_ENUM: return F("L_%s", enum_name(g, e->enum_decl));
-    default: return "L_unknown";
+    case TY_FLOAT: return tsuffix(g, t);
+    case TY_BOOL: return "bool";
+    case TY_TXT: return "txt";
+    case TY_STRUCT: return struct_name(g, t->decl);
+    case TY_ENUM: return enum_name(g, t->enum_decl);
+    case TY_LIST: return F("L_%s", type_tag(g, t->elem));
+    case TY_OPTIONAL: return F("O_%s", type_tag(g, t->elem));
+    default: return "unknown";
     }
 }
 
+static const char *list_name(Gen *g, Type *t) { return type_tag(g, t); }
+static const char *opt_name(Gen *g, Type *t) { return type_tag(g, t); }
+
 static const char *cast(Gen *g, const char *code, Type *from, Type *to) {
     if (from == to || !from || !to) return code;
+    if (to->kind == TY_OPTIONAL) /* 5 -> int?: wrap */
+        return F("((%s){ true, %s })", opt_name(g, to), from == to->elem ? code : cast(g, code, from, to->elem));
     return F("((%s)(%s))", ctype(g, to), code);
 }
 
@@ -203,6 +214,7 @@ static const char *c_string(Gen *g, const char *s, int n) {
 static void emit_retain(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT) emit(g, "msr_txt_retain(%s);", lv);
     else if (t->kind == TY_LIST) emit(g, "%s__retain(&%s);", list_name(g, t), lv);
+    else if (t->kind == TY_OPTIONAL && type_is_managed(t)) emit(g, "%s__retain(&%s);", opt_name(g, t), lv);
     else if (t->kind == TY_STRUCT && t->decl->is_managed) emit(g, "%s__retain(&%s);", struct_name(g, t->decl), lv);
     else if (t->kind == TY_ENUM && t->enum_decl->is_managed) emit(g, "%s__retain(&%s);", enum_name(g, t->enum_decl), lv);
 }
@@ -210,6 +222,7 @@ static void emit_retain(Gen *g, Type *t, const char *lv) {
 static void emit_release(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT) emit(g, "msr_txt_release(%s);", lv);
     else if (t->kind == TY_LIST) emit(g, "%s__release(&%s);", list_name(g, t), lv);
+    else if (t->kind == TY_OPTIONAL && type_is_managed(t)) emit(g, "%s__release(&%s);", opt_name(g, t), lv);
     else if (t->kind == TY_STRUCT && t->decl->is_managed) emit(g, "%s__release(&%s);", struct_name(g, t->decl), lv);
     else if (t->kind == TY_ENUM && t->enum_decl->is_managed) emit(g, "%s__release(&%s);", enum_name(g, t->enum_decl), lv);
 }
@@ -221,6 +234,7 @@ static const char *eq_code(Gen *g, Type *t, const char *a, const char *b) {
     case TY_STRUCT: return F("%s__eq(&%s, &%s)", struct_name(g, t->decl), a, b);
     case TY_LIST: return F("%s__eq(&%s, &%s)", list_name(g, t), a, b);
     case TY_ENUM: return F("%s__eq(&%s, &%s)", enum_name(g, t->enum_decl), a, b);
+    case TY_OPTIONAL: return F("%s__eq(&%s, &%s)", opt_name(g, t), a, b);
     default: return F("(%s == %s)", a, b);
     }
 }
@@ -435,6 +449,15 @@ static void gen_append(Gen *g, const char *sbp, const char *code, Type *t, const
     case TY_STRUCT: emit(g, "%s__repr(%s, &%s);", struct_name(g, t->decl), sbp, code); break;
     case TY_LIST: emit(g, "%s__repr(%s, &%s);", list_name(g, t), sbp, code); break;
     case TY_ENUM: emit(g, "%s__repr(%s, &%s);", enum_name(g, t->enum_decl), sbp, code); break;
+    case TY_OPTIONAL:
+        emit(g, "if ((%s).has) {", code);
+        g->indent++;
+        gen_append(g, sbp, F("(%s).val", code), t->elem, spec, repr);
+        g->indent--;
+        emit(g, "} else {");
+        emit(g, "    msr_sb_cstr(%s, \"none\");", sbp);
+        emit(g, "}");
+        break;
     default: break;
     }
     if (start) {
@@ -526,7 +549,7 @@ static const char *gen_field_inits(Gen *g, FieldList *fields, Expr **vals) {
         }
         const char *code;
         if (type_is_managed(fd->type)) {
-            code = gen_owned(g, v);
+            code = cast(g, gen_owned(g, v), v->type, fd->type);
         } else {
             CVal c = gen_expr(g, v);
             if (later_calls) c = materialize(g, c, v->type);
@@ -760,6 +783,61 @@ static CVal gen_logical(Gen *g, Expr *e) {
     return val(n, true);
 }
 
+/* a ?? b: a's value if it has one, else b (evaluated only when needed) */
+static CVal gen_coalesce(Gen *g, Expr *e) {
+    Expr *l = e->as.binary.left, *r = e->as.binary.right;
+    Type *t = e->type;
+    CVal a = materialize(g, gen_expr(g, l), l->type);
+    if (t == l->type) { /* both optional: a if it has a value, else b */
+        const char *n = new_tmp(g);
+        emit(g, "%s %s;", ctype(g, t), n);
+        emit(g, "if ((%s).has) {", a.code);
+        g->indent++;
+        emit(g, "%s = %s;", n, a.code);
+        emit_retain(g, t, n);
+        g->indent--;
+        emit(g, "} else {");
+        g->indent++;
+        int m = stmt_begin(g);
+        const char *v = type_is_managed(t) ? gen_owned(g, r) : gen_expr(g, r).code;
+        emit(g, "%s = %s;", n, cast(g, v, r->type, t));
+        stmt_end(g, m);
+        g->indent--;
+        emit(g, "}");
+        CVal res = {n, false, true};
+        if (type_is_managed(t)) {
+            Owned o = {n, t};
+            vec_push(&g->temps, o);
+            res.owned = true;
+        }
+        return res;
+    }
+    if (is_trivial(r) && !type_is_managed(t))
+        return val(F("((%s).has ? (%s).val : %s)", a.code, a.code, cast(g, gen_expr(g, r).code, r->type, t)), false);
+    const char *n = new_tmp(g);
+    emit(g, "%s %s;", ctype(g, t), n);
+    emit(g, "if ((%s).has) {", a.code);
+    g->indent++;
+    emit(g, "%s = (%s).val;", n, a.code);
+    emit_retain(g, t, n);
+    g->indent--;
+    emit(g, "} else {");
+    g->indent++;
+    int m = stmt_begin(g);
+    const char *v = type_is_managed(t) ? gen_owned(g, r) : gen_expr(g, r).code;
+    emit(g, "%s = %s;", n, cast(g, v, r->type, t));
+    stmt_end(g, m);
+    g->indent--;
+    emit(g, "}");
+    CVal res = {n, false, true};
+    if (type_is_managed(t)) {
+        Owned o = {n, t};
+        vec_push(&g->temps, o);
+        res.owned = true;
+    }
+    return res;
+}
+
 static CVal gen_cond_expr(Gen *g, Expr *e) {
     Type *t = e->type;
     CVal c = gen_expr(g, e->as.cond.cond);
@@ -811,6 +889,16 @@ static CVal gen_expr(Gen *g, Expr *e) {
         return val(float_literal(g, e->as.float_lit.value, e->type), true);
     case EX_BOOL:
         return val(e->as.bool_lit ? "true" : "false", true);
+    case EX_NONE:
+        return val(F("((%s){0})", opt_name(g, e->type)), true);
+    case EX_SAFE_FIELD: { /* p?.hp */
+        Expr *obj = e->as.field.object;
+        CVal o = gen_expr(g, obj);
+        if (!o.stable) o = hoist(g, obj->type, o.code, false);
+        Type *ft = obj->type->elem->decl->fields.items[e->as.field.field].type;
+        const char *f = F("(%s).val.%s", o.code, field_name(g, e->as.field.name));
+        return val(F("((%s).has ? %s : (%s){0})", o.code, cast(g, f, ft, e->type), opt_name(g, e->type)), false);
+    }
     case EX_STRING:
         return val(F("MSR_LIT(%s, %d)", c_string(g, e->as.str.bytes, e->as.str.len), e->as.str.len), true);
     case EX_INTERP:
@@ -840,11 +928,22 @@ static CVal gen_expr(Gen *g, Expr *e) {
     case EX_BINARY: {
         TokenKind op = e->as.binary.op;
         if (op == TOK_AND || op == TOK_OR) return gen_logical(g, e);
+        if (op == TOK_QQ) return gen_coalesce(g, e);
         Expr *l = e->as.binary.left, *r = e->as.binary.right;
         Type *ot = e->as.binary.operand_type;
         CVal lv = gen_expr(g, l);
         if (has_call(r)) lv = materialize(g, lv, l->type);
         CVal rv = gen_expr(g, r);
+        if (ot->kind == TY_OPTIONAL && (l->kind == EX_NONE || r->kind == EX_NONE) && (op == TOK_EQEQ || op == TOK_BANGEQ)) {
+            const char *x = l->kind == EX_NONE ? rv.code : lv.code;
+            return val(F(op == TOK_EQEQ ? "(!(%s).has)" : "((%s).has)", x), false);
+        }
+        if (ot->kind == TY_OPTIONAL && (op == TOK_EQEQ || op == TOK_BANGEQ)) {
+            const char *x = hoist(g, ot, cast(g, lv.code, l->type, ot), false).code;
+            const char *y = hoist(g, ot, cast(g, rv.code, r->type, ot), false).code;
+            const char *eq = eq_code(g, ot, x, y);
+            return val(op == TOK_EQEQ ? eq : F("(!%s)", eq), false);
+        }
         if (op == TOK_IN) {
             if (r->type->kind == TY_TXT) return val(F("msr_txt_contains(%s, %s)", rv.code, lv.code), false);
             return val(F("%s__contains(%s, %s)", list_name(g, r->type), rv.code, cast(g, lv.code, l->type, ot)), false);
@@ -953,7 +1052,17 @@ static void gen_block(Gen *g, Block *b) {
 static void gen_if(Gen *g, Stmt *s, int i) {
     const char *c = gen_condition(g, s->as.if_.conds.items[i]);
     emit(g, "if (%s) {", c);
-    gen_block(g, &s->as.if_.blocks.items[i]);
+    Local *nl = i < s->as.if_.narrowed.len ? s->as.if_.narrowed.items[i] : NULL;
+    if (nl) { /* if p: inside, p is the unwrapped value (borrowed from the optional) */
+        Local *o = nl->narrowed_from;
+        g->indent++;
+        emit(g, "%s %s = (%s).val;", ctype(g, nl->type), local_name(g, nl),
+             o->by_ref ? F("(*%s)", local_name(g, o)) : local_name(g, o));
+        gen_block_body(g, &s->as.if_.blocks.items[i]);
+        g->indent--;
+    } else {
+        gen_block(g, &s->as.if_.blocks.items[i]);
+    }
     if (i + 1 < s->as.if_.conds.len) {
         emit(g, "} else {");
         g->indent++;
@@ -1075,7 +1184,7 @@ static void gen_assign(Gen *g, Stmt *s) {
     const char *lv = gen_lvalue(g, target);
     if (s->as.assign.op == TOK_EQ) {
         if (type_is_managed(tt)) {
-            const char *v = gen_owned(g, value);
+            const char *v = cast(g, gen_owned(g, value), value->type, tt);
             emit_release(g, tt, lv);
             emit(g, "%s = %s;", lv, v);
         } else {
@@ -1179,8 +1288,8 @@ static void gen_stmt(Gen *g, Stmt *s) {
     case ST_LET: {
         Local *l = s->as.let.local;
         int m = stmt_begin(g);
-        const char *v = type_is_managed(l->type) ? gen_owned(g, s->as.let.init)
-                                                 : cast(g, gen_expr(g, s->as.let.init).code, s->as.let.init->type, l->type);
+        const char *v = cast(g, type_is_managed(l->type) ? gen_owned(g, s->as.let.init) : gen_expr(g, s->as.let.init).code,
+                             s->as.let.init->type, l->type);
         const char *name = local_name(g, l);
         emit(g, "%s %s = %s;", ctype(g, l->type), name, v);
         stmt_end(g, m);
@@ -1225,7 +1334,7 @@ static void gen_stmt(Gen *g, Stmt *s) {
         }
         int m = stmt_begin(g);
         Type *rt = g->fn->ret;
-        const char *code = type_is_managed(rt) ? gen_owned(g, v) : cast(g, gen_expr(g, v).code, v->type, rt);
+        const char *code = cast(g, type_is_managed(rt) ? gen_owned(g, v) : gen_expr(g, v).code, v->type, rt);
         const char *r = new_tmp(g);
         emit(g, "%s %s = %s;", ctype(g, rt), r, code);
         stmt_end(g, m);
@@ -1286,7 +1395,7 @@ static void emit_type_def(Gen *g, Type *t, TypeList *done);
 static void emit_field_deps(Gen *g, FieldList *fields, TypeList *done) {
     for (int i = 0; i < fields->len; i++) {
         Type *ft = fields->items[i].type;
-        if (ft->kind == TY_STRUCT || ft->kind == TY_ENUM) emit_type_def(g, ft, done);
+        if (ft->kind == TY_STRUCT || ft->kind == TY_ENUM || ft->kind == TY_OPTIONAL) emit_type_def(g, ft, done);
     }
 }
 
@@ -1301,6 +1410,12 @@ static void emit_type_def(Gen *g, Type *t, TypeList *done) {
     for (int i = 0; i < done->len; i++)
         if (done->items[i] == t) return;
     vec_push(done, t);
+    if (t->kind == TY_OPTIONAL) { /* T? = { has, val } */
+        Type *e = t->elem;
+        if (e->kind == TY_STRUCT || e->kind == TY_ENUM) emit_type_def(g, e, done);
+        emit(g, "struct %s { bool has; %s val; };", opt_name(g, t), ctype(g, e));
+        return;
+    }
     if (t->kind == TY_STRUCT) {
         StructDecl *sd = t->decl;
         emit_field_deps(g, &sd->fields, done);
@@ -1338,6 +1453,51 @@ static void emit_type_def(Gen *g, Type *t, TypeList *done) {
     }
     g->indent--;
     emit(g, "};");
+}
+
+static void emit_option_protos(Gen *g, Type *t) {
+    const char *on = opt_name(g, t);
+    if (type_is_managed(t)) {
+        emit(g, "static void %s__retain(%s *p);", on, on);
+        emit(g, "static void %s__release(%s *p);", on, on);
+    }
+    emit(g, "static void %s__repr(msr_sb *sb, const %s *p);", on, on);
+    if (type_is_comparable(t)) emit(g, "static bool %s__eq(const %s *a, const %s *b);", on, on, on);
+}
+
+static void emit_option_helpers(Gen *g, Type *t) {
+    const char *on = opt_name(g, t);
+    if (type_is_managed(t)) {
+        emit(g, "static void %s__retain(%s *p) {", on, on);
+        g->indent++;
+        emit(g, "if (p->has) {");
+        g->indent++;
+        emit_retain(g, t->elem, "p->val");
+        g->indent--;
+        emit(g, "}");
+        g->indent--;
+        emit(g, "}");
+        emit(g, "static void %s__release(%s *p) {", on, on);
+        g->indent++;
+        emit(g, "if (p->has) {");
+        g->indent++;
+        emit_release(g, t->elem, "p->val");
+        g->indent--;
+        emit(g, "}");
+        g->indent--;
+        emit(g, "}");
+    }
+    emit(g, "static void %s__repr(msr_sb *sb, const %s *p) {", on, on);
+    g->indent++;
+    gen_append(g, "sb", "(*p)", t, NULL, true);
+    g->indent--;
+    emit(g, "}");
+    if (type_is_comparable(t)) {
+        emit(g, "static bool %s__eq(const %s *a, const %s *b) {", on, on, on);
+        emit(g, "    if (a->has != b->has) return false;");
+        emit(g, "    return !a->has || %s;", eq_code(g, t->elem, "a->val", "b->val"));
+        emit(g, "}");
+    }
 }
 
 static void emit_enum_protos(Gen *g, EnumDecl *ed) {
@@ -1728,6 +1888,9 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < m->enums.len; i++)
         emit(g, "typedef struct %s %s;", enum_name(g, m->enums.items[i]), enum_name(g, m->enums.items[i]));
     int nlists = list_type_count();
+    int nopts = option_type_count();
+    for (int i = 0; i < nopts; i++)
+        emit(g, "typedef struct %s %s;", opt_name(g, option_type_at(i)), opt_name(g, option_type_at(i)));
     for (int i = 0; i < nlists; i++) {
         const char *L = list_name(g, list_type_at(i));
         emit(g, "typedef struct %s_buf %s_buf;", L, L);
@@ -1736,6 +1899,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     TypeList done = {0};
     for (int i = 0; i < m->structs.len; i++) emit_type_def(g, m->structs.items[i]->type, &done);
     for (int i = 0; i < m->enums.len; i++) emit_type_def(g, m->enums.items[i]->type, &done);
+    for (int i = 0; i < nopts; i++) emit_type_def(g, option_type_at(i), &done);
     vec_free(&done);
     for (int i = 0; i < nlists; i++) {
         Type *lt = list_type_at(i);
@@ -1756,6 +1920,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
         for (int k = 0; k < sd->methods.len; k++) emit(g, "static %s;", fn_signature(g, sd->methods.items[k]));
     }
     for (int i = 0; i < m->enums.len; i++) emit_enum_protos(g, m->enums.items[i]);
+    for (int i = 0; i < nopts; i++) emit_option_protos(g, option_type_at(i));
     for (int i = 0; i < nlists; i++) emit_list_protos(g, list_type_at(i));
     for (int i = 0; i < m->fns.len; i++) emit(g, "static %s;", fn_signature(g, m->fns.items[i]));
     for (int i = 0; i < m->consts.len; i++)
@@ -1764,6 +1929,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
 
     for (int i = 0; i < m->structs.len; i++) emit_struct_helpers(g, m->structs.items[i]);
     for (int i = 0; i < m->enums.len; i++) emit_enum_helpers(g, m->enums.items[i]);
+    for (int i = 0; i < nopts; i++) emit_option_helpers(g, option_type_at(i));
     for (int i = 0; i < nlists; i++) emit_list_helpers(g, list_type_at(i));
     emit(g, "");
 

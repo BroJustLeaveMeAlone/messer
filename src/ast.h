@@ -41,6 +41,7 @@ typedef enum {
     TY_STRUCT,
     TY_LIST,
     TY_ENUM,
+    TY_OPTIONAL, /* T? : elem is T */
 } TypeKind;
 
 struct Type {
@@ -49,7 +50,7 @@ struct Type {
     int bits;         /* TY_INT / TY_FLOAT */
     bool is_signed;   /* TY_INT */
     StructDecl *decl; /* TY_STRUCT */
-    Type *elem;       /* TY_LIST: element type */
+    Type *elem;       /* TY_LIST: element type; TY_OPTIONAL: the wrapped type */
     EnumDecl *enum_decl; /* TY_ENUM */
 };
 
@@ -83,6 +84,7 @@ struct Local {
     bool is_var;   /* mutable */
     bool is_param;
     bool by_ref;   /* passed as a pointer: var params and struct params */
+    Local *narrowed_from; /* inside `if p:`, the unwrapped p shadows the optional one */
     int id;
 };
 
@@ -332,6 +334,7 @@ struct Stmt {
             Vec(Block) blocks;
             Block else_block;
             bool has_else;
+            Vec(Local *) narrowed; /* set by the checker: per condition, the unwrapped local or NULL */
         } if_;
         struct {
             Expr *cond;

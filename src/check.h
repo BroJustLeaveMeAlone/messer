@@ -21,6 +21,11 @@ Type *list_of(Type *elem);
 int list_type_count(void);
 Type *list_type_at(int i); /* in creation order: element types come first */
 
+/* T? types are unique too. */
+Type *option_of(Type *inner);
+int option_type_count(void);
+Type *option_type_at(int i);
+
 /* A parsed format spec: "{x:>8.2}" -> align '>', width 8, precision 2. */
 typedef struct {
     char align;     /* 0, '<', '>' or '^' */

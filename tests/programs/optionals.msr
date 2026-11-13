@@ -1,0 +1,70 @@
+# Optional values: T?, none, unwrapping with `if p:`, ?. and ??
+
+struct Player:
+    name: txt
+    hp: int = 100
+    weapon: txt? = none
+
+fn find(players: list[Player], name: txt) -> Player?:
+    for p in players:
+        if p.name == name:
+            return p
+    return none
+
+players = [Player("Amos", weapon="sword"), Player("Dana", hp=80)]
+
+p = find(players, "Dana")
+if p:
+    print("found {p.name} with {p.hp} hp")
+else:
+    print("not found")
+
+q = find(players, "Bob")
+if q != none:
+    print("found Bob?")
+else:
+    print("no Bob")
+
+print(q?.hp ?? 0, p?.hp ?? 0)
+print(find(players, "Amos")?.weapon ?? "bare hands", p?.weapon ?? "bare hands")
+
+var maybe: int? = none
+print(maybe, maybe == none)
+maybe = 5
+print(maybe, maybe == 5, maybe != none)
+if maybe:
+    print("five plus one is {maybe + 1}")
+
+fn first_even(xs: list[int]) -> int?:
+    for x in xs:
+        if x % 2 == 0:
+            return x
+    return none
+
+print(first_even([1, 3, 4, 6]), first_even([1, 3]))
+var opts: list[txt?] = ["a", none, "c"]
+opts.append(none)
+print(opts, len(opts))
+
+fn greet(name: txt?) -> txt:
+    if name:
+        return "hi {name.upper()}"
+    return "hi stranger"
+
+print(greet("dana"), greet(none))
+var counter: int? = none
+counter = (counter ?? 0) + 1
+counter = (counter ?? 0) + 1
+print(counter)
+
+# expect: found Dana with 80 hp
+# expect: no Bob
+# expect: 0 80
+# expect: sword bare hands
+# expect: none true
+# expect: 5 true true
+# expect: five plus one is 6
+# expect: 4 none
+# expect: ["a", none, "c", none] 4
+# expect: hi DANA hi stranger
+# expect: 2

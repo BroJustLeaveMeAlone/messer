@@ -1,0 +1,15 @@
+fn f(x: int?) -> int:
+    return x
+var a: int? = none
+if a:
+    a = 3
+b = none
+c: int = none
+d: int? = 4
+print(d + 1)
+e = 5 ?? 0
+# expect-error: return value: expected int, got int?
+# expect-error: can't change 'a' inside 'if a:', where it's unwrapped
+# expect-error: 'none' needs an optional type here
+# expect-error: '+' needs numbers, got int?
+# expect-error: '??' needs an optional value (T?) on the left, got int
