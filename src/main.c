@@ -10,6 +10,7 @@
 
 #include "lexer.h"
 #include "parser.h"
+#include "check.h"
 
 #define MESSER_VERSION "0.0.1"
 
@@ -88,7 +89,7 @@ static int cmd_lex(const char *path) {
     return L.error_count ? 1 : 0;
 }
 
-static int cmd_parse(const char *path) {
+static int cmd_parse(const char *path, bool check_only) {
     size_t len;
     char *text = read_file(path, &len);
     if (!text) {
@@ -101,7 +102,8 @@ static int cmd_parse(const char *path) {
     Arena arena = {0};
     Module m;
     bool ok = parse_module(&src, &arena, &diags, &m);
-    ast_dump(&m, stdout);
+    if (ok && check_only) ok = check_module(&m, &arena, &diags);
+    else ast_dump(&m, stdout);
     if (!ok) diags_print(&diags, stderr);
     diags_free(&diags);
     arena_free(&arena);
@@ -130,7 +132,8 @@ int main(int argc, char **argv) {
         puts("messer " MESSER_VERSION);
         return 0;
     }
-    if (strcmp(argv[1], "parse") == 0 && argc == 3) return cmd_parse(argv[2]);
+    if (strcmp(argv[1], "parse") == 0 && argc == 3) return cmd_parse(argv[2], false);
+    if (strcmp(argv[1], "check") == 0 && argc == 3) return cmd_parse(argv[2], true);
     if (strcmp(argv[1], "lex") == 0) {
         if (argc != 3) {
             fputs("usage: messer lex <file.msr>\n", stderr);

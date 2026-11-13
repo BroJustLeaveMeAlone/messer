@@ -1,0 +1,1840 @@
+/*
+ * The checker: resolves names, infers and checks types, and records what the
+ * code generator needs (types, call targets, mutability).
+ *
+ * Passes over the module:
+ *   1. register global names (functions, structs, constants)
+ *   2. resolve signatures: struct fields, parameters, return types
+ *   3. struct layout checks (no struct containing itself) and which structs
+ *      hold managed (reference-counted) data
+ *   4. constants, then field defaults
+ *   5. function and method bodies
+ *   6. infer which methods mutate `self`, then check calls on immutable values
+ */
+
+#include "check.h"
+
+#include <math.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------ */
+/* Built-in types                                                      */
+/* ------------------------------------------------------------------ */
+
+Type type_error = {TY_ERROR, "<error>", 0, false, NULL};
+Type type_void = {TY_VOID, "none", 0, false, NULL};
+Type type_bool = {TY_BOOL, "bool", 0, false, NULL};
+Type type_txt = {TY_TXT, "txt", 0, false, NULL};
+Type type_i8 = {TY_INT, "i8", 8, true, NULL};
+Type type_i16 = {TY_INT, "i16", 16, true, NULL};
+Type type_i32 = {TY_INT, "i32", 32, true, NULL};
+Type type_i64 = {TY_INT, "int", 64, true, NULL};
+Type type_u8 = {TY_INT, "u8", 8, false, NULL};
+Type type_u16 = {TY_INT, "u16", 16, false, NULL};
+Type type_u32 = {TY_INT, "u32", 32, false, NULL};
+Type type_u64 = {TY_INT, "u64", 64, false, NULL};
+Type type_f32 = {TY_FLOAT, "f32", 32, true, NULL};
+Type type_f64 = {TY_FLOAT, "float", 64, true, NULL};
+
+bool type_is_int(const Type *t) { return t->kind == TY_INT; }
+bool type_is_float(const Type *t) { return t->kind == TY_FLOAT; }
+bool type_is_numeric(const Type *t) { return t->kind == TY_INT || t->kind == TY_FLOAT; }
+bool type_is_managed(const Type *t) {
+    return t->kind == TY_TXT || (t->kind == TY_STRUCT && t->decl->is_managed);
+}
+
+static const struct {
+    const char *name;
+    Type *type;
+} type_names[] = {
+    {"int", &type_i64}, {"float", &type_f64}, {"bool", &type_bool}, {"txt", &type_txt},
+    {"i8", &type_i8},   {"i16", &type_i16},   {"i32", &type_i32},   {"i64", &type_i64},
+    {"u8", &type_u8},   {"u16", &type_u16},   {"u32", &type_u32},   {"u64", &type_u64},
+    {"f32", &type_f32}, {"f64", &type_f64},
+};
+
+static const struct {
+    const char *name;
+    Builtin builtin;
+} builtin_fns[] = {
+    {"print", BI_PRINT}, {"len", BI_LEN},       {"abs", BI_ABS},     {"min", BI_MIN},
+    {"max", BI_MAX},     {"assert", BI_ASSERT}, {"input", BI_INPUT},
+};
+
+static const struct {
+    const char *name;
+    Builtin builtin;
+} txt_methods[] = {
+    {"upper", BI_UPPER},       {"lower", BI_LOWER},           {"trim", BI_TRIM},
+    {"contains", BI_CONTAINS}, {"starts_with", BI_STARTS_WITH}, {"ends_with", BI_ENDS_WITH},
+    {"replace", BI_REPLACE},   {"repeat", BI_REPEAT},
+};
+
+#define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* ------------------------------------------------------------------ */
+/* Format specs                                                        */
+/* ------------------------------------------------------------------ */
+
+bool parse_format_spec(const char *s, FormatSpec *out) {
+    out->align = 0;
+    out->zero = false;
+    out->width = 0;
+    out->precision = -1;
+    if (*s == '<' || *s == '>' || *s == '^') out->align = *s++;
+    if (*s == '0') {
+        out->zero = true;
+        s++;
+    }
+    while (*s >= '0' && *s <= '9') {
+        out->width = out->width * 10 + (*s++ - '0');
+        if (out->width > 1000) return false;
+    }
+    if (*s == '.') {
+        s++;
+        if (!(*s >= '0' && *s <= '9')) return false;
+        out->precision = 0;
+        while (*s >= '0' && *s <= '9') {
+            out->precision = out->precision * 10 + (*s++ - '0');
+            if (out->precision > 100) return false;
+        }
+    }
+    return *s == '\0';
+}
+
+/* ------------------------------------------------------------------ */
+/* Checker state                                                       */
+/* ------------------------------------------------------------------ */
+
+typedef enum {
+    MUT_YES,       /* a var, a var param, or self */
+    MUT_IMMUTABLE, /* declared without var */
+    MUT_PARAM,     /* a read-only parameter */
+    MUT_LOOPVAR,
+    MUT_CONST,
+    MUT_RVALUE,    /* a temporary value (call result, literal...) */
+} Mutability;
+
+typedef struct {
+    Expr *call;
+    FnDecl *method;
+    Mutability recv;
+    const char *recv_name;
+} Deferred;
+
+typedef struct {
+    Arena *arena;
+    Diags *diags;
+    Module *mod;
+    FnDecl *fn;           /* function being checked; NULL for constants and field defaults */
+    bool in_const;        /* checking a constant's value: compile-time only */
+    Vec(Local *) locals;  /* visible locals, innermost last */
+    Vec(int) scopes;      /* index into locals where each open block starts */
+    Vec(Local *) loopvars;
+    int loop_depth;
+    Vec(Deferred) deferred;
+    const char *n_self, *n_step, *n_main;
+} Checker;
+
+#define err(c, line, col, ...) diag_error((c)->diags, (line), (col), __VA_ARGS__)
+
+static Type *check_expr(Checker *c, Expr *e, Type *expected);
+static void check_block(Checker *c, Block *b);
+static void check_const(Checker *c, ConstDecl *cd);
+
+/* ------------------------------------------------------------------ */
+/* Names                                                               */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    RefKind ref;
+    Local *local;
+    FnDecl *fn;
+    StructDecl *strukt;
+    ConstDecl *cnst;
+    int field;
+    Builtin builtin;
+    Type *conv;
+} Resolved;
+
+static Local *find_local(Checker *c, const char *name) {
+    for (int i = c->locals.len - 1; i >= 0; i--)
+        if (c->locals.items[i]->name == name) return c->locals.items[i];
+    return NULL;
+}
+
+static int find_field(StructDecl *sd, const char *name) {
+    for (int i = 0; i < sd->fields.len; i++)
+        if (sd->fields.items[i].name == name) return i;
+    return -1;
+}
+
+static FnDecl *find_method(StructDecl *sd, const char *name) {
+    for (int i = 0; i < sd->methods.len; i++)
+        if (sd->methods.items[i]->name == name) return sd->methods.items[i];
+    return NULL;
+}
+
+static Resolved resolve_global(Checker *c, const char *name) {
+    Resolved r = {0};
+    Module *m = c->mod;
+    for (int i = 0; i < m->consts.len; i++)
+        if (m->consts.items[i]->name == name) {
+            r.ref = REF_CONST;
+            r.cnst = m->consts.items[i];
+            return r;
+        }
+    for (int i = 0; i < m->fns.len; i++)
+        if (m->fns.items[i]->name == name) {
+            r.ref = REF_FN;
+            r.fn = m->fns.items[i];
+            return r;
+        }
+    for (int i = 0; i < m->structs.len; i++)
+        if (m->structs.items[i]->name == name) {
+            r.ref = REF_STRUCT;
+            r.strukt = m->structs.items[i];
+            return r;
+        }
+    for (int i = 0; i < COUNT(builtin_fns); i++)
+        if (intern_cstr(builtin_fns[i].name) == name) {
+            r.ref = REF_BUILTIN;
+            r.builtin = builtin_fns[i].builtin;
+            return r;
+        }
+    for (int i = 0; i < COUNT(type_names); i++)
+        if (intern_cstr(type_names[i].name) == name) {
+            r.ref = REF_TYPE;
+            r.conv = type_names[i].type;
+            return r;
+        }
+    return r;
+}
+
+static Resolved resolve(Checker *c, const char *name) {
+    Resolved r = {0};
+    if (!c->in_const) {
+        Local *l = find_local(c, name);
+        if (l) {
+            r.ref = REF_LOCAL;
+            r.local = l;
+            return r;
+        }
+        if (c->fn && c->fn->owner) {
+            StructDecl *sd = c->fn->owner;
+            if (name == c->n_self) {
+                r.ref = REF_SELF;
+                r.strukt = sd;
+                return r;
+            }
+            int f = find_field(sd, name);
+            if (f >= 0) {
+                r.ref = REF_FIELD;
+                r.strukt = sd;
+                r.field = f;
+                return r;
+            }
+            FnDecl *m = find_method(sd, name);
+            if (m) {
+                r.ref = REF_METHOD;
+                r.fn = m;
+                r.strukt = sd;
+                return r;
+            }
+        }
+    }
+    return resolve_global(c, name);
+}
+
+static void store_resolved(Expr *e, Resolved r) {
+    e->as.name.ref = r.ref;
+    e->as.name.local = r.local;
+    e->as.name.fn = r.fn;
+    e->as.name.strukt = r.strukt;
+    e->as.name.cnst = r.cnst;
+    e->as.name.field = r.field;
+    e->as.name.builtin = r.builtin;
+    e->as.name.conv = r.conv;
+}
+
+static Local *new_local(Checker *c, const char *name, Type *type, bool is_var, int line, int col) {
+    Local *l = arena_new(c->arena, Local);
+    l->name = name;
+    l->type = type;
+    l->is_var = is_var;
+    l->line = line;
+    l->col = col;
+    l->id = c->fn ? c->fn->local_count++ : 0;
+    vec_push(&c->locals, l);
+    return l;
+}
+
+static void push_scope(Checker *c) { vec_push(&c->scopes, c->locals.len); }
+static void pop_scope(Checker *c) { c->locals.len = c->scopes.items[--c->scopes.len]; }
+
+/* Can a new variable called `name` be declared here? Reports why not. */
+static bool can_declare(Checker *c, const char *name, int line, int col) {
+    Local *l = find_local(c, name);
+    if (l) {
+        err(c, line, col, "'%s' is already declared", name);
+        diag_note(c->diags, l->line, l->col, "'%s' was declared here", name);
+        return false;
+    }
+    if (c->fn && c->fn->owner && find_field(c->fn->owner, name) >= 0) {
+        err(c, line, col, "'%s' is a field of %s; pick another name for the variable", name,
+            c->fn->owner->name);
+        return false;
+    }
+    Resolved g = resolve_global(c, name);
+    if (g.ref == REF_FN || g.ref == REF_STRUCT || g.ref == REF_BUILTIN || g.ref == REF_TYPE ||
+        g.ref == REF_CONST) {
+        const char *what = g.ref == REF_FN ? "a function" : g.ref == REF_STRUCT ? "a struct"
+                         : g.ref == REF_CONST ? "a constant" : g.ref == REF_TYPE ? "a type" : "a built-in function";
+        err(c, line, col, "'%s' is already %s; pick another name for the variable", name, what);
+        return false;
+    }
+    return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* Types                                                               */
+/* ------------------------------------------------------------------ */
+
+static Type *resolve_type(Checker *c, TypeExpr *te) {
+    if (!te) return &type_error;
+    switch (te->kind) {
+    case TE_OPTIONAL:
+        err(c, te->line, te->col, "optional types (T?) arrive in phase 2");
+        return &type_error;
+    case TE_RESULT:
+        err(c, te->line, te->col, "error types (T!) arrive in phase 2");
+        return &type_error;
+    case TE_REF:
+        err(c, te->line, te->col, "borrow types (&T) arrive in phase 4");
+        return &type_error;
+    case TE_NAME:
+        break;
+    }
+    if (te->args.len > 0) {
+        if (te->name == intern_cstr("list") || te->name == intern_cstr("dict"))
+            err(c, te->line, te->col, "%s arrives in phase 2", te->name);
+        else
+            err(c, te->line, te->col, "'%s' doesn't take type arguments", te->name);
+        return &type_error;
+    }
+    for (int i = 0; i < COUNT(type_names); i++)
+        if (intern_cstr(type_names[i].name) == te->name) return type_names[i].type;
+    for (int i = 0; i < c->mod->structs.len; i++)
+        if (c->mod->structs.items[i]->name == te->name) return c->mod->structs.items[i]->type;
+    if (te->name == intern_cstr("list") || te->name == intern_cstr("dict")) {
+        err(c, te->line, te->col, "%s arrives in phase 2", te->name);
+        return &type_error;
+    }
+    if (te->name == intern_cstr("str") || te->name == intern_cstr("string")) {
+        err(c, te->line, te->col, "unknown type '%s'; Messer's text type is 'txt'", te->name);
+        return &type_error;
+    }
+    if (te->name != intern_cstr("?")) err(c, te->line, te->col, "unknown type '%s'", te->name);
+    return &type_error;
+}
+
+static bool is_error(const Type *t) { return t->kind == TY_ERROR; }
+
+/* Implicit, lossless conversion: small int -> bigger int, int -> float, f32 -> f64. */
+static bool widens(const Type *from, const Type *to) {
+    if (from == to) return true;
+    if (from->kind == TY_INT && to->kind == TY_INT) {
+        if (from->is_signed == to->is_signed) return to->bits > from->bits;
+        return !from->is_signed && to->is_signed && to->bits > from->bits;
+    }
+    if (from->kind == TY_INT && to->kind == TY_FLOAT) return true;
+    if (from->kind == TY_FLOAT && to->kind == TY_FLOAT) return to->bits > from->bits;
+    return false;
+}
+
+/* Is this a numeric literal (or arithmetic on literals) whose type can still adapt? */
+static bool is_untyped(const Expr *e) {
+    switch (e->kind) {
+    case EX_INT:
+    case EX_FLOAT:
+        return true;
+    case EX_UNARY:
+        return (e->as.unary.op == TOK_MINUS || e->as.unary.op == TOK_PLUS) && is_untyped(e->as.unary.operand);
+    case EX_BINARY:
+        switch (e->as.binary.op) {
+        case TOK_PLUS: case TOK_MINUS: case TOK_STAR: case TOK_SLASH: case TOK_SLASHSLASH:
+        case TOK_PERCENT: case TOK_STARSTAR:
+            return is_untyped(e->as.binary.left) && is_untyped(e->as.binary.right);
+        default:
+            return false;
+        }
+    default:
+        return false;
+    }
+}
+
+static bool int_fits(uint64_t v, bool negative, const Type *t) {
+    if (t->is_signed) {
+        uint64_t max = (t->bits == 64) ? (uint64_t)INT64_MAX : ((uint64_t)1 << (t->bits - 1)) - 1;
+        return negative ? v <= max + 1 : v <= max;
+    }
+    if (negative) return v == 0;
+    uint64_t max = (t->bits == 64) ? UINT64_MAX : ((uint64_t)1 << t->bits) - 1;
+    return v <= max;
+}
+
+static const char *int_range(Checker *c, const Type *t) {
+    if (t->is_signed) {
+        if (t->bits == 64) return "-9223372036854775808..9223372036854775807";
+        long long max = (1LL << (t->bits - 1)) - 1;
+        return arena_printf(c->arena, "%lld..%lld", -max - 1, max);
+    }
+    if (t->bits == 64) return "0..18446744073709551615";
+    return arena_printf(c->arena, "0..%llu", (1ULL << t->bits) - 1);
+}
+
+/* Retype an untyped literal expression to `t`. Reports range errors. */
+static bool coerce(Checker *c, Expr *e, Type *t, bool negative) {
+    switch (e->kind) {
+    case EX_INT:
+        if (t->kind == TY_FLOAT) {
+            e->type = t;
+            return true;
+        }
+        if (t->kind != TY_INT) return false;
+        if (!int_fits(e->as.int_lit.value, negative, t)) {
+            err(c, e->line, e->col, "%s%llu doesn't fit in %s (%s)", negative ? "-" : "",
+                (unsigned long long)e->as.int_lit.value, t->name, int_range(c, t));
+            e->type = t;
+            return true; /* reported; don't report a second mismatch */
+        }
+        e->type = t;
+        return true;
+    case EX_FLOAT:
+        if (t->kind != TY_FLOAT) return false;
+        e->type = t;
+        return true;
+    case EX_UNARY:
+        if (e->as.unary.op == TOK_MINUS && t->kind == TY_INT && !t->is_signed) {
+            if (!(e->as.unary.operand->kind == EX_INT && e->as.unary.operand->as.int_lit.value == 0)) {
+                err(c, e->line, e->col, "%s can't hold negative numbers", t->name);
+                e->type = t;
+                return true;
+            }
+        }
+        if (!coerce(c, e->as.unary.operand, t, e->as.unary.op == TOK_MINUS ? !negative : negative))
+            return false;
+        e->type = t;
+        return true;
+    case EX_BINARY:
+        if (e->as.binary.op == TOK_SLASH && t->kind == TY_INT) return false; /* '/' always makes a float */
+        if (!coerce(c, e->as.binary.left, t, false) || !coerce(c, e->as.binary.right, t, false))
+            return false;
+        e->as.binary.operand_type = t;
+        e->type = t;
+        return true;
+    default:
+        return false;
+    }
+}
+
+/* Make sure an already-checked expression can be used where `want` is expected. */
+static bool expect_type(Checker *c, Expr *e, Type *want, const char *context) {
+    Type *got = e->type;
+    if (is_error(got) || is_error(want)) return true;
+    if (got == want) return true;
+    if (is_untyped(e) && coerce(c, e, want, false)) return true;
+    if (widens(got, want)) return true;
+    if (got->kind == TY_VOID) {
+        err(c, e->line, e->col, "%s: this doesn't produce a value", context);
+        return false;
+    }
+    err(c, e->line, e->col, "%s: expected %s, got %s", context, want->name, got->name);
+    if (e->kind == EX_BINARY && e->as.binary.op == TOK_SLASH && want->kind == TY_INT)
+        diag_note(c->diags, e->line, e->col, "'/' always gives a float; use '//' for integer division");
+    else if (got->kind == TY_FLOAT && want->kind == TY_INT)
+        diag_note(c->diags, e->line, e->col, "convert explicitly with %s(...) (drops the fraction)", want->name);
+    else if (type_is_numeric(got) && type_is_numeric(want))
+        diag_note(c->diags, e->line, e->col, "convert explicitly with %s(...)", want->name);
+    else if (want->kind == TY_TXT)
+        diag_note(c->diags, e->line, e->col, "turn it into text with txt(...) or \"{...}\"");
+    return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* Mutability (lvalues)                                                */
+/* ------------------------------------------------------------------ */
+
+/* Find what an lvalue-ish expression is rooted at: a local, self, a const... */
+static Mutability mutability(Checker *c, Expr *e, Local **root, bool *self_rooted, const char **name) {
+    (void)c;
+    *root = NULL;
+    *self_rooted = false;
+    *name = NULL;
+    while (e->kind == EX_FIELD) e = e->as.field.object;
+    if (e->kind != EX_NAME) return MUT_RVALUE;
+    *name = e->as.name.name;
+    switch (e->as.name.ref) {
+    case REF_LOCAL: {
+        Local *l = e->as.name.local;
+        *root = l;
+        if (l->is_var) return MUT_YES;
+        if (l->is_param) return MUT_PARAM;
+        for (int i = 0; i < c->loopvars.len; i++)
+            if (c->loopvars.items[i] == l) return MUT_LOOPVAR;
+        return MUT_IMMUTABLE;
+    }
+    case REF_SELF:
+    case REF_FIELD:
+        *self_rooted = true;
+        return MUT_YES;
+    case REF_CONST:
+        return MUT_CONST;
+    default:
+        return MUT_RVALUE;
+    }
+}
+
+static void explain_immutable(Checker *c, Mutability m, const char *name, int line, int col, const char *action) {
+    switch (m) {
+    case MUT_IMMUTABLE:
+        err(c, line, col, "can't %s '%s': it's immutable", action, name);
+        diag_note(c->diags, line, col, "declare it with 'var %s = ...' to allow changes", name);
+        break;
+    case MUT_PARAM:
+        err(c, line, col, "can't %s parameter '%s': parameters are read-only", action, name);
+        diag_note(c->diags, line, col, "write 'var %s' in the parameter list to change the caller's value", name);
+        break;
+    case MUT_LOOPVAR:
+        err(c, line, col, "can't %s loop variable '%s'", action, name);
+        break;
+    case MUT_CONST:
+        err(c, line, col, "can't %s constant '%s'", action, name);
+        break;
+    default:
+        err(c, line, col, "can't %s a temporary value", action);
+        break;
+    }
+}
+
+/* Does expression `e` mention local `l` (or self, if l == NULL && want_self)? */
+static bool mentions(Expr *e, Local *l, bool want_self) {
+    if (!e) return false;
+    switch (e->kind) {
+    case EX_NAME:
+        if (l && e->as.name.ref == REF_LOCAL && e->as.name.local == l) return true;
+        if (want_self && (e->as.name.ref == REF_SELF || e->as.name.ref == REF_FIELD)) return true;
+        return false;
+    case EX_UNARY: return mentions(e->as.unary.operand, l, want_self);
+    case EX_BINARY: return mentions(e->as.binary.left, l, want_self) || mentions(e->as.binary.right, l, want_self);
+    case EX_COND:
+        return mentions(e->as.cond.cond, l, want_self) || mentions(e->as.cond.then, l, want_self) ||
+               mentions(e->as.cond.els, l, want_self);
+    case EX_FIELD: return mentions(e->as.field.object, l, want_self);
+    case EX_CALL:
+        if (e->as.call.receiver && mentions(e->as.call.receiver, l, want_self)) return true;
+        if (e->as.call.kind == CALL_METHOD && !e->as.call.receiver && want_self) return true;
+        for (int i = 0; i < e->as.call.args.len; i++)
+            if (mentions(e->as.call.args.items[i].value, l, want_self)) return true;
+        return false;
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++)
+            if (mentions(e->as.interp.parts.items[i].expr, l, want_self)) return true;
+        return false;
+    default:
+        return false;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Expressions                                                         */
+/* ------------------------------------------------------------------ */
+
+static bool is_printable(const Type *t) {
+    return t->kind == TY_BOOL || t->kind == TY_INT || t->kind == TY_FLOAT || t->kind == TY_TXT ||
+           t->kind == TY_STRUCT || t->kind == TY_ERROR;
+}
+
+static Type *set(Expr *e, Type *t) {
+    e->type = t;
+    return t;
+}
+
+static const char *op_text(TokenKind k) {
+    switch (k) {
+    case TOK_PLUS: return "+";
+    case TOK_MINUS: return "-";
+    case TOK_STAR: return "*";
+    case TOK_SLASH: return "/";
+    case TOK_SLASHSLASH: return "//";
+    case TOK_PERCENT: return "%";
+    case TOK_STARSTAR: return "**";
+    case TOK_AMP: return "&";
+    case TOK_PIPE: return "|";
+    case TOK_CARET: return "^";
+    case TOK_SHL: return "<<";
+    case TOK_SHR: return ">>";
+    case TOK_EQEQ: return "==";
+    case TOK_BANGEQ: return "!=";
+    case TOK_LT: return "<";
+    case TOK_LE: return "<=";
+    case TOK_GT: return ">";
+    case TOK_GE: return ">=";
+    case TOK_AND: return "and";
+    case TOK_OR: return "or";
+    case TOK_QQ: return "??";
+    default: return token_kind_name(k);
+    }
+}
+
+/* The common type both operands convert to, or NULL (and an error). */
+static Type *unify(Checker *c, Expr *l, Expr *r, TokenKind op, int line, int col) {
+    Type *lt = l->type, *rt = r->type;
+    if (is_error(lt) || is_error(rt)) return &type_error;
+    if (lt == rt) return lt;
+    bool lu = is_untyped(l), ru = is_untyped(r);
+    if (lu && ru) { /* 1 + 2.5 */
+        if (lt->kind == TY_FLOAT) { coerce(c, r, lt, false); return lt; }
+        if (rt->kind == TY_FLOAT) { coerce(c, l, rt, false); return rt; }
+    }
+    if (lu && !ru && coerce(c, l, rt, false)) return rt;
+    if (ru && !lu && coerce(c, r, lt, false)) return lt;
+    if (type_is_numeric(lt) && type_is_numeric(rt)) {
+        if (widens(lt, rt)) return rt;
+        if (widens(rt, lt)) return lt;
+    }
+    err(c, line, col, "can't use %s on %s and %s", op_text(op), lt->name, rt->name);
+    if (type_is_numeric(lt) && type_is_numeric(rt))
+        diag_note(c->diags, line, col, "convert one side explicitly, e.g. %s(x)", lt->bits >= rt->bits ? lt->name : rt->name);
+    return &type_error;
+}
+
+/* Type of `l op r` where both are already checked. Sets *operand_type. */
+static Type *binary_type(Checker *c, TokenKind op, Expr *l, Expr *r, int line, int col, Type **operand_type) {
+    Type *lt = l->type, *rt = r->type;
+    *operand_type = &type_error;
+    if (is_error(lt) || is_error(rt)) return &type_error;
+
+    switch (op) {
+    case TOK_AND:
+    case TOK_OR:
+        if (lt->kind != TY_BOOL || rt->kind != TY_BOOL) {
+            Expr *bad = lt->kind != TY_BOOL ? l : r;
+            err(c, bad->line, bad->col, "'%s' needs bool operands, got %s", op_text(op), bad->type->name);
+            return &type_error;
+        }
+        *operand_type = &type_bool;
+        return &type_bool;
+
+    case TOK_EQEQ:
+    case TOK_BANGEQ:
+    case TOK_LT:
+    case TOK_LE:
+    case TOK_GT:
+    case TOK_GE: {
+        Type *t = unify(c, l, r, op, line, col);
+        if (is_error(t)) return &type_error;
+        bool ordered = op != TOK_EQEQ && op != TOK_BANGEQ;
+        if (t->kind == TY_STRUCT) {
+            err(c, line, col, "comparing structs with %s arrives in phase 2", op_text(op));
+            return &type_error;
+        }
+        if (ordered && t->kind == TY_BOOL) {
+            err(c, line, col, "can't order bools with %s", op_text(op));
+            return &type_error;
+        }
+        *operand_type = t;
+        return &type_bool;
+    }
+
+    case TOK_PLUS:
+        if (lt->kind == TY_TXT && rt->kind == TY_TXT) {
+            *operand_type = &type_txt;
+            return &type_txt;
+        }
+        if (lt->kind == TY_TXT || rt->kind == TY_TXT) {
+            err(c, line, col, "can't add %s and %s", lt->name, rt->name);
+            diag_note(c->diags, line, col, "use interpolation: \"{a}{b}\", or convert with txt(...)");
+            return &type_error;
+        }
+        /* fallthrough */
+    case TOK_MINUS:
+    case TOK_STAR:
+    case TOK_SLASH:
+    case TOK_SLASHSLASH:
+    case TOK_PERCENT:
+    case TOK_STARSTAR: {
+        if (!type_is_numeric(lt) || !type_is_numeric(rt)) {
+            Expr *bad = !type_is_numeric(lt) ? l : r;
+            err(c, bad->line, bad->col, "'%s' needs numbers, got %s", op_text(op), bad->type->name);
+            return &type_error;
+        }
+        Type *t = unify(c, l, r, op, line, col);
+        if (is_error(t)) return &type_error;
+        *operand_type = t;
+        if (op == TOK_SLASH && t->kind == TY_INT) return &type_f64; /* 7 / 2 == 3.5 */
+        return t;
+    }
+
+    case TOK_AMP:
+    case TOK_PIPE:
+    case TOK_CARET: {
+        if (!type_is_int(lt) || !type_is_int(rt)) {
+            Expr *bad = !type_is_int(lt) ? l : r;
+            err(c, bad->line, bad->col, "'%s' needs integers, got %s", op_text(op), bad->type->name);
+            return &type_error;
+        }
+        Type *t = unify(c, l, r, op, line, col);
+        *operand_type = t;
+        return t;
+    }
+
+    case TOK_SHL:
+    case TOK_SHR:
+        if (!type_is_int(lt) || !type_is_int(rt)) {
+            Expr *bad = !type_is_int(lt) ? l : r;
+            err(c, bad->line, bad->col, "'%s' needs integers, got %s", op_text(op), bad->type->name);
+            return &type_error;
+        }
+        if (is_untyped(r)) coerce(c, r, &type_i64, false);
+        *operand_type = lt;
+        return lt;
+
+    case TOK_QQ:
+        err(c, line, col, "'?\?' works on optional values, which arrive in phase 2");
+        return &type_error;
+
+    default:
+        err(c, line, col, "unsupported operator %s", op_text(op));
+        return &type_error;
+    }
+}
+
+static void check_args_count(Checker *c, Expr *e, int min, int max, const char *what) {
+    int n = e->as.call.args.len;
+    if (n < min || n > max) {
+        if (min == max)
+            err(c, e->line, e->col, "%s takes %d argument%s, got %d", what, min, min == 1 ? "" : "s", n);
+        else
+            err(c, e->line, e->col, "%s takes %d to %d arguments, got %d", what, min, max, n);
+    }
+    for (int i = 0; i < n; i++)
+        if (e->as.call.args.items[i].name) {
+            Arg *a = &e->as.call.args.items[i];
+            err(c, a->line, a->col, "%s doesn't take keyword arguments", what);
+        }
+}
+
+static Type *arg_type(Checker *c, Expr *e, int i, Type *expected) {
+    if (i >= e->as.call.args.len) return &type_error;
+    return check_expr(c, e->as.call.args.items[i].value, expected);
+}
+
+static Type *check_builtin(Checker *c, Expr *e, Builtin b, Expr *recv) {
+    e->as.call.kind = CALL_BUILTIN;
+    e->as.call.builtin = b;
+    e->as.call.receiver = recv;
+    int n = e->as.call.args.len;
+    switch (b) {
+    case BI_PRINT:
+        check_args_count(c, e, 0, 1000, "print");
+        for (int i = 0; i < n; i++) {
+            Type *t = arg_type(c, e, i, NULL);
+            if (!is_printable(t)) {
+                Expr *a = e->as.call.args.items[i].value;
+                err(c, a->line, a->col, "can't print a value of type %s", t->name);
+            }
+        }
+        return &type_void;
+    case BI_LEN: {
+        check_args_count(c, e, 1, 1, "len");
+        Type *t = arg_type(c, e, 0, NULL);
+        if (n == 1 && !is_error(t) && t->kind != TY_TXT) {
+            Expr *a = e->as.call.args.items[0].value;
+            err(c, a->line, a->col, "len() works on txt (lists arrive in phase 2), got %s", t->name);
+        }
+        return &type_i64;
+    }
+    case BI_ABS: {
+        check_args_count(c, e, 1, 1, "abs");
+        Type *t = arg_type(c, e, 0, NULL);
+        if (n == 1 && !is_error(t) && !type_is_numeric(t)) {
+            err(c, e->line, e->col, "abs() needs a number, got %s", t->name);
+            return &type_error;
+        }
+        return t;
+    }
+    case BI_MIN:
+    case BI_MAX: {
+        const char *name = b == BI_MIN ? "min" : "max";
+        check_args_count(c, e, 2, 2, name);
+        if (n != 2) return &type_error;
+        Expr *x = e->as.call.args.items[0].value, *y = e->as.call.args.items[1].value;
+        check_expr(c, x, NULL);
+        check_expr(c, y, x->type);
+        if (is_error(x->type) || is_error(y->type)) return &type_error;
+        if (!type_is_numeric(x->type) || !type_is_numeric(y->type)) {
+            err(c, e->line, e->col, "%s() needs numbers", name);
+            return &type_error;
+        }
+        Type *t = unify(c, x, y, TOK_LT, e->line, e->col);
+        return t;
+    }
+    case BI_ASSERT:
+        check_args_count(c, e, 1, 2, "assert");
+        if (n >= 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, &type_bool), &type_bool), "assert condition");
+        if (n >= 2) expect_type(c, e->as.call.args.items[1].value, (arg_type(c, e, 1, &type_txt), &type_txt), "assert message");
+        return &type_void;
+    case BI_INPUT:
+        check_args_count(c, e, 0, 1, "input");
+        if (n >= 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, &type_txt), &type_txt), "input prompt");
+        return &type_txt;
+    case BI_UPPER:
+    case BI_LOWER:
+    case BI_TRIM:
+        check_args_count(c, e, 0, 0, b == BI_UPPER ? "upper()" : b == BI_LOWER ? "lower()" : "trim()");
+        return &type_txt;
+    case BI_CONTAINS:
+    case BI_STARTS_WITH:
+    case BI_ENDS_WITH:
+        check_args_count(c, e, 1, 1, b == BI_CONTAINS ? "contains()" : b == BI_STARTS_WITH ? "starts_with()" : "ends_with()");
+        if (n >= 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, &type_txt), &type_txt), "argument");
+        return &type_bool;
+    case BI_REPLACE:
+        check_args_count(c, e, 2, 2, "replace()");
+        for (int i = 0; i < n && i < 2; i++)
+            expect_type(c, e->as.call.args.items[i].value, (arg_type(c, e, i, &type_txt), &type_txt), "argument");
+        return &type_txt;
+    case BI_REPEAT:
+        check_args_count(c, e, 1, 1, "repeat()");
+        if (n >= 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, &type_i64), &type_i64), "argument");
+        return &type_txt;
+    default:
+        return &type_error;
+    }
+}
+
+static Type *check_convert(Checker *c, Expr *e, Type *to) {
+    e->as.call.kind = CALL_CONVERT;
+    e->as.call.conv = to;
+    check_args_count(c, e, 1, 1, to->name);
+    if (e->as.call.args.len != 1) return to;
+    Expr *a = e->as.call.args.items[0].value;
+    Type *from = check_expr(c, a, to->kind == TY_TXT ? NULL : to);
+    if (is_error(from)) return to;
+    if (to->kind == TY_TXT) {
+        if (!is_printable(from)) err(c, a->line, a->col, "can't turn %s into txt", from->name);
+        return to;
+    }
+    if (to->kind == TY_BOOL) {
+        err(c, e->line, e->col, "there's no bool(...) conversion; compare instead, e.g. x != 0");
+        return to;
+    }
+    if (from->kind == TY_TXT) {
+        err(c, e->line, e->col, "parsing text into numbers arrives in phase 2 (it can fail, so it returns %s!)", to->name);
+        return to;
+    }
+    if (!(type_is_numeric(from) || from->kind == TY_BOOL) || !type_is_numeric(to)) {
+        err(c, e->line, e->col, "can't convert %s to %s", from->name, to->name);
+        return to;
+    }
+    if (is_untyped(a)) coerce(c, a, to->kind == TY_INT && a->type->kind == TY_FLOAT ? a->type : to, false);
+    return to;
+}
+
+static void check_fn_args(Checker *c, Expr *e, FnDecl *fn, const char *what) {
+    int n = e->as.call.args.len;
+    if (n != fn->params.len)
+        err(c, e->line, e->col, "%s takes %d argument%s, got %d", what, fn->params.len,
+            fn->params.len == 1 ? "" : "s", n);
+    Local *var_roots[64];
+    bool var_self = false;
+    int nvar = 0;
+    for (int i = 0; i < n; i++) {
+        Arg *a = &e->as.call.args.items[i];
+        if (a->name) {
+            err(c, a->line, a->col, "keyword arguments are only for struct constructors (for now)");
+            continue;
+        }
+        Param *p = i < fn->params.len ? &fn->params.items[i] : NULL;
+        Type *pt = p && p->local ? p->local->type : NULL;
+        check_expr(c, a->value, pt);
+        if (!p || !pt) continue;
+        if (p->is_var) {
+            Local *root;
+            bool self_rooted;
+            const char *name;
+            Mutability m = mutability(c, a->value, &root, &self_rooted, &name);
+            if (m != MUT_YES) {
+                explain_immutable(c, m, name ? name : "", a->value->line, a->value->col, "pass as var");
+                continue;
+            }
+            if (!is_error(a->value->type) && !is_error(pt) && a->value->type != pt) {
+                err(c, a->value->line, a->value->col, "var argument must be exactly %s, got %s", pt->name,
+                    a->value->type->name);
+                continue;
+            }
+            e->as.call.has_var_arg = true;
+            if (self_rooted) {
+                var_self = true;
+                if (c->fn) c->fn->writes_self = true;
+            }
+            if (root && nvar < 64) var_roots[nvar++] = root;
+        } else {
+            expect_type(c, a->value, pt, arena_printf(c->arena, "argument '%s'", p->name));
+        }
+    }
+    /* A value passed as `var` can't also appear in another argument: the
+       callee would see it change underneath it. */
+    for (int k = 0; k < nvar; k++) {
+        int uses = 0;
+        for (int j = 0; j < n; j++)
+            if (mentions(e->as.call.args.items[j].value, var_roots[k], false)) uses++;
+        if (e->as.call.receiver && mentions(e->as.call.receiver, var_roots[k], false)) uses++;
+        if (uses > 1) {
+            err(c, e->line, e->col,
+                "'%s' is passed as var, so it can't also be used elsewhere in the same call", var_roots[k]->name);
+            return;
+        }
+    }
+    (void)var_self;
+}
+
+static Type *check_constructor(Checker *c, Expr *e, StructDecl *sd) {
+    e->as.call.kind = CALL_CONSTRUCT;
+    e->as.call.strukt = sd;
+    int nf = sd->fields.len;
+    Expr **vals = arena_alloc(c->arena, sizeof(Expr *) * (size_t)(nf ? nf : 1));
+    e->as.call.field_values = vals;
+    int pos = 0;
+    bool seen_keyword = false;
+    for (int i = 0; i < e->as.call.args.len; i++) {
+        Arg *a = &e->as.call.args.items[i];
+        int f;
+        if (a->name) {
+            seen_keyword = true;
+            f = find_field(sd, a->name);
+            if (f < 0) {
+                err(c, a->line, a->col, "%s has no field '%s'", sd->name, a->name);
+                check_expr(c, a->value, NULL);
+                continue;
+            }
+        } else {
+            if (seen_keyword) {
+                err(c, a->line, a->col, "positional arguments must come before keyword arguments");
+                check_expr(c, a->value, NULL);
+                continue;
+            }
+            f = pos++;
+            if (f >= nf) {
+                err(c, a->line, a->col, "%s has only %d field%s", sd->name, nf, nf == 1 ? "" : "s");
+                check_expr(c, a->value, NULL);
+                continue;
+            }
+        }
+        if (vals[f]) {
+            err(c, a->line, a->col, "field '%s' is given twice", sd->fields.items[f].name);
+            continue;
+        }
+        Field *fd = &sd->fields.items[f];
+        check_expr(c, a->value, fd->type);
+        expect_type(c, a->value, fd->type, arena_printf(c->arena, "field '%s'", fd->name));
+        vals[f] = a->value;
+    }
+    for (int f = 0; f < nf; f++) {
+        if (!vals[f] && !sd->fields.items[f].default_value) {
+            err(c, e->line, e->col, "missing value for field '%s' of %s", sd->fields.items[f].name, sd->name);
+            break;
+        }
+    }
+    return sd->type;
+}
+
+static void record_method_call(Checker *c, Expr *e, FnDecl *m, Expr *recv) {
+    Deferred d = {0};
+    d.call = e;
+    d.method = m;
+    if (!recv) { /* implicit self */
+        d.recv = MUT_YES;
+        if (c->fn) vec_push(&c->fn->self_calls, m);
+        vec_push(&c->deferred, d);
+        return;
+    }
+    Local *root;
+    bool self_rooted;
+    d.recv = mutability(c, recv, &root, &self_rooted, &d.recv_name);
+    if (self_rooted && c->fn) vec_push(&c->fn->self_calls, m);
+    vec_push(&c->deferred, d);
+}
+
+static Type *check_call(Checker *c, Expr *e) {
+    Expr *callee = e->as.call.callee;
+
+    if (callee->kind == EX_NAME) {
+        Resolved r = resolve(c, callee->as.name.name);
+        store_resolved(callee, r);
+        callee->type = &type_void;
+        switch (r.ref) {
+        case REF_FN:
+            if (c->in_const) {
+                err(c, e->line, e->col, "constants must be computable at compile time: no function calls");
+                return &type_error;
+            }
+            e->as.call.kind = CALL_FN;
+            e->as.call.fn = r.fn;
+            check_fn_args(c, e, r.fn, arena_printf(c->arena, "%s()", r.fn->name));
+            return r.fn->ret ? r.fn->ret : &type_error;
+        case REF_METHOD:
+            e->as.call.kind = CALL_METHOD;
+            e->as.call.fn = r.fn;
+            e->as.call.receiver = NULL;
+            check_fn_args(c, e, r.fn, arena_printf(c->arena, "%s()", r.fn->name));
+            record_method_call(c, e, r.fn, NULL);
+            return r.fn->ret ? r.fn->ret : &type_error;
+        case REF_STRUCT:
+            if (c->in_const) {
+                err(c, e->line, e->col, "constants can only hold numbers, bools and txt (for now)");
+                return &type_error;
+            }
+            return check_constructor(c, e, r.strukt);
+        case REF_BUILTIN:
+            if (c->in_const) {
+                err(c, e->line, e->col, "constants must be computable at compile time: no function calls");
+                return &type_error;
+            }
+            return check_builtin(c, e, r.builtin, NULL);
+        case REF_TYPE:
+            return check_convert(c, e, r.conv);
+        case REF_LOCAL:
+            err(c, callee->line, callee->col, "'%s' is a variable, not a function", callee->as.name.name);
+            return &type_error;
+        case REF_FIELD:
+        case REF_SELF:
+        case REF_CONST:
+            err(c, callee->line, callee->col, "'%s' is not a function", callee->as.name.name);
+            return &type_error;
+        case REF_NONE:
+            err(c, callee->line, callee->col, "undefined function '%s'", callee->as.name.name);
+            for (int i = 0; i < e->as.call.args.len; i++) check_expr(c, e->as.call.args.items[i].value, NULL);
+            return &type_error;
+        }
+    }
+
+    if (callee->kind == EX_FIELD) {
+        Expr *obj = callee->as.field.object;
+        const char *name = callee->as.field.name;
+        callee->type = &type_void;
+        if (obj->kind == EX_RANGE && name == c->n_step) {
+            err(c, e->line, e->col, "ranges with .step() can only be used in for loops (for now)");
+            return &type_error;
+        }
+        if (obj->kind == EX_NAME) {
+            Resolved r = resolve(c, obj->as.name.name);
+            if (r.ref == REF_STRUCT) {
+                err(c, e->line, e->col, "calling functions on a type (%s.%s()) arrives in phase 2", r.strukt->name, name);
+                return &type_error;
+            }
+        }
+        Type *ot = check_expr(c, obj, NULL);
+        if (is_error(ot)) {
+            for (int i = 0; i < e->as.call.args.len; i++) check_expr(c, e->as.call.args.items[i].value, NULL);
+            return &type_error;
+        }
+        if (ot->kind == TY_STRUCT) {
+            FnDecl *m = find_method(ot->decl, name);
+            if (!m) {
+                if (find_field(ot->decl, name) >= 0)
+                    err(c, callee->line, callee->col, "'%s' is a field of %s, not a method", name, ot->name);
+                else
+                    err(c, callee->line, callee->col, "%s has no method '%s'", ot->name, name);
+                return &type_error;
+            }
+            e->as.call.kind = CALL_METHOD;
+            e->as.call.fn = m;
+            e->as.call.receiver = obj;
+            check_fn_args(c, e, m, arena_printf(c->arena, "%s.%s()", ot->name, name));
+            record_method_call(c, e, m, obj);
+            return m->ret ? m->ret : &type_error;
+        }
+        if (ot->kind == TY_TXT) {
+            for (int i = 0; i < COUNT(txt_methods); i++)
+                if (intern_cstr(txt_methods[i].name) == name) return check_builtin(c, e, txt_methods[i].builtin, obj);
+            err(c, callee->line, callee->col, "txt has no method '%s'", name);
+            return &type_error;
+        }
+        err(c, callee->line, callee->col, "%s has no method '%s'", ot->name, name);
+        return &type_error;
+    }
+
+    err(c, e->line, e->col, "this can't be called");
+    return &type_error;
+}
+
+static Type *check_name(Checker *c, Expr *e) {
+    Resolved r = resolve(c, e->as.name.name);
+    store_resolved(e, r);
+    switch (r.ref) {
+    case REF_LOCAL:
+        return r.local->type;
+    case REF_SELF:
+        return r.strukt->type;
+    case REF_FIELD:
+        return r.strukt->fields.items[r.field].type;
+    case REF_CONST:
+        check_const(c, r.cnst);
+        return r.cnst->type ? r.cnst->type : &type_error;
+    case REF_FN:
+    case REF_METHOD:
+    case REF_BUILTIN:
+        err(c, e->line, e->col, "'%s' is a function; call it with %s(...) (functions as values arrive in phase 3)",
+            e->as.name.name, e->as.name.name);
+        return &type_error;
+    case REF_STRUCT:
+    case REF_TYPE:
+        err(c, e->line, e->col, "'%s' is a type, not a value", e->as.name.name);
+        return &type_error;
+    case REF_NONE:
+        break;
+    }
+    if (c->in_const && find_local(c, e->as.name.name))
+        err(c, e->line, e->col, "constants can't use variables");
+    else if (e->as.name.name == c->n_self)
+        err(c, e->line, e->col, "'self' only exists inside methods");
+    else if (e->as.name.name == intern_cstr("True") || e->as.name.name == intern_cstr("False"))
+        err(c, e->line, e->col, "undefined name '%s' (Messer writes true and false in lowercase)", e->as.name.name);
+    else if (e->as.name.name == intern_cstr("None"))
+        err(c, e->line, e->col, "undefined name 'None' (Messer writes none in lowercase)");
+    else
+        err(c, e->line, e->col, "undefined name '%s'", e->as.name.name);
+    return &type_error;
+}
+
+static Type *check_expr(Checker *c, Expr *e, Type *expected) {
+    switch (e->kind) {
+    case EX_INT: {
+        uint64_t v = e->as.int_lit.value;
+        if (expected && (expected->kind == TY_INT || expected->kind == TY_FLOAT)) {
+            if (expected->kind == TY_FLOAT || int_fits(v, false, expected)) return set(e, expected);
+        }
+        if (v > (uint64_t)INT64_MAX) {
+            err(c, e->line, e->col, "%llu is too large for int; use u64 for numbers this big",
+                (unsigned long long)v);
+            return set(e, &type_i64);
+        }
+        return set(e, &type_i64);
+    }
+    case EX_FLOAT:
+        if (expected && expected->kind == TY_FLOAT) return set(e, expected);
+        return set(e, &type_f64);
+    case EX_BOOL:
+        return set(e, &type_bool);
+    case EX_NONE:
+        err(c, e->line, e->col, "'none' needs optional types (T?), which arrive in phase 2");
+        return set(e, &type_error);
+    case EX_STRING:
+        return set(e, &type_txt);
+    case EX_INTERP:
+        if (c->in_const) {
+            err(c, e->line, e->col, "string interpolation isn't allowed in constants");
+            return set(e, &type_error);
+        }
+        for (int i = 0; i < e->as.interp.parts.len; i++) {
+            InterpPart *p = &e->as.interp.parts.items[i];
+            if (!p->expr) continue;
+            Type *t = check_expr(c, p->expr, NULL);
+            if (!is_printable(t)) {
+                err(c, p->expr->line, p->expr->col, "can't put a value of type %s into text", t->name);
+                continue;
+            }
+            if (p->spec) {
+                FormatSpec fs;
+                if (!parse_format_spec(p->spec, &fs))
+                    err(c, p->line, p->col, "bad format spec ':%s' (expected [<>^][0][width][.precision])", p->spec);
+                else if (fs.precision >= 0 && t->kind != TY_FLOAT && !is_error(t))
+                    err(c, p->line, p->col, "precision (.%d) only applies to floats, not %s", fs.precision, t->name);
+                else if (fs.zero && !type_is_numeric(t) && !is_error(t))
+                    err(c, p->line, p->col, "zero padding only applies to numbers, not %s", t->name);
+            }
+        }
+        return set(e, &type_txt);
+    case EX_NAME:
+        return set(e, check_name(c, e));
+
+    case EX_UNARY: {
+        Expr *x = e->as.unary.operand;
+        switch (e->as.unary.op) {
+        case TOK_MINUS:
+        case TOK_PLUS: {
+            if (x->kind == EX_INT) { /* -128 must fit i8 as a whole */
+                Type *t = (expected && type_is_numeric(expected)) ? expected : &type_i64;
+                if (t->kind == TY_INT && !t->is_signed && e->as.unary.op == TOK_MINUS && x->as.int_lit.value != 0) {
+                    if (expected) {
+                        err(c, e->line, e->col, "%s can't hold negative numbers", t->name);
+                        x->type = t;
+                        return set(e, t);
+                    }
+                    t = &type_i64;
+                }
+                bool neg = e->as.unary.op == TOK_MINUS;
+                if (t->kind == TY_INT && !int_fits(x->as.int_lit.value, neg, t)) {
+                    err(c, e->line, e->col, "%s%llu doesn't fit in %s (%s)", neg ? "-" : "",
+                        (unsigned long long)x->as.int_lit.value, t->name, int_range(c, t));
+                }
+                x->type = t;
+                return set(e, t);
+            }
+            Type *t = check_expr(c, x, expected);
+            if (is_error(t)) return set(e, t);
+            if (!type_is_numeric(t)) {
+                err(c, e->line, e->col, "'%s' needs a number, got %s", e->as.unary.op == TOK_MINUS ? "-" : "+", t->name);
+                return set(e, &type_error);
+            }
+            if (e->as.unary.op == TOK_MINUS && t->kind == TY_INT && !t->is_signed) {
+                err(c, e->line, e->col, "can't negate %s (it's unsigned)", t->name);
+                return set(e, &type_error);
+            }
+            return set(e, t);
+        }
+        case TOK_NOT: {
+            Type *t = check_expr(c, x, &type_bool);
+            if (!is_error(t) && t->kind != TY_BOOL) {
+                err(c, e->line, e->col, "'not' needs a bool, got %s", t->name);
+                return set(e, &type_error);
+            }
+            return set(e, &type_bool);
+        }
+        case TOK_TILDE: {
+            Type *t = check_expr(c, x, expected);
+            if (!is_error(t) && !type_is_int(t)) {
+                err(c, e->line, e->col, "'~' needs an integer, got %s", t->name);
+                return set(e, &type_error);
+            }
+            return set(e, t);
+        }
+        default:
+            return set(e, &type_error);
+        }
+    }
+
+    case EX_BINARY: {
+        TokenKind op = e->as.binary.op;
+        Expr *l = e->as.binary.left, *r = e->as.binary.right;
+        bool arith = op == TOK_PLUS || op == TOK_MINUS || op == TOK_STAR || op == TOK_SLASHSLASH ||
+                     op == TOK_PERCENT || op == TOK_STARSTAR || op == TOK_AMP || op == TOK_PIPE ||
+                     op == TOK_CARET || op == TOK_SHL || op == TOK_SHR;
+        Type *hint = (arith && expected && type_is_numeric(expected)) ? expected : NULL;
+        if (op == TOK_AND || op == TOK_OR) hint = &type_bool;
+        Type *lt = check_expr(c, l, hint);
+        Type *rhint = hint;
+        if (!rhint && type_is_numeric(lt) && op != TOK_SHL && op != TOK_SHR && !is_untyped(l)) rhint = lt;
+        check_expr(c, r, rhint);
+        Type *operand;
+        Type *t = binary_type(c, op, l, r, e->line, e->col, &operand);
+        e->as.binary.operand_type = operand;
+        return set(e, t);
+    }
+
+    case EX_COND: {
+        Type *ct = check_expr(c, e->as.cond.cond, &type_bool);
+        if (!is_error(ct) && ct->kind != TY_BOOL)
+            err(c, e->as.cond.cond->line, e->as.cond.cond->col, "condition must be bool, got %s", ct->name);
+        Expr *a = e->as.cond.then, *b = e->as.cond.els;
+        check_expr(c, a, expected);
+        check_expr(c, b, expected ? expected : (is_untyped(a) ? NULL : a->type));
+        if (is_error(a->type) || is_error(b->type)) return set(e, &type_error);
+        if (a->type->kind == TY_VOID || b->type->kind == TY_VOID) {
+            err(c, e->line, e->col, "both sides of 'if ... else' must produce a value");
+            return set(e, &type_error);
+        }
+        if (a->type == b->type) return set(e, a->type);
+        if (type_is_numeric(a->type) && type_is_numeric(b->type)) {
+            Type *t = unify(c, a, b, TOK_EQEQ, e->line, e->col);
+            return set(e, t);
+        }
+        err(c, e->line, e->col, "both sides of 'if ... else' must have the same type, got %s and %s",
+            a->type->name, b->type->name);
+        return set(e, &type_error);
+    }
+
+    case EX_CALL:
+        return set(e, check_call(c, e));
+
+    case EX_FIELD: {
+        Expr *obj = e->as.field.object;
+        if (obj->kind == EX_NAME) {
+            Resolved r = resolve(c, obj->as.name.name);
+            if (r.ref == REF_STRUCT) {
+                err(c, e->line, e->col, "use a value of %s to read '%s' (static fields arrive later)", r.strukt->name,
+                    e->as.field.name);
+                return set(e, &type_error);
+            }
+        }
+        Type *ot = check_expr(c, obj, NULL);
+        if (is_error(ot)) return set(e, &type_error);
+        if (ot->kind != TY_STRUCT) {
+            err(c, e->line, e->col, "%s has no field '%s'", ot->name, e->as.field.name);
+            return set(e, &type_error);
+        }
+        int f = find_field(ot->decl, e->as.field.name);
+        if (f < 0) {
+            if (find_method(ot->decl, e->as.field.name))
+                err(c, e->line, e->col, "'%s' is a method; call it with .%s()", e->as.field.name, e->as.field.name);
+            else
+                err(c, e->line, e->col, "%s has no field '%s'", ot->name, e->as.field.name);
+            return set(e, &type_error);
+        }
+        e->as.field.field = f;
+        return set(e, ot->decl->fields.items[f].type);
+    }
+
+    case EX_SAFE_FIELD:
+        err(c, e->line, e->col, "'?.' works on optional values, which arrive in phase 2");
+        return set(e, &type_error);
+    case EX_INDEX:
+        err(c, e->line, e->col, "indexing ([...]) arrives in phase 2 with lists");
+        return set(e, &type_error);
+    case EX_RANGE:
+        err(c, e->line, e->col, "ranges can only be used in for loops (for now)");
+        return set(e, &type_error);
+    case EX_LIST:
+        err(c, e->line, e->col, "lists arrive in phase 2");
+        return set(e, &type_error);
+    case EX_DICT:
+        err(c, e->line, e->col, "dicts arrive in phase 2");
+        return set(e, &type_error);
+    case EX_TRY:
+        err(c, e->line, e->col, "'try' arrives in phase 2 with error types (T!)");
+        return set(e, &type_error);
+    }
+    return set(e, &type_error);
+}
+
+/* ------------------------------------------------------------------ */
+/* Statements                                                          */
+/* ------------------------------------------------------------------ */
+
+static void check_cond(Checker *c, Expr *cond, const char *what) {
+    Type *t = check_expr(c, cond, &type_bool);
+    if (is_error(t) || t->kind == TY_BOOL) return;
+    err(c, cond->line, cond->col, "%s must be bool, got %s", what, t->name);
+    if (type_is_numeric(t))
+        diag_note(c->diags, cond->line, cond->col, "Messer has no truthiness; compare explicitly, e.g. x != 0");
+    else if (t->kind == TY_TXT)
+        diag_note(c->diags, cond->line, cond->col, "Messer has no truthiness; compare explicitly, e.g. s != \"\"");
+}
+
+static bool block_returns(const Block *b);
+
+static bool has_break(const Block *b) {
+    for (int i = 0; i < b->len; i++) {
+        const Stmt *s = b->items[i];
+        if (s->kind == ST_BREAK) return true;
+        if (s->kind == ST_IF) {
+            for (int j = 0; j < s->as.if_.blocks.len; j++)
+                if (has_break(&s->as.if_.blocks.items[j])) return true;
+            if (s->as.if_.has_else && has_break(&s->as.if_.else_block)) return true;
+        }
+    }
+    return false;
+}
+
+static bool stmt_returns(const Stmt *s) {
+    switch (s->kind) {
+    case ST_RETURN:
+        return true;
+    case ST_IF:
+        if (!s->as.if_.has_else) return false;
+        for (int i = 0; i < s->as.if_.blocks.len; i++)
+            if (!block_returns(&s->as.if_.blocks.items[i])) return false;
+        return block_returns(&s->as.if_.else_block);
+    case ST_WHILE: /* while true: without break never falls through */
+        return s->as.while_.cond->kind == EX_BOOL && s->as.while_.cond->as.bool_lit &&
+               !has_break(&s->as.while_.body);
+    default:
+        return false;
+    }
+}
+
+static bool block_returns(const Block *b) {
+    for (int i = 0; i < b->len; i++)
+        if (stmt_returns(b->items[i])) return true;
+    return false;
+}
+
+static void check_declaration(Checker *c, Stmt *s) {
+    const char *name = s->as.let.name;
+    Type *t;
+    if (s->as.let.ann) {
+        t = resolve_type(c, s->as.let.ann);
+        check_expr(c, s->as.let.init, t);
+        expect_type(c, s->as.let.init, t, arena_printf(c->arena, "'%s'", name));
+    } else {
+        t = check_expr(c, s->as.let.init, NULL);
+        if (t->kind == TY_VOID) {
+            err(c, s->as.let.init->line, s->as.let.init->col, "this doesn't produce a value to store in '%s'", name);
+            t = &type_error;
+        }
+    }
+    if (can_declare(c, name, s->as.let.name_line, s->as.let.name_col))
+        s->as.let.local = new_local(c, name, t, s->as.let.is_var, s->as.let.name_line, s->as.let.name_col);
+    else
+        s->as.let.local = new_local(c, intern_cstr("<shadow>"), t, s->as.let.is_var, s->as.let.name_line,
+                                    s->as.let.name_col);
+}
+
+static void check_assign(Checker *c, Stmt *s) {
+    Expr *target = s->as.assign.target, *value = s->as.assign.value;
+    TokenKind op = s->as.assign.op;
+
+    if (target->kind == EX_INDEX) {
+        err(c, target->line, target->col, "assigning to an index arrives in phase 2 with lists");
+        check_expr(c, value, NULL);
+        return;
+    }
+
+    /* `x = value` with a new name declares x (immutable). */
+    if (target->kind == EX_NAME && op == TOK_EQ) {
+        Resolved r = resolve(c, target->as.name.name);
+        if (r.ref == REF_NONE) {
+            Type *t = check_expr(c, value, NULL);
+            if (t->kind == TY_VOID) {
+                err(c, value->line, value->col, "this doesn't produce a value to store in '%s'", target->as.name.name);
+                t = &type_error;
+            }
+            if (c->in_const) return;
+            Local *l = new_local(c, target->as.name.name, t, false, target->line, target->col);
+            s->as.assign.declares = l;
+            target->type = t;
+            target->as.name.ref = REF_LOCAL;
+            target->as.name.local = l;
+            return;
+        }
+        if (r.ref == REF_FN || r.ref == REF_STRUCT || r.ref == REF_BUILTIN || r.ref == REF_TYPE ||
+            r.ref == REF_METHOD) {
+            err(c, target->line, target->col, "'%s' is already a %s; pick another name for the variable",
+                target->as.name.name, r.ref == REF_STRUCT || r.ref == REF_TYPE ? "type" : "function");
+            check_expr(c, value, NULL);
+            return;
+        }
+    }
+
+    Type *tt = check_expr(c, target, NULL);
+    Local *root;
+    bool self_rooted;
+    const char *name;
+    Mutability m = mutability(c, target, &root, &self_rooted, &name);
+    if (m != MUT_YES && !is_error(tt)) {
+        explain_immutable(c, m, name ? name : "", target->line, target->col, "change");
+        check_expr(c, value, tt);
+        return;
+    }
+    if (self_rooted && c->fn) c->fn->writes_self = true;
+
+    if (op == TOK_EQ) {
+        check_expr(c, value, tt);
+        expect_type(c, value, tt, name ? arena_printf(c->arena, "'%s'", name) : "assignment");
+        return;
+    }
+
+    /* compound: x += v  is  x = x + v, and the result must still fit x's type */
+    TokenKind bin;
+    switch (op) {
+    case TOK_PLUS_EQ: bin = TOK_PLUS; break;
+    case TOK_MINUS_EQ: bin = TOK_MINUS; break;
+    case TOK_STAR_EQ: bin = TOK_STAR; break;
+    case TOK_SLASH_EQ: bin = TOK_SLASH; break;
+    case TOK_SLASHSLASH_EQ: bin = TOK_SLASHSLASH; break;
+    case TOK_PERCENT_EQ: bin = TOK_PERCENT; break;
+    case TOK_AMP_EQ: bin = TOK_AMP; break;
+    case TOK_PIPE_EQ: bin = TOK_PIPE; break;
+    case TOK_CARET_EQ: bin = TOK_CARET; break;
+    case TOK_SHL_EQ: bin = TOK_SHL; break;
+    default: bin = TOK_SHR; break;
+    }
+    check_expr(c, value, (bin == TOK_SHL || bin == TOK_SHR) ? NULL : tt);
+    if (is_error(tt) || is_error(value->type)) return;
+    Type *operand;
+    Type *rt = binary_type(c, bin, target, value, s->line, s->col, &operand);
+    s->as.assign.operand_type = operand;
+    if (!is_error(rt) && rt != tt) {
+        err(c, s->line, s->col, "'%s %s= ...' would make %s, but '%s' is %s", name ? name : "x", op_text(bin),
+            rt->name, name ? name : "x", tt->name);
+        if (bin == TOK_SLASH && tt->kind == TY_INT)
+            diag_note(c->diags, s->line, s->col, "use //= for integer division");
+    }
+}
+
+static void check_for(Checker *c, Stmt *s) {
+    Expr *it = s->as.for_.iter;
+    Expr *range = NULL, *step = NULL;
+    if (it->kind == EX_RANGE) {
+        range = it;
+    } else if (it->kind == EX_CALL && it->as.call.callee->kind == EX_FIELD &&
+               it->as.call.callee->as.field.name == c->n_step &&
+               it->as.call.callee->as.field.object->kind == EX_RANGE) {
+        range = it->as.call.callee->as.field.object;
+        if (it->as.call.args.len != 1 || it->as.call.args.items[0].name)
+            err(c, it->line, it->col, "step() takes 1 argument");
+        else
+            step = it->as.call.args.items[0].value;
+    } else {
+        err(c, it->line, it->col, "for loops go over ranges like 0..n for now (lists arrive in phase 2)");
+    }
+
+    Type *t = &type_error;
+    if (range) {
+        Expr *lo = range->as.range.lo, *hi = range->as.range.hi;
+        check_expr(c, lo, NULL);
+        check_expr(c, hi, is_untyped(lo) ? NULL : lo->type);
+        t = unify(c, lo, hi, TOK_DOTDOT, range->line, range->col);
+        if (!is_error(t) && !type_is_int(t)) {
+            err(c, range->line, range->col, "ranges need integers, got %s", t->name);
+            t = &type_error;
+        }
+        if (step) {
+            check_expr(c, step, t);
+            expect_type(c, step, t, "step");
+        }
+        s->as.for_.lo = lo;
+        s->as.for_.hi = hi;
+        s->as.for_.step = step;
+        s->as.for_.inclusive = range->as.range.inclusive;
+        range->type = &type_void;
+        it->type = &type_void;
+    }
+
+    push_scope(c);
+    if (can_declare(c, s->as.for_.var, s->as.for_.var_line, s->as.for_.var_col)) {}
+    Local *l = new_local(c, s->as.for_.var, t, false, s->as.for_.var_line, s->as.for_.var_col);
+    s->as.for_.local = l;
+    vec_push(&c->loopvars, l);
+    c->loop_depth++;
+    check_block(c, &s->as.for_.body);
+    c->loop_depth--;
+    c->loopvars.len--;
+    pop_scope(c);
+}
+
+static void check_stmt(Checker *c, Stmt *s) {
+    switch (s->kind) {
+    case ST_EXPR: {
+        Expr *e = s->as.expr.expr;
+        check_expr(c, e, NULL);
+        if (e->kind != EX_CALL && !is_error(e->type)) {
+            if (e->kind == EX_BINARY && e->as.binary.op == TOK_EQEQ)
+                err(c, e->line, e->col, "this comparison does nothing; did you mean '=' to assign?");
+            else
+                err(c, e->line, e->col, "this expression does nothing");
+        }
+        break;
+    }
+    case ST_LET:
+        check_declaration(c, s);
+        break;
+    case ST_ASSIGN:
+        check_assign(c, s);
+        break;
+    case ST_IF:
+        for (int i = 0; i < s->as.if_.conds.len; i++) {
+            check_cond(c, s->as.if_.conds.items[i], "if condition");
+            check_block(c, &s->as.if_.blocks.items[i]);
+        }
+        if (s->as.if_.has_else) check_block(c, &s->as.if_.else_block);
+        break;
+    case ST_WHILE:
+        check_cond(c, s->as.while_.cond, "while condition");
+        c->loop_depth++;
+        check_block(c, &s->as.while_.body);
+        c->loop_depth--;
+        break;
+    case ST_FOR:
+        check_for(c, s);
+        break;
+    case ST_BREAK:
+    case ST_CONTINUE:
+        if (c->loop_depth == 0)
+            err(c, s->line, s->col, "'%s' outside of a loop", s->kind == ST_BREAK ? "break" : "continue");
+        break;
+    case ST_RETURN: {
+        FnDecl *fn = c->fn;
+        Type *ret = fn && fn->ret ? fn->ret : &type_void;
+        Expr *v = s->as.ret.value;
+        if (!v) {
+            if (ret->kind != TY_VOID && !is_error(ret))
+                err(c, s->line, s->col, "'%s' must return a %s value", fn->name, ret->name);
+            break;
+        }
+        check_expr(c, v, ret->kind == TY_VOID ? NULL : ret);
+        if (ret->kind == TY_VOID) {
+            if (fn && fn->is_script)
+                err(c, v->line, v->col, "top-level code can't return a value");
+            else
+                err(c, v->line, v->col, "'%s' has no return type, so it can't return a value", fn ? fn->name : "?");
+            if (fn && !fn->is_script && !is_error(v->type) && v->type->kind != TY_VOID)
+                diag_note(c->diags, fn->line, fn->col, "add one: fn %s(...) -> %s:", fn->name, v->type->name);
+            break;
+        }
+        expect_type(c, v, ret, "return value");
+        break;
+    }
+    case ST_PASS:
+        break;
+    }
+}
+
+static void check_block(Checker *c, Block *b) {
+    push_scope(c);
+    for (int i = 0; i < b->len; i++) check_stmt(c, b->items[i]);
+    pop_scope(c);
+}
+
+/* ------------------------------------------------------------------ */
+/* Declarations                                                        */
+/* ------------------------------------------------------------------ */
+
+static void check_const(Checker *c, ConstDecl *cd) {
+    if (cd->visit == 2) return;
+    if (cd->visit == 1) {
+        err(c, cd->line, cd->col, "constant '%s' depends on itself", cd->name);
+        cd->type = &type_error;
+        return;
+    }
+    cd->visit = 1;
+    FnDecl *saved_fn = c->fn;
+    bool saved_const = c->in_const;
+    c->fn = NULL;
+    c->in_const = true;
+    Type *t;
+    if (cd->ann) {
+        t = resolve_type(c, cd->ann);
+        check_expr(c, cd->value, t);
+        expect_type(c, cd->value, t, arena_printf(c->arena, "constant '%s'", cd->name));
+    } else {
+        t = check_expr(c, cd->value, NULL);
+    }
+    if (!is_error(t) && t->kind != TY_INT && t->kind != TY_FLOAT && t->kind != TY_BOOL && t->kind != TY_TXT) {
+        err(c, cd->line, cd->col, "constants can hold numbers, bools and txt (for now), not %s", t->name);
+        t = &type_error;
+    }
+    cd->type = t;
+    c->fn = saved_fn;
+    c->in_const = saved_const;
+    cd->visit = 2;
+}
+
+static void check_struct_layout(Checker *c, StructDecl *sd) {
+    if (sd->visit == 2) return;
+    if (sd->visit == 1) {
+        err(c, sd->line, sd->col, "struct %s contains itself, so it would be infinitely large", sd->name);
+        diag_note(c->diags, sd->line, sd->col, "references between structs arrive in a later phase");
+        return;
+    }
+    sd->visit = 1;
+    bool managed = false;
+    for (int i = 0; i < sd->fields.len; i++) {
+        Type *t = sd->fields.items[i].type;
+        if (t->kind == TY_STRUCT) {
+            check_struct_layout(c, t->decl);
+            if (t->decl->is_managed) managed = true;
+        }
+        if (t->kind == TY_TXT) managed = true;
+    }
+    sd->is_managed = managed;
+    sd->visit = 2;
+}
+
+static void check_signature(Checker *c, FnDecl *fn) {
+    for (int i = 0; i < fn->params.len; i++) {
+        Param *p = &fn->params.items[i];
+        for (int j = 0; j < i; j++)
+            if (fn->params.items[j].name == p->name) err(c, p->line, p->col, "parameter '%s' is listed twice", p->name);
+        Type *t;
+        if (!p->type_expr) {
+            err(c, p->line, p->col, "parameter '%s' needs a type, e.g. %s: int (generic functions arrive in phase 3)",
+                p->name, p->name);
+            t = &type_error;
+        } else {
+            t = resolve_type(c, p->type_expr);
+        }
+        Local *l = arena_new(c->arena, Local);
+        l->name = p->name;
+        l->line = p->line;
+        l->col = p->col;
+        l->type = t;
+        l->is_var = p->is_var;
+        l->is_param = true;
+        l->by_ref = p->is_var || t->kind == TY_STRUCT;
+        l->id = fn->local_count++;
+        p->local = l;
+    }
+    fn->ret = fn->ret_expr ? resolve_type(c, fn->ret_expr) : &type_void;
+}
+
+static void check_fn_body(Checker *c, FnDecl *fn) {
+    c->fn = fn;
+    c->locals.len = 0;
+    c->scopes.len = 0;
+    c->loop_depth = 0;
+    push_scope(c);
+    for (int i = 0; i < fn->params.len; i++) {
+        Param *p = &fn->params.items[i];
+        if (fn->owner && find_field(fn->owner, p->name) >= 0) {
+            /* allowed: the parameter shadows the field; use self.name for the field */
+        }
+        vec_push(&c->locals, p->local);
+    }
+    check_block(c, &fn->body);
+    if (fn->ret && fn->ret->kind != TY_VOID && !is_error(fn->ret) && !block_returns(&fn->body))
+        err(c, fn->line, fn->col, "'%s' must return %s on every path, but the end of the function can be reached",
+            fn->name, fn->ret->name);
+    pop_scope(c);
+    c->fn = NULL;
+}
+
+static void check_duplicates(Checker *c) {
+    Module *m = c->mod;
+    typedef struct {
+        const char *name;
+        int line, col;
+    } G;
+    Vec(G) seen = {0};
+    for (int i = 0; i < m->consts.len; i++) vec_push(&seen, ((G){m->consts.items[i]->name, m->consts.items[i]->line, m->consts.items[i]->col}));
+    for (int i = 0; i < m->structs.len; i++) vec_push(&seen, ((G){m->structs.items[i]->name, m->structs.items[i]->line, m->structs.items[i]->col}));
+    for (int i = 0; i < m->fns.len; i++) vec_push(&seen, ((G){m->fns.items[i]->name, m->fns.items[i]->line, m->fns.items[i]->col}));
+    for (int i = 0; i < seen.len; i++) {
+        G *g = &seen.items[i];
+        for (int j = 0; j < i; j++)
+            if (seen.items[j].name == g->name) {
+                err(c, g->line, g->col, "'%s' is already defined", g->name);
+                diag_note(c->diags, seen.items[j].line, seen.items[j].col, "first defined here");
+                break;
+            }
+        for (int k = 0; k < COUNT(type_names); k++)
+            if (intern_cstr(type_names[k].name) == g->name)
+                err(c, g->line, g->col, "'%s' is a built-in type name", g->name);
+        for (int k = 0; k < COUNT(builtin_fns); k++)
+            if (intern_cstr(builtin_fns[k].name) == g->name)
+                err(c, g->line, g->col, "'%s' is a built-in function name", g->name);
+    }
+    vec_free(&seen);
+
+    for (int i = 0; i < m->structs.len; i++) {
+        StructDecl *sd = m->structs.items[i];
+        for (int a = 0; a < sd->fields.len; a++) {
+            for (int b = 0; b < a; b++)
+                if (sd->fields.items[a].name == sd->fields.items[b].name)
+                    err(c, sd->fields.items[a].line, sd->fields.items[a].col, "field '%s' is defined twice",
+                        sd->fields.items[a].name);
+            if (sd->fields.items[a].name == c->n_self)
+                err(c, sd->fields.items[a].line, sd->fields.items[a].col, "a field can't be called 'self'");
+        }
+        for (int a = 0; a < sd->methods.len; a++) {
+            FnDecl *md = sd->methods.items[a];
+            for (int b = 0; b < a; b++)
+                if (md->name == sd->methods.items[b]->name)
+                    err(c, md->line, md->col, "method '%s' is defined twice", md->name);
+            if (find_field(sd, md->name) >= 0)
+                err(c, md->line, md->col, "'%s' is both a field and a method of %s", md->name, sd->name);
+        }
+    }
+}
+
+bool check_module(Module *m, Arena *arena, Diags *diags) {
+    Checker C = {0};
+    Checker *c = &C;
+    c->arena = arena;
+    c->diags = diags;
+    c->mod = m;
+    c->n_self = intern_cstr("self");
+    c->n_step = intern_cstr("step");
+    c->n_main = intern_cstr("main");
+
+    /* 1. names */
+    for (int i = 0; i < m->structs.len; i++) {
+        StructDecl *sd = m->structs.items[i];
+        Type *t = arena_new(arena, Type);
+        t->kind = TY_STRUCT;
+        t->name = sd->name;
+        t->decl = sd;
+        sd->type = t;
+    }
+    check_duplicates(c);
+
+    /* 2. signatures */
+    for (int i = 0; i < m->structs.len; i++) {
+        StructDecl *sd = m->structs.items[i];
+        for (int f = 0; f < sd->fields.len; f++) sd->fields.items[f].type = resolve_type(c, sd->fields.items[f].type_expr);
+        for (int k = 0; k < sd->methods.len; k++) check_signature(c, sd->methods.items[k]);
+    }
+    for (int i = 0; i < m->fns.len; i++) check_signature(c, m->fns.items[i]);
+    if (m->main && m->main->is_script) m->main->ret = &type_void;
+    if (m->main && !m->main->is_script) {
+        FnDecl *mn = m->main;
+        if (mn->params.len > 0) err(c, mn->line, mn->col, "main takes no parameters");
+        if (mn->ret && mn->ret->kind != TY_VOID && mn->ret != &type_i64 && !is_error(mn->ret))
+            err(c, mn->line, mn->col, "main must return nothing or int (the exit code)");
+    }
+
+    /* 3. layouts */
+    for (int i = 0; i < m->structs.len; i++) check_struct_layout(c, m->structs.items[i]);
+
+    /* 4. constants and field defaults */
+    for (int i = 0; i < m->consts.len; i++) check_const(c, m->consts.items[i]);
+    for (int i = 0; i < m->structs.len; i++) {
+        StructDecl *sd = m->structs.items[i];
+        for (int f = 0; f < sd->fields.len; f++) {
+            Field *fd = &sd->fields.items[f];
+            if (!fd->default_value) continue;
+            c->fn = NULL;
+            c->locals.len = 0;
+            check_expr(c, fd->default_value, fd->type);
+            expect_type(c, fd->default_value, fd->type, arena_printf(arena, "default of '%s'", fd->name));
+        }
+    }
+
+    /* 5. bodies */
+    for (int i = 0; i < m->structs.len; i++)
+        for (int k = 0; k < m->structs.items[i]->methods.len; k++) check_fn_body(c, m->structs.items[i]->methods.items[k]);
+    for (int i = 0; i < m->fns.len; i++) check_fn_body(c, m->fns.items[i]);
+    if (m->main && m->main->is_script) check_fn_body(c, m->main);
+
+    /* 6. which methods mutate self, then calls that need a mutable receiver */
+    Vec(FnDecl *) methods = {0};
+    for (int i = 0; i < m->structs.len; i++)
+        for (int k = 0; k < m->structs.items[i]->methods.len; k++) {
+            FnDecl *md = m->structs.items[i]->methods.items[k];
+            md->is_mutating = md->writes_self;
+            vec_push(&methods, md);
+        }
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int i = 0; i < methods.len; i++) {
+            FnDecl *md = methods.items[i];
+            if (md->is_mutating) continue;
+            for (int k = 0; k < md->self_calls.len; k++)
+                if (md->self_calls.items[k]->is_mutating) {
+                    md->is_mutating = true;
+                    changed = true;
+                    break;
+                }
+        }
+    }
+    vec_free(&methods);
+    for (int i = 0; i < c->deferred.len; i++) {
+        Deferred *d = &c->deferred.items[i];
+        if (!d->method->is_mutating) continue;
+        d->call->as.call.has_var_arg = true;
+        if (d->recv == MUT_YES) continue;
+        Expr *at = d->call->as.call.receiver ? d->call->as.call.receiver : d->call;
+        const char *action = arena_printf(arena, "call '%s()' on", d->method->name);
+        explain_immutable(c, d->recv, d->recv_name ? d->recv_name : "", at->line, at->col, action);
+        diag_note(diags, d->method->line, d->method->col, "'%s()' changes the %s", d->method->name,
+                  d->method->owner->name);
+    }
+
+    vec_free(&c->locals);
+    vec_free(&c->scopes);
+    vec_free(&c->loopvars);
+    vec_free(&c->deferred);
+    return diags->errors == 0;
+}

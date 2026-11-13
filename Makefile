@@ -3,8 +3,8 @@
 CC     = gcc
 CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -O2
 
-SRC = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c
-HDR = src/token.h src/lexer.h src/common.h src/ast.h src/parser.h
+SRC = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/check.c
+HDR = src/token.h src/lexer.h src/common.h src/ast.h src/parser.h src/check.h
 
 ifeq ($(OS),Windows_NT)
     EXE = .exe

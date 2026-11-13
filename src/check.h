@@ -1,0 +1,32 @@
+#ifndef MESSER_CHECK_H
+#define MESSER_CHECK_H
+
+#include "ast.h"
+
+/* Built-in types (singletons: compare with ==). */
+extern Type type_error, type_void, type_bool, type_txt;
+extern Type type_i8, type_i16, type_i32, type_i64;
+extern Type type_u8, type_u16, type_u32, type_u64;
+extern Type type_f32, type_f64;
+
+bool type_is_int(const Type *t);
+bool type_is_float(const Type *t);
+bool type_is_numeric(const Type *t);
+bool type_is_managed(const Type *t); /* needs retain/release (txt, or struct containing txt) */
+
+/* A parsed format spec: "{x:>8.2}" -> align '>', width 8, precision 2. */
+typedef struct {
+    char align;     /* 0, '<', '>' or '^' */
+    bool zero;      /* pad numbers with zeros */
+    int width;      /* 0 = none */
+    int precision;  /* -1 = none */
+} FormatSpec;
+
+/* Returns false if the spec is malformed. */
+bool parse_format_spec(const char *spec, FormatSpec *out);
+
+/* Resolve names, infer and check types, and annotate the tree for code
+   generation. Returns true when there were no errors. */
+bool check_module(Module *m, Arena *arena, Diags *diags);
+
+#endif
