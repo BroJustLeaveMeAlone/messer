@@ -1,0 +1,35 @@
+# Sized numbers, literal adaptation, widening and explicit conversions.
+
+a: u8 = 200
+b: u8 = 55
+print(a + b)
+c: i16 = -300
+print(c * 2)
+big: u64 = 18446744073709551615
+print(big)
+print(int(3.99), int(-3.99))
+print(float(7) / 2)
+print(u8(250), i8(-5), i64(a))
+w: i32 = 7
+print(w + 1)
+n: int = w
+print(n)
+f: float = n
+print(f)
+print(2 ** 62)
+print(-9223372036854775808)
+h: f32 = 0.1
+print(h, h * 2)
+
+# expect: 255
+# expect: -600
+# expect: 18446744073709551615
+# expect: 3 -3
+# expect: 3.5
+# expect: 250 -5 200
+# expect: 8
+# expect: 7
+# expect: 7.0
+# expect: 4611686018427387904
+# expect: -9223372036854775808
+# expect: 0.1 0.2

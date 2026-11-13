@@ -1,0 +1,8 @@
+x: int = "a"
+y = 1 + "a"
+z: int = 2.5
+h: int = 7 / 2
+# expect-error: 'x': expected int, got txt
+# expect-error: can't add int and txt
+# expect-error: convert explicitly with int(...)
+# expect-error: use '//' for integer division

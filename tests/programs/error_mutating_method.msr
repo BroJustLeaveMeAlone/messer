@@ -1,0 +1,8 @@
+struct Counter:
+    n: int
+    fn inc():
+        n += 1
+c = Counter(1)
+c.inc()
+# expect-error: can't call 'inc()' on 'c': it's immutable
+# expect-error: 'inc()' changes the Counter

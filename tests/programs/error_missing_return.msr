@@ -1,0 +1,4 @@
+fn f(n: int) -> int:
+    if n > 0:
+        return 1
+# expect-error: 'f' must return int on every path

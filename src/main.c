@@ -1,5 +1,6 @@
 /* messer: the Messer compiler driver. */
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,41 +9,97 @@
 #include <windows.h>
 #endif
 
+#include "check.h"
+#include "codegen.h"
 #include "lexer.h"
 #include "parser.h"
-#include "check.h"
+#include "process.h"
 
-#define MESSER_VERSION "0.0.1"
+#define MESSER_VERSION "0.1.0"
 
-/* path:line:col: error: msg, then the source line with a caret under the spot. */
-static void report_error(const char *path, const char *src, size_t len, const LexError *e) {
-    fprintf(stderr, "%s:%d:%d: error: %s\n", path, e->line, e->col, e->msg);
+/* ------------------------------------------------------------------ */
+/* Helpers                                                             */
+/* ------------------------------------------------------------------ */
 
-    const char *p = src, *end = src + len;
-    if (len >= 3 && (unsigned char)src[0] == 0xEF && (unsigned char)src[1] == 0xBB &&
-        (unsigned char)src[2] == 0xBF)
-        p += 3;
-    for (int line = 1; p < end && line < e->line; p++)
-        if (*p == '\n') line++;
-    const char *eol = p;
-    while (eol < end && *eol != '\n' && *eol != '\r') eol++;
-
-    fprintf(stderr, "    %.*s\n    ", (int)(eol - p), p);
-    for (int i = 0; i < e->col - 1 && p + i < eol; i++)
-        fputc(p[i] == '\t' ? '\t' : ' ', stderr);
-    fputs("^\n", stderr);
+static bool write_file(const char *path, const char *data, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return false;
+    bool ok = fwrite(data, 1, len, f) == len;
+    return fclose(f) == 0 && ok;
 }
 
-static void print_text(const char *s, int n) {
-    for (int i = 0; i < n; i++) {
-        switch (s[i]) {
-        case '\n': fputs("\\n", stdout); break;
-        case '\t': fputs("\\t", stdout); break;
-        case '\r': fputs("\\r", stdout); break;
-        default: fputc(s[i], stdout);
-        }
+static const char *base_name(const char *path) {
+    const char *b = path;
+    for (const char *p = path; *p; p++)
+        if (*p == '/' || *p == '\\') b = p + 1;
+    return b;
+}
+
+/* "dir/hello.msr" -> "dir/hello" + suffix */
+static char *replace_ext(const char *path, const char *suffix) {
+    StrBuf sb = {0};
+    const char *dot = strrchr(path, '.');
+    const char *base = base_name(path);
+    size_t n = (dot && dot > base) ? (size_t)(dot - path) : strlen(path);
+    sb_putn(&sb, path, n);
+    sb_puts(&sb, suffix);
+    return sb.data;
+}
+
+static const char *c_compiler(void) {
+    const char *cc = getenv("MESSER_CC");
+    return cc && *cc ? cc : "gcc";
+}
+
+/* ------------------------------------------------------------------ */
+/* Compiling                                                           */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    bool release;
+    FILE *diag_out; /* where errors are printed */
+} CompileOpts;
+
+/* Source -> C. Returns malloc'd C code, or NULL after printing errors. */
+static char *compile_to_c(const char *path, const CompileOpts *o) {
+    size_t len;
+    char *text = read_file(path, &len);
+    if (!text) {
+        fprintf(o->diag_out, "messer: cannot read '%s'\n", path);
+        return NULL;
     }
+    Source src = {path, text, len};
+    Diags diags = {0};
+    diags.src = &src;
+    Arena arena = {0};
+    Module m;
+    char *c = NULL;
+    if (parse_module(&src, &arena, &diags, &m) && check_module(&m, &arena, &diags)) {
+        CodegenOptions co = {!o->release, base_name(path)};
+        c = codegen_c(&m, &arena, &co);
+    } else {
+        diags_print(&diags, o->diag_out);
+    }
+    diags_free(&diags);
+    arena_free(&arena);
+    free(text);
+    return c;
 }
+
+/* C file -> executable. Returns true on success. */
+static bool compile_c(const char *c_path, const char *exe_path, bool release, const char *log_path) {
+    const char *argv[] = {c_compiler(), "-std=gnu11", release ? "-O2" : "-O1", "-w", "-o", exe_path, c_path, "-lm", NULL};
+    int code = run_process(argv, log_path, log_path);
+    if (code == -1) {
+        fprintf(stderr, "messer: couldn't run the C compiler '%s'. Install gcc or set MESSER_CC.\n", c_compiler());
+        return false;
+    }
+    return code == 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Commands                                                            */
+/* ------------------------------------------------------------------ */
 
 static int cmd_lex(const char *path) {
     size_t len;
@@ -51,42 +108,38 @@ static int cmd_lex(const char *path) {
         fprintf(stderr, "messer: cannot read '%s'\n", path);
         return 1;
     }
-
-    static Lexer L; /* static: the struct is large */
+    static Lexer L;
     lexer_init(&L, src, len);
-
-    int count = 0;
     for (;;) {
         Token t = lexer_next(&L);
-        count++;
         printf("%5d:%-4d %-14s ", t.line, t.col, token_kind_name(t.kind));
-        switch (t.kind) {
-        case TOK_STRING: case TOK_INTERP_START: case TOK_INTERP_MID: case TOK_INTERP_END:
-            putchar('"');
-            print_text(t.start, t.length);
-            putchar('"');
-            break;
-        case TOK_FORMAT_SPEC:
-            putchar(':');
-            print_text(t.start, t.length);
-            break;
-        case TOK_NEWLINE: case TOK_INDENT: case TOK_DEDENT: case TOK_EOF:
-            break;
-        default:
-            print_text(t.start, t.length);
+        bool quoted = t.kind == TOK_STRING || t.kind == TOK_INTERP_START || t.kind == TOK_INTERP_MID ||
+                      t.kind == TOK_INTERP_END;
+        if (quoted) putchar('"');
+        if (t.kind == TOK_FORMAT_SPEC) putchar(':');
+        if (t.kind != TOK_NEWLINE && t.kind != TOK_INDENT && t.kind != TOK_DEDENT && t.kind != TOK_EOF) {
+            for (int i = 0; i < t.length; i++) {
+                char c = t.start[i];
+                if (c == '\n') fputs("\\n", stdout);
+                else if (c == '\t') fputs("\\t", stdout);
+                else if (c == '\r') fputs("\\r", stdout);
+                else putchar(c);
+            }
         }
+        if (quoted) putchar('"');
         putchar('\n');
         if (t.kind == TOK_EOF) break;
     }
-
-    int shown = L.error_count < LEXER_MAX_ERRORS ? L.error_count : LEXER_MAX_ERRORS;
-    for (int i = 0; i < shown; i++) report_error(path, src, len, &L.errors[i]);
-    if (L.error_count > shown)
-        fprintf(stderr, "... and %d more errors\n", L.error_count - shown);
-
-    printf("\n%d tokens, %d error%s\n", count, L.error_count, L.error_count == 1 ? "" : "s");
+    Source s = {path, src, len};
+    Diags d = {0};
+    d.src = &s;
+    int n = L.error_count < LEXER_MAX_ERRORS ? L.error_count : LEXER_MAX_ERRORS;
+    for (int i = 0; i < n; i++) diag_error(&d, L.errors[i].line, L.errors[i].col, "%s", L.errors[i].msg);
+    if (d.errors) diags_print(&d, stderr);
+    int rc = d.errors ? 1 : 0;
+    diags_free(&d);
     free(src);
-    return L.error_count ? 1 : 0;
+    return rc;
 }
 
 static int cmd_parse(const char *path, bool check_only) {
@@ -102,8 +155,12 @@ static int cmd_parse(const char *path, bool check_only) {
     Arena arena = {0};
     Module m;
     bool ok = parse_module(&src, &arena, &diags, &m);
-    if (ok && check_only) ok = check_module(&m, &arena, &diags);
-    else ast_dump(&m, stdout);
+    if (check_only) {
+        if (ok) ok = check_module(&m, &arena, &diags);
+        if (ok) printf("%s: no errors\n", path);
+    } else {
+        ast_dump(&m, stdout);
+    }
     if (!ok) diags_print(&diags, stderr);
     diags_free(&diags);
     arena_free(&arena);
@@ -111,36 +168,363 @@ static int cmd_parse(const char *path, bool check_only) {
     return ok ? 0 : 1;
 }
 
-static void usage(void) {
-    puts("Messer " MESSER_VERSION "\n"
-         "\n"
-         "usage:\n"
-         "  messer lex <file.msr>    print the tokens of a source file\n"
-         "  messer version           print the version\n"
-         "  messer help              show this message");
+typedef struct {
+    const char *input;
+    const char *output;
+    bool release;
+    bool emit_c;
+    const char *const *run_args;
+    int run_argc;
+} BuildArgs;
+
+static int cmd_build(const BuildArgs *a, bool run) {
+    CompileOpts co = {a->release, stderr};
+    char *c = compile_to_c(a->input, &co);
+    if (!c) return 1;
+
+    char *c_path = a->emit_c ? replace_ext(a->output ? a->output : a->input, ".c") : temp_path(".c");
+    char *exe = run ? temp_path(EXE_SUFFIX)
+                    : (a->output ? xstrdup(a->output) : replace_ext(a->input, EXE_SUFFIX));
+    char *log = temp_path(".log");
+    int rc = 1;
+
+    if (!write_file(c_path, c, strlen(c))) {
+        fprintf(stderr, "messer: cannot write '%s'\n", c_path);
+        goto done;
+    }
+    if (!compile_c(c_path, exe, a->release, log)) {
+        size_t n;
+        char *msg = read_file(log, &n);
+        fprintf(stderr, "messer: the C compiler failed on the generated code. This is a bug in Messer.\n");
+        if (msg) {
+            fprintf(stderr, "%s", msg);
+            free(msg);
+        }
+        if (!a->emit_c) fprintf(stderr, "(generated C kept at %s)\n", c_path);
+        free(c_path);
+        c_path = NULL;
+        goto done;
+    }
+    if (run) {
+        const char **argv = xmalloc(sizeof(char *) * (size_t)(a->run_argc + 2));
+        argv[0] = exe;
+        for (int i = 0; i < a->run_argc; i++) argv[i + 1] = a->run_args[i];
+        argv[a->run_argc + 1] = NULL;
+        fflush(stdout);
+        rc = run_process(argv, NULL, NULL);
+        free(argv);
+        remove(exe);
+    } else {
+        rc = 0;
+    }
+
+done:
+    if (c_path && !a->emit_c) remove(c_path);
+    remove(log);
+    free(c_path);
+    free(exe);
+    free(log);
+    free(c);
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
+/* messer test <dir>: run every .msr file and compare with expectations */
+/*                                                                     */
+/*   # expect: <line>          expected line of output, in order       */
+/*   # expect-error: <text>    compiling must fail with this message   */
+/*   # expect-panic: <text>    the program must panic with this message */
+/* ------------------------------------------------------------------ */
+
+typedef Vec(char *) StrList;
+
+typedef struct {
+    StrBuf out;
+    StrList errors;
+    StrList panics;
+} Expectations;
+
+static char *copy_n(const char *s, size_t n) {
+    char *r = xmalloc(n + 1);
+    memcpy(r, s, n);
+    r[n] = '\0';
+    return r;
+}
+
+static void read_expectations(const char *text, Expectations *ex) {
+    const char *p = text;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t n = eol ? (size_t)(eol - p) : strlen(p);
+        if (n && p[n - 1] == '\r') n--;
+        const char *hash = NULL;
+        for (size_t i = 0; i + 1 < n; i++)
+            if (p[i] == '#' && p[i + 1] == ' ') {
+                hash = p + i + 2;
+                break;
+            }
+        if (hash) {
+            size_t rest = n - (size_t)(hash - p);
+            if (rest >= 7 && strncmp(hash, "expect:", 7) == 0) {
+                const char *v = hash + 7;
+                size_t vn = rest - 7;
+                if (vn && *v == ' ') v++, vn--;
+                sb_putn(&ex->out, v, vn);
+                sb_putc(&ex->out, '\n');
+            } else if (rest >= 14 && strncmp(hash, "expect-error: ", 14) == 0) {
+                vec_push(&ex->errors, copy_n(hash + 14, rest - 14));
+            } else if (rest >= 14 && strncmp(hash, "expect-panic: ", 14) == 0) {
+                vec_push(&ex->panics, copy_n(hash + 14, rest - 14));
+            }
+        }
+        p = eol ? eol + 1 : p + n;
+    }
+}
+
+/* Read a whole file with \r\n turned into \n. */
+static char *read_normalized(const char *path) {
+    size_t n;
+    char *s = read_file(path, &n);
+    if (!s) return xstrdup("");
+    char *w = s;
+    for (size_t i = 0; i < n; i++)
+        if (!(s[i] == '\r' && i + 1 < n && s[i + 1] == '\n')) *w++ = s[i];
+    *w = '\0';
+    return s;
+}
+
+static void show_text(const char *label, const char *s) {
+    printf("    %s:\n", label);
+    if (!*s) {
+        printf("      (nothing)\n");
+        return;
+    }
+    const char *p = s;
+    while (*p) {
+        const char *eol = strchr(p, '\n');
+        size_t n = eol ? (size_t)(eol - p) : strlen(p);
+        printf("      | %.*s\n", (int)n, p);
+        p = eol ? eol + 1 : p + n;
+    }
+}
+
+static char *fmt_msg(const char *fmt, const char *arg) {
+    StrBuf sb = {0};
+    sb_printf(&sb, fmt, arg);
+    return sb.data;
+}
+
+/* Returns NULL on pass, or a failure description. */
+static char *run_one_test(const char *path, char **got_out, char **want_out) {
+    size_t len;
+    char *text = read_file(path, &len);
+    if (!text) return xstrdup("cannot read file");
+    Expectations ex = {0};
+    read_expectations(text, &ex);
+    free(text);
+    char *fail = NULL;
+
+    char *diag_path = temp_path(".diag");
+    FILE *df = fopen(diag_path, "wb");
+    CompileOpts co = {false, df ? df : stderr};
+    char *c = compile_to_c(path, &co);
+    if (df) fclose(df);
+    char *diag = read_normalized(diag_path);
+    remove(diag_path);
+    free(diag_path);
+
+    if (ex.errors.len) {
+        if (c) {
+            fail = xstrdup("expected a compile error, but it compiled");
+        } else {
+            for (int i = 0; i < ex.errors.len && !fail; i++)
+                if (!strstr(diag, ex.errors.items[i])) {
+                    fail = fmt_msg("missing error: %s", ex.errors.items[i]);
+                    *got_out = xstrdup(diag);
+                }
+        }
+    } else if (!c) {
+        fail = xstrdup("compile errors");
+        *got_out = xstrdup(diag);
+    } else {
+        char *c_path = temp_path(".c"), *exe = temp_path(EXE_SUFFIX), *log = temp_path(".log");
+        char *out_path = temp_path(".out"), *err_path = temp_path(".err");
+        if (!write_file(c_path, c, strlen(c)) || !compile_c(c_path, exe, false, log)) {
+            fail = xstrdup("the C compiler failed on the generated code");
+            *got_out = read_normalized(log);
+        } else {
+            const char *argv[] = {exe, NULL};
+            int code = run_process(argv, out_path, err_path);
+            char *out = read_normalized(out_path), *err = read_normalized(err_path);
+            if (ex.panics.len) {
+                if (code != 101) {
+                    char num[32];
+                    snprintf(num, sizeof num, "%d", code);
+                    fail = fmt_msg("expected a panic, but the exit code was %s", num);
+                    *got_out = xstrdup(err);
+                }
+                for (int i = 0; i < ex.panics.len && !fail; i++)
+                    if (!strstr(err, ex.panics.items[i])) {
+                        fail = fmt_msg("missing panic message: %s", ex.panics.items[i]);
+                        *got_out = xstrdup(err);
+                    }
+            } else if (code != 0) {
+                char num[32];
+                snprintf(num, sizeof num, "%d", code);
+                fail = fmt_msg(code == 102 ? "exit code %s (memory leak)" : "exit code %s", num);
+                *got_out = xstrdup(err);
+            }
+            if (!fail && strcmp(out, sb_cstr(&ex.out)) != 0) {
+                fail = xstrdup("wrong output");
+                *got_out = xstrdup(out);
+                *want_out = xstrdup(sb_cstr(&ex.out));
+            }
+            free(out);
+            free(err);
+        }
+        remove(c_path);
+        remove(exe);
+        remove(log);
+        remove(out_path);
+        remove(err_path);
+        free(c_path);
+        free(exe);
+        free(log);
+        free(out_path);
+        free(err_path);
+    }
+
+    free(c);
+    free(diag);
+    sb_free(&ex.out);
+    for (int i = 0; i < ex.errors.len; i++) free(ex.errors.items[i]);
+    for (int i = 0; i < ex.panics.len; i++) free(ex.panics.items[i]);
+    vec_free(&ex.errors);
+    vec_free(&ex.panics);
+    return fail;
+}
+
+static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+
+static int cmd_test(const char *dir, const char *filter) {
+    DIR *d = opendir(dir);
+    if (!d) {
+        fprintf(stderr, "messer: cannot open directory '%s'\n", dir);
+        return 1;
+    }
+    StrList files = {0};
+    struct dirent *ent;
+    while ((ent = readdir(d))) {
+        size_t n = strlen(ent->d_name);
+        if (n > 4 && strcmp(ent->d_name + n - 4, ".msr") == 0 && (!filter || strstr(ent->d_name, filter))) {
+            StrBuf sb = {0};
+            sb_printf(&sb, "%s/%s", dir, ent->d_name);
+            vec_push(&files, sb.data);
+        }
+    }
+    closedir(d);
+    qsort(files.items, (size_t)files.len, sizeof(char *), cmp_str);
+
+    set_env("MESSER_CHECK_LEAKS", "1");
+    int failed = 0;
+    for (int i = 0; i < files.len; i++) {
+        char *got = NULL, *want = NULL;
+        char *fail = run_one_test(files.items[i], &got, &want);
+        if (fail) {
+            failed++;
+            printf("FAIL  %s: %s\n", base_name(files.items[i]), fail);
+            if (want) show_text("expected", want);
+            if (got) show_text(want ? "got" : "details", got);
+        } else {
+            printf("ok    %s\n", base_name(files.items[i]));
+        }
+        fflush(stdout);
+        free(fail);
+        free(got);
+        free(want);
+        free(files.items[i]);
+    }
+    printf("\n%d/%d tests passed\n", files.len - failed, files.len);
+    vec_free(&files);
+    return failed ? 1 : 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* main                                                                */
+/* ------------------------------------------------------------------ */
+
+static void usage(FILE *out) {
+    fputs("Messer " MESSER_VERSION " - write like Python, run like C\n"
+          "\n"
+          "usage:\n"
+          "  messer run <file.msr> [args...]    compile and run a program\n"
+          "  messer build <file.msr> [options]  compile to an executable\n"
+          "      -o <path>      output file (default: next to the source)\n"
+          "      --release      optimize; integer overflow is not checked\n"
+          "      --emit-c       keep the generated C code (<output>.c)\n"
+          "  messer check <file.msr>            report errors without compiling\n"
+          "  messer test <dir> [filter]         run test programs (# expect: ...)\n"
+          "  messer lex <file.msr>              show tokens\n"
+          "  messer parse <file.msr>            show the syntax tree\n"
+          "  messer version\n"
+          "\n"
+          "The C compiler is gcc; set MESSER_CC to use another (e.g. clang).\n",
+          out);
 }
 
 int main(int argc, char **argv) {
 #ifdef _WIN32
-    SetConsoleOutputCP(CP_UTF8); /* show UTF-8 source text correctly */
+    SetConsoleOutputCP(CP_UTF8);
 #endif
-    if (argc < 2 || strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0) {
-        usage();
-        return argc < 2 ? 1 : 0;
+    if (argc < 2) {
+        usage(stderr);
+        return 1;
     }
-    if (strcmp(argv[1], "version") == 0 || strcmp(argv[1], "--version") == 0) {
+    const char *cmd = argv[1];
+    if (!strcmp(cmd, "help") || !strcmp(cmd, "--help") || !strcmp(cmd, "-h")) {
+        usage(stdout);
+        return 0;
+    }
+    if (!strcmp(cmd, "version") || !strcmp(cmd, "--version")) {
         puts("messer " MESSER_VERSION);
         return 0;
     }
-    if (strcmp(argv[1], "parse") == 0 && argc == 3) return cmd_parse(argv[2], false);
-    if (strcmp(argv[1], "check") == 0 && argc == 3) return cmd_parse(argv[2], true);
-    if (strcmp(argv[1], "lex") == 0) {
-        if (argc != 3) {
-            fputs("usage: messer lex <file.msr>\n", stderr);
-            return 1;
-        }
-        return cmd_lex(argv[2]);
+    if (argc < 3) {
+        fprintf(stderr, "messer: '%s' needs a file (try 'messer help')\n", cmd);
+        return 1;
     }
-    fprintf(stderr, "messer: unknown command '%s' (try 'messer help')\n", argv[1]);
+    if (!strcmp(cmd, "lex")) return cmd_lex(argv[2]);
+    if (!strcmp(cmd, "parse")) return cmd_parse(argv[2], false);
+    if (!strcmp(cmd, "check")) return cmd_parse(argv[2], true);
+    if (!strcmp(cmd, "test")) return cmd_test(argv[2], argc > 3 ? argv[3] : NULL);
+
+    if (!strcmp(cmd, "build") || !strcmp(cmd, "run")) {
+        bool run = !strcmp(cmd, "run");
+        BuildArgs a = {0};
+        a.input = argv[2];
+        int i = 3;
+        if (run) {
+            if (i < argc && !strcmp(argv[i], "--release")) {
+                a.release = true;
+                i++;
+            }
+            if (i < argc && !strcmp(argv[i], "--")) i++;
+            a.run_args = (const char *const *)argv + i;
+            a.run_argc = argc - i;
+        } else {
+            for (; i < argc; i++) {
+                if (!strcmp(argv[i], "--release")) a.release = true;
+                else if (!strcmp(argv[i], "--emit-c")) a.emit_c = true;
+                else if (!strcmp(argv[i], "-o") && i + 1 < argc) a.output = argv[++i];
+                else {
+                    fprintf(stderr, "messer: unknown option '%s'\n", argv[i]);
+                    return 1;
+                }
+            }
+        }
+        return cmd_build(&a, run);
+    }
+
+    fprintf(stderr, "messer: unknown command '%s' (try 'messer help')\n", cmd);
     return 1;
 }

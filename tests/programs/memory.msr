@@ -1,0 +1,67 @@
+# Automatic memory: the test runner fails this file if any text buffer
+# is still alive at exit, so every path below must free what it allocates.
+
+struct Person:
+    name: txt
+    nick: txt = "none"
+
+fn describe(p: Person) -> txt:
+    return "{p.name} aka {p.nick}"
+
+var people = 0
+var log = ""
+for i in 0..100:
+    p = Person("person{i}", nick="p{i}")
+    d = describe(p)
+    if i % 10 == 0:
+        log += d + ";"
+    if i == 50:
+        continue
+    q = p
+    var r = q
+    r.name = "changed"
+    if i == 98:
+        break
+    people += 1
+print(people)
+print(log)
+
+fn pick(a: txt, b: txt, first: bool) -> txt:
+    return a if first else b
+
+var s = "x"
+for i in 0..5:
+    s = pick(s + "a", s, i % 2 == 0)
+print(s)
+
+fn nested(n: int) -> txt:
+    a = "a{n}"
+    if n > 0:
+        b = a + "b"
+        while true:
+            c = b + "c"
+            if n > 1:
+                return c
+            break
+        return b
+    return a
+
+print(nested(0), nested(1), nested(2))
+print(Person("temp").name)
+
+t1 = "shared"
+t2 = t1
+print(t1 == t2)
+
+var self_ref = "loop"
+self_ref = self_ref + self_ref
+self_ref += self_ref
+print(self_ref)
+
+# expect: 97
+# expect: person0 aka p0;person10 aka p10;person20 aka p20;person30 aka p30;person40 aka p40;person50 aka p50;person60 aka p60;person70 aka p70;person80 aka p80;person90 aka p90;
+# expect: xaaa
+# expect: a0 a1b a2bc
+# expect: temp
+# expect: true
+# expect: looplooplooploop

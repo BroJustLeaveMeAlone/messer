@@ -1,0 +1,6 @@
+match x:
+    pass
+enum Color:
+    Red
+# expect-error: 'match' is not supported yet (planned for phase 2)
+# expect-error: enums are not supported yet

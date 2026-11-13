@@ -1,0 +1,8 @@
+fn f(var a: int, b: int):
+    a += b
+var x = 1
+f(x, x)
+y = 2
+f(y, 1)
+# expect-error: 'x' is passed as var, so it can't also be used elsewhere in the same call
+# expect-error: can't pass as var 'y': it's immutable

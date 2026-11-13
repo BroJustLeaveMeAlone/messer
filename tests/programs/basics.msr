@@ -1,0 +1,38 @@
+# Numbers, operators and printing.
+
+print(1 + 2 * 3)
+print(7 / 2)
+print(7 // 2, -7 // 2)
+print(7 % 3, -7 % 3, 7 % -3)
+print(2 ** 10)
+print(2.0 ** 0.5)
+print(0.1 + 0.2)
+print(1.0, 2.5, 1e20, 1.5e-7)
+print(10 / 4 * 2)
+
+x = 5
+var y = x * 2
+y += 1
+print(x, y)
+print(-x, abs(-3), min(4, 2), max(1.5, 2))
+
+print(true and false, true or false, not true)
+print(3 < 5, 3 == 3.0, "a" < "b")
+print(0xFF, 0b1010, 0o17, 1_000_000)
+print(5 & 3, 5 | 3, 5 ^ 3, ~5, 1 << 4, -16 >> 2)
+
+# expect: 7
+# expect: 3.5
+# expect: 3 -4
+# expect: 1 2 -2
+# expect: 1024
+# expect: 1.4142135623730951
+# expect: 0.30000000000000004
+# expect: 1.0 2.5 1e+20 1.5e-07
+# expect: 5.0
+# expect: 5 11
+# expect: -5 3 2 2.0
+# expect: false true false
+# expect: true true true
+# expect: 255 10 15 1000000
+# expect: 1 7 6 -6 16 -4

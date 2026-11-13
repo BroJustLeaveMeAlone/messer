@@ -1,0 +1,5 @@
+n = 3
+if n:
+    print("yes")
+# expect-error: if condition must be bool, got int
+# expect-error: Messer has no truthiness

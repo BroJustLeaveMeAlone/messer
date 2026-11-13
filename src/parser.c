@@ -98,7 +98,9 @@ static void sync(Parser *p) {
 }
 
 static void unsupported(Parser *p, Token *t, const char *what, int phase) {
-    error_tok(p, t, "%s is not supported yet (planned for phase %d)", what, phase);
+    /* "'match' is ..." but "enums are ..." */
+    bool plural = what[strlen(what) - 1] != '\'';
+    error_tok(p, t, "%s %s not supported yet (planned for phase %d)", what, plural ? "are" : "is", phase);
 }
 
 static const char *tok_name(Token *t) { return intern(t->start, (size_t)t->length); }

@@ -1,0 +1,9 @@
+fn f(x: int:
+    return 1
+fn g():
+    pass
+y = 1 +
+if a < b < c:
+    pass
+# expect-error: expected ')' after the parameters, found ':'
+# expect-error: chained comparisons like a < b < c aren't supported

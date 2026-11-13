@@ -22,6 +22,8 @@ typedef struct Local Local;
 typedef Vec(Expr *) ExprList;
 typedef Vec(Stmt *) Block;
 typedef Vec(const char *) NameList;
+typedef Vec(StructDecl *) StructList;
+typedef Vec(ConstDecl *) ConstList;
 
 /* ------------------------------------------------------------------ */
 /* Semantic types                                                      */

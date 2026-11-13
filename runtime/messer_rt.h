@@ -1,0 +1,485 @@
+/*
+ * Messer runtime. The compiler embeds this file at the top of every
+ * generated C program, so compiled Messer programs depend on nothing but a
+ * C compiler and the C standard library.
+ *
+ * Contents: panics, reference-counted text (txt), a text builder used by
+ * print and string interpolation, checked integer arithmetic, conversions.
+ */
+
+#include <inttypes.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef MSR_OVERFLOW_CHECKS
+#define MSR_OVERFLOW_CHECKS 1
+#endif
+#ifndef MSR_SOURCE_FILE
+#define MSR_SOURCE_FILE "<program>"
+#endif
+
+/* The integer helpers are shared by signed and unsigned types, so some
+   "x < 0" checks are always false for unsigned ones. That's intended. */
+#pragma GCC diagnostic ignored "-Wtype-limits"
+
+#define MSR_FN static inline __attribute__((unused))
+#define MSR_NORETURN __attribute__((noreturn, cold))
+
+#ifdef _WIN32
+__declspec(dllimport) int __stdcall SetConsoleOutputCP(unsigned int);
+#endif
+
+static int64_t msr_live_bufs; /* live text buffers, for the leak check */
+
+/* ------------------------------------------------------------------ */
+/* Panics                                                              */
+/* ------------------------------------------------------------------ */
+
+static void msr_panicf(int line, const char *fmt, ...) MSR_NORETURN __attribute__((unused, format(printf, 2, 3)));
+static void msr_panicf(int line, const char *fmt, ...) {
+    va_list ap;
+    fflush(stdout);
+    fputs("panic: ", stderr);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    fprintf(stderr, "\n  at %s:%d\n", MSR_SOURCE_FILE, line);
+    exit(101);
+}
+
+static void msr_panic(const char *msg, int line) MSR_NORETURN __attribute__((unused));
+static void msr_panic(const char *msg, int line) { msr_panicf(line, "%s", msg); }
+
+static void *msr_alloc(size_t n) {
+    void *p = malloc(n ? n : 1);
+    if (!p) msr_panic("out of memory", 0);
+    return p;
+}
+
+/* ------------------------------------------------------------------ */
+/* txt: immutable UTF-8 text, shared through reference counting        */
+/* ------------------------------------------------------------------ */
+
+typedef struct msr_strbuf {
+    int64_t rc;
+    char data[];
+} msr_strbuf;
+
+/* A txt is a view (ptr, len) into either a literal (buf == NULL) or a
+   reference-counted buffer. Views can share a buffer (e.g. trim()). */
+typedef struct {
+    const char *ptr;
+    int64_t len;
+    msr_strbuf *buf;
+} msr_txt;
+
+#define MSR_LIT(s, n) ((msr_txt){(s), (n), NULL})
+
+MSR_FN void msr_txt_retain(msr_txt s) {
+    if (s.buf) s.buf->rc++;
+}
+
+MSR_FN void msr_txt_release(msr_txt s) {
+    if (s.buf && --s.buf->rc == 0) {
+        free(s.buf);
+        msr_live_bufs--;
+    }
+}
+
+/* New buffer of `len` bytes (plus NUL); write the bytes through *out. */
+MSR_FN msr_txt msr_txt_new(int64_t len, char **out) {
+    msr_strbuf *b = msr_alloc(sizeof(msr_strbuf) + (size_t)len + 1);
+    b->rc = 1;
+    b->data[len] = '\0';
+    msr_live_bufs++;
+    *out = b->data;
+    msr_txt t = {b->data, len, b};
+    return t;
+}
+
+MSR_FN msr_txt msr_txt_concat(msr_txt a, msr_txt b) {
+    if (a.len == 0) { msr_txt_retain(b); return b; }
+    if (b.len == 0) { msr_txt_retain(a); return a; }
+    char *p;
+    msr_txt t = msr_txt_new(a.len + b.len, &p);
+    memcpy(p, a.ptr, (size_t)a.len);
+    memcpy(p + a.len, b.ptr, (size_t)b.len);
+    return t;
+}
+
+MSR_FN bool msr_txt_eq(msr_txt a, msr_txt b) {
+    return a.len == b.len && (a.ptr == b.ptr || memcmp(a.ptr, b.ptr, (size_t)a.len) == 0);
+}
+
+/* Byte order of UTF-8 is code point order. */
+MSR_FN int msr_txt_cmp(msr_txt a, msr_txt b) {
+    int64_t n = a.len < b.len ? a.len : b.len;
+    int c = n ? memcmp(a.ptr, b.ptr, (size_t)n) : 0;
+    if (c) return c;
+    return a.len < b.len ? -1 : a.len > b.len;
+}
+
+/* Number of characters (code points). */
+MSR_FN int64_t msr_txt_len(msr_txt s) {
+    int64_t n = 0;
+    for (int64_t i = 0; i < s.len; i++) n += ((unsigned char)s.ptr[i] & 0xC0) != 0x80;
+    return n;
+}
+
+static int64_t msr_find(msr_txt s, msr_txt sub, int64_t from) {
+    if (sub.len == 0) return from;
+    for (int64_t i = from; i + sub.len <= s.len; i++)
+        if (s.ptr[i] == sub.ptr[0] && memcmp(s.ptr + i, sub.ptr, (size_t)sub.len) == 0) return i;
+    return -1;
+}
+
+MSR_FN bool msr_txt_contains(msr_txt s, msr_txt sub) { return msr_find(s, sub, 0) >= 0; }
+MSR_FN bool msr_txt_starts_with(msr_txt s, msr_txt p) {
+    return p.len <= s.len && memcmp(s.ptr, p.ptr, (size_t)p.len) == 0;
+}
+MSR_FN bool msr_txt_ends_with(msr_txt s, msr_txt p) {
+    return p.len <= s.len && memcmp(s.ptr + s.len - p.len, p.ptr, (size_t)p.len) == 0;
+}
+
+static msr_txt msr_txt_map(msr_txt s, int upper) {
+    if (s.len == 0) return s;
+    char *p;
+    msr_txt t = msr_txt_new(s.len, &p);
+    for (int64_t i = 0; i < s.len; i++) {
+        char c = s.ptr[i];
+        if (upper && c >= 'a' && c <= 'z') c = (char)(c - 32);
+        else if (!upper && c >= 'A' && c <= 'Z') c = (char)(c + 32);
+        p[i] = c;
+    }
+    return t;
+}
+MSR_FN msr_txt msr_txt_upper(msr_txt s) { return msr_txt_map(s, 1); }
+MSR_FN msr_txt msr_txt_lower(msr_txt s) { return msr_txt_map(s, 0); }
+
+/* trim() shares the original buffer: no copy. */
+MSR_FN msr_txt msr_txt_trim(msr_txt s) {
+    int64_t a = 0, b = s.len;
+    while (a < b && (s.ptr[a] == ' ' || s.ptr[a] == '\t' || s.ptr[a] == '\n' || s.ptr[a] == '\r')) a++;
+    while (b > a && (s.ptr[b - 1] == ' ' || s.ptr[b - 1] == '\t' || s.ptr[b - 1] == '\n' || s.ptr[b - 1] == '\r')) b--;
+    msr_txt t = {s.ptr + a, b - a, s.buf};
+    msr_txt_retain(t);
+    return t;
+}
+
+MSR_FN msr_txt msr_txt_replace(msr_txt s, msr_txt old, msr_txt with) {
+    if (old.len == 0 || msr_find(s, old, 0) < 0) {
+        msr_txt_retain(s);
+        return s;
+    }
+    int64_t count = 0;
+    for (int64_t i = msr_find(s, old, 0); i >= 0; i = msr_find(s, old, i + old.len)) count++;
+    int64_t len = s.len + count * (with.len - old.len);
+    if (len == 0) return MSR_LIT("", 0);
+    char *p;
+    msr_txt t = msr_txt_new(len, &p);
+    int64_t from = 0;
+    for (int64_t i = msr_find(s, old, 0); i >= 0; i = msr_find(s, old, i + old.len)) {
+        memcpy(p, s.ptr + from, (size_t)(i - from));
+        p += i - from;
+        memcpy(p, with.ptr, (size_t)with.len);
+        p += with.len;
+        from = i + old.len;
+    }
+    memcpy(p, s.ptr + from, (size_t)(s.len - from));
+    return t;
+}
+
+MSR_FN msr_txt msr_txt_repeat(msr_txt s, int64_t n, int line) {
+    if (n <= 0 || s.len == 0) return MSR_LIT("", 0);
+    if (n > INT64_MAX / s.len) msr_panic("repeat() result is too large", line);
+    char *p;
+    msr_txt t = msr_txt_new(s.len * n, &p);
+    for (int64_t i = 0; i < n; i++) memcpy(p + i * s.len, s.ptr, (size_t)s.len);
+    return t;
+}
+
+/* ------------------------------------------------------------------ */
+/* Text builder (print, interpolation, txt(x))                         */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    msr_strbuf *b; /* the builder's memory becomes the final txt buffer */
+    int64_t len, cap;
+} msr_sb;
+
+MSR_FN msr_sb msr_sb_new(void) {
+    msr_sb sb = {NULL, 0, 0};
+    return sb;
+}
+
+static void msr_sb_reserve(msr_sb *sb, int64_t extra) {
+    if (sb->len + extra + 1 <= sb->cap) return;
+    int64_t cap = sb->cap ? sb->cap * 2 : 64;
+    while (cap < sb->len + extra + 1) cap *= 2;
+    msr_strbuf *b = realloc(sb->b, sizeof(msr_strbuf) + (size_t)cap);
+    if (!b) msr_panic("out of memory", 0);
+    sb->b = b;
+    sb->cap = cap;
+}
+
+MSR_FN void msr_sb_putn(msr_sb *sb, const char *s, int64_t n) {
+    if (n <= 0) return;
+    msr_sb_reserve(sb, n);
+    memcpy(sb->b->data + sb->len, s, (size_t)n);
+    sb->len += n;
+}
+MSR_FN void msr_sb_putc(msr_sb *sb, char c) { msr_sb_putn(sb, &c, 1); }
+MSR_FN void msr_sb_cstr(msr_sb *sb, const char *s) { msr_sb_putn(sb, s, (int64_t)strlen(s)); }
+MSR_FN void msr_sb_txt(msr_sb *sb, msr_txt s) { msr_sb_putn(sb, s.ptr, s.len); }
+MSR_FN void msr_sb_bool(msr_sb *sb, bool v) { msr_sb_cstr(sb, v ? "true" : "false"); }
+
+MSR_FN void msr_sb_i64(msr_sb *sb, int64_t v) {
+    char buf[32];
+    int n = snprintf(buf, sizeof buf, "%" PRId64, v);
+    msr_sb_putn(sb, buf, n);
+}
+MSR_FN void msr_sb_u64(msr_sb *sb, uint64_t v) {
+    char buf[32];
+    int n = snprintf(buf, sizeof buf, "%" PRIu64, v);
+    msr_sb_putn(sb, buf, n);
+}
+
+/* Shortest text that reads back as the same number, like Python's repr. */
+static void msr_sb_float_shortest(msr_sb *sb, double v, int is_f32) {
+    char buf[40];
+    if (isnan(v)) { msr_sb_cstr(sb, "nan"); return; }
+    if (isinf(v)) { msr_sb_cstr(sb, v < 0 ? "-inf" : "inf"); return; }
+    int lo = is_f32 ? 6 : 15, hi = is_f32 ? 9 : 17;
+    for (int prec = lo; prec <= hi; prec++) {
+        snprintf(buf, sizeof buf, "%.*g", prec, v);
+        if (is_f32 ? (float)strtod(buf, NULL) == (float)v : strtod(buf, NULL) == v) break;
+    }
+    msr_sb_cstr(sb, buf);
+    if (!strpbrk(buf, ".en")) msr_sb_cstr(sb, ".0"); /* 3.0, not 3 */
+}
+MSR_FN void msr_sb_f64(msr_sb *sb, double v) { msr_sb_float_shortest(sb, v, 0); }
+MSR_FN void msr_sb_f32(msr_sb *sb, float v) { msr_sb_float_shortest(sb, (double)v, 1); }
+MSR_FN void msr_sb_fixed(msr_sb *sb, double v, int precision) {
+    char buf[400];
+    int n = snprintf(buf, sizeof buf, "%.*f", precision, v);
+    msr_sb_putn(sb, buf, n < (int)sizeof buf ? n : (int)sizeof buf - 1);
+}
+
+/* txt inside a struct prints quoted: Player(name="Amos") */
+MSR_FN void msr_sb_txt_repr(msr_sb *sb, msr_txt s) {
+    msr_sb_putc(sb, '"');
+    for (int64_t i = 0; i < s.len; i++) {
+        char c = s.ptr[i];
+        switch (c) {
+        case '"': msr_sb_cstr(sb, "\\\""); break;
+        case '\\': msr_sb_cstr(sb, "\\\\"); break;
+        case '\n': msr_sb_cstr(sb, "\\n"); break;
+        case '\t': msr_sb_cstr(sb, "\\t"); break;
+        case '\r': msr_sb_cstr(sb, "\\r"); break;
+        default: msr_sb_putc(sb, c);
+        }
+    }
+    msr_sb_putc(sb, '"');
+}
+
+/* Pad what was written since `start` to `width` characters. */
+MSR_FN void msr_sb_pad(msr_sb *sb, int64_t start, int width, char align, bool zero, bool numeric) {
+    int64_t chars = 0;
+    for (int64_t i = start; i < sb->len; i++) chars += ((unsigned char)sb->b->data[i] & 0xC0) != 0x80;
+    if (chars >= width) return;
+    int64_t pad = width - chars;
+    if (!align) align = numeric ? '>' : '<';
+    if (zero && numeric) align = '=';
+    int64_t left = align == '<' ? 0 : align == '^' ? pad / 2 : pad;
+    int64_t right = pad - left;
+    msr_sb_reserve(sb, pad);
+    char *d = sb->b->data;
+    int64_t at = start;
+    if (align == '=' && sb->len > start && (d[start] == '-' || d[start] == '+')) at++; /* zeros after the sign */
+    memmove(d + at + left, d + at, (size_t)(sb->len - at));
+    memset(d + at, align == '=' ? '0' : ' ', (size_t)left);
+    sb->len += left;
+    memset(d + sb->len, ' ', (size_t)right);
+    sb->len += right;
+}
+
+MSR_FN msr_txt msr_sb_finish(msr_sb *sb) {
+    if (sb->len == 0) {
+        free(sb->b);
+        return MSR_LIT("", 0);
+    }
+    sb->b->rc = 1;
+    sb->b->data[sb->len] = '\0';
+    msr_live_bufs++;
+    msr_txt t = {sb->b->data, sb->len, sb->b};
+    return t;
+}
+
+MSR_FN void msr_sb_println(msr_sb *sb) {
+    msr_sb_putc(sb, '\n');
+    fwrite(sb->b->data, 1, (size_t)sb->len, stdout);
+    free(sb->b);
+}
+
+/* ------------------------------------------------------------------ */
+/* Input                                                               */
+/* ------------------------------------------------------------------ */
+
+MSR_FN msr_txt msr_input(msr_txt prompt) {
+    fwrite(prompt.ptr, 1, (size_t)prompt.len, stdout);
+    fflush(stdout);
+    msr_sb sb = msr_sb_new();
+    int c;
+    while ((c = getchar()) != EOF && c != '\n') msr_sb_putc(&sb, (char)c);
+    if (sb.len > 0 && sb.b->data[sb.len - 1] == '\r') sb.len--;
+    return msr_sb_finish(&sb);
+}
+
+/* ------------------------------------------------------------------ */
+/* Checked integer arithmetic                                          */
+/* ------------------------------------------------------------------ */
+
+#if MSR_OVERFLOW_CHECKS
+#define MSR_ARITH(NAME, BUILTIN, SYM, CT, UT)                                    \
+    MSR_FN CT msr_##NAME(CT a, CT b, int line) {                                \
+        CT r;                                                                    \
+        if (BUILTIN(a, b, &r)) msr_panic("integer overflow in " SYM, line);       \
+        return r;                                                                \
+    }
+#else
+#define MSR_ARITH(NAME, BUILTIN, SYM, CT, UT)                                    \
+    MSR_FN CT msr_##NAME(CT a, CT b, int line) {                                \
+        (void)line;                                                              \
+        CT r;                                                                    \
+        BUILTIN(a, b, &r);                                                       \
+        return r;                                                                \
+    }
+#endif
+
+#define MSR_INT_OPS(T, CT, UT, MIN, BITS, SIGNED)                                         \
+    MSR_ARITH(add_##T, __builtin_add_overflow, "+", CT, UT)                                \
+    MSR_ARITH(sub_##T, __builtin_sub_overflow, "-", CT, UT)                                \
+    MSR_ARITH(mul_##T, __builtin_mul_overflow, "*", CT, UT)                                \
+    MSR_FN CT msr_neg_##T(CT a, int line) {                                                \
+        CT r;                                                                              \
+        if (__builtin_sub_overflow((CT)0, a, &r) && MSR_OVERFLOW_CHECKS)                   \
+            msr_panic("integer overflow in -", line);                                      \
+        return r;                                                                          \
+    }                                                                                      \
+    MSR_FN CT msr_floordiv_##T(CT a, CT b, int line) {                                     \
+        if (b == 0) msr_panic("division by zero", line);                                   \
+        if (SIGNED && a == (CT)(MIN) && b == (CT)-1) {                                     \
+            if (MSR_OVERFLOW_CHECKS) msr_panic("integer overflow in //", line);            \
+            return a;                                                                      \
+        }                                                                                  \
+        CT q = (CT)(a / b);                                                                \
+        if (SIGNED && (a % b != 0) && ((a < 0) != (b < 0))) q--;                           \
+        return q;                                                                          \
+    }                                                                                      \
+    MSR_FN CT msr_mod_##T(CT a, CT b, int line) {                                          \
+        if (b == 0) msr_panic("modulo by zero", line);                                     \
+        if (SIGNED && b == (CT)-1) return 0;                                               \
+        CT r = (CT)(a % b);                                                                \
+        if (SIGNED && r != 0 && ((r < 0) != (b < 0))) r = (CT)(r + b);                     \
+        return r;                                                                          \
+    }                                                                                      \
+    MSR_FN double msr_div_##T(CT a, CT b, int line) {                                      \
+        if (b == 0) msr_panic("division by zero", line);                                   \
+        return (double)a / (double)b;                                                      \
+    }                                                                                      \
+    MSR_FN CT msr_pow_##T(CT base, CT exp, int line) {                                     \
+        if (SIGNED && exp < 0) msr_panic("negative exponent in ** on integers; use floats", line); \
+        CT r = 1;                                                                          \
+        while (exp) {                                                                      \
+            if (exp & 1) r = msr_mul_##T(r, base, line);                                   \
+            exp = (CT)(exp >> 1);                                                          \
+            if (exp) base = msr_mul_##T(base, base, line);                                 \
+        }                                                                                  \
+        return r;                                                                          \
+    }                                                                                      \
+    MSR_FN CT msr_shl_##T(CT a, int64_t b, int line) {                                     \
+        if (b < 0 || b >= BITS) msr_panic("shift amount out of range", line);              \
+        return (CT)((UT)a << b);                                                           \
+    }                                                                                      \
+    MSR_FN CT msr_shr_##T(CT a, int64_t b, int line) {                                     \
+        if (b < 0 || b >= BITS) msr_panic("shift amount out of range", line);              \
+        return (CT)(a >> b);                                                               \
+    }                                                                                      \
+    MSR_FN CT msr_abs_##T(CT a, int line) {                                                \
+        if (SIGNED && a < 0) return msr_neg_##T(a, line);                                  \
+        return a;                                                                          \
+    }                                                                                      \
+    MSR_FN CT msr_min_##T(CT a, CT b) { return a < b ? a : b; }                            \
+    MSR_FN CT msr_max_##T(CT a, CT b) { return a > b ? a : b; }                            \
+    MSR_FN CT msr_##T##_from_i64(int64_t v, int line) {                                    \
+        if (SIGNED ? (v < (int64_t)(MIN) || v > (int64_t)((UT)~(UT)0 >> 1))                \
+                   : (v < 0 || (uint64_t)v > (uint64_t)(UT)~(UT)0))                        \
+            msr_panicf(line, "%" PRId64 " doesn't fit in " #T, v);                          \
+        return (CT)v;                                                                      \
+    }                                                                                      \
+    MSR_FN CT msr_##T##_from_u64(uint64_t v, int line) {                                   \
+        if (v > (SIGNED ? (uint64_t)((UT)~(UT)0 >> 1) : (uint64_t)(UT)~(UT)0))             \
+            msr_panicf(line, "%" PRIu64 " doesn't fit in " #T, v);                          \
+        return (CT)v;                                                                      \
+    }                                                                                      \
+    MSR_FN CT msr_##T##_from_f64(double v, int line) {                                     \
+        double t = trunc(v);                                                               \
+        double lo = SIGNED ? -ldexp(1.0, BITS - 1) : 0.0;                                  \
+        double hi = SIGNED ? ldexp(1.0, BITS - 1) : ldexp(1.0, BITS);                      \
+        if (!(t >= lo && t < hi)) msr_panicf(line, "%g doesn't fit in " #T, v);             \
+        return (CT)t;                                                                      \
+    }
+
+MSR_INT_OPS(i8, int8_t, uint8_t, INT8_MIN, 8, 1)
+MSR_INT_OPS(i16, int16_t, uint16_t, INT16_MIN, 16, 1)
+MSR_INT_OPS(i32, int32_t, uint32_t, INT32_MIN, 32, 1)
+MSR_INT_OPS(i64, int64_t, uint64_t, INT64_MIN, 64, 1)
+MSR_INT_OPS(u8, uint8_t, uint8_t, 0, 8, 0)
+MSR_INT_OPS(u16, uint16_t, uint16_t, 0, 16, 0)
+MSR_INT_OPS(u32, uint32_t, uint32_t, 0, 32, 0)
+MSR_INT_OPS(u64, uint64_t, uint64_t, 0, 64, 0)
+
+/* Python-style float // and %: the result has the sign of the divisor. */
+MSR_FN double msr_floordiv_f64(double a, double b) { return floor(a / b); }
+MSR_FN float msr_floordiv_f32(float a, float b) { return floorf(a / b); }
+MSR_FN double msr_mod_f64(double a, double b) {
+    double r = fmod(a, b);
+    if (r != 0 && ((r < 0) != (b < 0))) r += b;
+    return r;
+}
+MSR_FN float msr_mod_f32(float a, float b) {
+    float r = fmodf(a, b);
+    if (r != 0 && ((r < 0) != (b < 0))) r += b;
+    return r;
+}
+MSR_FN double msr_min_f64(double a, double b) { return a < b ? a : b; }
+MSR_FN double msr_max_f64(double a, double b) { return a > b ? a : b; }
+MSR_FN float msr_min_f32(float a, float b) { return a < b ? a : b; }
+MSR_FN float msr_max_f32(float a, float b) { return a > b ? a : b; }
+
+/* ------------------------------------------------------------------ */
+/* Program start and end                                               */
+/* ------------------------------------------------------------------ */
+
+MSR_FN void msr_rt_init(int argc, char **argv) {
+    (void)argc;
+    (void)argv;
+#ifdef _WIN32
+    SetConsoleOutputCP(65001); /* UTF-8 */
+#endif
+    setvbuf(stdout, NULL, _IOFBF, 1 << 16);
+}
+
+MSR_FN int msr_rt_exit(int code) {
+    fflush(stdout);
+    if (getenv("MESSER_CHECK_LEAKS") && msr_live_bufs != 0) {
+        fprintf(stderr, "leak check: %" PRId64 " text buffer(s) still alive at exit\n", msr_live_bufs);
+        return 102;
+    }
+    return code;
+}

@@ -3,33 +3,47 @@
 CC     = gcc
 CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -O2
 
-SRC = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/check.c
-HDR = src/token.h src/lexer.h src/common.h src/ast.h src/parser.h src/check.h
-
 ifeq ($(OS),Windows_NT)
     EXE = .exe
 else
     EXE =
 endif
 
-MESSER = build/messer$(EXE)
-TESTS  = build/test_lexer$(EXE)
+CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/check.c src/codegen.c src/process.c
+HDR  = $(wildcard src/*.h)
 
-.PHONY: all test clean
+MESSER  = build/messer$(EXE)
+EMBED   = build/embed$(EXE)
+RUNTIME = build/runtime_embed.c
+TESTS   = build/test_lexer$(EXE)
+
+.PHONY: all test test-lexer test-programs clean
 
 all: $(MESSER)
 
-$(MESSER): $(SRC) src/main.c $(HDR) | build
-	$(CC) $(CFLAGS) -o $@ $(SRC) src/main.c
+$(MESSER): $(CORE) src/main.c $(HDR) $(RUNTIME) | build
+	$(CC) $(CFLAGS) -Isrc -o $@ $(CORE) src/main.c $(RUNTIME)
 
-$(TESTS): $(SRC) tests/test_lexer.c $(HDR) | build
-	$(CC) $(CFLAGS) -Isrc -o $@ $(SRC) tests/test_lexer.c
+# The runtime is compiled into the messer executable as a byte array.
+$(RUNTIME): runtime/messer_rt.h $(EMBED) | build
+	$(EMBED) runtime/messer_rt.h $@ messer_runtime
 
-test: $(TESTS)
+$(EMBED): tools/embed.c | build
+	$(CC) -O2 -o $@ tools/embed.c
+
+$(TESTS): src/token.c src/lexer.c tests/test_lexer.c $(HDR) | build
+	$(CC) $(CFLAGS) -Isrc -o $@ src/token.c src/lexer.c tests/test_lexer.c
+
+test: test-lexer test-programs
+
+test-lexer: $(TESTS)
 	$(TESTS)
+
+test-programs: $(MESSER)
+	$(MESSER) test tests/programs
 
 build:
 	mkdir build
 
 clean:
-	-rm -f $(MESSER) $(TESTS)
+	-rm -f build/*

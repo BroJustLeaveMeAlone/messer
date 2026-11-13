@@ -1,0 +1,4 @@
+count = 1
+count = 2
+# expect-error: can't change 'count': it's immutable
+# expect-error: declare it with 'var count = ...'

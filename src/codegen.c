@@ -1,0 +1,1194 @@
+/*
+ * C code generation.
+ *
+ * Every Messer function becomes a C function. Expressions are lowered so
+ * that anything with an effect (calls) is evaluated into a temporary in
+ * source order; pure arithmetic stays inline for readability.
+ *
+ * Memory (phase 1): numbers, bools and structs of them live on the stack.
+ * txt (and structs containing txt) are reference counted, and the compiler
+ * inserts every retain/release:
+ *   - a value that is stored (variable, field, return) must be "owned" (+1);
+ *     reading a variable gives a "borrowed" value, which gets retained when
+ *     stored, while fresh results (calls, concatenation) are moved for free
+ *   - temporaries are released at the end of their statement
+ *   - variables are released when their block ends, and on return/break/
+ *     continue for every block being left
+ */
+
+#include "codegen.h"
+
+#include <math.h>
+#include <string.h>
+
+#include "check.h"
+
+extern const char messer_runtime[];
+extern const unsigned long messer_runtime_len;
+
+typedef struct {
+    const char *name;
+    Type *type;
+} Owned;
+
+typedef struct {
+    const char *code;
+    bool owned;  /* a +1 temporary registered for release */
+    bool stable; /* can't be changed by later code: temps, literals, constants */
+} CVal;
+
+typedef struct {
+    Arena *arena;
+    Module *mod;
+    const CodegenOptions *opts;
+    StrBuf *out;
+    int indent;
+    int tmp;
+    FnDecl *fn;
+    Vec(Owned) temps;  /* owned temporaries awaiting release */
+    Vec(Owned) locals; /* managed variables in scope, innermost last */
+    Vec(int) scopes;   /* locals.len at the start of each open block */
+    Vec(int) loops;    /* index into scopes of each enclosing loop body */
+} Gen;
+
+static CVal gen_expr(Gen *g, Expr *e);
+static void gen_block(Gen *g, Block *b);
+
+/* ------------------------------------------------------------------ */
+/* Output helpers                                                      */
+/* ------------------------------------------------------------------ */
+
+static void emit(Gen *g, const char *fmt, ...) {
+    for (int i = 0; i < g->indent; i++) sb_puts(g->out, "    ");
+    va_list ap;
+    va_start(ap, fmt);
+    sb_vprintf(g->out, fmt, ap);
+    va_end(ap);
+    sb_putc(g->out, '\n');
+}
+
+#define F(...) arena_printf(g->arena, __VA_ARGS__)
+
+static CVal val(const char *code, bool stable) {
+    CVal v = {code, false, stable};
+    return v;
+}
+
+static const char *new_tmp(Gen *g) { return F("_t%d", ++g->tmp); }
+
+/* ------------------------------------------------------------------ */
+/* Names and types                                                     */
+/* ------------------------------------------------------------------ */
+
+/* User names may be any UTF-8; C identifiers must be ASCII. */
+static const char *mangle(Gen *g, const char *prefix, const char *name) {
+    StrBuf sb = {0};
+    sb_puts(&sb, prefix);
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+        if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || (*p >= '0' && *p <= '9') || *p == '_')
+            sb_putc(&sb, (char)*p);
+        else
+            sb_printf(&sb, "_x%02X", *p);
+    }
+    const char *r = arena_strndup(g->arena, sb_cstr(&sb), sb.len);
+    sb_free(&sb);
+    return r;
+}
+
+static const char *struct_name(Gen *g, StructDecl *sd) { return mangle(g, "S_", sd->name); }
+static const char *field_name(Gen *g, const char *name) { return mangle(g, "m_", name); }
+static const char *local_name(Gen *g, Local *l) { return mangle(g, "v_", l->name); }
+static const char *const_name(Gen *g, ConstDecl *c) { return mangle(g, "c_", c->name); }
+
+static const char *fn_name(Gen *g, FnDecl *fn) {
+    if (fn->owner) return F("%s__%s", struct_name(g, fn->owner), mangle(g, "", fn->name));
+    return mangle(g, "fn_", fn->name);
+}
+
+static const char *ctype(Gen *g, Type *t) {
+    switch (t->kind) {
+    case TY_VOID: return "void";
+    case TY_BOOL: return "bool";
+    case TY_TXT: return "msr_txt";
+    case TY_FLOAT: return t->bits == 32 ? "float" : "double";
+    case TY_INT: return F("%sint%d_t", t->is_signed ? "" : "u", t->bits);
+    case TY_STRUCT: return struct_name(g, t->decl);
+    default: return "int";
+    }
+}
+
+/* Suffix of runtime helpers: msr_add_i64, msr_floordiv_f32 ... */
+static const char *tsuffix(Gen *g, Type *t) {
+    if (t->kind == TY_FLOAT) return t->bits == 32 ? "f32" : "f64";
+    return F("%c%d", t->is_signed ? 'i' : 'u', t->bits);
+}
+
+static const char *cast(Gen *g, const char *code, Type *from, Type *to) {
+    if (from == to || !from || !to) return code;
+    return F("((%s)(%s))", ctype(g, to), code);
+}
+
+/* ------------------------------------------------------------------ */
+/* Literals                                                            */
+/* ------------------------------------------------------------------ */
+
+static const char *int_literal(Gen *g, uint64_t v, bool neg, Type *t) {
+    unsigned long long u = (unsigned long long)v;
+    if (t->kind == TY_FLOAT) return F("%s%llu.0%s", neg ? "-" : "", u, t->bits == 32 ? "f" : "");
+    if (t->is_signed && t->bits == 64) {
+        if (neg && v == (uint64_t)1 << 63) return "INT64_MIN";
+        return F("%sINT64_C(%llu)", neg ? "-" : "", u);
+    }
+    if (!t->is_signed && t->bits == 64) return F("UINT64_C(%llu)", u);
+    return F("((%s)%s%llu)", ctype(g, t), neg ? "-" : "", u);
+}
+
+static const char *float_literal(Gen *g, double v, Type *t) {
+    bool f32 = t->bits == 32;
+    if (isinf(v)) return f32 ? "HUGE_VALF" : "HUGE_VAL";
+    char buf[64];
+    snprintf(buf, sizeof buf, "%.17g", v);
+    if (!strpbrk(buf, ".eE")) strcat(buf, ".0");
+    return F("%s%s", buf, f32 ? "f" : "");
+}
+
+/* A C string literal for arbitrary bytes. */
+static const char *c_string(Gen *g, const char *s, int n) {
+    StrBuf sb = {0};
+    sb_putc(&sb, '"');
+    for (int i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '"' || c == '\\') {
+            sb_putc(&sb, '\\');
+            sb_putc(&sb, (char)c);
+        } else if (c == '?') {
+            sb_puts(&sb, "\\?"); /* no trigraphs */
+        } else if (c >= 0x20 && c < 0x7f) {
+            sb_putc(&sb, (char)c);
+        } else {
+            sb_printf(&sb, "\\%03o", c);
+        }
+    }
+    sb_putc(&sb, '"');
+    const char *r = arena_strndup(g->arena, sb_cstr(&sb), sb.len);
+    sb_free(&sb);
+    return r;
+}
+
+/* ------------------------------------------------------------------ */
+/* Ownership                                                           */
+/* ------------------------------------------------------------------ */
+
+static void emit_retain(Gen *g, Type *t, const char *lv) {
+    if (t->kind == TY_TXT) emit(g, "msr_txt_retain(%s);", lv);
+    else if (t->kind == TY_STRUCT && t->decl->is_managed) emit(g, "%s__retain(&%s);", struct_name(g, t->decl), lv);
+}
+
+static void emit_release(Gen *g, Type *t, const char *lv) {
+    if (t->kind == TY_TXT) emit(g, "msr_txt_release(%s);", lv);
+    else if (t->kind == TY_STRUCT && t->decl->is_managed) emit(g, "%s__release(&%s);", struct_name(g, t->decl), lv);
+}
+
+/* Evaluate `init` into a new temporary. */
+static CVal hoist(Gen *g, Type *t, const char *init, bool owned) {
+    const char *n = new_tmp(g);
+    emit(g, "%s %s = %s;", ctype(g, t), n, init);
+    CVal v = {n, false, true};
+    if (owned && type_is_managed(t)) {
+        Owned o = {n, t};
+        vec_push(&g->temps, o);
+        v.owned = true;
+    }
+    return v;
+}
+
+static int stmt_begin(Gen *g) { return g->temps.len; }
+
+static void stmt_end(Gen *g, int mark) {
+    for (int i = g->temps.len - 1; i >= mark; i--) emit_release(g, g->temps.items[i].type, g->temps.items[i].name);
+    g->temps.len = mark;
+}
+
+/* Take an owned temporary out of the release list (it's being stored). */
+static bool take_temp(Gen *g, const char *code) {
+    for (int i = g->temps.len - 1; i >= 0; i--)
+        if (g->temps.items[i].name == code) {
+            memmove(&g->temps.items[i], &g->temps.items[i + 1], sizeof(Owned) * (size_t)(g->temps.len - i - 1));
+            g->temps.len--;
+            return true;
+        }
+    return false;
+}
+
+/* Copy a value into a temporary so later code can't change it under us.
+   Managed values are retained (and released at the end of the statement). */
+static CVal materialize(Gen *g, CVal v, Type *t) {
+    if (v.stable || t->kind == TY_VOID) return v;
+    if (type_is_managed(t)) {
+        CVal r = hoist(g, t, v.code, false);
+        emit_retain(g, t, r.code);
+        Owned o = {r.code, t};
+        vec_push(&g->temps, o);
+        r.owned = true;
+        return r;
+    }
+    return hoist(g, t, v.code, false);
+}
+
+/* Evaluate e to a +1 value that the caller will store. */
+static const char *gen_owned(Gen *g, Expr *e) {
+    CVal v = gen_expr(g, e);
+    if (!type_is_managed(e->type)) return v.code;
+    if (v.owned && take_temp(g, v.code)) return v.code;
+    CVal r = hoist(g, e->type, v.code, false);
+    emit_retain(g, e->type, r.code);
+    return r.code;
+}
+
+static void scope_push(Gen *g) { vec_push(&g->scopes, g->locals.len); }
+
+/* Release managed locals declared after `mark` (innermost first). */
+static void release_locals_from(Gen *g, int mark) {
+    for (int i = g->locals.len - 1; i >= mark; i--) emit_release(g, g->locals.items[i].type, g->locals.items[i].name);
+}
+
+static void scope_pop(Gen *g, bool emit_releases) {
+    int mark = g->scopes.items[--g->scopes.len];
+    if (emit_releases) release_locals_from(g, mark);
+    g->locals.len = mark;
+}
+
+static void add_local(Gen *g, const char *name, Type *t) {
+    if (!type_is_managed(t)) return;
+    Owned o = {name, t};
+    vec_push(&g->locals, o);
+}
+
+/* ------------------------------------------------------------------ */
+/* Expression helpers                                                  */
+/* ------------------------------------------------------------------ */
+
+static bool has_call(Expr *e) {
+    if (!e) return false;
+    switch (e->kind) {
+    case EX_CALL: return true;
+    case EX_UNARY: return has_call(e->as.unary.operand);
+    case EX_BINARY: return has_call(e->as.binary.left) || has_call(e->as.binary.right);
+    case EX_COND: return has_call(e->as.cond.cond) || has_call(e->as.cond.then) || has_call(e->as.cond.els);
+    case EX_FIELD: return has_call(e->as.field.object);
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++)
+            if (has_call(e->as.interp.parts.items[i].expr)) return true;
+        return false;
+    default: return false;
+    }
+}
+
+/* Simple enough to evaluate eagerly: no calls, nothing that can panic. */
+static bool is_trivial(Expr *e) {
+    switch (e->kind) {
+    case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_STRING: case EX_NAME:
+        return true;
+    case EX_FIELD:
+        return is_trivial(e->as.field.object);
+    case EX_UNARY:
+        return e->as.unary.op == TOK_NOT && is_trivial(e->as.unary.operand);
+    case EX_BINARY:
+        switch (e->as.binary.op) {
+        case TOK_EQEQ: case TOK_BANGEQ: case TOK_LT: case TOK_LE: case TOK_GT: case TOK_GE:
+        case TOK_AND: case TOK_OR:
+            return is_trivial(e->as.binary.left) && is_trivial(e->as.binary.right);
+        default:
+            return false;
+        }
+    default:
+        return false;
+    }
+}
+
+/* An assignable C expression for a name or field chain. */
+static const char *gen_lvalue(Gen *g, Expr *e) {
+    if (e->kind == EX_FIELD) return F("(%s).%s", gen_lvalue(g, e->as.field.object), field_name(g, e->as.field.name));
+    switch (e->as.name.ref) {
+    case REF_LOCAL: {
+        Local *l = e->as.name.local;
+        return l->by_ref ? F("(*%s)", local_name(g, l)) : local_name(g, l);
+    }
+    case REF_SELF: return "(*self)";
+    case REF_FIELD: return F("self->%s", field_name(g, g->fn->owner->fields.items[e->as.name.field].name));
+    case REF_CONST: return const_name(g, e->as.name.cnst);
+    default: return "0";
+    }
+}
+
+static bool is_lvalue(Expr *e) {
+    while (e->kind == EX_FIELD) e = e->as.field.object;
+    return e->kind == EX_NAME && (e->as.name.ref == REF_LOCAL || e->as.name.ref == REF_SELF ||
+                                  e->as.name.ref == REF_FIELD || e->as.name.ref == REF_CONST);
+}
+
+static const char *binop(Gen *g, TokenKind op, Type *ot, const char *a, const char *b, int line) {
+    bool isint = ot->kind == TY_INT;
+    bool istxt = ot->kind == TY_TXT;
+    const char *s = (isint || ot->kind == TY_FLOAT) ? tsuffix(g, ot) : "";
+    bool f32 = ot->kind == TY_FLOAT && ot->bits == 32;
+    switch (op) {
+    case TOK_PLUS:
+        if (istxt) return F("msr_txt_concat(%s, %s)", a, b);
+        return isint ? F("msr_add_%s(%s, %s, %d)", s, a, b, line) : F("(%s + %s)", a, b);
+    case TOK_MINUS: return isint ? F("msr_sub_%s(%s, %s, %d)", s, a, b, line) : F("(%s - %s)", a, b);
+    case TOK_STAR: return isint ? F("msr_mul_%s(%s, %s, %d)", s, a, b, line) : F("(%s * %s)", a, b);
+    case TOK_SLASH: return isint ? F("msr_div_%s(%s, %s, %d)", s, a, b, line) : F("(%s / %s)", a, b);
+    case TOK_SLASHSLASH:
+        return isint ? F("msr_floordiv_%s(%s, %s, %d)", s, a, b, line) : F("msr_floordiv_%s(%s, %s)", s, a, b);
+    case TOK_PERCENT:
+        return isint ? F("msr_mod_%s(%s, %s, %d)", s, a, b, line) : F("msr_mod_%s(%s, %s)", s, a, b);
+    case TOK_STARSTAR:
+        return isint ? F("msr_pow_%s(%s, %s, %d)", s, a, b, line) : F("%s(%s, %s)", f32 ? "powf" : "pow", a, b);
+    case TOK_AMP: return F("((%s)(%s & %s))", ctype(g, ot), a, b);
+    case TOK_PIPE: return F("((%s)(%s | %s))", ctype(g, ot), a, b);
+    case TOK_CARET: return F("((%s)(%s ^ %s))", ctype(g, ot), a, b);
+    case TOK_SHL: return F("msr_shl_%s(%s, (int64_t)(%s), %d)", s, a, b, line);
+    case TOK_SHR: return F("msr_shr_%s(%s, (int64_t)(%s), %d)", s, a, b, line);
+    case TOK_EQEQ: return istxt ? F("msr_txt_eq(%s, %s)", a, b) : F("(%s == %s)", a, b);
+    case TOK_BANGEQ: return istxt ? F("(!msr_txt_eq(%s, %s))", a, b) : F("(%s != %s)", a, b);
+    case TOK_LT: return istxt ? F("(msr_txt_cmp(%s, %s) < 0)", a, b) : F("(%s < %s)", a, b);
+    case TOK_LE: return istxt ? F("(msr_txt_cmp(%s, %s) <= 0)", a, b) : F("(%s <= %s)", a, b);
+    case TOK_GT: return istxt ? F("(msr_txt_cmp(%s, %s) > 0)", a, b) : F("(%s > %s)", a, b);
+    case TOK_GE: return istxt ? F("(msr_txt_cmp(%s, %s) >= 0)", a, b) : F("(%s >= %s)", a, b);
+    default: return "0";
+    }
+}
+
+/* Append a value to a text builder (sbp is a msr_sb pointer expression). */
+static void gen_append(Gen *g, const char *sbp, const char *code, Type *t, const char *spec, bool repr) {
+    FormatSpec fs = {0, false, 0, -1};
+    if (spec) parse_format_spec(spec, &fs);
+    const char *start = NULL;
+    if (fs.width > 0) {
+        start = new_tmp(g);
+        emit(g, "int64_t %s = (%s)->len;", start, sbp);
+    }
+    switch (t->kind) {
+    case TY_BOOL: emit(g, "msr_sb_bool(%s, %s);", sbp, code); break;
+    case TY_INT:
+        if (t->is_signed) emit(g, "msr_sb_i64(%s, (int64_t)(%s));", sbp, code);
+        else emit(g, "msr_sb_u64(%s, (uint64_t)(%s));", sbp, code);
+        break;
+    case TY_FLOAT:
+        if (fs.precision >= 0) emit(g, "msr_sb_fixed(%s, (double)(%s), %d);", sbp, code, fs.precision);
+        else emit(g, "msr_sb_%s(%s, %s);", t->bits == 32 ? "f32" : "f64", sbp, code);
+        break;
+    case TY_TXT: emit(g, repr ? "msr_sb_txt_repr(%s, %s);" : "msr_sb_txt(%s, %s);", sbp, code); break;
+    case TY_STRUCT: emit(g, "%s__repr(%s, &%s);", struct_name(g, t->decl), sbp, code); break;
+    default: break;
+    }
+    if (start) {
+        char align = fs.align ? fs.align : 0;
+        emit(g, "msr_sb_pad(%s, %s, %d, %s, %s, %s);", sbp, start, fs.width,
+             align ? F("'%c'", align) : "0", fs.zero ? "true" : "false", type_is_numeric(t) ? "true" : "false");
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Calls                                                               */
+/* ------------------------------------------------------------------ */
+
+/* Evaluate argument expressions left to right; values that later calls could
+   change are copied first. */
+static void gen_args(Gen *g, Expr **exprs, int n, CVal *out, bool retain_managed) {
+    for (int i = 0; i < n; i++) {
+        bool later_calls = false;
+        for (int j = i + 1; j < n; j++)
+            if (exprs[j] && has_call(exprs[j])) later_calls = true;
+        if (!exprs[i]) continue;
+        CVal v = gen_expr(g, exprs[i]);
+        if (later_calls || (retain_managed && type_is_managed(exprs[i]->type) && !v.owned))
+            v = materialize(g, v, exprs[i]->type);
+        out[i] = v;
+    }
+}
+
+static CVal gen_user_call(Gen *g, Expr *e) {
+    FnDecl *fn = e->as.call.fn;
+    int n = e->as.call.args.len;
+    StrBuf args = {0};
+
+    if (fn->owner) {
+        Expr *recv = e->as.call.receiver;
+        if (!recv) {
+            sb_puts(&args, "self");
+        } else if (is_lvalue(recv)) {
+            sb_printf(&args, "&%s", gen_lvalue(g, recv));
+        } else {
+            CVal r = gen_expr(g, recv);
+            if (!r.stable) r = hoist(g, recv->type, r.code, false);
+            sb_printf(&args, "&%s", r.code);
+        }
+    }
+
+    Expr **exprs = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
+    CVal *vals = arena_alloc(g->arena, sizeof(CVal) * (size_t)(n + 1));
+    for (int i = 0; i < n; i++) exprs[i] = fn->params.items[i].is_var ? NULL : e->as.call.args.items[i].value;
+    gen_args(g, exprs, n, vals, e->as.call.has_var_arg);
+
+    for (int i = 0; i < n; i++) {
+        Param *p = &fn->params.items[i];
+        Expr *a = e->as.call.args.items[i].value;
+        if (args.len) sb_puts(&args, ", ");
+        if (p->is_var) {
+            sb_printf(&args, "&%s", gen_lvalue(g, a));
+        } else if (p->local->by_ref) {
+            const char *code = vals[i].code;
+            if (!vals[i].stable && !is_lvalue(a)) code = hoist(g, a->type, code, false).code;
+            sb_printf(&args, "&%s", code);
+        } else {
+            sb_puts(&args, cast(g, vals[i].code, a->type, p->local->type));
+        }
+    }
+    const char *call = F("%s(%s)", fn_name(g, fn), sb_cstr(&args));
+    sb_free(&args);
+    if (fn->ret->kind == TY_VOID) {
+        emit(g, "%s;", call);
+        return val("", true);
+    }
+    return hoist(g, fn->ret, call, true);
+}
+
+static CVal gen_construct(Gen *g, Expr *e) {
+    StructDecl *sd = e->as.call.strukt;
+    if (sd->fields.len == 0) return hoist(g, sd->type, F("(%s){0}", struct_name(g, sd)), true);
+    StrBuf init = {0};
+    sb_printf(&init, "(%s){", struct_name(g, sd));
+    /* evaluate in field order; owned values move into the struct */
+    for (int f = 0; f < sd->fields.len; f++) {
+        Field *fd = &sd->fields.items[f];
+        Expr *v = e->as.call.field_values[f] ? e->as.call.field_values[f] : fd->default_value;
+        bool later_calls = false;
+        for (int k = f + 1; k < sd->fields.len; k++) {
+            Expr *w = e->as.call.field_values[k] ? e->as.call.field_values[k] : sd->fields.items[k].default_value;
+            if (has_call(w)) later_calls = true;
+        }
+        const char *code;
+        if (type_is_managed(fd->type)) {
+            code = gen_owned(g, v);
+        } else {
+            CVal c = gen_expr(g, v);
+            if (later_calls) c = materialize(g, c, v->type);
+            code = cast(g, c.code, v->type, fd->type);
+        }
+        sb_printf(&init, "%s.%s = %s", f ? ", " : "", field_name(g, fd->name), code);
+    }
+    sb_putc(&init, '}');
+    CVal r = hoist(g, sd->type, F("%s", sb_cstr(&init)), true);
+    sb_free(&init);
+    return r;
+}
+
+static CVal gen_to_txt(Gen *g, Expr *arg) {
+    CVal v = gen_expr(g, arg);
+    if (arg->type->kind == TY_TXT) {
+        if (v.owned) return v;
+        CVal r = hoist(g, &type_txt, v.code, false);
+        emit_retain(g, &type_txt, r.code);
+        Owned o = {r.code, &type_txt};
+        vec_push(&g->temps, o);
+        r.owned = true;
+        return r;
+    }
+    const char *sb = new_tmp(g);
+    emit(g, "msr_sb %s = msr_sb_new();", sb);
+    gen_append(g, F("&%s", sb), v.code, arg->type, NULL, false);
+    return hoist(g, &type_txt, F("msr_sb_finish(&%s)", sb), true);
+}
+
+static CVal gen_convert(Gen *g, Expr *e) {
+    Type *to = e->as.call.conv;
+    Expr *arg = e->as.call.args.items[0].value;
+    if (to->kind == TY_TXT) return gen_to_txt(g, arg);
+    Type *from = arg->type;
+    CVal v = gen_expr(g, arg);
+    if (from == to) return v;
+    const char *ct = ctype(g, to);
+    if (to->kind == TY_FLOAT || from->kind == TY_BOOL) return val(F("((%s)(%s))", ct, v.code), v.stable);
+    /* to an integer type */
+    if (from->kind == TY_FLOAT)
+        return hoist(g, to, F("msr_%s_from_f64((double)(%s), %d)", tsuffix(g, to), v.code, e->line), false);
+    if (from->kind == TY_INT) {
+        bool widening = (from->is_signed == to->is_signed && to->bits >= from->bits) ||
+                        (!from->is_signed && to->is_signed && to->bits > from->bits);
+        if (widening) return val(F("((%s)(%s))", ct, v.code), v.stable);
+        if (from->is_signed)
+            return hoist(g, to, F("msr_%s_from_i64((int64_t)(%s), %d)", tsuffix(g, to), v.code, e->line), false);
+        return hoist(g, to, F("msr_%s_from_u64((uint64_t)(%s), %d)", tsuffix(g, to), v.code, e->line), false);
+    }
+    return v;
+}
+
+static CVal gen_builtin(Gen *g, Expr *e) {
+    int n = e->as.call.args.len;
+    Expr *recv = e->as.call.receiver;
+    Expr *a0 = n > 0 ? e->as.call.args.items[0].value : NULL;
+    int line = e->line;
+
+    switch (e->as.call.builtin) {
+    case BI_PRINT: {
+        Expr **exprs = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
+        CVal *vals = arena_alloc(g->arena, sizeof(CVal) * (size_t)(n + 1));
+        for (int i = 0; i < n; i++) exprs[i] = e->as.call.args.items[i].value;
+        gen_args(g, exprs, n, vals, false);
+        const char *sb = new_tmp(g);
+        emit(g, "msr_sb %s = msr_sb_new();", sb);
+        for (int i = 0; i < n; i++) {
+            if (i) emit(g, "msr_sb_putc(&%s, ' ');", sb);
+            gen_append(g, F("&%s", sb), vals[i].code, exprs[i]->type, NULL, false);
+        }
+        emit(g, "msr_sb_println(&%s);", sb);
+        return val("", true);
+    }
+    case BI_LEN: {
+        CVal v = gen_expr(g, a0);
+        return val(F("msr_txt_len(%s)", v.code), false);
+    }
+    case BI_ABS: {
+        CVal v = gen_expr(g, a0);
+        Type *t = e->type;
+        if (t->kind == TY_FLOAT) return val(F("%s(%s)", t->bits == 32 ? "fabsf" : "fabs", v.code), false);
+        return val(F("msr_abs_%s(%s, %d)", tsuffix(g, t), v.code, line), false);
+    }
+    case BI_MIN:
+    case BI_MAX: {
+        Expr *exprs[2] = {a0, e->as.call.args.items[1].value};
+        CVal vals[2];
+        gen_args(g, exprs, 2, vals, false);
+        Type *t = e->type;
+        return val(F("msr_%s_%s(%s, %s)", e->as.call.builtin == BI_MIN ? "min" : "max", tsuffix(g, t),
+                     cast(g, vals[0].code, exprs[0]->type, t), cast(g, vals[1].code, exprs[1]->type, t)),
+                   false);
+    }
+    case BI_ASSERT: {
+        CVal c = gen_expr(g, a0);
+        emit(g, "if (!(%s)) {", c.code);
+        g->indent++;
+        if (n >= 2) {
+            int m = stmt_begin(g);
+            CVal msg = gen_expr(g, e->as.call.args.items[1].value);
+            emit(g, "msr_panicf(%d, \"assertion failed: %%.*s\", (int)(%s).len, (%s).ptr);", line, msg.code, msg.code);
+            g->temps.len = m; /* unreachable: the panic exits */
+        } else {
+            emit(g, "msr_panic(\"assertion failed\", %d);", line);
+        }
+        g->indent--;
+        emit(g, "}");
+        return val("", true);
+    }
+    case BI_INPUT: {
+        const char *prompt = "MSR_LIT(\"\", 0)";
+        if (a0) prompt = gen_expr(g, a0).code;
+        return hoist(g, &type_txt, F("msr_input(%s)", prompt), true);
+    }
+    default:
+        break;
+    }
+
+    /* txt methods */
+    Expr *exprs[3] = {recv, n > 0 ? e->as.call.args.items[0].value : NULL, n > 1 ? e->as.call.args.items[1].value : NULL};
+    CVal vals[3];
+    gen_args(g, exprs, 1 + n, vals, false);
+    const char *s = vals[0].code;
+    switch (e->as.call.builtin) {
+    case BI_UPPER: return hoist(g, &type_txt, F("msr_txt_upper(%s)", s), true);
+    case BI_LOWER: return hoist(g, &type_txt, F("msr_txt_lower(%s)", s), true);
+    case BI_TRIM: return hoist(g, &type_txt, F("msr_txt_trim(%s)", s), true);
+    case BI_CONTAINS: return val(F("msr_txt_contains(%s, %s)", s, vals[1].code), false);
+    case BI_STARTS_WITH: return val(F("msr_txt_starts_with(%s, %s)", s, vals[1].code), false);
+    case BI_ENDS_WITH: return val(F("msr_txt_ends_with(%s, %s)", s, vals[1].code), false);
+    case BI_REPLACE: return hoist(g, &type_txt, F("msr_txt_replace(%s, %s, %s)", s, vals[1].code, vals[2].code), true);
+    case BI_REPEAT: return hoist(g, &type_txt, F("msr_txt_repeat(%s, %s, %d)", s, vals[1].code, line), true);
+    default: return val("0", true);
+    }
+}
+
+static CVal gen_call(Gen *g, Expr *e) {
+    switch (e->as.call.kind) {
+    case CALL_FN:
+    case CALL_METHOD: return gen_user_call(g, e);
+    case CALL_CONSTRUCT: return gen_construct(g, e);
+    case CALL_BUILTIN: return gen_builtin(g, e);
+    case CALL_CONVERT: return gen_convert(g, e);
+    }
+    return val("0", true);
+}
+
+/* ------------------------------------------------------------------ */
+/* Expressions                                                         */
+/* ------------------------------------------------------------------ */
+
+static CVal gen_logical(Gen *g, Expr *e) {
+    bool is_and = e->as.binary.op == TOK_AND;
+    CVal l = gen_expr(g, e->as.binary.left);
+    if (is_trivial(e->as.binary.right)) {
+        CVal r = gen_expr(g, e->as.binary.right);
+        return val(F("(%s %s %s)", l.code, is_and ? "&&" : "||", r.code), false);
+    }
+    /* the right side may call functions or panic: evaluate it only if needed */
+    const char *n = new_tmp(g);
+    emit(g, "bool %s = %s;", n, l.code);
+    emit(g, is_and ? "if (%s) {" : "if (!%s) {", n);
+    g->indent++;
+    int m = stmt_begin(g);
+    CVal r = gen_expr(g, e->as.binary.right);
+    emit(g, "%s = %s;", n, r.code);
+    stmt_end(g, m);
+    g->indent--;
+    emit(g, "}");
+    return val(n, true);
+}
+
+static CVal gen_cond_expr(Gen *g, Expr *e) {
+    Type *t = e->type;
+    CVal c = gen_expr(g, e->as.cond.cond);
+    const char *n = new_tmp(g);
+    emit(g, "%s %s;", ctype(g, t), n);
+    Expr *branches[2] = {e->as.cond.then, e->as.cond.els};
+    for (int i = 0; i < 2; i++) {
+        emit(g, i == 0 ? "if (%s) {" : "} else {", c.code);
+        g->indent++;
+        int m = stmt_begin(g);
+        const char *v = type_is_managed(t) ? gen_owned(g, branches[i]) : gen_expr(g, branches[i]).code;
+        emit(g, "%s = %s;", n, cast(g, v, branches[i]->type, t));
+        stmt_end(g, m);
+        g->indent--;
+    }
+    emit(g, "}");
+    CVal r = {n, false, true};
+    if (type_is_managed(t)) {
+        Owned o = {n, t};
+        vec_push(&g->temps, o);
+        r.owned = true;
+    }
+    return r;
+}
+
+static CVal gen_interp(Gen *g, Expr *e) {
+    int n = e->as.interp.parts.len;
+    Expr **exprs = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
+    CVal *vals = arena_alloc(g->arena, sizeof(CVal) * (size_t)(n + 1));
+    for (int i = 0; i < n; i++) exprs[i] = e->as.interp.parts.items[i].expr;
+    gen_args(g, exprs, n, vals, false);
+    const char *sb = new_tmp(g);
+    emit(g, "msr_sb %s = msr_sb_new();", sb);
+    for (int i = 0; i < n; i++) {
+        InterpPart *p = &e->as.interp.parts.items[i];
+        if (p->expr)
+            gen_append(g, F("&%s", sb), vals[i].code, p->expr->type, p->spec, false);
+        else if (p->len > 0)
+            emit(g, "msr_sb_putn(&%s, %s, %d);", sb, c_string(g, p->text, p->len), p->len);
+    }
+    return hoist(g, &type_txt, F("msr_sb_finish(&%s)", sb), true);
+}
+
+static CVal gen_expr(Gen *g, Expr *e) {
+    switch (e->kind) {
+    case EX_INT:
+        return val(int_literal(g, e->as.int_lit.value, false, e->type), true);
+    case EX_FLOAT:
+        return val(float_literal(g, e->as.float_lit.value, e->type), true);
+    case EX_BOOL:
+        return val(e->as.bool_lit ? "true" : "false", true);
+    case EX_STRING:
+        return val(F("MSR_LIT(%s, %d)", c_string(g, e->as.str.bytes, e->as.str.len), e->as.str.len), true);
+    case EX_INTERP:
+        return gen_interp(g, e);
+    case EX_NAME:
+        return val(gen_lvalue(g, e), e->as.name.ref == REF_CONST);
+
+    case EX_UNARY: {
+        Expr *x = e->as.unary.operand;
+        if (e->as.unary.op == TOK_MINUS && x->kind == EX_INT)
+            return val(int_literal(g, x->as.int_lit.value, true, e->type), true);
+        if (e->as.unary.op == TOK_MINUS && x->kind == EX_FLOAT)
+            return val(F("(-%s)", float_literal(g, x->as.float_lit.value, e->type)), true);
+        CVal v = gen_expr(g, x);
+        const char *c = cast(g, v.code, x->type, e->type);
+        switch (e->as.unary.op) {
+        case TOK_MINUS:
+            if (e->type->kind == TY_INT) return val(F("msr_neg_%s(%s, %d)", tsuffix(g, e->type), c, e->line), false);
+            return val(F("(-%s)", c), false);
+        case TOK_PLUS: return val(c, v.stable);
+        case TOK_NOT: return val(F("(!%s)", c), false);
+        case TOK_TILDE: return val(F("((%s)~%s)", ctype(g, e->type), c), false);
+        default: return v;
+        }
+    }
+
+    case EX_BINARY: {
+        TokenKind op = e->as.binary.op;
+        if (op == TOK_AND || op == TOK_OR) return gen_logical(g, e);
+        Expr *l = e->as.binary.left, *r = e->as.binary.right;
+        Type *ot = e->as.binary.operand_type;
+        CVal lv = gen_expr(g, l);
+        if (has_call(r)) lv = materialize(g, lv, l->type);
+        CVal rv = gen_expr(g, r);
+        Type *rt = (op == TOK_SHL || op == TOK_SHR) ? r->type : ot;
+        const char *code = binop(g, op, ot, cast(g, lv.code, l->type, ot), cast(g, rv.code, r->type, rt), e->line);
+        if (ot->kind == TY_TXT && op == TOK_PLUS) return hoist(g, &type_txt, code, true);
+        return val(code, false);
+    }
+
+    case EX_COND:
+        return gen_cond_expr(g, e);
+    case EX_CALL:
+        return gen_call(g, e);
+    case EX_FIELD: {
+        CVal o = gen_expr(g, e->as.field.object);
+        return val(F("(%s).%s", o.code, field_name(g, e->as.field.name)), false);
+    }
+    default:
+        return val("0", true);
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Statements                                                          */
+/* ------------------------------------------------------------------ */
+
+/* A condition as a C expression; its temporaries are released before use. */
+static const char *gen_condition(Gen *g, Expr *cond) {
+    int m = stmt_begin(g);
+    CVal c = gen_expr(g, cond);
+    if (g->temps.len > m) {
+        CVal b = hoist(g, &type_bool, c.code, false);
+        stmt_end(g, m);
+        return b.code;
+    }
+    return c.code;
+}
+
+static bool ends_with_jump(Block *b) {
+    if (b->len == 0) return false;
+    StmtKind k = b->items[b->len - 1]->kind;
+    return k == ST_RETURN || k == ST_BREAK || k == ST_CONTINUE;
+}
+
+static void gen_stmt(Gen *g, Stmt *s);
+
+static void gen_block_body(Gen *g, Block *b) {
+    scope_push(g);
+    for (int i = 0; i < b->len; i++) gen_stmt(g, b->items[i]);
+    scope_pop(g, !ends_with_jump(b));
+}
+
+static void gen_block(Gen *g, Block *b) {
+    g->indent++;
+    gen_block_body(g, b);
+    g->indent--;
+}
+
+static void gen_if(Gen *g, Stmt *s, int i) {
+    const char *c = gen_condition(g, s->as.if_.conds.items[i]);
+    emit(g, "if (%s) {", c);
+    gen_block(g, &s->as.if_.blocks.items[i]);
+    if (i + 1 < s->as.if_.conds.len) {
+        emit(g, "} else {");
+        g->indent++;
+        gen_if(g, s, i + 1);
+        g->indent--;
+        emit(g, "}");
+    } else if (s->as.if_.has_else) {
+        emit(g, "} else {");
+        gen_block(g, &s->as.if_.else_block);
+        emit(g, "}");
+    } else {
+        emit(g, "}");
+    }
+}
+
+static void gen_loop_body(Gen *g, Block *b) {
+    vec_push(&g->loops, g->scopes.len);
+    gen_block(g, b);
+    g->loops.len--;
+}
+
+static void gen_for(Gen *g, Stmt *s) {
+    Local *l = s->as.for_.local;
+    Type *t = l->type;
+    const char *ct = ctype(g, t);
+    emit(g, "{");
+    g->indent++;
+    int m = stmt_begin(g);
+    const char *lo = hoist(g, t, cast(g, gen_expr(g, s->as.for_.lo).code, s->as.for_.lo->type, t), false).code;
+    const char *hi = hoist(g, t, cast(g, gen_expr(g, s->as.for_.hi).code, s->as.for_.hi->type, t), false).code;
+    const char *step = NULL;
+    if (s->as.for_.step)
+        step = hoist(g, t, cast(g, gen_expr(g, s->as.for_.step).code, s->as.for_.step->type, t), false).code;
+    stmt_end(g, m);
+    const char *var = local_name(g, l);
+
+    if (!step && !s->as.for_.inclusive) {
+        emit(g, "for (%s %s = %s; %s < %s; %s++) {", ct, var, lo, var, hi, var);
+    } else {
+        /* general form: stops cleanly at the type's limits instead of overflowing */
+        const char *it = new_tmp(g), *ok = new_tmp(g);
+        const char *lt = s->as.for_.inclusive ? "<=" : "<", *gt = s->as.for_.inclusive ? ">=" : ">";
+        const char *cond;
+        if (step) {
+            emit(g, "if (%s == 0) msr_panic(\"range step can't be 0\", %d);", step, s->line);
+            cond = t->is_signed ? F("(%s > 0 ? %s %s %s : %s %s %s)", step, it, lt, hi, it, gt, hi)
+                                : F("%s %s %s", it, lt, hi);
+        } else {
+            cond = F("%s %s %s", it, lt, hi);
+        }
+        emit(g, "for (%s %s = %s, %s = 1; %s && %s; %s = !__builtin_add_overflow(%s, %s, &%s)) {", ct, it, lo,
+             ok, ok, cond, ok, it, step ? step : F("(%s)1", ct), it);
+        g->indent++;
+        emit(g, "%s %s = %s;", ct, var, it);
+        g->indent--;
+    }
+    gen_loop_body(g, &s->as.for_.body);
+    emit(g, "}");
+    g->indent--;
+    emit(g, "}");
+}
+
+static void gen_assign(Gen *g, Stmt *s) {
+    Expr *target = s->as.assign.target, *value = s->as.assign.value;
+    int m = stmt_begin(g);
+
+    if (s->as.assign.declares) {
+        Local *l = s->as.assign.declares;
+        const char *v = type_is_managed(l->type) ? gen_owned(g, value) : gen_expr(g, value).code;
+        const char *name = local_name(g, l);
+        emit(g, "%s %s = %s;", ctype(g, l->type), name, v);
+        stmt_end(g, m);
+        add_local(g, name, l->type);
+        return;
+    }
+
+    Type *tt = target->type;
+    const char *lv = gen_lvalue(g, target);
+    if (s->as.assign.op == TOK_EQ) {
+        if (type_is_managed(tt)) {
+            const char *v = gen_owned(g, value);
+            emit_release(g, tt, lv);
+            emit(g, "%s = %s;", lv, v);
+        } else {
+            emit(g, "%s = %s;", lv, cast(g, gen_expr(g, value).code, value->type, tt));
+        }
+        stmt_end(g, m);
+        return;
+    }
+
+    TokenKind bin;
+    switch (s->as.assign.op) {
+    case TOK_PLUS_EQ: bin = TOK_PLUS; break;
+    case TOK_MINUS_EQ: bin = TOK_MINUS; break;
+    case TOK_STAR_EQ: bin = TOK_STAR; break;
+    case TOK_SLASH_EQ: bin = TOK_SLASH; break;
+    case TOK_SLASHSLASH_EQ: bin = TOK_SLASHSLASH; break;
+    case TOK_PERCENT_EQ: bin = TOK_PERCENT; break;
+    case TOK_AMP_EQ: bin = TOK_AMP; break;
+    case TOK_PIPE_EQ: bin = TOK_PIPE; break;
+    case TOK_CARET_EQ: bin = TOK_CARET; break;
+    case TOK_SHL_EQ: bin = TOK_SHL; break;
+    default: bin = TOK_SHR; break;
+    }
+    Type *ot = s->as.assign.operand_type;
+    CVal rv = gen_expr(g, value);
+    Type *rt = (bin == TOK_SHL || bin == TOK_SHR) ? value->type : ot;
+    const char *code = binop(g, bin, ot, cast(g, lv, tt, ot), cast(g, rv.code, value->type, rt), s->line);
+    if (ot->kind == TY_TXT) { /* s += "x": build the new text, then swap it in */
+        const char *n = new_tmp(g);
+        emit(g, "msr_txt %s = %s;", n, code);
+        emit_release(g, tt, lv);
+        emit(g, "%s = %s;", lv, n);
+    } else {
+        emit(g, "%s = %s;", lv, cast(g, code, ot, tt));
+    }
+    stmt_end(g, m);
+}
+
+static void gen_stmt(Gen *g, Stmt *s) {
+    switch (s->kind) {
+    case ST_EXPR: {
+        int m = stmt_begin(g);
+        CVal v = gen_expr(g, s->as.expr.expr);
+        if (v.code[0] && !v.stable) emit(g, "(void)%s;", v.code);
+        stmt_end(g, m);
+        break;
+    }
+    case ST_LET: {
+        Local *l = s->as.let.local;
+        int m = stmt_begin(g);
+        const char *v = type_is_managed(l->type) ? gen_owned(g, s->as.let.init)
+                                                 : cast(g, gen_expr(g, s->as.let.init).code, s->as.let.init->type, l->type);
+        const char *name = local_name(g, l);
+        emit(g, "%s %s = %s;", ctype(g, l->type), name, v);
+        stmt_end(g, m);
+        add_local(g, name, l->type);
+        break;
+    }
+    case ST_ASSIGN:
+        gen_assign(g, s);
+        break;
+    case ST_IF:
+        gen_if(g, s, 0);
+        break;
+    case ST_WHILE:
+        if (is_trivial(s->as.while_.cond)) {
+            emit(g, "while (%s) {", gen_expr(g, s->as.while_.cond).code);
+            gen_loop_body(g, &s->as.while_.body);
+            emit(g, "}");
+        } else {
+            emit(g, "for (;;) {");
+            g->indent++;
+            const char *c = gen_condition(g, s->as.while_.cond);
+            emit(g, "if (!(%s)) break;", c);
+            g->indent--;
+            gen_loop_body(g, &s->as.while_.body);
+            emit(g, "}");
+        }
+        break;
+    case ST_FOR:
+        gen_for(g, s);
+        break;
+    case ST_BREAK:
+    case ST_CONTINUE:
+        release_locals_from(g, g->scopes.items[vec_last(&g->loops)]);
+        emit(g, s->kind == ST_BREAK ? "break;" : "continue;");
+        break;
+    case ST_RETURN: {
+        Expr *v = s->as.ret.value;
+        if (!v) {
+            release_locals_from(g, 0);
+            emit(g, "return;");
+            break;
+        }
+        int m = stmt_begin(g);
+        Type *rt = g->fn->ret;
+        const char *code = type_is_managed(rt) ? gen_owned(g, v) : cast(g, gen_expr(g, v).code, v->type, rt);
+        const char *r = new_tmp(g);
+        emit(g, "%s %s = %s;", ctype(g, rt), r, code);
+        stmt_end(g, m);
+        release_locals_from(g, 0);
+        emit(g, "return %s;", r);
+        break;
+    }
+    case ST_PASS:
+        break;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Declarations                                                        */
+/* ------------------------------------------------------------------ */
+
+static const char *fn_signature(Gen *g, FnDecl *fn) {
+    StrBuf sb = {0};
+    sb_printf(&sb, "%s %s(", ctype(g, fn->ret), fn_name(g, fn));
+    bool any = false;
+    if (fn->owner) {
+        sb_printf(&sb, "%s *self", struct_name(g, fn->owner));
+        any = true;
+    }
+    for (int i = 0; i < fn->params.len; i++) {
+        Local *l = fn->params.items[i].local;
+        if (any) sb_puts(&sb, ", ");
+        sb_printf(&sb, l->by_ref ? "%s *%s" : "%s %s", ctype(g, l->type), local_name(g, l));
+        any = true;
+    }
+    if (!any) sb_puts(&sb, "void");
+    sb_putc(&sb, ')');
+    const char *r = arena_strndup(g->arena, sb_cstr(&sb), sb.len);
+    sb_free(&sb);
+    return r;
+}
+
+static void gen_fn(Gen *g, FnDecl *fn) {
+    g->fn = fn;
+    g->tmp = 0;
+    g->temps.len = 0;
+    g->locals.len = 0;
+    g->scopes.len = 0;
+    g->loops.len = 0;
+    emit(g, "static %s {", fn_signature(g, fn));
+    g->indent++;
+    gen_block_body(g, &fn->body);
+    if (fn->ret->kind != TY_VOID && !ends_with_jump(&fn->body)) emit(g, "msr_panic(\"reached the end of %s without returning\", %d);", fn->name, fn->line);
+    g->indent--;
+    emit(g, "}");
+    emit(g, "");
+}
+
+static void emit_struct_def(Gen *g, StructDecl *sd, StructList *done) {
+    for (int i = 0; i < done->len; i++)
+        if (done->items[i] == sd) return;
+    for (int i = 0; i < sd->fields.len; i++)
+        if (sd->fields.items[i].type->kind == TY_STRUCT) emit_struct_def(g, sd->fields.items[i].type->decl, done);
+    vec_push(done, sd);
+    emit(g, "struct %s {", struct_name(g, sd));
+    g->indent++;
+    for (int i = 0; i < sd->fields.len; i++)
+        emit(g, "%s %s;", ctype(g, sd->fields.items[i].type), field_name(g, sd->fields.items[i].name));
+    if (sd->fields.len == 0) emit(g, "char unused_;");
+    g->indent--;
+    emit(g, "};");
+}
+
+static void emit_struct_helpers(Gen *g, StructDecl *sd) {
+    const char *sn = struct_name(g, sd);
+    if (sd->is_managed) {
+        const char *ops[2] = {"retain", "release"};
+        for (int k = 0; k < 2; k++) {
+            emit(g, "static void %s__%s(%s *p) {", sn, ops[k], sn);
+            g->indent++;
+            for (int i = 0; i < sd->fields.len; i++) {
+                Type *t = sd->fields.items[i].type;
+                const char *f = F("p->%s", field_name(g, sd->fields.items[i].name));
+                if (k == 0) emit_retain(g, t, f);
+                else emit_release(g, t, f);
+            }
+            g->indent--;
+            emit(g, "}");
+        }
+    }
+    emit(g, "static void %s__repr(msr_sb *sb, const %s *p) {", sn, sn);
+    g->indent++;
+    emit(g, "msr_sb_cstr(sb, %s);", c_string(g, F("%s(", sd->name), (int)strlen(sd->name) + 1));
+    for (int i = 0; i < sd->fields.len; i++) {
+        Field *fd = &sd->fields.items[i];
+        const char *label = F("%s%s=", i ? ", " : "", fd->name);
+        emit(g, "msr_sb_cstr(sb, %s);", c_string(g, label, (int)strlen(label)));
+        gen_append(g, "sb", F("p->%s", field_name(g, fd->name)), fd->type, NULL, true);
+    }
+    emit(g, "msr_sb_putc(sb, ')');");
+    g->indent--;
+    emit(g, "}");
+}
+
+/* Constants are initialized in dependency order. */
+static void collect_const_deps(Expr *e, ConstList *out) {
+    if (!e) return;
+    switch (e->kind) {
+    case EX_NAME:
+        if (e->as.name.ref == REF_CONST) vec_push(out, e->as.name.cnst);
+        break;
+    case EX_UNARY: collect_const_deps(e->as.unary.operand, out); break;
+    case EX_BINARY:
+        collect_const_deps(e->as.binary.left, out);
+        collect_const_deps(e->as.binary.right, out);
+        break;
+    case EX_COND:
+        collect_const_deps(e->as.cond.cond, out);
+        collect_const_deps(e->as.cond.then, out);
+        collect_const_deps(e->as.cond.els, out);
+        break;
+    case EX_CALL:
+        for (int i = 0; i < e->as.call.args.len; i++) collect_const_deps(e->as.call.args.items[i].value, out);
+        break;
+    default: break;
+    }
+}
+
+static void emit_const_init(Gen *g, ConstDecl *cd, ConstList *done) {
+    for (int i = 0; i < done->len; i++)
+        if (done->items[i] == cd) return;
+    vec_push(done, cd);
+    ConstList deps = {0};
+    collect_const_deps(cd->value, &deps);
+    for (int i = 0; i < deps.len; i++) emit_const_init(g, deps.items[i], done);
+    vec_free(&deps);
+    int m = stmt_begin(g);
+    const char *v = type_is_managed(cd->type) ? gen_owned(g, cd->value) : cast(g, gen_expr(g, cd->value).code, cd->value->type, cd->type);
+    emit(g, "%s = %s;", const_name(g, cd), v);
+    stmt_end(g, m);
+}
+
+char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
+    StrBuf out = {0};
+    Gen G = {0};
+    Gen *g = &G;
+    g->arena = arena;
+    g->mod = m;
+    g->opts = opts;
+    g->out = &out;
+
+    sb_printf(&out, "/* Generated by the Messer compiler from %s. */\n\n", opts->source_name);
+    sb_printf(&out, "#define MSR_OVERFLOW_CHECKS %d\n", opts->overflow_checks ? 1 : 0);
+    sb_printf(&out, "#define MSR_SOURCE_FILE %s\n\n", c_string(g, opts->source_name, (int)strlen(opts->source_name)));
+    sb_putn(&out, messer_runtime, messer_runtime_len);
+    sb_puts(&out, "\n/* ---- program ---- */\n\n");
+
+    /* types */
+    for (int i = 0; i < m->structs.len; i++)
+        emit(g, "typedef struct %s %s;", struct_name(g, m->structs.items[i]), struct_name(g, m->structs.items[i]));
+    StructList done = {0};
+    for (int i = 0; i < m->structs.len; i++) emit_struct_def(g, m->structs.items[i], &done);
+    vec_free(&done);
+    emit(g, "");
+
+    /* prototypes */
+    for (int i = 0; i < m->structs.len; i++) {
+        StructDecl *sd = m->structs.items[i];
+        const char *sn = struct_name(g, sd);
+        if (sd->is_managed) {
+            emit(g, "static void %s__retain(%s *p);", sn, sn);
+            emit(g, "static void %s__release(%s *p);", sn, sn);
+        }
+        emit(g, "static void %s__repr(msr_sb *sb, const %s *p);", sn, sn);
+        for (int k = 0; k < sd->methods.len; k++) emit(g, "static %s;", fn_signature(g, sd->methods.items[k]));
+    }
+    for (int i = 0; i < m->fns.len; i++) emit(g, "static %s;", fn_signature(g, m->fns.items[i]));
+    for (int i = 0; i < m->consts.len; i++)
+        emit(g, "static %s %s;", ctype(g, m->consts.items[i]->type), const_name(g, m->consts.items[i]));
+    emit(g, "");
+
+    for (int i = 0; i < m->structs.len; i++) emit_struct_helpers(g, m->structs.items[i]);
+    emit(g, "");
+
+    /* functions */
+    for (int i = 0; i < m->structs.len; i++)
+        for (int k = 0; k < m->structs.items[i]->methods.len; k++) gen_fn(g, m->structs.items[i]->methods.items[k]);
+    for (int i = 0; i < m->fns.len; i++) gen_fn(g, m->fns.items[i]);
+    if (m->main && m->main->is_script) gen_fn(g, m->main);
+
+    /* constants */
+    g->fn = NULL;
+    g->tmp = 0;
+    emit(g, "static void msr_init_consts(void) {");
+    g->indent++;
+    ConstList cdone = {0};
+    for (int i = 0; i < m->consts.len; i++) emit_const_init(g, m->consts.items[i], &cdone);
+    vec_free(&cdone);
+    g->indent--;
+    emit(g, "}");
+    emit(g, "static void msr_fini_consts(void) {");
+    g->indent++;
+    for (int i = 0; i < m->consts.len; i++) emit_release(g, m->consts.items[i]->type, const_name(g, m->consts.items[i]));
+    g->indent--;
+    emit(g, "}");
+    emit(g, "");
+
+    /* entry point */
+    emit(g, "int main(int argc, char **argv) {");
+    g->indent++;
+    emit(g, "msr_rt_init(argc, argv);");
+    emit(g, "msr_init_consts();");
+    if (m->main && m->main->ret && m->main->ret->kind == TY_INT) {
+        emit(g, "int code = (int)%s();", fn_name(g, m->main));
+        emit(g, "msr_fini_consts();");
+        emit(g, "return msr_rt_exit(code);");
+    } else {
+        if (m->main) emit(g, "%s();", fn_name(g, m->main));
+        emit(g, "msr_fini_consts();");
+        emit(g, "return msr_rt_exit(0);");
+    }
+    g->indent--;
+    emit(g, "}");
+
+    vec_free(&g->temps);
+    vec_free(&g->locals);
+    vec_free(&g->scopes);
+    vec_free(&g->loops);
+    return out.data;
+}

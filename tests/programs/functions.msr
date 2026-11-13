@@ -1,0 +1,72 @@
+# Functions: recursion, var parameters, returning text, early returns.
+
+fn fact(n: int) -> int:
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+print(fact(20))
+
+fn greet(name: txt, times: int) -> txt:
+    var out = ""
+    for i in 0..times:
+        out += "hi {name}! "
+    return out.trim()
+
+print(greet("Dana", 2))
+
+fn swap_add(var a: int, var b: int):
+    t = a
+    a = b
+    b = t + b
+
+var p = 1
+var q = 2
+swap_add(p, q)
+print(p, q)
+
+fn label(n: int) -> txt:
+    prefix = "num-"
+    if n > 100:
+        big = prefix + "big"
+        return big
+    return prefix + txt(n)
+
+print(label(5), label(500))
+
+fn noop():
+    pass
+
+noop()
+
+fn early(n: int):
+    s = "temp {n}"
+    if n > 0:
+        print(s)
+        return
+    print("non-positive")
+
+early(1)
+early(0)
+
+fn append_to(var s: txt, extra: txt):
+    s += extra
+
+var msg = "a"
+append_to(msg, "b")
+append_to(msg, "c")
+print(msg)
+
+fn half(x: int) -> float:
+    return x / 2
+
+print(half(5))
+
+# expect: 2432902008176640000
+# expect: hi Dana! hi Dana!
+# expect: 2 3
+# expect: num-5 num-big
+# expect: temp 1
+# expect: non-positive
+# expect: abc
+# expect: 2.5

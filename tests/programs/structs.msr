@@ -1,0 +1,83 @@
+# Structs: constructors, defaults, keyword arguments, methods, value semantics.
+
+struct Point:
+    x: int
+    y: int
+
+    fn sum() -> int:
+        return x + y
+
+    fn shift(d: int):
+        x += d
+        y += d
+
+struct Named:
+    name: txt
+    at: Point = Point(0, 0)
+    tags: int = 0
+
+var a = Point(1, 2)
+b = a
+a.shift(10)
+print(a, b)
+print(a.sum())
+
+n1 = Named("first")
+var n2 = Named(name="second", tags=3)
+n2.at.x = 7
+print(n1)
+print(n2)
+
+var n3 = n2
+n3.name = "third"
+print(n2.name, n3.name)
+
+fn make(name: txt) -> Named:
+    return Named(name, Point(1, 1), 1)
+
+m = make("made")
+print(m.name, m.at.sum())
+print(make("tmp").name.upper())
+
+struct Counter:
+    count: int = 0
+
+    fn inc():
+        count += 1
+
+    fn inc_twice():
+        inc()
+        inc()
+
+var c = Counter()
+c.inc_twice()
+print(c.count)
+
+fn reset(var c: Counter):
+    c.count = 0
+
+reset(c)
+print(c.count)
+
+struct Box:
+    v: int
+
+    fn set(v: int):
+        self.v = v
+
+var bx = Box(1)
+bx.set(9)
+print(bx.v)
+print("box is {bx}")
+
+# expect: Point(x=11, y=12) Point(x=1, y=2)
+# expect: 23
+# expect: Named(name="first", at=Point(x=0, y=0), tags=0)
+# expect: Named(name="second", at=Point(x=7, y=0), tags=3)
+# expect: second third
+# expect: made 2
+# expect: TMP
+# expect: 2
+# expect: 0
+# expect: 9
+# expect: box is Box(v=9)

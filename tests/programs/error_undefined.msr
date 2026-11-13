@@ -1,0 +1,6 @@
+print(foo)
+print(True)
+s: str = "x"
+# expect-error: undefined name 'foo'
+# expect-error: Messer writes true and false in lowercase
+# expect-error: Messer's text type is 'txt'

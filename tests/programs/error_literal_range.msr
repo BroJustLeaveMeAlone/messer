@@ -1,0 +1,6 @@
+a: u8 = 256
+b: i8 = -129
+c: u8 = -1
+# expect-error: 256 doesn't fit in u8 (0..255)
+# expect-error: -129 doesn't fit in i8 (-128..127)
+# expect-error: u8 can't hold negative numbers

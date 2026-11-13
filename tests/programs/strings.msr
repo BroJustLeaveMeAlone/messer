@@ -1,0 +1,49 @@
+# Text: interpolation, format specs, methods, Unicode.
+
+name = "Amos"
+age = 30
+print("hi {name}, next year {age + 1}")
+print("{3.14159:.2} [{7:>4}] [{name:<6}] [{name:^8}] [{42:05}] [{-42:06}]")
+print("braces {{like this}}")
+
+s = "Hello" + ", " + "World"
+print(s, len(s))
+print(s.upper(), s.lower())
+print(s.contains("World"), s.starts_with("Hell"), s.ends_with("x"))
+print("  spaced  ".trim() + "|")
+print("a-b-c".replace("-", "+"))
+print("ab".repeat(3))
+
+heb = "שלום"
+print(heb, len(heb))
+print("quote\"q\" back\\slash \u{263A}")
+
+var acc = ""
+for i in 0..3:
+    acc += "{i},"
+print(acc)
+
+m = """multi
+line"""
+print(m)
+print(txt(42) + txt(1.5) + txt(true))
+print("{1 == 1} {2.0}")
+print("" == "", "abc" != "abd", "b" > "abc")
+
+# expect: hi Amos, next year 31
+# expect: 3.14 [   7] [Amos  ] [  Amos  ] [00042] [-00042]
+# expect: braces {like this}
+# expect: Hello, World 12
+# expect: HELLO, WORLD hello, world
+# expect: true true false
+# expect: spaced|
+# expect: a+b+c
+# expect: ababab
+# expect: שלום 4
+# expect: quote"q" back\slash ☺
+# expect: 0,1,2,
+# expect: multi
+# expect: line
+# expect: 421.5true
+# expect: true 2.0
+# expect: true true true

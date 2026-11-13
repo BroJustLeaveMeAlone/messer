@@ -1,0 +1,20 @@
+# Constants (computed once, before main) and an explicit main function.
+
+const SIZE = 4
+const AREA = SIZE * SIZE
+const NAME = "grid"
+const LABEL = NAME + "-" + "x"
+const RATIO: f32 = 0.5
+
+fn area_twice() -> int:
+    return AREA * 2
+
+fn main():
+    print(SIZE, AREA, NAME, LABEL, RATIO)
+    print(area_twice())
+    שם = "עמית"
+    print("שלום {שם}")
+
+# expect: 4 16 grid grid-x 0.5
+# expect: 32
+# expect: שלום עמית
