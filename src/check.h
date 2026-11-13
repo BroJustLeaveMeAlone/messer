@@ -27,6 +27,12 @@ Type *option_of(Type *inner);
 int option_type_count(void);
 Type *option_type_at(int i);
 
+/* dict[K, V] types are unique; keys must be integers, txt or bool. */
+Type *dict_of(Type *key, Type *val);
+int dict_type_count(void);
+Type *dict_type_at(int i);
+bool type_is_hashable(const Type *t);
+
 /* T! types (T may be the void type, for functions declared `-> !`). */
 Type *result_of(Type *inner);
 int result_type_count(void);

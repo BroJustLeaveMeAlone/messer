@@ -119,6 +119,7 @@ static const char *ctype(Gen *g, Type *t) {
     case TY_LIST: return list_name(g, t);
     case TY_OPTIONAL: return opt_name(g, t);
     case TY_RESULT: return type_tag(g, t);
+    case TY_DICT: return type_tag(g, t);
     case TY_ERRVAL: return "msr_txt";
     case TY_VOID: return "void";
     case TY_BOOL: return "bool";
@@ -151,6 +152,7 @@ static const char *type_tag(Gen *g, Type *t) {
     case TY_OPTIONAL: return F("O_%s", type_tag(g, t->elem));
     case TY_RESULT: return t->elem->kind == TY_VOID ? "R_void" : F("R_%s", type_tag(g, t->elem));
     case TY_ERRVAL: return "err";
+    case TY_DICT: return F("D_%s__%s", type_tag(g, t->key), type_tag(g, t->elem));
     default: return "unknown";
     }
 }
@@ -221,7 +223,7 @@ static const char *c_string(Gen *g, const char *s, int n) {
 
 static void emit_retain(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT || t->kind == TY_ERRVAL) emit(g, "msr_txt_retain(%s);", lv);
-    else if (t->kind == TY_RESULT) emit(g, "%s__retain(&%s);", ctype(g, t), lv);
+    else if (t->kind == TY_RESULT || t->kind == TY_DICT) emit(g, "%s__retain(&%s);", ctype(g, t), lv);
     else if (t->kind == TY_LIST) emit(g, "%s__retain(&%s);", list_name(g, t), lv);
     else if (t->kind == TY_OPTIONAL && type_is_managed(t)) emit(g, "%s__retain(&%s);", opt_name(g, t), lv);
     else if (t->kind == TY_STRUCT && t->decl->is_managed) emit(g, "%s__retain(&%s);", struct_name(g, t->decl), lv);
@@ -230,7 +232,7 @@ static void emit_retain(Gen *g, Type *t, const char *lv) {
 
 static void emit_release(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT || t->kind == TY_ERRVAL) emit(g, "msr_txt_release(%s);", lv);
-    else if (t->kind == TY_RESULT) emit(g, "%s__release(&%s);", ctype(g, t), lv);
+    else if (t->kind == TY_RESULT || t->kind == TY_DICT) emit(g, "%s__release(&%s);", ctype(g, t), lv);
     else if (t->kind == TY_LIST) emit(g, "%s__release(&%s);", list_name(g, t), lv);
     else if (t->kind == TY_OPTIONAL && type_is_managed(t)) emit(g, "%s__release(&%s);", opt_name(g, t), lv);
     else if (t->kind == TY_STRUCT && t->decl->is_managed) emit(g, "%s__release(&%s);", struct_name(g, t->decl), lv);
@@ -246,6 +248,7 @@ static const char *eq_code(Gen *g, Type *t, const char *a, const char *b) {
     case TY_LIST: return F("%s__eq(&%s, &%s)", list_name(g, t), a, b);
     case TY_ENUM: return F("%s__eq(&%s, &%s)", enum_name(g, t->enum_decl), a, b);
     case TY_OPTIONAL: return F("%s__eq(&%s, &%s)", opt_name(g, t), a, b);
+    case TY_DICT: return F("%s__eq(&%s, &%s)", ctype(g, t), a, b);
     default: return F("(%s == %s)", a, b);
     }
 }
@@ -397,6 +400,10 @@ static const char *gen_lvalue(Gen *g, Expr *e) {
     if (e->kind == EX_INDEX) {
         Expr *obj = e->as.index.object, *ix = e->as.index.index;
         const char *base = gen_lvalue(g, obj);
+        if (obj->type->kind == TY_DICT) {
+            CVal k = materialize(g, gen_expr(g, ix), ix->type);
+            return F("(*%s__at_mut(&%s, %s, %d))", ctype(g, obj->type), base, cast(g, k.code, ix->type, obj->type->key), e->line);
+        }
         CVal i = gen_expr(g, ix);
         if (!i.stable) i = hoist(g, &type_i64, cast(g, i.code, ix->type, &type_i64), false);
         return F("(*%s__at_mut(&%s, %s, %d))", list_name(g, obj->type), base, cast(g, i.code, ix->type, &type_i64), e->line);
@@ -478,6 +485,7 @@ static void gen_append(Gen *g, const char *sbp, const char *code, Type *t, const
     case TY_STRUCT: emit(g, "%s__repr(%s, &%s);", struct_name(g, t->decl), sbp, code); break;
     case TY_LIST: emit(g, "%s__repr(%s, &%s);", list_name(g, t), sbp, code); break;
     case TY_ENUM: emit(g, "%s__repr(%s, &%s);", enum_name(g, t->enum_decl), sbp, code); break;
+    case TY_DICT: emit(g, "%s__repr(%s, &%s);", ctype(g, t), sbp, code); break;
     case TY_OPTIONAL:
         emit(g, "if ((%s).has) {", code);
         g->indent++;
@@ -673,12 +681,33 @@ static CVal gen_builtin(Gen *g, Expr *e) {
     }
     case BI_LEN: {
         CVal v = gen_expr(g, a0);
-        if (a0->type->kind == TY_LIST) return val(F("%s__len(%s)", list_name(g, a0->type), v.code), false);
+        if (a0->type->kind == TY_LIST || a0->type->kind == TY_DICT) return val(F("%s__len(%s)", ctype(g, a0->type), v.code), false);
         return val(F("msr_txt_len(%s)", v.code), false);
     }
     case BI_SUM: {
         CVal v = gen_expr(g, a0);
         return hoist(g, e->type, F("%s__sum(%s, %d)", list_name(g, a0->type), v.code, line), false);
+    }
+    case BI_GET:
+    case BI_KEYS:
+    case BI_VALUES: {
+        Type *dt = recv->type;
+        const char *dn = ctype(g, dt);
+        Builtin b = e->as.call.builtin;
+        if (b == BI_GET) {
+            Expr *exprs[2] = {recv, a0};
+            CVal vals[2];
+            gen_args(g, exprs, 2, vals, false);
+            return hoist(g, e->type, F("%s__get(%s, %s)", dn, vals[0].code, cast(g, vals[1].code, a0->type, dt->key)), false);
+        }
+        CVal d = gen_expr(g, recv);
+        return hoist(g, e->type, F("%s__%s(%s)", dn, b == BI_KEYS ? "keys" : "values", d.code), true);
+    }
+    case BI_REMOVE: {
+        Type *dt = recv->type;
+        CVal k = materialize(g, gen_expr(g, a0), a0->type);
+        const char *d = gen_lvalue(g, recv);
+        return hoist(g, &type_bool, F("%s__remove(&%s, %s)", ctype(g, dt), d, cast(g, k.code, a0->type, dt->key)), false);
     }
     case BI_APPEND:
     case BI_INSERT:
@@ -687,7 +716,7 @@ static CVal gen_builtin(Gen *g, Expr *e) {
     case BI_REVERSE:
     case BI_SORT: {
         Type *lt = recv->type;
-        const char *ln = list_name(g, lt);
+        const char *ln = ctype(g, lt);
         Builtin b = e->as.call.builtin;
         /* evaluate arguments before touching the list (they may read it) */
         const char *idx = "0", *v = NULL;
@@ -763,6 +792,8 @@ static CVal gen_builtin(Gen *g, Expr *e) {
     case BI_LOWER: return hoist(g, &type_txt, F("msr_txt_lower(%s)", s), true);
     case BI_TRIM: return hoist(g, &type_txt, F("msr_txt_trim(%s)", s), true);
     case BI_CONTAINS:
+        if (recv->type->kind == TY_DICT)
+            return val(F("%s__contains(%s, %s)", ctype(g, recv->type), s, cast(g, vals[1].code, exprs[1]->type, recv->type->key)), false);
         if (recv->type->kind == TY_LIST)
             return val(F("%s__contains(%s, %s)", list_name(g, recv->type), s,
                          cast(g, vals[1].code, exprs[1]->type, recv->type->elem)),
@@ -990,11 +1021,14 @@ static CVal gen_expr(Gen *g, Expr *e) {
         }
         if (op == TOK_IN) {
             if (r->type->kind == TY_TXT) return val(F("msr_txt_contains(%s, %s)", rv.code, lv.code), false);
+            if (r->type->kind == TY_DICT)
+                return val(F("%s__contains(%s, %s)", ctype(g, r->type), rv.code, cast(g, lv.code, l->type, ot)), false);
             return val(F("%s__contains(%s, %s)", list_name(g, r->type), rv.code, cast(g, lv.code, l->type, ot)), false);
         }
         if (ot->kind == TY_LIST && op == TOK_PLUS)
             return hoist(g, ot, F("%s__concat(%s, %s)", list_name(g, ot), lv.code, rv.code), true);
-        if ((ot->kind == TY_LIST || ot->kind == TY_STRUCT || ot->kind == TY_ENUM) && (op == TOK_EQEQ || op == TOK_BANGEQ)) {
+        if ((ot->kind == TY_LIST || ot->kind == TY_STRUCT || ot->kind == TY_ENUM || ot->kind == TY_DICT) &&
+            (op == TOK_EQEQ || op == TOK_BANGEQ)) {
             const char *eq = eq_code(g, ot, lv.code, rv.code);
             return val(op == TOK_EQEQ ? eq : F("(!%s)", eq), false);
         }
@@ -1018,6 +1052,11 @@ static CVal gen_expr(Gen *g, Expr *e) {
     case EX_INDEX: {
         Expr *obj = e->as.index.object, *ix = e->as.index.index;
         CVal o = gen_expr(g, obj);
+        if (obj->type->kind == TY_DICT) {
+            if (has_call(ix)) o = materialize(g, o, obj->type);
+            CVal k = gen_expr(g, ix);
+            return val(F("(*%s__at(%s, %s, %d))", ctype(g, obj->type), o.code, cast(g, k.code, ix->type, obj->type->key), e->line), false);
+        }
         bool is_list = obj->type->kind == TY_LIST;
         if (ix->kind == EX_RANGE) {
             Expr *bounds[2] = {ix->as.range.lo, ix->as.range.hi};
@@ -1034,6 +1073,25 @@ static CVal gen_expr(Gen *g, Expr *e) {
         const char *ic = cast(g, i.code, ix->type, &type_i64);
         if (is_list) return val(F("(*%s__at(%s, %s, %d))", list_name(g, obj->type), o.code, ic, e->line), false);
         return val(F("msr_txt_char_at(%s, %s, %d)", o.code, ic, e->line), false);
+    }
+    case EX_DICT: {
+        Type *dt = e->type;
+        const char *dn = ctype(g, dt);
+        int n = e->as.dict.keys.len;
+        if (n == 0) return val(F("((%s){NULL})", dn), true);
+        const char *t = new_tmp(g);
+        emit(g, "%s %s = %s__alloc(%d);", dn, t, dn, n);
+        for (int i = 0; i < n; i++) {
+            Expr *k = e->as.dict.keys.items[i], *v = e->as.dict.values.items[i];
+            const char *kc = cast(g, type_is_managed(k->type) ? gen_owned(g, k) : gen_expr(g, k).code, k->type, dt->key);
+            if (type_is_managed(dt->key)) kc = hoist(g, dt->key, kc, false).code;
+            const char *vc = cast(g, type_is_managed(v->type) ? gen_owned(g, v) : gen_expr(g, v).code, v->type, dt->elem);
+            emit(g, "%s__set(&%s, %s, %s);", dn, t, kc, vc);
+        }
+        Owned o = {t, dt};
+        vec_push(&g->temps, o);
+        CVal r = {t, true, true};
+        return r;
     }
     case EX_LIST: {
         Type *lt = e->type;
@@ -1145,7 +1203,13 @@ static void gen_for_each(Gen *g, Stmt *s) {
     stmt_end(g, m);
     add_local(g, snap, it->type);
     const char *var = local_name(g, l);
-    if (s->as.for_.iter_kind == FOR_LIST) {
+    if (s->as.for_.iter_kind == FOR_DICT) { /* keys, in insertion order */
+        emit(g, "for (int64_t %s = 0; %s < (%s.b ? %s.b->n : 0); %s++) {", i, i, snap, snap, i);
+        g->indent++;
+        emit(g, "if (!%s.b->e[%s].alive) continue;", snap, i);
+        emit(g, "%s %s = %s.b->e[%s].key;", ctype(g, l->type), var, snap, i);
+        g->indent--;
+    } else if (s->as.for_.iter_kind == FOR_LIST) {
         emit(g, "for (int64_t %s = 0; %s < %s__len(%s); %s++) {", i, i, list_name(g, it->type), snap, i);
         g->indent++;
         emit(g, "%s %s = %s.b->data[%s];", ctype(g, l->type), var, snap, i);
@@ -1225,6 +1289,19 @@ static void gen_assign(Gen *g, Stmt *s) {
         return;
     }
 
+    if (s->as.assign.op == TOK_EQ && target->kind == EX_INDEX && target->as.index.object->type->kind == TY_DICT) {
+        /* d[k] = v inserts or replaces */
+        Type *dt = target->as.index.object->type;
+        Expr *ix = target->as.index.index;
+        const char *v = cast(g, type_is_managed(value->type) ? gen_owned(g, value) : gen_expr(g, value).code, value->type, dt->elem);
+        if (type_is_managed(dt->elem)) v = hoist(g, dt->elem, v, false).code;
+        const char *k = cast(g, type_is_managed(ix->type) ? gen_owned(g, ix) : gen_expr(g, ix).code, ix->type, dt->key);
+        if (type_is_managed(dt->key)) k = hoist(g, dt->key, k, false).code;
+        const char *base = gen_lvalue(g, target->as.index.object);
+        emit(g, "%s__set(&%s, %s, %s);", ctype(g, dt), base, k, v);
+        stmt_end(g, m);
+        return;
+    }
     Type *tt = target->type;
     const char *lv = gen_lvalue(g, target);
     if (s->as.assign.op == TOK_EQ) {
@@ -1996,6 +2073,249 @@ static void emit_list_helpers(Gen *g, Type *lt) {
     emit(g, "");
 }
 
+/* ------------------------------------------------------------------ */
+/* Dicts: ordered (insertion order), like Python's compact dict.       */
+/*                                                                     */
+/* Entries are appended to an array; a separate open-addressing index  */
+/* maps hashes to entry positions (-1 empty, -2 deleted). Copies share */
+/* the buffer until one side writes (copy on write).                   */
+/* ------------------------------------------------------------------ */
+
+static const char *hash_code(Gen *g, Type *k, const char *code) {
+    if (k->kind == TY_TXT) return F("msr_hash_txt(%s)", code);
+    return F("msr_hash_u64((uint64_t)(%s))", code);
+}
+
+static void emit_dict_protos(Gen *g, Type *dt) {
+    const char *D = ctype(g, dt);
+    emit(g, "static void %s__retain(%s *d);", D, D);
+    emit(g, "static void %s__release(%s *d);", D, D);
+    emit(g, "static void %s__repr(msr_sb *sb, const %s *d);", D, D);
+    if (type_is_comparable(dt->elem)) emit(g, "static bool %s__eq(const %s *x, const %s *y);", D, D, D);
+}
+
+static void emit_dict_helpers(Gen *g, Type *dt) {
+    const char *D = ctype(g, dt), *K = ctype(g, dt->key), *V = ctype(g, dt->elem);
+    Type *kt = dt->key, *vt = dt->elem;
+
+    emit(g, "static uint64_t %s__hash(%s k) { return %s; }", D, K, hash_code(g, kt, "k"));
+    emit(g, "static %s %s__alloc(int64_t cap) {", D, D);
+    emit(g, "    if (cap < 4) cap = 4;");
+    emit(g, "    %s d;", D);
+    emit(g, "    d.b = msr_alloc(sizeof(%s_buf) + (size_t)cap * sizeof(%s_ent));", D, D);
+    emit(g, "    d.b->rc = 1; d.b->len = 0; d.b->n = 0; d.b->cap = cap; d.b->icap = 8;");
+    emit(g, "    while (d.b->icap < cap * 2) d.b->icap *= 2;");
+    emit(g, "    d.b->index = msr_alloc((size_t)d.b->icap * sizeof(int64_t));");
+    emit(g, "    memset(d.b->index, 0xFF, (size_t)d.b->icap * sizeof(int64_t));");
+    emit(g, "    msr_live_bufs++;");
+    emit(g, "    return d;");
+    emit(g, "}");
+    emit(g, "static int64_t %s__len(%s d) { return d.b ? d.b->len : 0; }", D, D);
+    emit(g, "static void %s__retain(%s *d) { if (d->b) d->b->rc++; }", D, D);
+    emit(g, "static void %s__release(%s *d) {", D, D);
+    g->indent++;
+    emit(g, "if (!d->b || --d->b->rc > 0) return;");
+    if (type_is_managed(kt) || type_is_managed(vt)) {
+        emit(g, "for (int64_t i = 0; i < d->b->n; i++) {");
+        g->indent++;
+        emit(g, "if (!d->b->e[i].alive) continue;");
+        emit_release(g, kt, "d->b->e[i].key");
+        emit_release(g, vt, "d->b->e[i].val");
+        g->indent--;
+        emit(g, "}");
+    }
+    emit(g, "free(d->b->index);");
+    emit(g, "free(d->b);");
+    emit(g, "msr_live_bufs--;");
+    g->indent--;
+    emit(g, "}");
+
+    emit(g, "static int64_t %s__find(%s d, %s k) {", D, D, K);
+    emit(g, "    if (!d.b) return -1;");
+    emit(g, "    uint64_t mask = (uint64_t)d.b->icap - 1;");
+    emit(g, "    for (uint64_t i = %s__hash(k) & mask;; i = (i + 1) & mask) {", D);
+    emit(g, "        int64_t x = d.b->index[i];");
+    emit(g, "        if (x == -1) return -1;");
+    emit(g, "        if (x >= 0 && %s) return x;", eq_code(g, kt, "d.b->e[x].key", "k"));
+    emit(g, "    }");
+    emit(g, "}");
+    emit(g, "static void %s__index_put(%s_buf *b, int64_t x) {", D, D);
+    emit(g, "    uint64_t mask = (uint64_t)b->icap - 1;");
+    emit(g, "    uint64_t i = %s__hash(b->e[x].key) & mask;", D);
+    emit(g, "    while (b->index[i] >= 0) i = (i + 1) & mask;");
+    emit(g, "    b->index[i] = x;");
+    emit(g, "}");
+    emit(g, "static void %s__rebuild(%s_buf *b) {", D, D);
+    emit(g, "    int64_t j = 0;");
+    emit(g, "    for (int64_t i = 0; i < b->n; i++)");
+    emit(g, "        if (b->e[i].alive) b->e[j++] = b->e[i];");
+    emit(g, "    b->n = j;");
+    emit(g, "    int64_t icap = 8;");
+    emit(g, "    while (icap < b->cap * 2) icap *= 2;");
+    emit(g, "    if (icap != b->icap) {");
+    emit(g, "        free(b->index);");
+    emit(g, "        b->index = msr_alloc((size_t)icap * sizeof(int64_t));");
+    emit(g, "        b->icap = icap;");
+    emit(g, "    }");
+    emit(g, "    memset(b->index, 0xFF, (size_t)b->icap * sizeof(int64_t));");
+    emit(g, "    for (int64_t i = 0; i < b->n; i++) %s__index_put(b, i);", D);
+    emit(g, "}");
+
+    emit(g, "static void %s__unique(%s *d) {", D, D);
+    g->indent++;
+    emit(g, "if (!d->b || d->b->rc == 1) return;");
+    emit(g, "%s c = %s__alloc(d->b->cap);", D, D);
+    emit(g, "for (int64_t i = 0; i < d->b->n; i++) {");
+    g->indent++;
+    emit(g, "if (!d->b->e[i].alive) continue;");
+    emit(g, "%s_ent en = d->b->e[i];", D);
+    emit_retain(g, kt, "en.key");
+    emit_retain(g, vt, "en.val");
+    emit(g, "c.b->e[c.b->n] = en;");
+    emit(g, "%s__index_put(c.b, c.b->n++);", D);
+    g->indent--;
+    emit(g, "}");
+    emit(g, "c.b->len = d->b->len;");
+    emit(g, "d->b->rc--;");
+    emit(g, "*d = c;");
+    g->indent--;
+    emit(g, "}");
+
+    /* takes ownership of k and v */
+    emit(g, "static void %s__set(%s *d, %s k, %s v) {", D, D, K, V);
+    g->indent++;
+    emit(g, "%s__unique(d);", D);
+    emit(g, "if (!d->b) *d = %s__alloc(4);", D);
+    emit(g, "int64_t x = %s__find(*d, k);", D);
+    emit(g, "if (x >= 0) {");
+    g->indent++;
+    emit_release(g, vt, "d->b->e[x].val");
+    emit(g, "d->b->e[x].val = v;");
+    emit_release(g, kt, "k");
+    emit(g, "return;");
+    g->indent--;
+    emit(g, "}");
+    emit(g, "if (d->b->n == d->b->cap) {");
+    emit(g, "    if (d->b->len < d->b->cap / 2) {");
+    emit(g, "        %s__rebuild(d->b);", D);
+    emit(g, "    } else {");
+    emit(g, "        int64_t cap = d->b->cap * 2;");
+    emit(g, "        %s_buf *nb = realloc(d->b, sizeof(%s_buf) + (size_t)cap * sizeof(%s_ent));", D, D, D);
+    emit(g, "        if (!nb) msr_panic(\"out of memory\", 0);");
+    emit(g, "        nb->cap = cap;");
+    emit(g, "        d->b = nb;");
+    emit(g, "        %s__rebuild(d->b);", D);
+    emit(g, "    }");
+    emit(g, "}");
+    emit(g, "int64_t n = d->b->n++;");
+    emit(g, "d->b->e[n].key = k;");
+    emit(g, "d->b->e[n].val = v;");
+    emit(g, "d->b->e[n].alive = true;");
+    emit(g, "d->b->len++;");
+    emit(g, "%s__index_put(d->b, n);", D);
+    g->indent--;
+    emit(g, "}");
+
+    emit(g, "static void %s__missing(%s k, int line) {", D, K);
+    g->indent++;
+    emit(g, "msr_sb sb = msr_sb_new();");
+    gen_append(g, "&sb", "k", kt, NULL, true);
+    emit(g, "msr_sb_putc(&sb, '\\0');");
+    emit(g, "msr_panicf(line, \"key not found: %%s\", sb.b->data);");
+    g->indent--;
+    emit(g, "}");
+    emit(g, "static %s *%s__at(%s d, %s k, int line) {", V, D, D, K);
+    emit(g, "    int64_t x = %s__find(d, k);", D);
+    emit(g, "    if (x < 0) %s__missing(k, line);", D);
+    emit(g, "    return &d.b->e[x].val;");
+    emit(g, "}");
+    emit(g, "static %s *%s__at_mut(%s *d, %s k, int line) {", V, D, D, K);
+    emit(g, "    if (%s__find(*d, k) < 0) %s__missing(k, line);", D, D);
+    emit(g, "    %s__unique(d);", D);
+    emit(g, "    return &d->b->e[%s__find(*d, k)].val;", D);
+    emit(g, "}");
+    emit(g, "static bool %s__contains(%s d, %s k) { return %s__find(d, k) >= 0; }", D, D, K, D);
+    emit(g, "static bool %s__remove(%s *d, %s k) {", D, D, K);
+    g->indent++;
+    emit(g, "if (%s__find(*d, k) < 0) return false;", D);
+    emit(g, "%s__unique(d);", D);
+    emit(g, "int64_t x = %s__find(*d, k);", D);
+    emit(g, "uint64_t mask = (uint64_t)d->b->icap - 1;");
+    emit(g, "for (uint64_t i = %s__hash(k) & mask;; i = (i + 1) & mask)", D);
+    emit(g, "    if (d->b->index[i] == x) { d->b->index[i] = -2; break; }");
+    emit_release(g, kt, "d->b->e[x].key");
+    emit_release(g, vt, "d->b->e[x].val");
+    emit(g, "d->b->e[x].alive = false;");
+    emit(g, "d->b->len--;");
+    emit(g, "return true;");
+    g->indent--;
+    emit(g, "}");
+    emit(g, "static void %s__clear(%s *d) { %s__release(d); d->b = NULL; }", D, D, D);
+
+    Type *ot = NULL;
+    for (int i = 0; i < option_type_count(); i++)
+        if (option_type_at(i)->elem == vt) ot = option_type_at(i);
+    if (ot) {
+        emit(g, "static %s %s__get(%s d, %s k) {", ctype(g, ot), D, D, K);
+        emit(g, "    int64_t x = %s__find(d, k);", D);
+        emit(g, "    if (x < 0) return (%s){0};", ctype(g, ot));
+        emit(g, "    return (%s){ true, d.b->e[x].val };", ctype(g, ot));
+        emit(g, "}");
+    }
+    for (int w = 0; w < 2; w++) {
+        Type *et = w == 0 ? kt : vt;
+        Type *lt = NULL;
+        for (int i = 0; i < list_type_count(); i++)
+            if (list_type_at(i)->elem == et) lt = list_type_at(i);
+        if (!lt) continue;
+        const char *L = ctype(g, lt), *field = w == 0 ? "key" : "val";
+        emit(g, "static %s %s__%s(%s d) {", L, D, w == 0 ? "keys" : "values", D);
+        g->indent++;
+        emit(g, "%s l = {NULL};", L);
+        emit(g, "for (int64_t i = 0; d.b && i < d.b->n; i++) {");
+        g->indent++;
+        emit(g, "if (!d.b->e[i].alive) continue;");
+        emit(g, "%s x = d.b->e[i].%s;", ctype(g, et), field);
+        emit_retain(g, et, "x");
+        emit(g, "%s__push(&l, x);", L);
+        g->indent--;
+        emit(g, "}");
+        emit(g, "return l;");
+        g->indent--;
+        emit(g, "}");
+    }
+
+    emit(g, "static void %s__repr(msr_sb *sb, const %s *d) {", D, D);
+    g->indent++;
+    emit(g, "msr_sb_putc(sb, '{');");
+    emit(g, "bool first = true;");
+    emit(g, "for (int64_t i = 0; d->b && i < d->b->n; i++) {");
+    g->indent++;
+    emit(g, "if (!d->b->e[i].alive) continue;");
+    emit(g, "if (!first) msr_sb_cstr(sb, \", \");");
+    emit(g, "first = false;");
+    gen_append(g, "sb", "d->b->e[i].key", kt, NULL, true);
+    emit(g, "msr_sb_cstr(sb, \": \");");
+    gen_append(g, "sb", "d->b->e[i].val", vt, NULL, true);
+    g->indent--;
+    emit(g, "}");
+    emit(g, "msr_sb_putc(sb, '}');");
+    g->indent--;
+    emit(g, "}");
+    if (type_is_comparable(vt)) {
+        emit(g, "static bool %s__eq(const %s *x, const %s *y) {", D, D, D);
+        emit(g, "    if (%s__len(*x) != %s__len(*y)) return false;", D, D);
+        emit(g, "    for (int64_t i = 0; x->b && i < x->b->n; i++) {");
+        emit(g, "        if (!x->b->e[i].alive) continue;");
+        emit(g, "        int64_t j = %s__find(*y, x->b->e[i].key);", D);
+        emit(g, "        if (j < 0 || !%s) return false;", eq_code(g, vt, "x->b->e[i].val", "y->b->e[j].val"));
+        emit(g, "    }");
+        emit(g, "    return true;");
+        emit(g, "}");
+    }
+    emit(g, "");
+}
+
 /* Constants are initialized in dependency order. */
 static void collect_const_deps(Expr *e, ConstList *out) {
     if (!e) return;
@@ -2058,6 +2378,12 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     int nlists = list_type_count();
     int nopts = option_type_count();
     int nres = result_type_count();
+    int ndicts = dict_type_count();
+    for (int i = 0; i < ndicts; i++) {
+        const char *D = ctype(g, dict_type_at(i));
+        emit(g, "typedef struct %s_buf %s_buf;", D, D);
+        emit(g, "typedef struct { %s_buf *b; } %s;", D, D);
+    }
     for (int i = 0; i < nres; i++) emit(g, "typedef struct %s %s;", ctype(g, result_type_at(i)), ctype(g, result_type_at(i)));
     for (int i = 0; i < nopts; i++)
         emit(g, "typedef struct %s %s;", opt_name(g, option_type_at(i)), opt_name(g, option_type_at(i)));
@@ -2075,6 +2401,12 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < nlists; i++) {
         Type *lt = list_type_at(i);
         emit(g, "struct %s_buf { int64_t rc, len, cap; %s data[]; };", list_name(g, lt), ctype(g, lt->elem));
+    }
+    for (int i = 0; i < ndicts; i++) {
+        Type *dt = dict_type_at(i);
+        const char *D = ctype(g, dt);
+        emit(g, "typedef struct { %s key; %s val; bool alive; } %s_ent;", ctype(g, dt->key), ctype(g, dt->elem), D);
+        emit(g, "struct %s_buf { int64_t rc, len, n, cap, icap; int64_t *index; %s_ent e[]; };", D, D);
     }
     emit(g, "");
 
@@ -2094,6 +2426,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < nopts; i++) emit_option_protos(g, option_type_at(i));
     for (int i = 0; i < nres; i++) emit_result_helpers(g, result_type_at(i), true);
     for (int i = 0; i < nlists; i++) emit_list_protos(g, list_type_at(i));
+    for (int i = 0; i < ndicts; i++) emit_dict_protos(g, dict_type_at(i));
     for (int i = 0; i < m->fns.len; i++) emit(g, "static %s;", fn_signature(g, m->fns.items[i]));
     for (int i = 0; i < m->consts.len; i++)
         emit(g, "static %s %s;", ctype(g, m->consts.items[i]->type), const_name(g, m->consts.items[i]));
@@ -2104,6 +2437,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < nopts; i++) emit_option_helpers(g, option_type_at(i));
     for (int i = 0; i < nres; i++) emit_result_helpers(g, result_type_at(i), false);
     for (int i = 0; i < nlists; i++) emit_list_helpers(g, list_type_at(i));
+    for (int i = 0; i < ndicts; i++) emit_dict_helpers(g, dict_type_at(i));
     emit(g, "");
 
     /* functions */

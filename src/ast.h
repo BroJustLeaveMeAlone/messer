@@ -44,6 +44,7 @@ typedef enum {
     TY_OPTIONAL, /* T? : elem is T */
     TY_RESULT,   /* T! : elem is T (or the void type for `-> !`) */
     TY_ERRVAL,   /* the built-in Error type (holds a message) */
+    TY_DICT,     /* dict[key, elem] */
 } TypeKind;
 
 struct Type {
@@ -54,6 +55,7 @@ struct Type {
     StructDecl *decl; /* TY_STRUCT */
     Type *elem;       /* TY_LIST: element type; TY_OPTIONAL: the wrapped type */
     EnumDecl *enum_decl; /* TY_ENUM */
+    Type *key;           /* TY_DICT: key type (elem is the value type) */
 };
 
 /* ------------------------------------------------------------------ */
@@ -178,6 +180,11 @@ typedef enum {
     BI_CLEAR,
     BI_REVERSE,
     BI_SORT,
+    /* dict methods */
+    BI_GET,
+    BI_KEYS,
+    BI_VALUES,
+    BI_REMOVE,
 } Builtin;
 
 struct Expr {
@@ -267,7 +274,7 @@ struct Expr {
 /* Statements                                                          */
 /* ------------------------------------------------------------------ */
 
-enum { FOR_RANGE, FOR_LIST, FOR_TXT };
+enum { FOR_RANGE, FOR_LIST, FOR_TXT, FOR_DICT };
 
 typedef enum {
     ST_EXPR,

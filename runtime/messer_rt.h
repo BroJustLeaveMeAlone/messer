@@ -212,6 +212,20 @@ MSR_FN msr_txt msr_txt_repeat(msr_txt s, int64_t n, int line) {
     return t;
 }
 
+/* Hashing for dict keys. */
+MSR_FN uint64_t msr_hash_u64(uint64_t x) { /* splitmix64 finalizer */
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ull;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebull;
+    return x ^ (x >> 31);
+}
+MSR_FN uint64_t msr_hash_txt(msr_txt s) { /* FNV-1a */
+    uint64_t h = 1469598103934665603ull;
+    for (int64_t i = 0; i < s.len; i++) h = (h ^ (unsigned char)s.ptr[i]) * 1099511628211ull;
+    return msr_hash_u64(h);
+}
+
 /* Python-style index: negative counts from the end. Panics if out of range. */
 MSR_FN int64_t msr_index(int64_t i, int64_t len, int line) {
     int64_t k = i < 0 ? i + len : i;

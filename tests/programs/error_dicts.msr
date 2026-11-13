@@ -1,0 +1,9 @@
+e = {}
+d = {"a": 1}
+d["b"] = 2
+f: dict[float, int] = {}
+x = d[1]
+# expect-error: an empty dict needs a type
+# expect-error: can't change 'd': it's immutable
+# expect-error: dict keys must be integers, txt or bool, not float
+# expect-error: dict key: expected txt, got int

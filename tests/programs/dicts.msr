@@ -1,0 +1,65 @@
+# Dicts: ordered by insertion, copy-on-write values, get/keys/values/remove.
+
+var ages = {"amos": 30, "dana": 28}
+ages["noa"] = 5
+ages["amos"] += 1
+print(ages, len(ages), ages["dana"])
+print("dana" in ages, "bob" in ages, "bob" not in ages, ages.contains("noa"))
+print(ages.get("bob") ?? -1, ages.get("noa") ?? -1)
+
+copy = ages
+ages["dana"] = 99
+print(copy["dana"], ages["dana"])
+
+print(ages.remove("noa"), ages.remove("noa"), ages)
+print(ages.keys(), ages.values())
+
+var counts: dict[txt, int] = {}
+for w in ["a", "b", "a", "c", "b", "a"]:
+    if w in counts:
+        counts[w] += 1
+    else:
+        counts[w] = 1
+print(counts)
+for k in counts:
+    print("{k}: {counts[k]}")
+
+var squares: dict[int, int] = {}
+for i in 0..1000:
+    squares[i] = i * i
+for i in 0..990:
+    squares.remove(i)
+print(len(squares), squares[995], squares.keys())
+
+struct Item:
+    name: txt
+    tags: list[txt]
+
+var inv = {1: Item("sword", ["sharp"]), 2: Item("shield", [])}
+inv[2].tags.append("round")
+inv[1].name = "great sword"
+print(inv)
+print({"x": 1} == {"x": 1}, {"x": 1} != {"x": 2}, {1: [1, 2]} == {1: [1, 2]})
+inv.clear()
+print(inv, len(inv))
+var nested: dict[txt, list[int]] = {"evens": [], "odds": []}
+for n in 1..=6:
+    key = "evens" if n % 2 == 0 else "odds"
+    nested[key].append(n)
+print(nested)
+
+# expect: {"amos": 31, "dana": 28, "noa": 5} 3 28
+# expect: true false true true
+# expect: -1 5
+# expect: 28 99
+# expect: true false {"amos": 31, "dana": 99}
+# expect: ["amos", "dana"] [31, 99]
+# expect: {"a": 3, "b": 2, "c": 1}
+# expect: a: 3
+# expect: b: 2
+# expect: c: 1
+# expect: 10 990025 [990, 991, 992, 993, 994, 995, 996, 997, 998, 999]
+# expect: {1: Item(name="great sword", tags=["sharp"]), 2: Item(name="shield", tags=["round"])}
+# expect: true true true
+# expect: {} 0
+# expect: {"evens": [2, 4, 6], "odds": [1, 3, 5]}

@@ -21,21 +21,21 @@
 /* Built-in types                                                      */
 /* ------------------------------------------------------------------ */
 
-Type type_error = {TY_ERROR, "<error>", 0, false, NULL, NULL, NULL};
-Type type_void = {TY_VOID, "none", 0, false, NULL, NULL, NULL};
-Type type_bool = {TY_BOOL, "bool", 0, false, NULL, NULL, NULL};
-Type type_txt = {TY_TXT, "txt", 0, false, NULL, NULL, NULL};
-Type type_i8 = {TY_INT, "i8", 8, true, NULL, NULL, NULL};
-Type type_i16 = {TY_INT, "i16", 16, true, NULL, NULL, NULL};
-Type type_i32 = {TY_INT, "i32", 32, true, NULL, NULL, NULL};
-Type type_i64 = {TY_INT, "int", 64, true, NULL, NULL, NULL};
-Type type_u8 = {TY_INT, "u8", 8, false, NULL, NULL, NULL};
-Type type_u16 = {TY_INT, "u16", 16, false, NULL, NULL, NULL};
-Type type_u32 = {TY_INT, "u32", 32, false, NULL, NULL, NULL};
-Type type_u64 = {TY_INT, "u64", 64, false, NULL, NULL, NULL};
-Type type_f32 = {TY_FLOAT, "f32", 32, true, NULL, NULL, NULL};
-Type type_f64 = {TY_FLOAT, "float", 64, true, NULL, NULL, NULL};
-Type type_errval = {TY_ERRVAL, "Error", 0, false, NULL, NULL, NULL};
+Type type_error = {TY_ERROR, "<error>", 0, false, NULL, NULL, NULL, NULL};
+Type type_void = {TY_VOID, "none", 0, false, NULL, NULL, NULL, NULL};
+Type type_bool = {TY_BOOL, "bool", 0, false, NULL, NULL, NULL, NULL};
+Type type_txt = {TY_TXT, "txt", 0, false, NULL, NULL, NULL, NULL};
+Type type_i8 = {TY_INT, "i8", 8, true, NULL, NULL, NULL, NULL};
+Type type_i16 = {TY_INT, "i16", 16, true, NULL, NULL, NULL, NULL};
+Type type_i32 = {TY_INT, "i32", 32, true, NULL, NULL, NULL, NULL};
+Type type_i64 = {TY_INT, "int", 64, true, NULL, NULL, NULL, NULL};
+Type type_u8 = {TY_INT, "u8", 8, false, NULL, NULL, NULL, NULL};
+Type type_u16 = {TY_INT, "u16", 16, false, NULL, NULL, NULL, NULL};
+Type type_u32 = {TY_INT, "u32", 32, false, NULL, NULL, NULL, NULL};
+Type type_u64 = {TY_INT, "u64", 64, false, NULL, NULL, NULL, NULL};
+Type type_f32 = {TY_FLOAT, "f32", 32, true, NULL, NULL, NULL, NULL};
+Type type_f64 = {TY_FLOAT, "float", 64, true, NULL, NULL, NULL, NULL};
+Type type_errval = {TY_ERRVAL, "Error", 0, false, NULL, NULL, NULL, NULL};
 
 bool type_is_int(const Type *t) { return t->kind == TY_INT; }
 bool type_is_float(const Type *t) { return t->kind == TY_FLOAT; }
@@ -43,7 +43,7 @@ bool type_is_numeric(const Type *t) { return t->kind == TY_INT || t->kind == TY_
 bool type_is_managed(const Type *t) {
     return t->kind == TY_TXT || t->kind == TY_LIST || (t->kind == TY_STRUCT && t->decl->is_managed) ||
            (t->kind == TY_ENUM && t->enum_decl->is_managed) || (t->kind == TY_OPTIONAL && type_is_managed(t->elem)) ||
-           t->kind == TY_RESULT || t->kind == TY_ERRVAL;
+           t->kind == TY_RESULT || t->kind == TY_ERRVAL || t->kind == TY_DICT;
 }
 
 static bool fields_comparable(FieldList *fields, int *visit) {
@@ -62,6 +62,7 @@ bool type_is_comparable(const Type *t) {
         return true;
     case TY_LIST:
     case TY_OPTIONAL:
+    case TY_DICT:
         return type_is_comparable(t->elem);
     case TY_STRUCT:
         return fields_comparable(&t->decl->fields, &t->decl->visit);
@@ -120,6 +121,31 @@ Type *option_of(Type *inner) {
     return t;
 }
 
+static Vec(Type *) dict_types;
+
+bool type_is_hashable(const Type *t) {
+    return t->kind == TY_INT || t->kind == TY_TXT || t->kind == TY_BOOL || t->kind == TY_ERROR;
+}
+
+Type *dict_of(Type *key, Type *val) {
+    for (int i = 0; i < dict_types.len; i++)
+        if (dict_types.items[i]->key == key && dict_types.items[i]->elem == val) return dict_types.items[i];
+    Type *t = xmalloc(sizeof(Type));
+    memset(t, 0, sizeof *t);
+    t->kind = TY_DICT;
+    t->key = key;
+    t->elem = val;
+    size_t n = strlen(key->name) + strlen(val->name) + 9;
+    char *name = xmalloc(n);
+    snprintf(name, n, "dict[%s, %s]", key->name, val->name);
+    t->name = name;
+    vec_push(&dict_types, t);
+    return t;
+}
+
+int dict_type_count(void) { return dict_types.len; }
+Type *dict_type_at(int i) { return dict_types.items[i]; }
+
 static Vec(Type *) result_types;
 
 Type *result_of(Type *inner) {
@@ -173,6 +199,15 @@ static const struct {
     {"append", BI_APPEND, true},   {"pop", BI_POP, true},         {"insert", BI_INSERT, true},
     {"clear", BI_CLEAR, true},     {"reverse", BI_REVERSE, true}, {"sort", BI_SORT, true},
     {"contains", BI_CONTAINS, false},
+};
+
+static const struct {
+    const char *name;
+    Builtin builtin;
+    bool mutating;
+} dict_methods[] = {
+    {"get", BI_GET, false},       {"keys", BI_KEYS, false},   {"values", BI_VALUES, false},
+    {"remove", BI_REMOVE, true},  {"clear", BI_CLEAR, true},  {"contains", BI_CONTAINS, false},
 };
 
 static const struct {
@@ -471,11 +506,22 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
         if (elem->kind == TY_ERROR) return &type_error;
         return list_of(elem);
     }
+    if (te->name == intern_cstr("dict")) {
+        if (te->args.len != 2) {
+            err(c, te->line, te->col, "dict needs a key and a value type, e.g. dict[txt, int]");
+            return &type_error;
+        }
+        Type *k = resolve_value_type(c, te->args.items[0]);
+        Type *v = resolve_value_type(c, te->args.items[1]);
+        if (k->kind == TY_ERROR || v->kind == TY_ERROR) return &type_error;
+        if (!type_is_hashable(k)) {
+            err(c, te->args.items[0]->line, te->args.items[0]->col, "dict keys must be integers, txt or bool, not %s", k->name);
+            return &type_error;
+        }
+        return dict_of(k, v);
+    }
     if (te->args.len > 0) {
-        if (te->name == intern_cstr("dict"))
-            err(c, te->line, te->col, "%s arrives in phase 2", te->name);
-        else
-            err(c, te->line, te->col, "'%s' doesn't take type arguments", te->name);
+        err(c, te->line, te->col, "'%s' doesn't take type arguments", te->name);
         return &type_error;
     }
     for (int i = 0; i < COUNT(type_names); i++)
@@ -484,10 +530,6 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
         if (c->mod->structs.items[i]->name == te->name) return c->mod->structs.items[i]->type;
     for (int i = 0; i < c->mod->enums.len; i++)
         if (c->mod->enums.items[i]->name == te->name) return c->mod->enums.items[i]->type;
-    if (te->name == intern_cstr("dict")) {
-        err(c, te->line, te->col, "%s arrives in phase 2", te->name);
-        return &type_error;
-    }
     if (te->name == intern_cstr("str") || te->name == intern_cstr("string")) {
         err(c, te->line, te->col, "unknown type '%s'; Messer's text type is 'txt'", te->name);
         return &type_error;
@@ -725,7 +767,7 @@ static bool mentions(Expr *e, Local *l, bool want_self) {
 static bool is_printable(const Type *t) {
     return t->kind == TY_BOOL || t->kind == TY_INT || t->kind == TY_FLOAT || t->kind == TY_TXT ||
            t->kind == TY_STRUCT || t->kind == TY_ERROR || t->kind == TY_LIST || t->kind == TY_ENUM ||
-           t->kind == TY_OPTIONAL || t->kind == TY_ERRVAL;
+           t->kind == TY_OPTIONAL || t->kind == TY_ERRVAL || t->kind == TY_DICT;
 }
 
 static int find_variant(EnumDecl *ed, const char *name) {
@@ -848,8 +890,16 @@ static Type *binary_type(Checker *c, TokenKind op, Expr *l, Expr *r, int line, i
             *operand_type = &type_txt;
             return &type_bool;
         }
+        if (rt->kind == TY_DICT) {
+            if (lt != rt->key && !(is_untyped(l) && coerce(c, l, rt->key, false)) && !widens(lt, rt->key)) {
+                err(c, l->line, l->col, "looking for a %s key in a %s", lt->name, rt->name);
+                return &type_error;
+            }
+            *operand_type = rt->key;
+            return &type_bool;
+        }
         if (rt->kind != TY_LIST) {
-            err(c, r->line, r->col, "'in' needs a list or txt on the right, got %s", rt->name);
+            err(c, r->line, r->col, "'in' needs a list, dict or txt on the right, got %s", rt->name);
             return &type_error;
         }
         if (!type_is_comparable(rt->elem)) {
@@ -982,9 +1032,9 @@ static Type *check_builtin(Checker *c, Expr *e, Builtin b, Expr *recv) {
     case BI_LEN: {
         check_args_count(c, e, 1, 1, "len");
         Type *t = arg_type(c, e, 0, NULL);
-        if (n == 1 && !is_error(t) && t->kind != TY_TXT && t->kind != TY_LIST) {
+        if (n == 1 && !is_error(t) && t->kind != TY_TXT && t->kind != TY_LIST && t->kind != TY_DICT) {
             Expr *a = e->as.call.args.items[0].value;
-            err(c, a->line, a->col, "len() works on txt and lists, got %s", t->name);
+            err(c, a->line, a->col, "len() works on txt, lists and dicts, got %s", t->name);
         }
         return &type_i64;
     }
@@ -1062,7 +1112,23 @@ static Type *check_builtin(Checker *c, Expr *e, Builtin b, Expr *recv) {
     case BI_TRIM:
         check_args_count(c, e, 0, 0, b == BI_UPPER ? "upper()" : b == BI_LOWER ? "lower()" : "trim()");
         return &type_txt;
+    case BI_GET:
+    case BI_REMOVE: {
+        Type *dt = recv->type;
+        check_args_count(c, e, 1, 1, b == BI_GET ? "get()" : "remove()");
+        if (n >= 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, dt->key), dt->key), "key");
+        return b == BI_GET ? option_of(dt->elem) : &type_bool;
+    }
+    case BI_KEYS:
+    case BI_VALUES:
+        check_args_count(c, e, 0, 0, b == BI_KEYS ? "keys()" : "values()");
+        return list_of(b == BI_KEYS ? recv->type->key : recv->type->elem);
     case BI_CONTAINS:
+        if (recv && recv->type->kind == TY_DICT) {
+            check_args_count(c, e, 1, 1, "contains()");
+            if (n >= 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, recv->type->key), recv->type->key), "key");
+            return &type_bool;
+        }
         if (recv && recv->type->kind == TY_LIST) {
             Type *et = recv->type->elem;
             check_args_count(c, e, 1, 1, "contains()");
@@ -1371,10 +1437,15 @@ static Type *check_call(Checker *c, Expr *e) {
             record_method_call(c, e, m, obj);
             return m->ret ? m->ret : &type_error;
         }
-        if (ot->kind == TY_LIST) {
-            for (int i = 0; i < COUNT(list_methods); i++) {
-                if (intern_cstr(list_methods[i].name) != name) continue;
-                if (list_methods[i].mutating) {
+        if (ot->kind == TY_LIST || ot->kind == TY_DICT) {
+            bool is_dict = ot->kind == TY_DICT;
+            int count = is_dict ? COUNT(dict_methods) : COUNT(list_methods);
+            for (int i = 0; i < count; i++) {
+                const char *mname = is_dict ? dict_methods[i].name : list_methods[i].name;
+                bool mutating = is_dict ? dict_methods[i].mutating : list_methods[i].mutating;
+                Builtin mb = is_dict ? dict_methods[i].builtin : list_methods[i].builtin;
+                if (intern_cstr(mname) != name) continue;
+                if (mutating) {
                     Local *root;
                     bool self_rooted;
                     const char *rname;
@@ -1385,9 +1456,9 @@ static Type *check_call(Checker *c, Expr *e) {
                     if (self_rooted && c->fn) c->fn->writes_self = true;
                     e->as.call.has_var_arg = true;
                 }
-                return check_builtin(c, e, list_methods[i].builtin, obj);
+                return check_builtin(c, e, mb, obj);
             }
-            err(c, callee->line, callee->col, "lists have no method '%s'", name);
+            err(c, callee->line, callee->col, "%s have no method '%s'", is_dict ? "dicts" : "lists", name);
             return &type_error;
         }
         if (ot->kind == TY_TXT) {
@@ -1682,6 +1753,15 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
             if (ix->kind != EX_RANGE) check_expr(c, ix, NULL);
             return set(e, &type_error);
         }
+        if (ot->kind == TY_DICT) {
+            if (ix->kind == EX_RANGE) {
+                err(c, ix->line, ix->col, "dicts can't be sliced");
+                return set(e, &type_error);
+            }
+            check_expr(c, ix, ot->key);
+            expect_type(c, ix, ot->key, "dict key");
+            return set(e, ot->elem);
+        }
         if (ot->kind != TY_LIST && ot->kind != TY_TXT) {
             err(c, e->line, e->col, "%s can't be indexed with [...]", ot->name);
             return set(e, &type_error);
@@ -1749,9 +1829,45 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
         }
         return set(e, list_of(et));
     }
-    case EX_DICT:
-        err(c, e->line, e->col, "dicts arrive in phase 2");
-        return set(e, &type_error);
+    case EX_DICT: {
+        ExprList *ks = &e->as.dict.keys, *vs = &e->as.dict.values;
+        Type *kt = expected && expected->kind == TY_DICT ? expected->key : NULL;
+        Type *vt = expected && expected->kind == TY_DICT ? expected->elem : NULL;
+        if (ks->len == 0) {
+            if (!kt) {
+                err(c, e->line, e->col, "an empty dict needs a type, e.g.  var d: dict[txt, int] = {}");
+                return set(e, &type_error);
+            }
+            return set(e, expected);
+        }
+        for (int pass = 0; pass < 2; pass++) { /* keys, then values */
+            ExprList *xs = pass == 0 ? ks : vs;
+            Type **target = pass == 0 ? &kt : &vt;
+            if (!*target) {
+                bool any_float = false;
+                for (int i = 0; i < xs->len; i++) {
+                    Type *t = check_expr(c, xs->items[i], NULL);
+                    if (is_error(t)) continue;
+                    if (is_untyped(xs->items[i])) {
+                        any_float |= t->kind == TY_FLOAT;
+                        continue;
+                    }
+                    if (!*target || widens(*target, t)) *target = t;
+                }
+                if (!*target) *target = any_float ? &type_f64 : &type_i64;
+            } else {
+                for (int i = 0; i < xs->len; i++) check_expr(c, xs->items[i], *target);
+            }
+            for (int i = 0; i < xs->len; i++)
+                expect_type(c, xs->items[i], *target, pass == 0 ? "dict key" : "dict value");
+        }
+        if (is_error(kt) || is_error(vt)) return set(e, &type_error);
+        if (!type_is_hashable(kt)) {
+            err(c, e->line, e->col, "dict keys must be integers, txt or bool, not %s", kt->name);
+            return set(e, &type_error);
+        }
+        return set(e, dict_of(kt, vt));
+    }
     case EX_TRY: {
         Expr *x = e->as.try_.operand;
         FnDecl *fn = c->fn;
@@ -2177,11 +2293,14 @@ static void check_for(Checker *c, Stmt *s) {
         if (it_t->kind == TY_LIST) {
             s->as.for_.iter_kind = FOR_LIST;
             t = it_t->elem;
+        } else if (it_t->kind == TY_DICT) {
+            s->as.for_.iter_kind = FOR_DICT;
+            t = it_t->key;
         } else if (it_t->kind == TY_TXT) {
             s->as.for_.iter_kind = FOR_TXT;
             t = &type_txt;
         } else if (!is_error(it_t)) {
-            err(c, it->line, it->col, "for loops go over ranges (0..n), lists or txt, not %s", it_t->name);
+            err(c, it->line, it->col, "for loops go over ranges (0..n), lists, dicts or txt, not %s", it_t->name);
         }
     }
     if (range) {
@@ -2512,6 +2631,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     list_types.len = 0; /* list types belong to one compilation (they can point at its structs) */
     option_types.len = 0;
     result_types.len = 0;
+    dict_types.len = 0;
     c->arena = arena;
     c->diags = diags;
     c->mod = m;

@@ -1,4 +1,5 @@
-d = {"a": 1}
 x: int! = 5
-# expect-error: dicts arrive in phase 2
+fn f(x) -> int:
+    return 1
 # expect-error: int! is only for return types
+# expect-error: generic functions arrive in phase 3
