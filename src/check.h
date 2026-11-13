@@ -12,7 +12,14 @@ extern Type type_f32, type_f64;
 bool type_is_int(const Type *t);
 bool type_is_float(const Type *t);
 bool type_is_numeric(const Type *t);
-bool type_is_managed(const Type *t); /* needs retain/release (txt, or struct containing txt) */
+bool type_is_managed(const Type *t); /* needs retain/release (txt, lists, structs holding them) */
+bool type_is_comparable(const Type *t); /* supports == and != */
+bool type_is_orderable(const Type *t);  /* supports < and sorting */
+
+/* list[T] types are unique: list_of(t) == list_of(t). */
+Type *list_of(Type *elem);
+int list_type_count(void);
+Type *list_type_at(int i); /* in creation order: element types come first */
 
 /* A parsed format spec: "{x:>8.2}" -> align '>', width 8, precision 2. */
 typedef struct {

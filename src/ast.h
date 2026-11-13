@@ -37,6 +37,7 @@ typedef enum {
     TY_FLOAT,
     TY_TXT,
     TY_STRUCT,
+    TY_LIST,
 } TypeKind;
 
 struct Type {
@@ -45,6 +46,7 @@ struct Type {
     int bits;         /* TY_INT / TY_FLOAT */
     bool is_signed;   /* TY_INT */
     StructDecl *decl; /* TY_STRUCT */
+    Type *elem;       /* TY_LIST: element type */
 };
 
 /* ------------------------------------------------------------------ */
@@ -158,6 +160,14 @@ typedef enum {
     BI_ENDS_WITH,
     BI_REPLACE,
     BI_REPEAT,
+    BI_SUM,
+    /* list methods */
+    BI_APPEND,
+    BI_POP,
+    BI_INSERT,
+    BI_CLEAR,
+    BI_REVERSE,
+    BI_SORT,
 } Builtin;
 
 struct Expr {
@@ -244,6 +254,8 @@ struct Expr {
 /* Statements                                                          */
 /* ------------------------------------------------------------------ */
 
+enum { FOR_RANGE, FOR_LIST, FOR_TXT };
+
 typedef enum {
     ST_EXPR,
     ST_LET,    /* var x = e   /   x: T = e */
@@ -296,6 +308,7 @@ struct Stmt {
             Block body;
             /* set by the checker */
             Local *local;
+            int iter_kind; /* FOR_RANGE, FOR_LIST, FOR_TXT */
             Expr *lo, *hi, *step;
             bool inclusive;
         } for_;

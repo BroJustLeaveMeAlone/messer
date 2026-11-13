@@ -203,6 +203,60 @@ MSR_FN msr_txt msr_txt_repeat(msr_txt s, int64_t n, int line) {
     return t;
 }
 
+/* Python-style index: negative counts from the end. Panics if out of range. */
+MSR_FN int64_t msr_index(int64_t i, int64_t len, int line) {
+    int64_t k = i < 0 ? i + len : i;
+    if (k < 0 || k >= len) msr_panicf(line, "index %" PRId64 " is out of range (length %" PRId64 ")", i, len);
+    return k;
+}
+
+/* Python-style slice bounds: negatives count from the end, then clamp. */
+MSR_FN void msr_slice_bounds(int64_t *a, int64_t *b, int64_t len) {
+    if (*a < 0) *a += len;
+    if (*b < 0) *b += len;
+    if (*a < 0) *a = 0;
+    if (*b > len) *b = len;
+    if (*a > len) *a = len;
+}
+
+/* Bytes in the UTF-8 character starting with byte c. */
+MSR_FN int64_t msr_utf8_len(unsigned char c) {
+    return c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+}
+
+/* Byte offset of character number `ch` (clamped to the end). */
+MSR_FN int64_t msr_char_offset(msr_txt s, int64_t ch) {
+    int64_t off = 0;
+    while (ch > 0 && off < s.len) {
+        off += msr_utf8_len((unsigned char)s.ptr[off]);
+        ch--;
+    }
+    return off < s.len ? off : s.len;
+}
+
+/* s[i] and s[a..b] count characters and return views that share s's buffer. */
+MSR_FN msr_txt msr_txt_char_at(msr_txt s, int64_t i, int line) {
+    int64_t k = msr_index(i, i < 0 ? msr_txt_len(s) : INT64_MAX, line);
+    int64_t off = msr_char_offset(s, k);
+    if (off >= s.len) msr_panicf(line, "index %" PRId64 " is out of range (length %" PRId64 ")", i, msr_txt_len(s));
+    int64_t n = msr_utf8_len((unsigned char)s.ptr[off]);
+    if (off + n > s.len) n = s.len - off;
+    msr_txt t = {s.ptr + off, n, s.buf};
+    return t;
+}
+
+MSR_FN msr_txt msr_txt_slice(msr_txt s, int64_t a, int64_t b) {
+    int64_t len = (a < 0 || b < 0) ? msr_txt_len(s) : INT64_MAX;
+    if (a < 0) a += len;
+    if (b < 0) b += len;
+    if (a < 0) a = 0;
+    if (b <= a) return MSR_LIT("", 0);
+    int64_t start = msr_char_offset(s, a);
+    int64_t end = msr_char_offset(s, b);
+    msr_txt t = {s.ptr + start, end - start, s.buf};
+    return t;
+}
+
 /* ------------------------------------------------------------------ */
 /* Text builder (print, interpolation, txt(x))                         */
 /* ------------------------------------------------------------------ */

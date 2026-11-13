@@ -1,0 +1,3 @@
+var xs: list[int] = []
+xs.pop()
+# expect-panic: pop() from an empty list

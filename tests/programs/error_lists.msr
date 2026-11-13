@@ -1,0 +1,12 @@
+xs = [1, 2]
+xs.append(3)
+e = []
+s = "abc"
+s[0] = "x"
+m = [1, "a"]
+q = xs[1.5]
+# expect-error: can't call 'append()' on 'xs': it's immutable
+# expect-error: an empty list needs a type
+# expect-error: txt can't be changed in place
+# expect-error: list elements must all have the same type
+# expect-error: an index must be an integer, got float

@@ -288,7 +288,7 @@ static int infix_prec(TokenKind k) {
     switch (k) {
     case TOK_OR: return PREC_OR;
     case TOK_AND: return PREC_AND;
-    case TOK_EQEQ: case TOK_BANGEQ: case TOK_LT: case TOK_LE: case TOK_GT: case TOK_GE:
+    case TOK_EQEQ: case TOK_BANGEQ: case TOK_LT: case TOK_LE: case TOK_GT: case TOK_GE: case TOK_IN:
         return PREC_COMPARE;
     case TOK_DOTDOT: case TOK_DOTDOTEQ: return PREC_RANGE;
     case TOK_QQ: return PREC_COALESCE;
@@ -530,6 +530,20 @@ static Expr *parse_binary(Parser *p, int min_prec) {
     Expr *left = parse_prefix(p);
     for (;;) {
         Token *op = cur(p);
+        if (op->kind == TOK_NOT && peek_n(p, 1)->kind == TOK_IN) { /* a not in b  ==  not (a in b) */
+            if (PREC_COMPARE < min_prec) return left;
+            advance(p);
+            advance(p);
+            Expr *b = new_expr(p, EX_BINARY, op->line, op->col);
+            b->as.binary.op = TOK_IN;
+            b->as.binary.left = left;
+            b->as.binary.right = parse_binary(p, PREC_COMPARE + 1);
+            Expr *n = new_expr(p, EX_UNARY, op->line, op->col);
+            n->as.unary.op = TOK_NOT;
+            n->as.unary.operand = b;
+            left = n;
+            continue;
+        }
         int prec = infix_prec(op->kind);
         if (prec == PREC_NONE || prec < min_prec) return left;
         advance(p);
