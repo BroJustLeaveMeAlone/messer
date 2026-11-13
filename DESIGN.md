@@ -1,6 +1,6 @@
 # Messer — Language Design Document
 
-> **Status:** Draft v0.1 · 2026-11-13
+> **Status:** v0.2 · 2026-11-13 · phase 1 implemented (see §9.1)
 > **Name:** Messer — from Hebrew מֶסֶר (*meser*, "message"): a language is a message to the machine.
 > Pronounced **MEH-ser**, stress on the first syllable. File extension: `.msr`. Compiler command: `messer`.
 
@@ -414,13 +414,41 @@ Every phase produces a working language.
 
 | Phase | Goal | Memory | Output |
 |---|---|---|---|
-| **1** | Lexer, parser, type inference, functions, structs, control flow, `int/float/bool/txt` | Stack + scope-based freeing | C |
-| **2** | `list`, `dict`, enums + `match`, `T?`, `T!`, interfaces, modules | + Ownership, moves, refcounting | C |
+| **1** ✅ | Lexer, parser, type inference, functions, structs, control flow, `int/float/bool/txt` | Stack + compiler-inserted refcounting for text | C |
+| **2** | `list`, `dict`, enums + `match`, `T?`, `T!`, interfaces, modules | + Ownership and moves (fewer refcount operations) | C |
 | **3** | Generics by default, comprehensions, lambdas, standard library basics | + Inferred regions, `with arena` | C |
 | **4** | `--explain`, compile-time execution, `unsafe` | + Reuse analysis | C |
 | **5** | Automatic SoA layout, field reordering, SIMD | | C |
 | **6** | Native backend | | NASM x86-64 |
 | **7** | Self-hosting: rewrite the compiler in Messer | | |
+
+### 9.1 Phase 1: what was built (2026-11-13)
+
+- **Whole pipeline** in C11 with no dependencies: lexer → parser → checker →
+  C code generator → `gcc` → native executable. Commands: `messer run`, `build`
+  (`--release`, `--emit-c`), `check`, `test`, `lex`, `parse`.
+- **Memory:** values on the stack; `txt` (and structs holding `txt`) use reference
+  counting where **the compiler** inserts every retain/release. Temporaries die at
+  the end of their statement, variables at the end of their block, and
+  `return`/`break`/`continue` release whatever they leave. Fresh values are
+  moved without a retain. `trim()` returns a view that shares its buffer.
+  This is tier 3 from §6.2, the safety net. Later phases move most
+  values into the cheaper tiers.
+- **Runtime** (`runtime/messer_rt.h`) is embedded into the compiler executable and
+  then into every generated program, so programs depend only on libc.
+- **Testing:** `messer test` runs Messer programs that state their expected
+  output, compile errors or panics in comments, and fails any program that ends
+  with live allocations. 25 programs + 60 lexer unit tests.
+- **Speed:** recursive `fib(35)` runs within ~10–20% of hand-written `gcc -O2` C,
+  ~6× faster than Python.
+
+### 9.2 Not in phase 1 (clear "planned for phase N" errors today)
+
+Lists, dicts, indexing, `match`, enums, interfaces, imports, `T?` / `none`,
+`T!` / `try` / `except` / `raise`, generic functions (every parameter needs a
+type), lambdas, comprehensions, tuples, `with`, `defer`, `unsafe`, borrows
+(`&T`), comparing structs with `==`, calling `Type.method()`, parsing text into
+numbers.
 
 ---
 
@@ -454,3 +482,24 @@ Every phase produces a working language.
 | 14 | Compiler language | C | NASM | Asm compiler doesn't make *output* faster; C is far more productive |
 | 15 | Initial backend | Emit C | LLVM, native | Fastest path to C-level speed; native comes in phase 6 |
 | 16 | Name | Messer (`.msr`) | Kal, Keter | Hebrew "message", first-syllable stress; Kal is an existing language, Keter a known Haskell tool |
+
+### Decisions made while building phase 1
+
+| # | Decision | Chosen | Reason |
+|---|---|---|---|
+| 17 | Variable scope | Block scope: a variable lives until its block ends | Lets memory be freed as early as possible; use `x = a if c else b` (added) instead of assigning in both branches |
+| 18 | Conditional expression | Python's `a if cond else b` | Needed with block scoping; familiar |
+| 19 | `/`, `//`, `%` | `/` always gives a float; `//` and `%` round toward −∞ like Python (`-7 // 2 == -4`) | Python behavior, no surprises |
+| 20 | Division by zero | Integers: panic. Floats: IEEE (`inf`, `nan`) | Integers have no "infinity"; floats stay as fast as C |
+| 21 | Integer overflow | Panics in normal builds; wraps with `--release` | Safe while developing, full speed when shipping |
+| 22 | Implicit conversions | Only lossless widening (`i32→int`, `int→float`, `u8→u16`...). Everything else needs `int(x)`, `u8(x)`..., which panic if the value doesn't fit | Comfy where it's safe, explicit where data could be lost |
+| 23 | Number literals | Untyped until used: `pixel: u8 = 255`, `x: float = 1`, `big: u64 = ...`; out-of-range literals are compile errors | No casts needed for constants |
+| 24 | Truthiness | None: `if n:` is an error with a hint to write `n != 0` | Avoids a classic bug source; conditions are always bool |
+| 25 | Mutating methods | Inferred from the body (assigning a field, or calling another mutating method); calling one needs a `var` value | No `mut self` boilerplate, still checked |
+| 26 | `var` parameters | Passed by reference; the argument must be a `var` variable and can't appear twice in the same call | Lets the compiler assume no aliasing |
+| 27 | `self` | Implicit, but `self.x` is allowed (needed when a parameter has the same name as a field) | Python feel with an escape hatch |
+| 28 | Keyword arguments | For struct constructors only (for now): `Player("Amos", hp=50)` | Most useful place; functions later |
+| 29 | `len(txt)` | Counts characters (code points), so `len("שלום") == 4` | What people mean by "length" |
+| 30 | Printing structs | `Player(name="Amos", hp=100)`: valid Messer that would construct the same value | Readable and copy-pasteable |
+| 31 | Constants | Numbers, bools and txt computed from literals and other constants (no function calls) | Keeps them compile-time-able (phase 4 evaluates them in the compiler) |
+| 32 | `upper()` / `lower()` | ASCII letters only for now | Full Unicode case mapping needs tables; later |

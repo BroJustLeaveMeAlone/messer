@@ -1,0 +1,50 @@
+# A small shop simulation: structs, methods, var parameters, text and loops.
+#   messer run examples/shop.msr
+
+const TAX_RATE = 0.17
+
+struct Item:
+    name: txt
+    price: float
+    stock: int = 0
+
+    fn restock(amount: int):
+        stock += amount
+
+    fn sell(amount: int) -> bool:
+        if amount > stock:
+            return false
+        stock -= amount
+        return true
+
+    fn label() -> txt:
+        return "{name:<8} {price:>7.2} x{stock}"
+
+struct Register:
+    total: float = 0.0
+    sales: int = 0
+
+    fn ring_up(item: Item, amount: int):
+        total += item.price * amount * (1 + TAX_RATE)
+        sales += 1
+
+fn sell(var item: Item, var reg: Register, amount: int):
+    if item.sell(amount):
+        reg.ring_up(item, amount)
+        print("sold {amount} {item.name}")
+    else:
+        print("not enough {item.name} (have {item.stock}, wanted {amount})")
+
+var apple = Item("apple", 1.25, stock=10)
+var bread = Item("bread", 4.5)
+bread.restock(3)
+
+var reg = Register()
+sell(apple, reg, 4)
+sell(bread, reg, 5)
+sell(bread, reg, 2)
+
+print()
+print(apple.label())
+print(bread.label())
+print("{reg.sales} sales, total {reg.total:.2} (incl. {TAX_RATE * 100:.0}% tax)")
