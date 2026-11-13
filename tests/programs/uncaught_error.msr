@@ -1,0 +1,9 @@
+fn load(name: txt) -> txt!:
+    raise "file '{name}' not found"
+
+print("loading")
+cfg = try load("app.cfg")
+print(cfg)
+# expect: loading
+# expect-exit: 1
+# expect-stderr: error: file 'app.cfg' not found

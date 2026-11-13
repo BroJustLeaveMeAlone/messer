@@ -102,6 +102,15 @@ MSR_FN msr_txt msr_txt_new(int64_t len, char **out) {
     return t;
 }
 
+/* An error nobody handled reached the top of the program. */
+static void msr_fail_exit(msr_txt err, int line) MSR_NORETURN __attribute__((unused));
+static void msr_fail_exit(msr_txt err, int line) {
+    (void)line;
+    fflush(stdout);
+    fprintf(stderr, "error: %.*s\n", (int)err.len, err.ptr);
+    exit(1);
+}
+
 MSR_FN msr_txt msr_txt_concat(msr_txt a, msr_txt b) {
     if (a.len == 0) { msr_txt_retain(b); return b; }
     if (b.len == 0) { msr_txt_retain(a); return a; }

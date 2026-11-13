@@ -1,5 +1,4 @@
 d = {"a": 1}
-fn g(r: txt) -> int!:
-    return 1
+x: int! = 5
 # expect-error: dicts arrive in phase 2
-# expect-error: error types (T!) arrive in phase 2
+# expect-error: int! is only for return types

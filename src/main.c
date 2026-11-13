@@ -242,6 +242,8 @@ typedef struct {
     StrBuf out;
     StrList errors;
     StrList panics;
+    StrList stderr_has;
+    int exit_code; /* expected exit code when not panicking (default 0) */
 } Expectations;
 
 static char *copy_n(const char *s, size_t n) {
@@ -275,6 +277,10 @@ static void read_expectations(const char *text, Expectations *ex) {
                 vec_push(&ex->errors, copy_n(hash + 14, rest - 14));
             } else if (rest >= 14 && strncmp(hash, "expect-panic: ", 14) == 0) {
                 vec_push(&ex->panics, copy_n(hash + 14, rest - 14));
+            } else if (rest >= 15 && strncmp(hash, "expect-stderr: ", 15) == 0) {
+                vec_push(&ex->stderr_has, copy_n(hash + 15, rest - 15));
+            } else if (rest >= 13 && strncmp(hash, "expect-exit: ", 13) == 0) {
+                ex->exit_code = atoi(hash + 13);
             }
         }
         p = eol ? eol + 1 : p + n;
@@ -368,12 +374,17 @@ static char *run_one_test(const char *path, char **got_out, char **want_out) {
                         fail = fmt_msg("missing panic message: %s", ex.panics.items[i]);
                         *got_out = xstrdup(err);
                     }
-            } else if (code != 0) {
+            } else if (code != ex.exit_code) {
                 char num[32];
                 snprintf(num, sizeof num, "%d", code);
                 fail = fmt_msg(code == 102 ? "exit code %s (memory leak)" : "exit code %s", num);
                 *got_out = xstrdup(err);
             }
+            for (int i = 0; i < ex.stderr_has.len && !fail; i++)
+                if (!strstr(err, ex.stderr_has.items[i])) {
+                    fail = fmt_msg("missing on stderr: %s", ex.stderr_has.items[i]);
+                    *got_out = xstrdup(err);
+                }
             if (!fail && strcmp(out, sb_cstr(&ex.out)) != 0) {
                 fail = xstrdup("wrong output");
                 *got_out = xstrdup(out);
@@ -399,8 +410,10 @@ static char *run_one_test(const char *path, char **got_out, char **want_out) {
     sb_free(&ex.out);
     for (int i = 0; i < ex.errors.len; i++) free(ex.errors.items[i]);
     for (int i = 0; i < ex.panics.len; i++) free(ex.panics.items[i]);
+    for (int i = 0; i < ex.stderr_has.len; i++) free(ex.stderr_has.items[i]);
     vec_free(&ex.errors);
     vec_free(&ex.panics);
+    vec_free(&ex.stderr_has);
     return fail;
 }
 

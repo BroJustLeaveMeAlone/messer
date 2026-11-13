@@ -35,13 +35,15 @@ Type type_u32 = {TY_INT, "u32", 32, false, NULL, NULL, NULL};
 Type type_u64 = {TY_INT, "u64", 64, false, NULL, NULL, NULL};
 Type type_f32 = {TY_FLOAT, "f32", 32, true, NULL, NULL, NULL};
 Type type_f64 = {TY_FLOAT, "float", 64, true, NULL, NULL, NULL};
+Type type_errval = {TY_ERRVAL, "Error", 0, false, NULL, NULL, NULL};
 
 bool type_is_int(const Type *t) { return t->kind == TY_INT; }
 bool type_is_float(const Type *t) { return t->kind == TY_FLOAT; }
 bool type_is_numeric(const Type *t) { return t->kind == TY_INT || t->kind == TY_FLOAT; }
 bool type_is_managed(const Type *t) {
     return t->kind == TY_TXT || t->kind == TY_LIST || (t->kind == TY_STRUCT && t->decl->is_managed) ||
-           (t->kind == TY_ENUM && t->enum_decl->is_managed) || (t->kind == TY_OPTIONAL && type_is_managed(t->elem));
+           (t->kind == TY_ENUM && t->enum_decl->is_managed) || (t->kind == TY_OPTIONAL && type_is_managed(t->elem)) ||
+           t->kind == TY_RESULT || t->kind == TY_ERRVAL;
 }
 
 static bool fields_comparable(FieldList *fields, int *visit) {
@@ -56,7 +58,7 @@ static bool fields_comparable(FieldList *fields, int *visit) {
 
 bool type_is_comparable(const Type *t) {
     switch (t->kind) {
-    case TY_BOOL: case TY_INT: case TY_FLOAT: case TY_TXT: case TY_ERROR:
+    case TY_BOOL: case TY_INT: case TY_FLOAT: case TY_TXT: case TY_ERROR: case TY_ERRVAL:
         return true;
     case TY_LIST:
     case TY_OPTIONAL:
@@ -118,6 +120,27 @@ Type *option_of(Type *inner) {
     return t;
 }
 
+static Vec(Type *) result_types;
+
+Type *result_of(Type *inner) {
+    for (int i = 0; i < result_types.len; i++)
+        if (result_types.items[i]->elem == inner) return result_types.items[i];
+    Type *t = xmalloc(sizeof(Type));
+    memset(t, 0, sizeof *t);
+    t->kind = TY_RESULT;
+    t->elem = inner;
+    const char *in = inner->kind == TY_VOID ? "" : inner->name;
+    size_t n = strlen(in) + 2;
+    char *name = xmalloc(n);
+    snprintf(name, n, "%s!", in);
+    t->name = name;
+    vec_push(&result_types, t);
+    return t;
+}
+
+int result_type_count(void) { return result_types.len; }
+Type *result_type_at(int i) { return result_types.items[i]; }
+
 int option_type_count(void) { return option_types.len; }
 Type *option_type_at(int i) { return option_types.items[i]; }
 
@@ -131,7 +154,7 @@ static const struct {
     {"int", &type_i64}, {"float", &type_f64}, {"bool", &type_bool}, {"txt", &type_txt},
     {"i8", &type_i8},   {"i16", &type_i16},   {"i32", &type_i32},   {"i64", &type_i64},
     {"u8", &type_u8},   {"u16", &type_u16},   {"u32", &type_u32},   {"u64", &type_u64},
-    {"f32", &type_f32}, {"f64", &type_f64},
+    {"f32", &type_f32}, {"f64", &type_f64}, {"Error", &type_errval},
 };
 
 static const struct {
@@ -225,6 +248,7 @@ typedef struct {
     Vec(Local *) loopvars;
     int loop_depth;
     Vec(Deferred) deferred;
+    Expr *allow_result_for; /* the call whose T! result is being handled (try / except) */
     const char *n_self, *n_step, *n_main;
 } Checker;
 
@@ -398,6 +422,18 @@ static bool can_declare(Checker *c, const char *name, int line, int col) {
 /* Types                                                               */
 /* ------------------------------------------------------------------ */
 
+static Type *resolve_type(Checker *c, TypeExpr *te);
+
+/* A type for a value that's stored (variable, field, parameter, element). */
+static Type *resolve_value_type(Checker *c, TypeExpr *te) {
+    Type *t = resolve_type(c, te);
+    if (t->kind == TY_RESULT) {
+        err(c, te->line, te->col, "%s is only for return types; store the value after handling the error", t->name);
+        return &type_error;
+    }
+    return t;
+}
+
 static Type *resolve_type(Checker *c, TypeExpr *te) {
     if (!te) return &type_error;
     switch (te->kind) {
@@ -410,9 +446,16 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
         }
         return option_of(inner);
     }
-    case TE_RESULT:
-        err(c, te->line, te->col, "error types (T!) arrive in phase 2");
-        return &type_error;
+    case TE_RESULT: {
+        if (!te->inner) return result_of(&type_void); /* -> ! */
+        Type *inner = resolve_type(c, te->inner);
+        if (inner->kind == TY_ERROR) return inner;
+        if (inner->kind == TY_RESULT) {
+            err(c, te->line, te->col, "%s! isn't allowed", inner->name);
+            return &type_error;
+        }
+        return result_of(inner);
+    }
     case TE_REF:
         err(c, te->line, te->col, "borrow types (&T) arrive in phase 4");
         return &type_error;
@@ -424,7 +467,7 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
             err(c, te->line, te->col, "list needs one element type, e.g. list[int]");
             return &type_error;
         }
-        Type *elem = resolve_type(c, te->args.items[0]);
+        Type *elem = resolve_value_type(c, te->args.items[0]);
         if (elem->kind == TY_ERROR) return &type_error;
         return list_of(elem);
     }
@@ -459,6 +502,7 @@ static bool is_error(const Type *t) { return t->kind == TY_ERROR; }
 static bool widens(const Type *from, const Type *to) {
     if (from == to) return true;
     if (to->kind == TY_OPTIONAL) return from == to->elem || widens(from, to->elem); /* 5 -> int? */
+    if (to->kind == TY_RESULT) return from == to->elem || widens(from, to->elem);   /* return 5 from int! */
     if (from->kind == TY_INT && to->kind == TY_INT) {
         if (from->is_signed == to->is_signed) return to->bits > from->bits;
         return !from->is_signed && to->is_signed && to->bits > from->bits;
@@ -681,7 +725,7 @@ static bool mentions(Expr *e, Local *l, bool want_self) {
 static bool is_printable(const Type *t) {
     return t->kind == TY_BOOL || t->kind == TY_INT || t->kind == TY_FLOAT || t->kind == TY_TXT ||
            t->kind == TY_STRUCT || t->kind == TY_ERROR || t->kind == TY_LIST || t->kind == TY_ENUM ||
-           t->kind == TY_OPTIONAL;
+           t->kind == TY_OPTIONAL || t->kind == TY_ERRVAL;
 }
 
 static int find_variant(EnumDecl *ed, const char *name) {
@@ -1058,6 +1102,11 @@ static Type *check_convert(Checker *c, Expr *e, Type *to) {
         if (!is_printable(from)) err(c, a->line, a->col, "can't turn %s into txt", from->name);
         return to;
     }
+    if (to->kind == TY_ERRVAL) {
+        if (from->kind != TY_TXT && from->kind != TY_ERRVAL)
+            err(c, a->line, a->col, "Error(...) takes a message (txt), got %s", from->name);
+        return to;
+    }
     if (to->kind == TY_BOOL) {
         err(c, e->line, e->col, "there's no bool(...) conversion; compare instead, e.g. x != 0");
         return to;
@@ -1395,6 +1444,11 @@ static Type *check_name(Checker *c, Expr *e) {
     return &type_error;
 }
 
+static bool fn_can_fail(Checker *c) {
+    FnDecl *fn = c->fn;
+    return fn && ((fn->ret && fn->ret->kind == TY_RESULT) || fn->is_script || (fn->name == c->n_main && !fn->owner));
+}
+
 static Type *check_expr(Checker *c, Expr *e, Type *expected) {
     if (expected && expected->kind == TY_OPTIONAL && e->kind != EX_NONE && e->kind != EX_COND)
         expected = expected->elem; /* x: u8? = 200 */
@@ -1547,8 +1601,15 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
         return set(e, &type_error);
     }
 
-    case EX_CALL:
-        return set(e, check_call(c, e));
+    case EX_CALL: {
+        Type *t = check_call(c, e);
+        if (t->kind == TY_RESULT && e != c->allow_result_for) {
+            err(c, e->line, e->col, "this call can fail (it returns %s), so its error must be handled", t->name);
+            diag_note(c->diags, e->line, e->col, "write 'try ...' to pass the error up, or '... except e:' to handle it here");
+            return set(e, t->elem->kind == TY_VOID ? &type_error : t->elem);
+        }
+        return set(e, t);
+    }
 
     case EX_FIELD: {
         Expr *obj = e->as.field.object;
@@ -1580,6 +1641,7 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
         }
         Type *ot = check_expr(c, obj, NULL);
         if (is_error(ot)) return set(e, &type_error);
+        if (ot->kind == TY_ERRVAL && e->as.field.name == intern_cstr("message")) return set(e, &type_txt);
         if (ot->kind != TY_STRUCT) {
             err(c, e->line, e->col, "%s has no field '%s'", ot->name, e->as.field.name);
             return set(e, &type_error);
@@ -1690,9 +1752,24 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
     case EX_DICT:
         err(c, e->line, e->col, "dicts arrive in phase 2");
         return set(e, &type_error);
-    case EX_TRY:
-        err(c, e->line, e->col, "'try' arrives in phase 2 with error types (T!)");
-        return set(e, &type_error);
+    case EX_TRY: {
+        Expr *x = e->as.try_.operand;
+        FnDecl *fn = c->fn;
+        bool can_propagate = fn_can_fail(c);
+        if (!can_propagate)
+            err(c, e->line, e->col, "'try' passes errors up, so '%s' must be declared to fail: -> %s!",
+                fn ? fn->name : "this", fn && fn->ret && fn->ret->kind != TY_VOID ? fn->ret->name : "");
+        Expr *saved = c->allow_result_for;
+        c->allow_result_for = x;
+        Type *t = check_expr(c, x, NULL);
+        c->allow_result_for = saved;
+        if (is_error(t)) return set(e, t);
+        if (t->kind != TY_RESULT) {
+            err(c, e->line, e->col, "'try' is for calls that can fail (T!), but this is %s", t->name);
+            return set(e, t);
+        }
+        return set(e, t->elem);
+    }
     }
     return set(e, &type_error);
 }
@@ -1776,6 +1853,7 @@ static bool has_break(const Block *b) {
 static bool stmt_returns(const Stmt *s) {
     switch (s->kind) {
     case ST_RETURN:
+    case ST_RAISE:
         return true;
     case ST_IF:
         if (!s->as.if_.has_else) return false;
@@ -1911,11 +1989,61 @@ static bool block_returns(const Block *b) {
     return false;
 }
 
+static void check_stmt(Checker *c, Stmt *s);
+
+/* alue except e: ... : value must be a call that can fail (T!). The
+   result is T. When the statement stores the value (need_value), the
+   block must end with a fallback value, or leave (return/raise/break). */
+static Type *check_except_value(Checker *c, Stmt *s, Expr *value, Type *want, bool need_value) {
+    ExceptClause *ex = s->except;
+    Expr *saved = c->allow_result_for;
+    c->allow_result_for = value;
+    Type *t = check_expr(c, value, NULL);
+    c->allow_result_for = saved;
+    Type *u = t;
+    if (t->kind == TY_RESULT) u = t->elem;
+    else if (!is_error(t))
+        err(c, ex->line, ex->col, "'except' handles calls that can fail (T!), but this is %s", t->name);
+    Type *fallback = want ? want : u;
+
+    push_scope(c);
+    if (ex->name && ex->name != intern_cstr("_") && can_declare(c, ex->name, ex->line, ex->col))
+        ex->local = new_local(c, ex->name, &type_errval, false, ex->line, ex->col);
+    Block *b = &ex->body;
+    int n = b->len;
+    bool value_last = need_value && fallback->kind != TY_VOID && n > 0 && b->items[n - 1]->kind == ST_EXPR &&
+                      !b->items[n - 1]->except;
+    for (int i = 0; i < n - (value_last ? 1 : 0); i++) check_stmt(c, b->items[i]);
+    if (value_last) {
+        Expr *v = b->items[n - 1]->as.expr.expr;
+        check_expr(c, v, fallback);
+        expect_type(c, v, fallback, "fallback value");
+        ex->value = v;
+    } else if (need_value && fallback->kind != TY_VOID && !is_error(fallback)) {
+        StmtKind k = n ? b->items[n - 1]->kind : ST_PASS;
+        if (!(n && (stmt_returns(b->items[n - 1]) || k == ST_BREAK || k == ST_CONTINUE)))
+            err(c, ex->line, ex->col, "the except block must end with a fallback value (%s), or return, raise, break or continue",
+                fallback->name);
+    }
+    pop_scope(c);
+    return is_error(t) ? t : u;
+}
+
 static void check_declaration(Checker *c, Stmt *s) {
     const char *name = s->as.let.name;
     Type *t;
-    if (s->as.let.ann) {
-        t = resolve_type(c, s->as.let.ann);
+    if (s->except) {
+        Type *ann = s->as.let.ann ? resolve_value_type(c, s->as.let.ann) : NULL;
+        Type *u = check_except_value(c, s, s->as.let.init, ann, true);
+        t = ann ? ann : u;
+        if (ann && !is_error(u) && u != ann && !widens(u, ann))
+            err(c, s->line, s->col, "'%s' is %s, but this gives %s", name, ann->name, u->name);
+        if (t->kind == TY_VOID) {
+            err(c, s->line, s->col, "this doesn't produce a value to store in '%s'", name);
+            t = &type_error;
+        }
+    } else if (s->as.let.ann) {
+        t = resolve_value_type(c, s->as.let.ann);
         check_expr(c, s->as.let.init, t);
         expect_type(c, s->as.let.init, t, arena_printf(c->arena, "'%s'", name));
     } else {
@@ -1940,7 +2068,7 @@ static void check_assign(Checker *c, Stmt *s) {
     if (target->kind == EX_NAME && op == TOK_EQ) {
         Resolved r = resolve(c, target->as.name.name);
         if (r.ref == REF_NONE) {
-            Type *t = check_expr(c, value, NULL);
+            Type *t = s->except ? check_except_value(c, s, value, NULL, true) : check_expr(c, value, NULL);
             if (t->kind == TY_VOID) {
                 err(c, value->line, value->col, "this doesn't produce a value to store in '%s'", target->as.name.name);
                 t = &type_error;
@@ -1987,10 +2115,17 @@ static void check_assign(Checker *c, Stmt *s) {
     if (self_rooted && c->fn) c->fn->writes_self = true;
 
     if (op == TOK_EQ) {
+        if (s->except) {
+            Type *u = check_except_value(c, s, value, tt, true);
+            if (!is_error(u) && !is_error(tt) && u != tt && !widens(u, tt))
+                err(c, s->line, s->col, "'%s' is %s, but this gives %s", name ? name : "target", tt->name, u->name);
+            return;
+        }
         check_expr(c, value, tt);
         expect_type(c, value, tt, name ? arena_printf(c->arena, "'%s'", name) : "assignment");
         return;
     }
+    if (s->except) err(c, s->line, s->col, "'except' can't be used with %s; assign the value first", op_text(op));
 
     /* compound: x += v  is  x = x + v, and the result must still fit x's type */
     TokenKind bin;
@@ -2086,6 +2221,10 @@ static void check_stmt(Checker *c, Stmt *s) {
     switch (s->kind) {
     case ST_EXPR: {
         Expr *e = s->as.expr.expr;
+        if (s->except) {
+            check_except_value(c, s, e, NULL, false);
+            break;
+        }
         check_expr(c, e, NULL);
         if (e->kind != EX_CALL && !is_error(e->type)) {
             if (e->kind == EX_BINARY && e->as.binary.op == TOK_EQEQ)
@@ -2155,6 +2294,18 @@ static void check_stmt(Checker *c, Stmt *s) {
     case ST_MATCH:
         check_match(c, s);
         break;
+    case ST_RAISE: {
+        Expr *v = s->as.raise.value;
+        Type *t = check_expr(c, v, &type_errval);
+        if (!is_error(t) && t->kind != TY_ERRVAL && t->kind != TY_TXT)
+            err(c, v->line, v->col, "raise needs an Error or a message (txt), got %s", t->name);
+        if (!fn_can_fail(c)) {
+            FnDecl *fn = c->fn;
+            err(c, s->line, s->col, "'%s' can't raise: declare that it can fail, e.g. -> %s!", fn ? fn->name : "this",
+                fn && fn->ret && fn->ret->kind != TY_VOID ? fn->ret->name : "");
+        }
+        break;
+    }
     }
 }
 
@@ -2252,7 +2403,7 @@ static void check_signature(Checker *c, FnDecl *fn) {
                 p->name, p->name);
             t = &type_error;
         } else {
-            t = resolve_type(c, p->type_expr);
+            t = resolve_value_type(c, p->type_expr);
         }
         Local *l = arena_new(c->arena, Local);
         l->name = p->name;
@@ -2282,7 +2433,8 @@ static void check_fn_body(Checker *c, FnDecl *fn) {
         vec_push(&c->locals, p->local);
     }
     check_block(c, &fn->body);
-    if (fn->ret && fn->ret->kind != TY_VOID && !is_error(fn->ret) && !block_returns(&fn->body))
+    bool may_fall_off = fn->ret && fn->ret->kind == TY_RESULT && fn->ret->elem->kind == TY_VOID; /* -> ! */
+    if (fn->ret && fn->ret->kind != TY_VOID && !may_fall_off && !is_error(fn->ret) && !block_returns(&fn->body))
         err(c, fn->line, fn->col, "'%s' must return %s on every path, but the end of the function can be reached",
             fn->name, fn->ret->name);
     pop_scope(c);
@@ -2359,6 +2511,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     Checker *c = &C;
     list_types.len = 0; /* list types belong to one compilation (they can point at its structs) */
     option_types.len = 0;
+    result_types.len = 0;
     c->arena = arena;
     c->diags = diags;
     c->mod = m;
@@ -2388,14 +2541,14 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     /* 2. signatures */
     for (int i = 0; i < m->structs.len; i++) {
         StructDecl *sd = m->structs.items[i];
-        for (int f = 0; f < sd->fields.len; f++) sd->fields.items[f].type = resolve_type(c, sd->fields.items[f].type_expr);
+        for (int f = 0; f < sd->fields.len; f++) sd->fields.items[f].type = resolve_value_type(c, sd->fields.items[f].type_expr);
         for (int k = 0; k < sd->methods.len; k++) check_signature(c, sd->methods.items[k]);
     }
     for (int i = 0; i < m->enums.len; i++) {
         EnumDecl *ed = m->enums.items[i];
         for (int v = 0; v < ed->variants.len; v++) {
             FieldList *fl = &ed->variants.items[v].fields;
-            for (int f = 0; f < fl->len; f++) fl->items[f].type = resolve_type(c, fl->items[f].type_expr);
+            for (int f = 0; f < fl->len; f++) fl->items[f].type = resolve_value_type(c, fl->items[f].type_expr);
         }
     }
     for (int i = 0; i < m->fns.len; i++) check_signature(c, m->fns.items[i]);
@@ -2403,8 +2556,9 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     if (m->main && !m->main->is_script) {
         FnDecl *mn = m->main;
         if (mn->params.len > 0) err(c, mn->line, mn->col, "main takes no parameters");
-        if (mn->ret && mn->ret->kind != TY_VOID && mn->ret != &type_i64 && !is_error(mn->ret))
-            err(c, mn->line, mn->col, "main must return nothing or int (the exit code)");
+        if (mn->ret && mn->ret->kind != TY_VOID && mn->ret != &type_i64 && mn->ret != result_of(&type_void) &&
+            !is_error(mn->ret))
+            err(c, mn->line, mn->col, "main must return nothing, int (the exit code), or ! (can fail)");
     }
 
     /* 3. layouts */

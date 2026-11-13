@@ -38,7 +38,7 @@ static void dump_type(const TypeExpr *t, FILE *out) {
         }
         break;
     case TE_OPTIONAL: dump_type(t->inner, out); fputc('?', out); break;
-    case TE_RESULT: dump_type(t->inner, out); fputc('!', out); break;
+    case TE_RESULT: if (t->inner) dump_type(t->inner, out); fputc('!', out); break;
     case TE_REF: fputc('&', out); dump_type(t->inner, out); break;
     }
 }
@@ -212,6 +212,11 @@ static void dump_stmt(const Stmt *s, FILE *out, int depth) {
     case ST_RETURN:
         fputs("(return ", out);
         dump_expr(s->as.ret.value, out);
+        fputs(")\n", out);
+        break;
+    case ST_RAISE:
+        fputs("(raise ", out);
+        dump_expr(s->as.raise.value, out);
         fputs(")\n", out);
         break;
     case ST_MATCH:

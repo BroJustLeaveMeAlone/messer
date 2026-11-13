@@ -112,11 +112,14 @@ static const char *fn_name(Gen *g, FnDecl *fn) {
 
 static const char *list_name(Gen *g, Type *t);
 static const char *opt_name(Gen *g, Type *t);
+static const char *type_tag(Gen *g, Type *t);
 
 static const char *ctype(Gen *g, Type *t) {
     switch (t->kind) {
     case TY_LIST: return list_name(g, t);
     case TY_OPTIONAL: return opt_name(g, t);
+    case TY_RESULT: return type_tag(g, t);
+    case TY_ERRVAL: return "msr_txt";
     case TY_VOID: return "void";
     case TY_BOOL: return "bool";
     case TY_TXT: return "msr_txt";
@@ -146,6 +149,8 @@ static const char *type_tag(Gen *g, Type *t) {
     case TY_ENUM: return enum_name(g, t->enum_decl);
     case TY_LIST: return F("L_%s", type_tag(g, t->elem));
     case TY_OPTIONAL: return F("O_%s", type_tag(g, t->elem));
+    case TY_RESULT: return t->elem->kind == TY_VOID ? "R_void" : F("R_%s", type_tag(g, t->elem));
+    case TY_ERRVAL: return "err";
     default: return "unknown";
     }
 }
@@ -155,6 +160,9 @@ static const char *opt_name(Gen *g, Type *t) { return type_tag(g, t); }
 
 static const char *cast(Gen *g, const char *code, Type *from, Type *to) {
     if (from == to || !from || !to) return code;
+    if (to->kind == TY_RESULT) /* return 5 from an int! function */
+        return F("((%s){ .ok = true, .val = %s })", ctype(g, to), cast(g, code, from, to->elem));
+    if (strcmp(ctype(g, from), ctype(g, to)) == 0) return code; /* same C type (e.g. txt and Error) */
     if (to->kind == TY_OPTIONAL) /* 5 -> int?: wrap */
         return F("((%s){ true, %s })", opt_name(g, to), from == to->elem ? code : cast(g, code, from, to->elem));
     return F("((%s)(%s))", ctype(g, to), code);
@@ -212,7 +220,8 @@ static const char *c_string(Gen *g, const char *s, int n) {
 /* ------------------------------------------------------------------ */
 
 static void emit_retain(Gen *g, Type *t, const char *lv) {
-    if (t->kind == TY_TXT) emit(g, "msr_txt_retain(%s);", lv);
+    if (t->kind == TY_TXT || t->kind == TY_ERRVAL) emit(g, "msr_txt_retain(%s);", lv);
+    else if (t->kind == TY_RESULT) emit(g, "%s__retain(&%s);", ctype(g, t), lv);
     else if (t->kind == TY_LIST) emit(g, "%s__retain(&%s);", list_name(g, t), lv);
     else if (t->kind == TY_OPTIONAL && type_is_managed(t)) emit(g, "%s__retain(&%s);", opt_name(g, t), lv);
     else if (t->kind == TY_STRUCT && t->decl->is_managed) emit(g, "%s__retain(&%s);", struct_name(g, t->decl), lv);
@@ -220,7 +229,8 @@ static void emit_retain(Gen *g, Type *t, const char *lv) {
 }
 
 static void emit_release(Gen *g, Type *t, const char *lv) {
-    if (t->kind == TY_TXT) emit(g, "msr_txt_release(%s);", lv);
+    if (t->kind == TY_TXT || t->kind == TY_ERRVAL) emit(g, "msr_txt_release(%s);", lv);
+    else if (t->kind == TY_RESULT) emit(g, "%s__release(&%s);", ctype(g, t), lv);
     else if (t->kind == TY_LIST) emit(g, "%s__release(&%s);", list_name(g, t), lv);
     else if (t->kind == TY_OPTIONAL && type_is_managed(t)) emit(g, "%s__release(&%s);", opt_name(g, t), lv);
     else if (t->kind == TY_STRUCT && t->decl->is_managed) emit(g, "%s__release(&%s);", struct_name(g, t->decl), lv);
@@ -230,7 +240,8 @@ static void emit_release(Gen *g, Type *t, const char *lv) {
 /* C expression for a == b (both addressable when they're structs or lists). */
 static const char *eq_code(Gen *g, Type *t, const char *a, const char *b) {
     switch (t->kind) {
-    case TY_TXT: return F("msr_txt_eq(%s, %s)", a, b);
+    case TY_TXT:
+    case TY_ERRVAL: return F("msr_txt_eq(%s, %s)", a, b);
     case TY_STRUCT: return F("%s__eq(&%s, &%s)", struct_name(g, t->decl), a, b);
     case TY_LIST: return F("%s__eq(&%s, &%s)", list_name(g, t), a, b);
     case TY_ENUM: return F("%s__eq(&%s, &%s)", enum_name(g, t->enum_decl), a, b);
@@ -306,6 +317,23 @@ static void scope_pop(Gen *g, bool emit_releases) {
     int mark = g->scopes.items[--g->scopes.len];
     if (emit_releases) release_locals_from(g, mark);
     g->locals.len = mark;
+}
+
+/* Leave the function with an error: free every pending temporary and every
+   variable, then return the failure (or, in main, print it and exit). */
+static void gen_fail(Gen *g, const char *err, int line) {
+    for (int i = g->temps.len - 1; i >= 0; i--) emit_release(g, g->temps.items[i].type, g->temps.items[i].name);
+    release_locals_from(g, 0);
+    Type *rt = g->fn ? g->fn->ret : NULL;
+    if (rt && rt->kind == TY_RESULT) emit(g, "return (%s){ .ok = false, .err = %s };", ctype(g, rt), err);
+    else emit(g, "msr_fail_exit(%s, %d);", err, line);
+}
+
+/* Move the current statement's temporaries into the enclosing scope, so a
+   jump out of a block (return, break) inside the statement frees them. */
+static void temps_to_scope(Gen *g, int mark) {
+    for (int i = mark; i < g->temps.len; i++) vec_push(&g->locals, g->temps.items[i]);
+    g->temps.len = mark;
 }
 
 static void add_local(Gen *g, const char *name, Type *t) {
@@ -445,7 +473,8 @@ static void gen_append(Gen *g, const char *sbp, const char *code, Type *t, const
         if (fs.precision >= 0) emit(g, "msr_sb_fixed(%s, (double)(%s), %d);", sbp, code, fs.precision);
         else emit(g, "msr_sb_%s(%s, %s);", t->bits == 32 ? "f32" : "f64", sbp, code);
         break;
-    case TY_TXT: emit(g, repr ? "msr_sb_txt_repr(%s, %s);" : "msr_sb_txt(%s, %s);", sbp, code); break;
+    case TY_TXT:
+    case TY_ERRVAL: emit(g, repr ? "msr_sb_txt_repr(%s, %s);" : "msr_sb_txt(%s, %s);", sbp, code); break;
     case TY_STRUCT: emit(g, "%s__repr(%s, &%s);", struct_name(g, t->decl), sbp, code); break;
     case TY_LIST: emit(g, "%s__repr(%s, &%s);", list_name(g, t), sbp, code); break;
     case TY_ENUM: emit(g, "%s__repr(%s, &%s);", enum_name(g, t->enum_decl), sbp, code); break;
@@ -601,6 +630,7 @@ static CVal gen_convert(Gen *g, Expr *e) {
     Type *to = e->as.call.conv;
     Expr *arg = e->as.call.args.items[0].value;
     if (to->kind == TY_TXT) return gen_to_txt(g, arg);
+    if (to->kind == TY_ERRVAL) return gen_expr(g, arg); /* Error("msg") holds the message */
     Type *from = arg->type;
     CVal v = gen_expr(g, arg);
     if (from == to) return v;
@@ -891,6 +921,20 @@ static CVal gen_expr(Gen *g, Expr *e) {
         return val(e->as.bool_lit ? "true" : "false", true);
     case EX_NONE:
         return val(F("((%s){0})", opt_name(g, e->type)), true);
+    case EX_TRY: { /* try f(): pass a failure up, otherwise use the value */
+        Expr *x = e->as.try_.operand;
+        CVal r = gen_expr(g, x);
+        emit(g, "if (!(%s).ok) {", r.code);
+        g->indent++;
+        const char *err = new_tmp(g);
+        emit(g, "msr_txt %s = (%s).err;", err, r.code);
+        emit(g, "msr_txt_retain(%s);", err);
+        gen_fail(g, err, e->line);
+        g->indent--;
+        emit(g, "}");
+        if (e->type->kind == TY_VOID) return val("", true);
+        return val(F("(%s).val", r.code), true); /* borrowed from the result temporary */
+    }
     case EX_SAFE_FIELD: { /* p?.hp */
         Expr *obj = e->as.field.object;
         CVal o = gen_expr(g, obj);
@@ -968,6 +1012,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
         if (e->as.field.variant_of) /* Color.Red */
             return val(F("((%s){ .tag = %d })", enum_name(g, e->as.field.variant_of), e->as.field.field), true);
         CVal o = gen_expr(g, e->as.field.object);
+        if (e->as.field.object->type->kind == TY_ERRVAL) return o; /* e.message */
         return val(F("(%s).%s", o.code, field_name(g, e->as.field.name)), false);
     }
     case EX_INDEX: {
@@ -1273,8 +1318,94 @@ static void gen_match(Gen *g, Stmt *s) {
     emit(g, "}");
 }
 
+/* Store a value of type rom into lvalue lv of type 	o. owned says
+   whether the value is already +1. resh means lv was just declared. */
+static void store_into(Gen *g, const char *lv, Type *to, const char *code, Type *from, bool owned, bool fresh) {
+    if (!type_is_managed(to)) {
+        emit(g, "%s = %s;", lv, cast(g, code, from, to));
+        return;
+    }
+    const char *n = new_tmp(g);
+    emit(g, "%s %s = %s;", ctype(g, to), n, cast(g, code, from, to));
+    if (!owned) emit_retain(g, to, n);
+    if (!fresh) emit_release(g, to, lv);
+    emit(g, "%s = %s;", lv, n);
+}
+
+/* x = f() except e: fallback   /   f() except e: ...
+   The result and the statement's other temporaries live in a scope around
+   the whole thing, so leaving the except block (return/break) frees them. */
+static void gen_except_stmt(Gen *g, Stmt *s) {
+    ExceptClause *ex = s->except;
+    Expr *value = s->kind == ST_EXPR ? s->as.expr.expr : s->kind == ST_LET ? s->as.let.init : s->as.assign.value;
+    Type *rt = value->type, *u = rt->elem;
+    Local *decl = s->kind == ST_LET ? s->as.let.local : s->kind == ST_ASSIGN ? s->as.assign.declares : NULL;
+    const char *target = NULL;
+    Type *tt = u;
+    if (decl) {
+        tt = decl->type;
+        target = local_name(g, decl);
+        emit(g, "%s %s;", ctype(g, tt), target);
+    }
+    emit(g, "{");
+    g->indent++;
+    scope_push(g);
+    int m = stmt_begin(g);
+    CVal r = gen_expr(g, value);
+    if (s->kind == ST_ASSIGN && !decl) {
+        target = gen_lvalue(g, s->as.assign.target);
+        tt = s->as.assign.target->type;
+    }
+    temps_to_scope(g, m);
+    bool fresh = decl != NULL;
+
+    emit(g, "if ((%s).ok) {", r.code);
+    g->indent++;
+    if (target && u->kind != TY_VOID) store_into(g, target, tt, F("(%s).val", r.code), u, false, fresh);
+    g->indent--;
+    emit(g, "} else {");
+    g->indent++;
+    scope_push(g);
+    if (ex->local) {
+        const char *en = local_name(g, ex->local);
+        emit(g, "msr_txt %s = (%s).err;", en, r.code);
+        emit(g, "msr_txt_retain(%s);", en);
+        add_local(g, en, &type_errval);
+    }
+    Block *b = &ex->body;
+    for (int i = 0; i < b->len - (ex->value ? 1 : 0); i++) gen_stmt(g, b->items[i]);
+    if (ex->value && target) {
+        int m2 = stmt_begin(g);
+        bool managed = type_is_managed(ex->value->type);
+        CVal v = gen_expr(g, ex->value);
+        bool owned = managed && v.owned && take_temp(g, v.code);
+        store_into(g, target, tt, v.code, ex->value->type, owned, fresh);
+        stmt_end(g, m2);
+    }
+    scope_pop(g, !ends_with_jump(b));
+    g->indent--;
+    emit(g, "}");
+    scope_pop(g, true);
+    g->indent--;
+    emit(g, "}");
+    if (decl) add_local(g, target, tt);
+}
+
 static void gen_stmt(Gen *g, Stmt *s) {
+    if (s->except && (s->kind == ST_EXPR || s->kind == ST_LET || s->kind == ST_ASSIGN)) {
+        gen_except_stmt(g, s);
+        return;
+    }
     switch (s->kind) {
+    case ST_RAISE: {
+        int m = stmt_begin(g);
+        const char *err = gen_owned(g, s->as.raise.value);
+        const char *n = new_tmp(g);
+        emit(g, "msr_txt %s = %s;", n, err);
+        gen_fail(g, n, s->line);
+        g->temps.len = m;
+        break;
+    }
     case ST_MATCH:
         gen_match(g, s);
         break;
@@ -1329,7 +1460,8 @@ static void gen_stmt(Gen *g, Stmt *s) {
         Expr *v = s->as.ret.value;
         if (!v) {
             release_locals_from(g, 0);
-            emit(g, "return;");
+            if (g->fn->ret->kind == TY_RESULT) emit(g, "return (%s){ .ok = true };", ctype(g, g->fn->ret));
+            else emit(g, "return;");
             break;
         }
         int m = stmt_begin(g);
@@ -1382,7 +1514,9 @@ static void gen_fn(Gen *g, FnDecl *fn) {
     emit(g, "static %s {", fn_signature(g, fn));
     g->indent++;
     gen_block_body(g, &fn->body);
-    if (fn->ret->kind != TY_VOID && !ends_with_jump(&fn->body)) emit(g, "msr_panic(\"reached the end of %s without returning\", %d);", fn->name, fn->line);
+    if (fn->ret->kind == TY_RESULT && fn->ret->elem->kind == TY_VOID) {
+        if (!ends_with_jump(&fn->body)) emit(g, "return (R_void){ .ok = true };");
+    } else if (fn->ret->kind != TY_VOID && !ends_with_jump(&fn->body)) emit(g, "msr_panic(\"reached the end of %s without returning\", %d);", fn->name, fn->line);
     g->indent--;
     emit(g, "}");
     emit(g, "");
@@ -1410,6 +1544,13 @@ static void emit_type_def(Gen *g, Type *t, TypeList *done) {
     for (int i = 0; i < done->len; i++)
         if (done->items[i] == t) return;
     vec_push(done, t);
+    if (t->kind == TY_RESULT) { /* T! = { ok, val | err } */
+        Type *e = t->elem;
+        if (e->kind == TY_STRUCT || e->kind == TY_ENUM || e->kind == TY_OPTIONAL) emit_type_def(g, e, done);
+        if (e->kind == TY_VOID) emit(g, "struct %s { bool ok; msr_txt err; };", ctype(g, t));
+        else emit(g, "struct %s { bool ok; %s val; msr_txt err; };", ctype(g, t), ctype(g, e));
+        return;
+    }
     if (t->kind == TY_OPTIONAL) { /* T? = { has, val } */
         Type *e = t->elem;
         if (e->kind == TY_STRUCT || e->kind == TY_ENUM) emit_type_def(g, e, done);
@@ -1453,6 +1594,33 @@ static void emit_type_def(Gen *g, Type *t, TypeList *done) {
     }
     g->indent--;
     emit(g, "};");
+}
+
+static void emit_result_helpers(Gen *g, Type *t, bool protos_only) {
+    const char *rn = ctype(g, t);
+    const char *ops[2] = {"retain", "release"};
+    for (int k = 0; k < 2; k++) {
+        if (protos_only) {
+            emit(g, "static void %s__%s(%s *r);", rn, ops[k], rn);
+            continue;
+        }
+        emit(g, "static void %s__%s(%s *r) {", rn, ops[k], rn);
+        g->indent++;
+        if (t->elem->kind != TY_VOID && type_is_managed(t->elem)) {
+            emit(g, "if (r->ok) {");
+            g->indent++;
+            if (k == 0) emit_retain(g, t->elem, "r->val");
+            else emit_release(g, t->elem, "r->val");
+            g->indent--;
+            emit(g, "} else {");
+            emit(g, "    msr_txt_%s(r->err);", ops[k]);
+            emit(g, "}");
+        } else {
+            emit(g, "if (!r->ok) msr_txt_%s(r->err);", ops[k]);
+        }
+        g->indent--;
+        emit(g, "}");
+    }
 }
 
 static void emit_option_protos(Gen *g, Type *t) {
@@ -1889,6 +2057,8 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
         emit(g, "typedef struct %s %s;", enum_name(g, m->enums.items[i]), enum_name(g, m->enums.items[i]));
     int nlists = list_type_count();
     int nopts = option_type_count();
+    int nres = result_type_count();
+    for (int i = 0; i < nres; i++) emit(g, "typedef struct %s %s;", ctype(g, result_type_at(i)), ctype(g, result_type_at(i)));
     for (int i = 0; i < nopts; i++)
         emit(g, "typedef struct %s %s;", opt_name(g, option_type_at(i)), opt_name(g, option_type_at(i)));
     for (int i = 0; i < nlists; i++) {
@@ -1900,6 +2070,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < m->structs.len; i++) emit_type_def(g, m->structs.items[i]->type, &done);
     for (int i = 0; i < m->enums.len; i++) emit_type_def(g, m->enums.items[i]->type, &done);
     for (int i = 0; i < nopts; i++) emit_type_def(g, option_type_at(i), &done);
+    for (int i = 0; i < nres; i++) emit_type_def(g, result_type_at(i), &done);
     vec_free(&done);
     for (int i = 0; i < nlists; i++) {
         Type *lt = list_type_at(i);
@@ -1921,6 +2092,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     }
     for (int i = 0; i < m->enums.len; i++) emit_enum_protos(g, m->enums.items[i]);
     for (int i = 0; i < nopts; i++) emit_option_protos(g, option_type_at(i));
+    for (int i = 0; i < nres; i++) emit_result_helpers(g, result_type_at(i), true);
     for (int i = 0; i < nlists; i++) emit_list_protos(g, list_type_at(i));
     for (int i = 0; i < m->fns.len; i++) emit(g, "static %s;", fn_signature(g, m->fns.items[i]));
     for (int i = 0; i < m->consts.len; i++)
@@ -1930,6 +2102,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < m->structs.len; i++) emit_struct_helpers(g, m->structs.items[i]);
     for (int i = 0; i < m->enums.len; i++) emit_enum_helpers(g, m->enums.items[i]);
     for (int i = 0; i < nopts; i++) emit_option_helpers(g, option_type_at(i));
+    for (int i = 0; i < nres; i++) emit_result_helpers(g, result_type_at(i), false);
     for (int i = 0; i < nlists; i++) emit_list_helpers(g, list_type_at(i));
     emit(g, "");
 
@@ -1961,7 +2134,12 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     g->indent++;
     emit(g, "msr_rt_init(argc, argv);");
     emit(g, "msr_init_consts();");
-    if (m->main && m->main->ret && m->main->ret->kind == TY_INT) {
+    if (m->main && m->main->ret && m->main->ret->kind == TY_RESULT) {
+        emit(g, "R_void r = %s();", fn_name(g, m->main));
+        emit(g, "msr_fini_consts();");
+        emit(g, "if (!r.ok) msr_fail_exit(r.err, 0);");
+        emit(g, "return msr_rt_exit(0);");
+    } else if (m->main && m->main->ret && m->main->ret->kind == TY_INT) {
         emit(g, "int code = (int)%s();", fn_name(g, m->main));
         emit(g, "msr_fini_consts();");
         emit(g, "return msr_rt_exit(code);");

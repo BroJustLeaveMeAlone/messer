@@ -1,0 +1,84 @@
+# Errors as values: T!, raise, try, except.
+
+fn parse_digit(s: txt) -> int!:
+    if len(s) != 1:
+        raise "expected one character, got '{s}'"
+    for d in 0..10:
+        if s == txt(d):
+            return d
+    raise Error("'{s}' is not a digit")
+
+fn parse_number(s: txt) -> int!:
+    var n = 0
+    for ch in s:
+        n = n * 10 + try parse_digit(ch)
+    return n
+
+fn check_age(age: int) -> !:
+    if age < 0:
+        raise "age can't be negative"
+    print("age {age} is fine")
+
+a = parse_number("2026") except e: -1
+b = parse_number("20x6") except e: -1
+print(a)
+print(b)
+
+n = parse_number("12a") except e:
+    print("failed: {e}")
+    0
+print(n)
+
+check_age(30) except e: print("never")
+check_age(-5) except e:
+    print("caught: {e.message}")
+
+var total = 0
+for s in ["1", "22", "oops", "4"]:
+    v = parse_number(s) except:
+        continue
+    total += v
+print(total)
+
+fn first_valid(items: list[txt]) -> int!:
+    for s in items:
+        x = parse_number(s) except:
+            continue
+        return x
+    raise "nothing valid"
+
+c = first_valid(["a", "b", "7"]) except e: -1
+d = first_valid(["a"]) except e: -1
+print(c, d)
+
+fn describe(s: txt) -> txt:
+    label = "number"
+    v = parse_number(s) except e:
+        return "not a {label}: {e}"
+    return "{label} {v}"
+
+print(describe("42"))
+print(describe("4z"))
+
+fn read_name(ok: bool) -> txt!:
+    if ok:
+        return "dana"
+    raise "no name"
+
+var log = "start"
+log = read_name(true) except e: "?"
+log = read_name(false) except e:
+    "{log} -> {e}"
+print(log)
+
+# expect: 2026
+# expect: -1
+# expect: failed: 'a' is not a digit
+# expect: 0
+# expect: age 30 is fine
+# expect: caught: age can't be negative
+# expect: 27
+# expect: 7 -1
+# expect: number 42
+# expect: not a number: 'z' is not a digit
+# expect: dana -> no name

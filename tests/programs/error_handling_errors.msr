@@ -1,0 +1,20 @@
+fn f() -> int!:
+    return 1
+
+fn g() -> int:
+    x = try f()
+    return x
+
+y = f()
+f()
+z = 5 except e: 0
+w = f() except e:
+    print("no value here")
+
+fn h():
+    raise "boom"
+# expect-error: this call can fail (it returns int!), so its error must be handled
+# expect-error: 'try' passes errors up, so 'g' must be declared to fail: -> int!
+# expect-error: 'except' handles calls that can fail (T!), but this is int
+# expect-error: fallback value: this doesn't produce a value
+# expect-error: 'h' can't raise

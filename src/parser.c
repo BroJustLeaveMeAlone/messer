@@ -225,6 +225,11 @@ static TypeExpr *parse_type(Parser *p) {
     te->line = t->line;
     te->col = t->col;
 
+    if (accept(p, TOK_BANG)) { /* -> !   (returns nothing, but can fail) */
+        te->kind = TE_RESULT;
+        te->inner = NULL;
+        return te;
+    }
     if (accept(p, TOK_AMP)) {
         te->kind = TE_REF;
         te->inner = parse_type(p);
@@ -622,6 +627,21 @@ static bool is_assign_op(TokenKind k) {
     }
 }
 
+static void parse_block(Parser *p, Block *out);
+
+/* except e: / except: after a statement whose value can fail */
+static void parse_except(Parser *p, Stmt *s) {
+    if (!check(p, TOK_EXCEPT)) return;
+    Token *t = advance(p);
+    ExceptClause *ex = arena_new(p->arena, ExceptClause);
+    ex->line = t->line;
+    ex->col = t->col;
+    if (check(p, TOK_IDENT)) ex->name = tok_name(advance(p));
+    if (!expect(p, TOK_COLON, "':' after except")) return;
+    s->except = ex;
+    parse_block(p, &ex->body);
+}
+
 static Stmt *parse_let(Parser *p, bool is_var) {
     Token *start = cur(p);
     if (is_var) advance(p);
@@ -639,6 +659,7 @@ static Stmt *parse_let(Parser *p, bool is_var) {
         return NULL;
     }
     s->as.let.init = parse_expr(p);
+    parse_except(p, s);
     return s;
 }
 
@@ -663,9 +684,12 @@ static Stmt *parse_simple(Parser *p) {
     }
     case TOK_VAR:
         return parse_let(p, true);
-    case TOK_RAISE:
-        unsupported(p, t, "'raise'", 2);
-        return NULL;
+    case TOK_RAISE: {
+        advance(p);
+        Stmt *s = new_stmt(p, ST_RAISE, t->line, t->col);
+        s->as.raise.value = parse_expr(p);
+        return s;
+    }
     case TOK_IDENT:
         if (peek_n(p, 1)->kind == TOK_COLON) return parse_let(p, false); /* x: int = 5 */
         break;
@@ -683,12 +707,12 @@ static Stmt *parse_simple(Parser *p) {
         s->as.assign.target = e;
         s->as.assign.op = op->kind;
         s->as.assign.value = parse_expr(p);
-        if (check(p, TOK_EXCEPT)) unsupported(p, cur(p), "'except'", 2);
+        parse_except(p, s);
         return s;
     }
-    if (check(p, TOK_EXCEPT)) unsupported(p, cur(p), "'except'", 2);
     Stmt *s = new_stmt(p, ST_EXPR, e->line, e->col);
     s->as.expr.expr = e;
+    parse_except(p, s);
     return s;
 }
 
@@ -844,6 +868,7 @@ static void parse_statement(Parser *p, Block *out) {
         return;
     default:
         s = parse_simple(p);
+        if (s && s->except) break; /* the except block already ended the line */
         if (s && !p->panicking && !check(p, TOK_NEWLINE))
             error_tok(p, cur(p), "expected end of line, found %s", describe(p, cur(p)));
         if (!p->panicking) accept(p, TOK_NEWLINE);

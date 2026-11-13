@@ -42,6 +42,8 @@ typedef enum {
     TY_LIST,
     TY_ENUM,
     TY_OPTIONAL, /* T? : elem is T */
+    TY_RESULT,   /* T! : elem is T (or the void type for `-> !`) */
+    TY_ERRVAL,   /* the built-in Error type (holds a message) */
 } TypeKind;
 
 struct Type {
@@ -61,7 +63,7 @@ struct Type {
 typedef enum {
     TE_NAME,     /* int, Player, list[int] */
     TE_OPTIONAL, /* T? */
-    TE_RESULT,   /* T! */
+    TE_RESULT,   /* T!  (inner is NULL for a bare `!`) */
     TE_REF,      /* &T */
 } TypeExprKind;
 
@@ -279,6 +281,7 @@ typedef enum {
     ST_RETURN,
     ST_PASS,
     ST_MATCH,
+    ST_RAISE,
 } StmtKind;
 
 /* match patterns:  _   Circle(r)   Shape.Circle(_)   Empty   42   -1   "quit"   true */
@@ -307,9 +310,20 @@ typedef struct {
     int line, col;
 } MatchArm;
 
+/* ... except e: handles a T! failure right where the call is */
+typedef struct {
+    const char *name; /* the error's name, or NULL */
+    int line, col;
+    Block body;
+    /* set by the checker */
+    Local *local;
+    Expr *value; /* the block's last expression: the fallback value (or NULL) */
+} ExceptClause;
+
 struct Stmt {
     StmtKind kind;
     int line, col;
+    ExceptClause *except; /* ST_EXPR, ST_LET, ST_ASSIGN: handles a T! value */
     union {
         struct {
             Expr *expr;
@@ -359,6 +373,9 @@ struct Stmt {
             Vec(MatchArm) arms;
             bool exhaustive; /* set by the checker */
         } match;
+        struct {
+            Expr *value;
+        } raise;
     } as;
 };
 

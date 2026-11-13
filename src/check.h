@@ -8,6 +8,7 @@ extern Type type_error, type_void, type_bool, type_txt;
 extern Type type_i8, type_i16, type_i32, type_i64;
 extern Type type_u8, type_u16, type_u32, type_u64;
 extern Type type_f32, type_f64;
+extern Type type_errval;
 
 bool type_is_int(const Type *t);
 bool type_is_float(const Type *t);
@@ -25,6 +26,11 @@ Type *list_type_at(int i); /* in creation order: element types come first */
 Type *option_of(Type *inner);
 int option_type_count(void);
 Type *option_type_at(int i);
+
+/* T! types (T may be the void type, for functions declared `-> !`). */
+Type *result_of(Type *inner);
+int result_type_count(void);
+Type *result_type_at(int i);
 
 /* A parsed format spec: "{x:>8.2}" -> align '>', width 8, precision 2. */
 typedef struct {
