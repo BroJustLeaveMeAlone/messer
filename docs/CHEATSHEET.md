@@ -31,6 +31,7 @@ compiler: when a feature lands, it lands here too.
 |---|---|
 | `MESSER_CC` | C compiler to use (default `gcc`; e.g. `clang`). |
 | `MESSER_CHECK_LEAKS` | If set, a program that ends with live text/list/dict memory exits with code 102. `messer test` sets it. |
+| `MESSER_NO_SOA` / `MESSER_SOA_ALL` | If set when compiling, lists of structs keep the ordinary layout / use struct-of-arrays whenever possible (for comparing; output never changes). |
 | `MESSER_HASH_SEED` | Fixes the secret seed of dict hashing (a number), for reproducible debugging. Normally it's random per run. `messer test` sets it to 0. Output never depends on it. |
 
 **Exit codes of a compiled program**
@@ -843,6 +844,14 @@ A test also fails if the program leaks memory.
   O(1) for ASCII text; for other text they walk from the start. The `text`
   library's `split`, `count` and `lines` work in bytes and stay linear on any
   text.
+- **Lists of small structs are stored by field:** a `list[S]` whose struct has
+  only numbers and bools, and whose elements you use field by field
+  (`ps[i].x += ps[i].vx`), is stored as one array per field
+  ("struct-of-arrays") when most of those uses are in loops that go through
+  the list one index at a time. Loops then read only the fields they use and
+  can use SIMD; everything else (printing, `==`, methods, slices, `pop`...)
+  works as usual. Lists used in pairs (`bs[i].x - bs[j].x`) keep the
+  ordinary layout, which is faster there. `--explain` says which and why.
 - **Struct fields are packed:** the compiler orders fields in memory to avoid
   padding (`{bool, int, bool, i32, u8}`: 32 → 16 bytes). Printing,
   constructors and `==` still follow your declaration. Structs used through

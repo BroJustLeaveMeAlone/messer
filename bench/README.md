@@ -16,22 +16,30 @@ Milliseconds, including process start.
 
 | Benchmark | What it stresses | Messer | C | Node | Python | Messer vs C |
 |---|---|---:|---:|---:|---:|---:|
-| arrays | float and int math over cache-sized lists (SIMD) | 113 | 96 | 489 | 10880 | 1.18× |
-| binarytrees | allocating and freeing millions of small objects | 266 | 708 | 424 | 1765 | **0.38×** (faster) |
-| fib | recursive calls | 30 | 33 | 322 | 1368 | 0.91× |
-| mandelbrot | float arithmetic in tight loops | 116 | 109 | 335 | 9198 | 1.06× |
-| nbody | structs in a list, float math | 69 | 68 | 349 | 6644 | 1.01× |
-| sieve | indexing and writing a 20M-element list | 107 | 94 | 690 | 3748 | 1.14× |
-| sort | 3M integers | 402 | 396 | 614 | 2090 | 1.02× |
-| strbuild | building an 8 MB text, then splitting it | 127 | 131 | 479 | 438 | **0.97×** |
-| wordfreq | dict with text keys, 3M updates | 103 | 63 | 386 | 1035 | 1.63× |
+| arrays | float and int math over cache-sized lists (SIMD) | 110 | 94 | 491 | 10874 | 1.17× |
+| binarytrees | allocating and freeing millions of small objects | 268 | 713 | 407 | 1718 | **0.38×** (faster) |
+| fib | recursive calls | 30 | 30 | 318 | 1345 | 1.00× |
+| mandelbrot | float arithmetic in tight loops | 115 | 108 | 346 | 9146 | 1.06× |
+| nbody | structs in a list, float math (pairs of bodies) | 69 | 73 | 345 | 6499 | 0.95× |
+| particles | a list of structs updated field by field | 91 | 130 | 564 | 14876 | **0.70×** (faster) |
+| sieve | indexing and writing a 20M-element list | 111 | 102 | 693 | 3689 | 1.09× |
+| sort | 3M integers | 408 | 403 | 610 | 2087 | 1.01× |
+| strbuild | building an 8 MB text, then splitting it | 128 | 130 | 484 | 404 | **0.98×** |
+| wordfreq | dict with text keys, 3M updates | 104 | 63 | 393 | 1061 | 1.65× |
 
-**Summary:** about **0.95× C** on the original 8 and **0.98×** with `arrays`
-(geometric mean): on par with C overall, faster on allocation-heavy code,
-still slower on dicts (1.6×). Faster than Node on all 9, and about 20× faster
-than Python on average (3×–96×). Python's `arrays` uses list comprehensions
-per pass (an index loop takes minutes).
+**Summary:** about **0.94× C** over all 10 (geometric mean): faster than C
+on allocation-heavy code and on field-by-field struct loops, on par on most
+others, still slower on dicts (1.65×). Faster than Node on all 10, and about
+25× faster than Python on average (3××). Python's `arrays` uses list
+comprehensions per pass (an index loop takes minutes).
 
+**particles:** Messer stores `list[P]` as struct-of-arrays (one array per
+field) because its loop goes through the list one index at a time; the C
+version is the usual array of structs. Struct-of-arrays written by hand in C
+runs in 72 ms at `-O2` (but 110 ms at `-O3`); Messer's own array-of-structs
+build of the same program takes 132 ms. nbody, which pairs bodies
+(`bs[i].x - bs[j].x`), keeps the ordinary layout: struct-of-arrays made it
+slower (71 → 93 ms), and the compiler's choice accounts for that.
 Timing noise on this machine is about ±10% between runs (C's own sieve has
 measured 88–107 ms), so single numbers are rough; changes were judged with
 A/B runs of the same generated C, best of 15.

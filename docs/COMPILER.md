@@ -321,6 +321,37 @@ list, so programs can't tell. A struct that is the element of some `ptr[T]`
 unsafe code may hand it to C. `--explain` reports structs that got smaller
 (`layout_size`, for fields of simple types).
 
+## 6f. Struct-of-arrays lists
+
+- `choose_soa` (run before any type is emitted) walks every function body.
+  A list type qualifies (`soa_candidate`) when its element struct has two or
+  more fields, all numbers/bools, and no `ptr[S]` exists. Field uses
+  `ps[i].f` count as streaming when `i` is the variable of the innermost
+  range loop and that loop indexes `ps` no other way; a loop that also uses
+  `ps[j]` (pairs), whole elements `ps[i]`, and uses outside range loops count
+  against. Struct-of-arrays is chosen when streaming uses win; `--explain`
+  prints both counts. `MESSER_NO_SOA` / `MESSER_SOA_ALL` force a layout.
+- Layout: `struct L_buf { rc, len, cap; T0 *f0; T1 *f1; ... }` with the field
+  arrays in the same allocation (16-byte aligned). `emit_soa_helpers` gives the
+  same API as ordinary lists (`alloc`, `len`, `unique`, `push`, `pop`,
+  `insert`, `slice`, `concat`, `reverse`, `repr`, `eq`, `contains`) plus
+  `get`/`put` (gather/scatter, unchecked), `get_c`/`set`/`set_nc`/`get_raw`/
+  `set_raw`, and per field `__f_<field>` lvalue accessors (`_mut`, `_nc`,
+  `_raw`, `_mut_raw` like the element accessors of ordinary lists). Ordinary
+  lists got `get`/`put` too, so `for` loops, `map`/`filter`, `enumerate`/`zip`
+  and list literals use one code path.
+- Codegen: `ps[i].f` reads use `gen_soa_field`; as lvalues `gen_lvalue` returns
+  the field accessor; whole-element reads gather into a temporary. A whole
+  element as an lvalue (a method that changes it, a `var` argument) is copied
+  out and a write-back is queued in `Gen.wbs`; `stmt_end` emits it, and
+  `gen_fail` emits pending ones too, so a method that fails after changing its
+  element keeps those changes, exactly as with the ordinary layout.
+- Loops checked once: a struct-of-arrays list gets one `restrict` pointer per
+  field (`<ptr>_<field>`), so `ps[i].x += ps[i].vx * dt` becomes plain array
+  code that vectorizes.
+- Fixed with it: the checked-once analysis now counts `has_var_arg` calls
+  (methods that change `xs[i]`, `var` arguments) as writes.
+
 ## 7a0. Regions for loops (inferred)
 
 - Checker: every `for`/`while` body (not the hidden loops of comprehensions)

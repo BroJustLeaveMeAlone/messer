@@ -3,7 +3,17 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
-## Phase 5 (in progress)
+## Phase 5
+
+- Struct-of-arrays chosen by the compiler: a `list[S]` of number/bool structs
+  used field by field is stored as one array per field; whole elements are
+  gathered/scattered, methods on `ps[i]` run on a copy that is stored back.
+  Particles benchmark: 132 → 91 ms (C array-of-structs: 108). New benchmark
+  `bench/particles` (4 languages), tests `soa_lists.msr` and
+  `panic_soa_index.msr`. Chosen only when field uses are mostly in loops
+  that stream through the list: pairwise loops (nbody) keep the ordinary
+  layout, which is faster there. `MESSER_NO_SOA=1` / `MESSER_SOA_ALL=1` force
+  a layout; the test programs give identical output either way
 
 - Fixed: in a loop whose bounds are checked once, `xs[i].method()` (a method
   that changes the element) or `f(var xs[i])` could change a list that was still

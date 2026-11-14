@@ -56,6 +56,8 @@ typedef struct {
     int unsafe;            /* inside unsafe: no bounds or overflow checks */
     Vec(Local *) nocow;    /* lists made unshared before the current loop: writes skip the sharing check */
     Vec(struct FastIdx { Local *list; Local *var; const char *ptr; }) fast; /* inside a checked-once loop: xs[i] is ptr[i] */
+    Vec(Type *) soa;       /* list[Struct] types stored as struct-of-arrays */
+    Vec(struct WriteBack { const char *code; int mark; }) wbs; /* xs[i] copied out for a method: store it back at the statement's end */
     struct NoteList *notes; /* --explain: what the compiler decided, or NULL */
 } Gen;
 
@@ -352,7 +354,21 @@ static CVal hoist(Gen *g, Type *t, const char *init, bool owned) {
 
 static int stmt_begin(Gen *g) { return g->temps.len; }
 
+static void flush_writebacks(Gen *g, int mark, bool drop) {
+    int kept = 0;
+    for (int i = 0; i < g->wbs.len; i++) {
+        if (g->wbs.items[i].mark >= mark) {
+            emit(g, "%s", g->wbs.items[i].code);
+            if (!drop) g->wbs.items[kept++] = g->wbs.items[i];
+        } else {
+            g->wbs.items[kept++] = g->wbs.items[i];
+        }
+    }
+    g->wbs.len = kept;
+}
+
 static void stmt_end(Gen *g, int mark) {
+    flush_writebacks(g, mark, true);
     for (int i = g->temps.len - 1; i >= mark; i--) emit_release(g, g->temps.items[i].type, g->temps.items[i].name);
     g->temps.len = mark;
 }
@@ -682,6 +698,7 @@ static void scope_pop(Gen *g, bool emit_releases) {
 /* Leave the function with an error: free every pending temporary and every
    variable, then return the failure (or, in main, print it and exit). */
 static void gen_fail(Gen *g, const char *err, int line) {
+    flush_writebacks(g, 0, false); /* a method that failed halfway keeps its changes, as with any other layout */
     for (int i = g->temps.len - 1; i >= 0; i--) emit_release(g, g->temps.items[i].type, g->temps.items[i].name);
     unwind_to(g, 0);
     Type *rt = g->fn ? g->fn->ret : NULL;
@@ -763,6 +780,64 @@ static const char *local_ref(Gen *g, Local *l) {
     return l->by_ref ? F("(*%s)", local_name(g, l)) : local_name(g, l);
 }
 
+static bool is_soa(Gen *g, Type *lt);
+
+/* ps[i] (not a slice) where ps is a struct-of-arrays list */
+static bool soa_elem(Gen *g, Expr *e) {
+    return e->kind == EX_INDEX && e->as.index.index->kind != EX_RANGE && e->as.index.object->type &&
+           e->as.index.object->type->kind == TY_LIST && is_soa(g, e->as.index.object->type);
+}
+
+static bool in_nocow(Gen *g, Expr *lst) {
+    if (lst->kind != EX_NAME || lst->as.name.ref != REF_LOCAL) return false;
+    for (int k = 0; k < g->nocow.len; k++)
+        if (g->nocow.items[k] == lst->as.name.local) return true;
+    return false;
+}
+
+/* (S){ .x = p_x[i], ... } and p_x[i] = v.x; ... for the per-field pointers of a checked-once loop */
+static const char *soa_gather(Gen *g, Type *lt, const char *fp, const char *idx) {
+    FieldList *fs = &lt->elem->decl->fields;
+    StrBuf sb = {0};
+    sb_printf(&sb, "((%s){ ", ctype(g, lt->elem));
+    for (int i = 0; i < fs->len; i++) {
+        const char *f = field_name(g, fs->items[i].name);
+        sb_printf(&sb, "%s.%s = (%s_%s)[%s]", i ? ", " : "", f, fp, f, idx);
+    }
+    sb_puts(&sb, " })");
+    const char *r = arena_strndup(g->arena, sb_cstr(&sb), sb.len);
+    sb_free(&sb);
+    return r;
+}
+
+static const char *soa_scatter(Gen *g, Type *lt, const char *fp, const char *idx, const char *v) {
+    FieldList *fs = &lt->elem->decl->fields;
+    StrBuf sb = {0};
+    for (int i = 0; i < fs->len; i++) {
+        const char *f = field_name(g, fs->items[i].name);
+        sb_printf(&sb, "%s(%s_%s)[%s] = (%s).%s;", i ? " " : "", fp, f, idx, v, f);
+    }
+    const char *r = arena_strndup(g->arena, sb_cstr(&sb), sb.len);
+    sb_free(&sb);
+    return r;
+}
+
+static const char *fast_ptr(Gen *g, Expr *e);
+
+/* reading ps[i].x: straight from the field's array */
+static CVal gen_soa_field(Gen *g, Expr *e) {
+    Expr *ixe = e->as.field.object, *lst = ixe->as.index.object, *ix = ixe->as.index.index;
+    const char *L = list_name(g, lst->type), *f = field_name(g, e->as.field.name);
+    CVal o = gen_expr(g, lst);
+    if (has_call(ix)) o = materialize(g, o, lst->type);
+    CVal i = gen_expr(g, ix);
+    const char *ic = cast(g, i.code, ix->type, &type_i64);
+    const char *fp = fast_ptr(g, ixe);
+    if (fp) return val(F("(%s_%s)[%s]", fp, f, ic), false);
+    if (g->unsafe) return val(F("(*%s__f_%s_raw(%s, %s))", L, f, o.code, ic), false);
+    return val(F("(*%s__f_%s(%s, %s, %d))", L, f, o.code, ic, e->line), false);
+}
+
 /* Is this xs[i + k] inside a loop whose bounds were checked once? Then its
    element is (ptr)[i + k], no check. */
 static const char *fast_ptr(Gen *g, Expr *e) {
@@ -782,6 +857,21 @@ static const char *fast_ptr(Gen *g, Expr *e) {
 /* An assignable C expression for a name/field/index chain. Indexing goes
    through at_mut, which makes a shared list buffer unique first (copy on write). */
 static const char *gen_lvalue(Gen *g, Expr *e) {
+    if (e->kind == EX_FIELD && soa_elem(g, e->as.field.object)) { /* ps[i].x in a struct-of-arrays list */
+        Expr *ixe = e->as.field.object, *lst = ixe->as.index.object, *ix = ixe->as.index.index;
+        const char *L = list_name(g, lst->type), *f = field_name(g, e->as.field.name);
+        const char *base = gen_lvalue(g, lst);
+        CVal i = gen_expr(g, ix);
+        if (!i.stable) i = hoist(g, &type_i64, cast(g, i.code, ix->type, &type_i64), false);
+        const char *ic = cast(g, i.code, ix->type, &type_i64);
+        const char *fp = fast_ptr(g, ixe);
+        if (fp) return F("(%s_%s)[%s]", fp, f, ic);
+        bool nocow = in_nocow(g, lst);
+        if (nocow && g->unsafe) return F("(*%s__f_%s_raw(%s, %s))", L, f, base, ic);
+        if (nocow) return F("(*%s__f_%s_nc(&%s, %s, %d))", L, f, base, ic, e->line);
+        if (g->unsafe) return F("(*%s__f_%s_mut_raw(&%s, %s))", L, f, base, ic);
+        return F("(*%s__f_%s_mut(&%s, %s, %d))", L, f, base, ic, e->line);
+    }
     if (e->kind == EX_FIELD) return F("(%s).%s", gen_lvalue(g, e->as.field.object), field_name(g, e->as.field.name));
     if (e->kind == EX_INDEX && e->as.index.object->type->kind == TY_PTR) { /* p[i] = v */
         CVal p = gen_expr(g, e->as.index.object);
@@ -798,6 +888,24 @@ static const char *gen_lvalue(Gen *g, Expr *e) {
         CVal i = gen_expr(g, ix);
         if (!i.stable) i = hoist(g, &type_i64, cast(g, i.code, ix->type, &type_i64), false);
         const char *fp = fast_ptr(g, e);
+        if (is_soa(g, obj->type)) { /* a whole element: copy it out, store it back at the end of the statement */
+            const char *L = list_name(g, obj->type), *E = ctype(g, obj->type->elem);
+            const char *idx = cast(g, i.code, ix->type, &type_i64);
+            const char *tmp = new_tmp(g), *wb;
+            if (fp) {
+                emit(g, "%s %s = %s;", E, tmp, soa_gather(g, obj->type, fp, idx));
+                wb = soa_scatter(g, obj->type, fp, idx, tmp);
+            } else if (g->unsafe) {
+                emit(g, "%s %s = %s__get_raw(%s, %s);", E, tmp, L, base, idx);
+                wb = F("%s__set_raw(&%s, %s, %s);", L, base, idx, tmp);
+            } else {
+                emit(g, "%s %s = %s__get_c(%s, %s, %d);", E, tmp, L, base, idx, e->line);
+                wb = F("%s__set%s(&%s, %s, %s, %d);", L, in_nocow(g, obj) ? "_nc" : "", base, idx, tmp, e->line);
+            }
+            struct WriteBack w = {wb, g->temps.len};
+            vec_push(&g->wbs, w);
+            return tmp;
+        }
         if (fp) return F("(%s)[%s]", fp, cast(g, i.code, ix->type, &type_i64));
         bool nocow = false;
         if (obj->kind == EX_NAME && obj->as.name.ref == REF_LOCAL)
@@ -1128,18 +1236,21 @@ static CVal gen_builtin(Gen *g, Expr *e) {
         CVal fv = gen_expr(g, f);
         if (!fv.stable) fv = hoist(g, ft, fv.code, false);
         const char *i = new_tmp(g), *r = new_tmp(g);
-        const char *arg = F(et->kind == TY_STRUCT ? "&%s.b->data[%s]" : "%s.b->data[%s]", xs.code, i);
+        bool soa = is_soa(g, lt);
+        const char *el = soa ? new_tmp(g) : NULL; /* struct-of-arrays: the element is gathered first */
+        const char *arg = soa ? F("&%s", el) : F(et->kind == TY_STRUCT ? "&%s.b->data[%s]" : "%s.b->data[%s]", xs.code, i);
         const char *call = F("(%s).fn((%s).env, %s)", fv.code, fv.code, arg);
         Type *rt = e->type;
         if (b == BI_ANY || b == BI_ALL) emit(g, "bool %s = %s;", r, b == BI_ALL ? "true" : "false");
         else emit(g, "%s %s = {NULL};", ctype(g, rt), r);
         emit(g, "for (int64_t %s = 0; %s < %s__len(%s); %s++) {", i, i, ctype(g, lt), xs.code, i);
         g->indent++;
+        if (soa) emit(g, "%s %s = %s__get(%s, %s);", ctype(g, et), el, ctype(g, lt), xs.code, i);
         if (b == BI_MAP) {
             emit(g, "%s__push(&%s, %s);", ctype(g, rt), r, call); /* the result is already +1 */
         } else if (b == BI_FILTER) {
             emit(g, "if (%s) {", call);
-            emit(g, "    %s x = %s.b->data[%s];", ctype(g, et), xs.code, i);
+            emit(g, "    %s x = %s__get(%s, %s);", ctype(g, et), ctype(g, lt), xs.code, i);
             g->indent++;
             emit_retain(g, et, "x");
             g->indent--;
@@ -1181,13 +1292,13 @@ static CVal gen_builtin(Gen *g, Expr *e) {
         } else if (b == BI_ENUMERATE) {
             emit(g, "for (int64_t %s = 0; %s < %s__len(%s); %s++) {", i, i, ctype(g, x->type), xs.code, i);
             g->indent++;
-            emit(g, "%s %s = { %s, %s.b->data[%s] };", T, t, i, xs.code, i);
+            emit(g, "%s %s = { %s, %s__get(%s, %s) };", T, t, i, ctype(g, x->type), xs.code, i);
         } else {
             Expr *y = e->as.call.args.items[1].value;
             emit(g, "for (int64_t %s = 0; %s < %s__len(%s) && %s < %s__len(%s); %s++) {", i, i, ctype(g, x->type), xs.code, i,
                  ctype(g, y->type), ys.code, i);
             g->indent++;
-            emit(g, "%s %s = { %s.b->data[%s], %s.b->data[%s] };", T, t, xs.code, i, ys.code, i);
+            emit(g, "%s %s = { %s__get(%s, %s), %s__get(%s, %s) };", T, t, ctype(g, x->type), xs.code, i, ctype(g, y->type), ys.code, i);
         }
         emit_retain(g, tt, t);
         emit(g, "%s__push(&%s, %s);", L, r, t);
@@ -1748,6 +1859,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
     case EX_FIELD: {
         if (e->as.field.variant_of) /* Color.Red */
             return val(F("((%s){ .tag = %d })", enum_name(g, e->as.field.variant_of), e->as.field.field), true);
+        if (soa_elem(g, e->as.field.object)) return gen_soa_field(g, e);
         CVal o = gen_expr(g, e->as.field.object);
         if (e->as.field.object->type->kind == TY_ERRVAL) return o; /* e.message */
         return val(F("(%s).%s", o.code, field_name(g, e->as.field.name)), false);
@@ -1782,6 +1894,12 @@ static CVal gen_expr(Gen *g, Expr *e) {
         CVal i = gen_expr(g, ix);
         const char *ic = cast(g, i.code, ix->type, &type_i64);
         const char *fp = is_list ? fast_ptr(g, e) : NULL;
+        if (is_list && is_soa(g, obj->type)) { /* gather the element */
+            const char *L = list_name(g, obj->type);
+            if (fp) return hoist(g, e->type, soa_gather(g, obj->type, fp, ic), false);
+            if (g->unsafe) return hoist(g, e->type, F("%s__get_raw(%s, %s)", L, o.code, ic), false);
+            return hoist(g, e->type, F("%s__get_c(%s, %s, %d)", L, o.code, ic, e->line), false);
+        }
         if (fp) return val(F("(%s)[%s]", fp, ic), false);
         if (is_list && g->unsafe) return val(F("(*%s__at_raw(%s, %s))", list_name(g, obj->type), o.code, ic), false);
         if (is_list) return val(F("(*%s__at(%s, %s, %d))", list_name(g, obj->type), o.code, ic, e->line), false);
@@ -1816,7 +1934,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
         for (int i = 0; i < n; i++) {
             Expr *it = e->as.list.items.items[i];
             const char *v = type_is_managed(lt->elem) ? gen_owned(g, it) : gen_expr(g, it).code;
-            emit(g, "%s.b->data[%d] = %s;", t, i, cast(g, v, it->type, lt->elem));
+            emit(g, "%s__put(&%s, %d, %s);", ln, t, i, cast(g, v, it->type, lt->elem));
             emit(g, "%s.b->len = %d;", t, i + 1);
         }
         Owned o = {t, lt};
@@ -2331,7 +2449,14 @@ static bool gen_for_fast(Gen *g, Stmt *s, const char *ct, const char *var, const
     for (int k = start; k < g->fast.len; k++) {
         struct FastIdx *fi = &g->fast.items[k];
         const char *ref = local_ref(g, fi->list);
-        emit(g, "%s *restrict %s = (%s).b ? (%s).b->data : NULL;", ctype(g, fi->list->type->elem), fi->ptr, ref, ref);
+        if (is_soa(g, fi->list->type)) { /* one pointer per field array */
+            FieldList *fs = &fi->list->type->elem->decl->fields;
+            for (int q = 0; q < fs->len; q++)
+                emit(g, "%s *restrict %s_%s = (%s).b ? (%s).b->%s : NULL;", ctype(g, fs->items[q].type), fi->ptr,
+                     field_name(g, fs->items[q].name), ref, ref, field_name(g, fs->items[q].name));
+        } else {
+            emit(g, "%s *restrict %s = (%s).b ? (%s).b->data : NULL;", ctype(g, fi->list->type->elem), fi->ptr, ref, ref);
+        }
         sb_printf(&names, "%s'%s'", names.len ? ", " : "", fi->list->name);
     }
     note(g, s->line, "loop: bounds of %s checked once before the loop; no per-element checks (the C compiler can use SIMD)",
@@ -2405,7 +2530,7 @@ static void gen_for_each(Gen *g, Stmt *s) {
     } else if (s->as.for_.iter_kind == FOR_LIST) {
         emit(g, "for (int64_t %s = 0; %s < %s__len(%s); %s++) {", i, i, list_name(g, it->type), snap, i);
         g->indent++;
-        emit(g, "%s %s = %s.b->data[%s];", ctype(g, l->type), var, snap, i);
+        emit(g, "%s %s = %s__get(%s, %s);", ctype(g, l->type), var, list_name(g, it->type), snap, i);
         g->indent--;
     } else {
         const char *n = new_tmp(g);
@@ -2573,7 +2698,7 @@ static void gen_assign(Gen *g, Stmt *s) {
         stmt_end(g, m);
         return;
     }
-    if (strstr(lv, "__at_mut") && !has_call(value)) { /* xs[i].f += v: find the element once, not twice */
+    if ((strstr(lv, "__at_mut") || strstr(lv, "__f_")) && !has_call(value)) { /* xs[i].f += v: find the element once, not twice */
         const char *p = new_tmp(g);
         emit(g, "%s *%s = &%s;", ctype(g, tt), p, lv);
         lv = F("(*%s)", p);
@@ -2797,6 +2922,8 @@ static void gen_stmt(Gen *g, Stmt *s) {
         emit(g, "msr_txt %s = %s;", n, err);
         gen_fail(g, n, s->line);
         g->temps.len = m;
+        for (int i = 0; i < g->wbs.len; i++) /* emitted by gen_fail; nothing after a raise runs */
+            if (g->wbs.items[i].mark >= m) g->wbs.len = i;
         break;
     }
     case ST_MATCH:
@@ -3357,6 +3484,400 @@ static void emit_struct_helpers(Gen *g, StructDecl *sd) {
 /* which copies the buffer if it's shared (copy on write).             */
 /* ------------------------------------------------------------------ */
 
+/* ---- Struct-of-arrays ----
+   A list[S] whose struct has only number/bool fields, and whose elements the
+   program reads or writes field by field (ps[i].x), is stored as one array
+   per field: {rc, len, cap, x[], y[], ...}. Field loops then touch only the
+   fields they use and vectorize. Whole elements are gathered into a struct
+   value (get) or scattered back (put); a method that changes ps[i] works on a
+   copy that is stored back at the end of the statement (value semantics make
+   that exact: nothing else can see the element meanwhile). Same helper API as
+   ordinary lists, so most of the compiler doesn't know the difference. */
+
+static bool is_soa(Gen *g, Type *lt) {
+    for (int i = 0; i < g->soa.len; i++)
+        if (g->soa.items[i] == lt) return true;
+    return false;
+}
+
+static bool soa_candidate(Type *lt) {
+    if (lt->kind != TY_LIST || lt->elem->kind != TY_STRUCT) return false;
+    StructDecl *sd = lt->elem->decl;
+    if (sd->fields.len < 2 || keeps_declared_layout(lt->elem)) return false;
+    for (int i = 0; i < sd->fields.len; i++) {
+        TypeKind k = sd->fields.items[i].type->kind;
+        if (k != TY_INT && k != TY_FLOAT && k != TY_BOOL) return false;
+    }
+    return true;
+}
+
+/* Should a list type be stored as struct-of-arrays? It pays off when loops
+   stream through the list one index at a time, using fields: ps[i].x where i
+   is the loop's own variable and the loop indexes ps no other way. Loops
+   that pair elements (nbody: bs[i].x - bs[j].x), whole-element accesses and
+   accesses outside such loops favor the ordinary layout. The layout with
+   more accesses in its favor wins. */
+typedef struct {
+    Type *lt;
+    int stream, other;
+} SoaCount;
+
+typedef Vec(SoaCount) SoaVec;
+
+typedef struct {
+    SoaVec total;
+    Local *var;     /* the innermost range loop's variable, or NULL */
+    SoaVec *loop;   /* that loop's own counts, or NULL */
+} SoaScan;
+
+static SoaCount *soa_count(SoaVec *v, Type *lt) {
+    for (int i = 0; i < v->len; i++)
+        if (v->items[i].lt == lt) return &v->items[i];
+    SoaCount c = {lt, 0, 0};
+    vec_push(v, c);
+    return &v->items[v->len - 1];
+}
+
+static void soa_add(SoaScan *s, Type *lt, bool stream) {
+    if (!soa_candidate(lt)) return;
+    if (!s->loop) {
+        soa_count(&s->total, lt)->other++;
+        return;
+    }
+    SoaCount *c = soa_count(s->loop, lt);
+    if (stream) c->stream++;
+    else c->other++;
+}
+
+static void soa_block(SoaScan *s, Block *b);
+static void soa_expr(SoaScan *s, Expr *e) {
+    if (!e) return;
+    switch (e->kind) {
+    case EX_FIELD: case EX_SAFE_FIELD: {
+        Expr *o = e->as.field.object;
+        if (e->kind == EX_FIELD && o->kind == EX_INDEX && o->as.index.index->kind != EX_RANGE && o->as.index.object->type) {
+            Expr *ix = o->as.index.index;
+            bool stream = s->var && ix->kind == EX_NAME && ix->as.name.ref == REF_LOCAL && ix->as.name.local == s->var;
+            soa_add(s, o->as.index.object->type, stream);
+            soa_expr(s, o->as.index.object);
+            soa_expr(s, ix);
+        } else {
+            soa_expr(s, o);
+        }
+        break;
+    }
+    case EX_INDEX:
+        if (e->as.index.object->type && e->as.index.index->kind != EX_RANGE)
+            soa_add(s, e->as.index.object->type, false); /* a whole element */
+        soa_expr(s, e->as.index.object);
+        soa_expr(s, e->as.index.index);
+        break;
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++) soa_expr(s, e->as.interp.parts.items[i].expr);
+        break;
+    case EX_UNARY: soa_expr(s, e->as.unary.operand); break;
+    case EX_BINARY: soa_expr(s, e->as.binary.left); soa_expr(s, e->as.binary.right); break;
+    case EX_COND: soa_expr(s, e->as.cond.cond); soa_expr(s, e->as.cond.then); soa_expr(s, e->as.cond.els); break;
+    case EX_CALL: {
+        Expr *callee = e->as.call.callee, *recv = e->as.call.receiver;
+        soa_expr(s, callee);
+        if (recv && !(callee && callee->kind == EX_FIELD && callee->as.field.object == recv)) soa_expr(s, recv);
+        for (int i = 0; i < e->as.call.args.len; i++) soa_expr(s, e->as.call.args.items[i].value);
+        break;
+    }
+    case EX_RANGE: soa_expr(s, e->as.range.lo); soa_expr(s, e->as.range.hi); break;
+    case EX_LIST: case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++) soa_expr(s, e->as.list.items.items[i]);
+        break;
+    case EX_DICT:
+        for (int i = 0; i < e->as.dict.keys.len; i++) {
+            soa_expr(s, e->as.dict.keys.items[i]);
+            soa_expr(s, e->as.dict.values.items[i]);
+        }
+        break;
+    case EX_TRY: soa_expr(s, e->as.try_.operand); break;
+    case EX_BOX: soa_expr(s, e->as.box.operand); break;
+    case EX_COMP: if (e->as.comp.loop) soa_block(s, e->as.comp.loop); break;
+    case EX_LAMBDA:
+        if (e->as.lambda.fn) {
+            Local *var = s->var;
+            SoaVec *loop = s->loop;
+            s->var = NULL;
+            s->loop = NULL;
+            soa_block(s, &e->as.lambda.fn->body);
+            s->var = var;
+            s->loop = loop;
+        }
+        break;
+    default: break;
+    }
+}
+
+/* a body that isn't a range loop's (while, for-each): its accesses aren't streaming */
+static void soa_plain_body(SoaScan *s, Block *b) {
+    Local *var = s->var;
+    SoaVec *loop = s->loop;
+    s->var = NULL;
+    s->loop = NULL;
+    soa_block(s, b);
+    s->var = var;
+    s->loop = loop;
+}
+
+static void soa_stmt(SoaScan *s, Stmt *st) {
+    switch (st->kind) {
+    case ST_EXPR: soa_expr(s, st->as.expr.expr); break;
+    case ST_LET: soa_expr(s, st->as.let.init); break;
+    case ST_ASSIGN: soa_expr(s, st->as.assign.value); soa_expr(s, st->as.assign.target); break;
+    case ST_IF:
+        for (int i = 0; i < st->as.if_.conds.len; i++) {
+            soa_expr(s, st->as.if_.conds.items[i]);
+            soa_block(s, &st->as.if_.blocks.items[i]);
+        }
+        if (st->as.if_.has_else) soa_block(s, &st->as.if_.else_block);
+        break;
+    case ST_WHILE: soa_expr(s, st->as.while_.cond); soa_plain_body(s, &st->as.while_.body); break;
+    case ST_FOR:
+        soa_expr(s, st->as.for_.iter);
+        if (st->as.for_.iter_kind == FOR_RANGE && !st->as.for_.synthetic) {
+            Local *var = s->var;
+            SoaVec *outer = s->loop;
+            SoaVec mine = {0};
+            s->var = st->as.for_.local;
+            s->loop = &mine;
+            soa_block(s, &st->as.for_.body);
+            s->var = var;
+            s->loop = outer;
+            for (int i = 0; i < mine.len; i++) { /* a loop that only streams counts for; any other use spoils it */
+                SoaCount *t = soa_count(&s->total, mine.items[i].lt);
+                if (mine.items[i].other == 0) t->stream += mine.items[i].stream;
+                else t->other += mine.items[i].stream + mine.items[i].other;
+            }
+            vec_free(&mine);
+        } else {
+            soa_plain_body(s, &st->as.for_.body);
+        }
+        break;
+    case ST_RETURN: soa_expr(s, st->as.ret.value); break;
+    case ST_MATCH:
+        soa_expr(s, st->as.match.subject);
+        for (int i = 0; i < st->as.match.arms.len; i++) soa_block(s, &st->as.match.arms.items[i].body);
+        break;
+    case ST_RAISE: soa_expr(s, st->as.raise.value); break;
+    case ST_COMP_PUSH: soa_expr(s, st->as.push.key); soa_expr(s, st->as.push.value); break;
+    case ST_UNPACK: soa_expr(s, st->as.unpack.value); break;
+    case ST_DEFER: soa_block(s, &st->as.defer.body); break;
+    case ST_ARENA: soa_block(s, &st->as.arena.body); break;
+    case ST_UNSAFE: soa_block(s, &st->as.unsafe.body); break;
+    default: break;
+    }
+    if (st->except) soa_block(s, &st->except->body);
+}
+static void soa_block(SoaScan *s, Block *b) {
+    for (int i = 0; i < b->len; i++) soa_stmt(s, b->items[i]);
+}
+
+static void choose_soa(Gen *g, Module *m) {
+    if (getenv("MESSER_NO_SOA")) return; /* for testing: every list keeps the ordinary layout */
+    SoaScan s = {{0}, NULL, NULL};
+    for (int i = 0; i < m->structs.len; i++)
+        for (int k = 0; k < m->structs.items[i]->methods.len; k++) soa_block(&s, &m->structs.items[i]->methods.items[k]->body);
+    for (int i = 0; i < m->fns.len; i++)
+        if (!m->fns.items[i]->is_generic && !m->fns.items[i]->is_extern) soa_block(&s, &m->fns.items[i]->body);
+    for (int i = 0; i < m->instances.len; i++) soa_block(&s, &m->instances.items[i]->body);
+    if (m->main && m->main->is_script) soa_block(&s, &m->main->body);
+    for (int i = 0; i < s.total.len; i++) {
+        SoaCount *c = &s.total.items[i];
+        StructDecl *sd = c->lt->elem->decl;
+        if (c->stream > c->other || getenv("MESSER_SOA_ALL")) { /* MESSER_SOA_ALL: for testing both layouts */
+            vec_push(&g->soa, c->lt);
+            note_in(g, sd->mod, sd->line, "%s: lists of it are stored as struct-of-arrays (%d field uses in streaming loops vs %d others)",
+                    sd->name, c->stream, c->other);
+        } else if (c->stream > 0) {
+            note_in(g, sd->mod, sd->line, "%s: lists of it keep the ordinary layout (%d field uses in streaming loops vs %d others)",
+                    sd->name, c->stream, c->other);
+        }
+    }
+    vec_free(&s.total);
+}
+static void emit_soa_buf(Gen *g, Type *lt) {
+    StrBuf sb = {0};
+    FieldList *fs = &lt->elem->decl->fields;
+    sb_printf(&sb, "struct %s_buf { int64_t rc, len, cap;", list_name(g, lt));
+    for (int i = 0; i < fs->len; i++) sb_printf(&sb, " %s *%s;", ctype(g, fs->items[i].type), field_name(g, fs->items[i].name));
+    sb_puts(&sb, " };");
+    emit(g, "%s", sb_cstr(&sb));
+    sb_free(&sb);
+}
+
+static void emit_soa_helpers(Gen *g, Type *lt) {
+    const char *L = list_name(g, lt), *E = ctype(g, lt->elem);
+    Type *et = lt->elem;
+    FieldList *fs = &et->decl->fields;
+    int nf = fs->len;
+#define FN(i) field_name(g, fs->items[i].name)
+#define FT(i) ctype(g, fs->items[i].type)
+
+    emit(g, "static %s %s__alloc(int64_t cap) {", L, L);
+    g->indent++;
+    emit(g, "if (cap < 1) cap = 1;");
+    StrBuf size = {0};
+    sb_printf(&size, "((sizeof(%s_buf) + 15) & ~(size_t)15)", L);
+    for (int i = 0; i < nf; i++) sb_printf(&size, " + (((size_t)cap * sizeof(%s) + 15) & ~(size_t)15)", FT(i));
+    emit(g, "%s l;", L);
+    emit(g, "l.b = msr_alloc(%s);", sb_cstr(&size));
+    sb_free(&size);
+    emit(g, "l.b->rc = 1; l.b->len = 0; l.b->cap = cap;");
+    emit(g, "char *p = (char *)l.b + ((sizeof(%s_buf) + 15) & ~(size_t)15);", L);
+    for (int i = 0; i < nf; i++)
+        emit(g, "l.b->%s = (%s *)p; p += ((size_t)cap * sizeof(%s) + 15) & ~(size_t)15;", FN(i), FT(i), FT(i));
+    emit(g, "msr_live_bufs++;");
+    emit(g, "return l;");
+    g->indent--;
+    emit(g, "}");
+    emit(g, "static inline int64_t %s__len(%s l) { return l.b ? l.b->len : 0; }", L, L);
+    emit(g, "static void %s__retain(%s *l) { if (l->b) l->b->rc++; }", L, L);
+    emit(g, "static void %s__release(%s *l) {", L, L);
+    emit(g, "    if (!l->b || --l->b->rc > 0) return;");
+    emit(g, "    msr_free(l->b);");
+    emit(g, "    msr_live_bufs--;");
+    emit(g, "}");
+    /* the elements a .. a+n of src in a fresh list with room for cap */
+    emit(g, "static %s %s__copy_range(%s src, int64_t a, int64_t n, int64_t cap) {", L, L, L);
+    g->indent++;
+    emit(g, "%s r = %s__alloc(cap > n ? cap : n);", L, L);
+    for (int i = 0; i < nf; i++) emit(g, "if (n) memcpy(r.b->%s, src.b->%s + a, (size_t)n * sizeof(%s));", FN(i), FN(i), FT(i));
+    emit(g, "r.b->len = n;");
+    emit(g, "return r;");
+    g->indent--;
+    emit(g, "}");
+    emit(g, "static inline void %s__unique(%s *l) {", L, L);
+    emit(g, "    if (__builtin_expect(l->b && l->b->rc > 1, 0)) {");
+    emit(g, "        %s n = %s__copy_range(*l, 0, l->b->len, l->b->cap);", L, L);
+    emit(g, "        l->b->rc--;");
+    emit(g, "        *l = n;");
+    emit(g, "    }");
+    emit(g, "}");
+    emit(g, "static void %s__reserve(%s *l, int64_t extra) {", L, L);
+    emit(g, "    %s__unique(l);", L);
+    emit(g, "    if (!l->b) { *l = %s__alloc(extra > 4 ? extra : 4); return; }", L);
+    emit(g, "    if (l->b->len + extra <= l->b->cap) return;");
+    emit(g, "    int64_t cap = l->b->cap * 2;");
+    emit(g, "    if (cap < l->b->len + extra) cap = l->b->len + extra;");
+    emit(g, "    %s n = %s__copy_range(*l, 0, l->b->len, cap);", L, L);
+    emit(g, "    msr_free(l->b);");
+    emit(g, "    msr_live_bufs--;");
+    emit(g, "    *l = n;");
+    emit(g, "}");
+    /* gather / scatter one element (no checks: callers check) */
+    StrBuf gather = {0};
+    sb_printf(&gather, "(%s){ ", E);
+    for (int i = 0; i < nf; i++) sb_printf(&gather, "%s.%s = l.b->%s[i]", i ? ", " : "", FN(i), FN(i));
+    sb_puts(&gather, " }");
+    emit(g, "static inline %s %s__get(%s l, int64_t i) { return %s; }", E, L, L, sb_cstr(&gather));
+    sb_free(&gather);
+    StrBuf scatter = {0};
+    for (int i = 0; i < nf; i++) sb_printf(&scatter, " l->b->%s[i] = v.%s;", FN(i), FN(i));
+    emit(g, "static inline void %s__put(%s *l, int64_t i, %s v) {%s }", L, L, E, sb_cstr(&scatter));
+    sb_free(&scatter);
+    emit(g, "static inline %s %s__get_c(%s l, int64_t i, int line) { return %s__get(l, msr_index(i, %s__len(l), line)); }", E, L, L, L, L);
+    emit(g, "static inline %s %s__get_raw(%s l, int64_t i) { return %s__get(l, i < 0 ? i + l.b->len : i); }", E, L, L, L);
+    emit(g, "static inline void %s__set(%s *l, int64_t i, %s v, int line) { int64_t k = msr_index(i, %s__len(*l), line); %s__unique(l); %s__put(l, k, v); }",
+         L, L, E, L, L, L);
+    emit(g, "static inline void %s__set_nc(%s *l, int64_t i, %s v, int line) { %s__put(l, msr_index(i, %s__len(*l), line), v); }", L, L, E, L, L);
+    emit(g, "static inline void %s__set_raw(%s *l, int64_t i, %s v) { %s__unique(l); %s__put(l, i < 0 ? i + l->b->len : i, v); }", L, L, E, L, L);
+    for (int i = 0; i < nf; i++) { /* one field of element i, as an lvalue */
+        const char *f = FN(i), *T = FT(i);
+        emit(g, "static inline %s *%s__f_%s(%s l, int64_t i, int line) { return &l.b->%s[msr_index(i, %s__len(l), line)]; }", T, L, f, L, f, L);
+        emit(g, "static inline %s *%s__f_%s_mut(%s *l, int64_t i, int line) { int64_t k = msr_index(i, %s__len(*l), line); %s__unique(l); return &l->b->%s[k]; }",
+             T, L, f, L, L, L, f);
+        emit(g, "static inline %s *%s__f_%s_nc(%s *l, int64_t i, int line) { return &l->b->%s[msr_index(i, %s__len(*l), line)]; }", T, L, f, L, f, L);
+        emit(g, "static inline %s *%s__f_%s_raw(%s l, int64_t i) { return &l.b->%s[i < 0 ? i + l.b->len : i]; }", T, L, f, L, f);
+        emit(g, "static inline %s *%s__f_%s_mut_raw(%s *l, int64_t i) { %s__unique(l); return &l->b->%s[i < 0 ? i + l->b->len : i]; }", T, L, f, L, L, f);
+    }
+    emit(g, "static void %s__push(%s *l, %s v) {", L, L, E);
+    emit(g, "    %s__reserve(l, 1);", L);
+    emit(g, "    %s__put(l, l->b->len++, v);", L);
+    emit(g, "}");
+    emit(g, "static %s %s__pop(%s *l, int64_t i, bool has_index, int line) {", E, L, L);
+    g->indent++;
+    emit(g, "int64_t n = %s__len(*l);", L);
+    emit(g, "if (n == 0) msr_panic(\"pop() from an empty list\", line);");
+    emit(g, "int64_t k = has_index ? msr_index(i, n, line) : n - 1;");
+    emit(g, "%s__unique(l);", L);
+    emit(g, "%s v = %s__get(*l, k);", E, L);
+    for (int i = 0; i < nf; i++) emit(g, "memmove(&l->b->%s[k], &l->b->%s[k + 1], (size_t)(n - k - 1) * sizeof(%s));", FN(i), FN(i), FT(i));
+    emit(g, "l->b->len--;");
+    emit(g, "return v;");
+    g->indent--;
+    emit(g, "}");
+    emit(g, "static void %s__insert(%s *l, int64_t i, %s v) {", L, L, E);
+    g->indent++;
+    emit(g, "int64_t n = %s__len(*l);", L);
+    emit(g, "if (i < 0) i += n;");
+    emit(g, "if (i < 0) i = 0;");
+    emit(g, "if (i > n) i = n;");
+    emit(g, "%s__reserve(l, 1);", L);
+    for (int i = 0; i < nf; i++) emit(g, "memmove(&l->b->%s[i + 1], &l->b->%s[i], (size_t)(n - i) * sizeof(%s));", FN(i), FN(i), FT(i));
+    emit(g, "%s__put(l, i, v);", L);
+    emit(g, "l->b->len++;");
+    g->indent--;
+    emit(g, "}");
+    emit(g, "static void %s__clear(%s *l) { %s__release(l); l->b = NULL; }", L, L, L);
+    emit(g, "static %s %s__slice(%s l, int64_t a, int64_t b) {", L, L, L);
+    emit(g, "    msr_slice_bounds(&a, &b, %s__len(l));", L);
+    emit(g, "    if (a >= b) return (%s){NULL};", L);
+    emit(g, "    return %s__copy_range(l, a, b - a, 0);", L);
+    emit(g, "}");
+    emit(g, "static %s %s__concat(%s x, %s y) {", L, L, L, L);
+    emit(g, "    int64_t nx = %s__len(x), ny = %s__len(y);", L, L);
+    emit(g, "    if (nx + ny == 0) return (%s){NULL};", L);
+    emit(g, "    %s r = nx ? %s__copy_range(x, 0, nx, nx + ny) : %s__alloc(ny);", L, L, L);
+    emit(g, "    for (int64_t i = 0; i < ny; i++) %s__put(&r, r.b->len++, %s__get(y, i));", L, L);
+    emit(g, "    return r;");
+    emit(g, "}");
+    emit(g, "static void %s__reverse(%s *l) {", L, L);
+    emit(g, "    %s__unique(l);", L);
+    emit(g, "    for (int64_t i = 0, j = %s__len(*l) - 1; i < j; i++, j--) {", L);
+    emit(g, "        %s t = %s__get(*l, i); %s__put(l, i, %s__get(*l, j)); %s__put(l, j, t);", E, L, L, L, L);
+    emit(g, "    }");
+    emit(g, "}");
+    emit(g, "static void %s__repr(msr_sb *sb, const %s *l) {", L, L);
+    g->indent++;
+    emit(g, "msr_sb_putc(sb, '[');");
+    emit(g, "for (int64_t i = 0; i < %s__len(*l); i++) {", L);
+    g->indent++;
+    emit(g, "if (i) msr_sb_cstr(sb, \", \");");
+    emit(g, "%s e = %s__get(*l, i);", E, L);
+    gen_append(g, "sb", "e", et, NULL, true);
+    g->indent--;
+    emit(g, "}");
+    emit(g, "msr_sb_putc(sb, ']');");
+    g->indent--;
+    emit(g, "}");
+    if (type_is_comparable(et)) {
+        emit(g, "static bool %s__eq(const %s *x, const %s *y) {", L, L, L);
+        emit(g, "    int64_t n = %s__len(*x);", L);
+        emit(g, "    if (n != %s__len(*y)) return false;", L);
+        emit(g, "    for (int64_t i = 0; i < n; i++) {");
+        emit(g, "        %s a = %s__get(*x, i), b = %s__get(*y, i);", E, L, L);
+        emit(g, "        if (!%s) return false;", eq_code(g, et, "a", "b"));
+        emit(g, "    }");
+        emit(g, "    return true;");
+        emit(g, "}");
+        emit(g, "static bool %s__contains(%s l, %s v) {", L, L, E);
+        emit(g, "    for (int64_t i = 0; i < %s__len(l); i++) {", L);
+        emit(g, "        %s e = %s__get(l, i);", E, L);
+        emit(g, "        if (%s) return true;", eq_code(g, et, "e", "v"));
+        emit(g, "    }");
+        emit(g, "    return false;");
+        emit(g, "}");
+    }
+    emit(g, "");
+#undef FN
+#undef FT
+}
+
 static void emit_list_protos(Gen *g, Type *lt) {
     const char *L = list_name(g, lt), *E = ctype(g, lt->elem);
     emit(g, "static void %s__retain(%s *l);", L, L);
@@ -3439,6 +3960,8 @@ static void emit_list_helpers(Gen *g, Type *lt) {
     emit(g, "    %s__reserve(l, 1);", L);
     emit(g, "    l->b->data[l->b->len++] = v;");
     emit(g, "}");
+    emit(g, "static inline %s %s__get(%s l, int64_t i) { return l.b->data[i]; }", E, L, L);
+    emit(g, "static inline void %s__put(%s *l, int64_t i, %s v) { l->b->data[i] = v; }", L, L, E);
     emit(g, "static inline %s *%s__at_raw(%s l, int64_t i) { return &l.b->data[i < 0 ? i + l.b->len : i]; }", E, L, L);
     emit(g, "static inline %s *%s__at_mut_raw(%s *l, int64_t i) { %s__unique(l); return &l->b->data[i < 0 ? i + l->b->len : i]; }", E, L, L, L);
     emit(g, "static inline %s *%s__at_mut_nc(%s *l, int64_t i, int line) { return &l->b->data[msr_index(i, %s__len(*l), line)]; }", E, L, L, L);
@@ -4001,6 +4524,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     g->mod = m;
     g->opts = opts;
     g->out = &out;
+    choose_soa(g, m); /* before any type is emitted: it decides how lists are laid out */
 
     sb_printf(&out, "/* Generated by the Messer compiler from %s. */\n\n", opts->source_name);
     sb_printf(&out, "#define MSR_OVERFLOW_CHECKS %d\n", opts->overflow_checks ? 1 : 0);
@@ -4056,7 +4580,8 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     vec_free(&done);
     for (int i = 0; i < nlists; i++) {
         Type *lt = list_type_at(i);
-        emit(g, "struct %s_buf { int64_t rc, len, cap; %s data[]; };", list_name(g, lt), ctype(g, lt->elem));
+        if (is_soa(g, lt)) emit_soa_buf(g, lt);
+        else emit(g, "struct %s_buf { int64_t rc, len, cap; %s data[]; };", list_name(g, lt), ctype(g, lt->elem));
     }
     for (int i = 0; i < m->ifaces.len; i++) emit_iface_vtable_type(g, m->ifaces.items[i]);
     StructList boxed = {0};
@@ -4114,7 +4639,10 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < nopts; i++) emit_option_helpers(g, option_type_at(i));
     for (int i = 0; i < nres; i++) emit_result_helpers(g, result_type_at(i), false);
     for (int i = 0; i < ntup; i++) emit_tuple_helpers(g, tuple_type_at(i), false);
-    for (int i = 0; i < nlists; i++) emit_list_helpers(g, list_type_at(i));
+    for (int i = 0; i < nlists; i++) {
+        if (is_soa(g, list_type_at(i))) emit_soa_helpers(g, list_type_at(i));
+        else emit_list_helpers(g, list_type_at(i));
+    }
     for (int i = 0; i < ndicts; i++) emit_dict_helpers(g, dict_type_at(i));
     for (int i = 0; i < m->ifaces.len; i++) emit_iface_helpers(g, m->ifaces.items[i]);
     for (int i = 0; i < boxed.len; i++) emit_box_helpers(g, boxed.items[i]);
@@ -4198,6 +4726,8 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     vec_free(&g->loops);
     vec_free(&g->nocow);
     vec_free(&g->fast);
+    vec_free(&g->soa);
+    vec_free(&g->wbs);
     if (g->notes) {
         write_report(g->notes, opts);
         vec_free(&g->notes->items);

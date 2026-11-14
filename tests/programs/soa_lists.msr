@@ -1,0 +1,139 @@
+# Struct-of-arrays lists (Vec has only number/bool fields and is used field by
+# field) must behave exactly like ordinary lists. Every operation, once.
+import text
+
+struct Vec:
+    x: float
+    y: float
+    hits: int
+    on: bool
+
+    fn len2() -> float:
+        return x * x + y * y
+
+    fn bump(by: int = 1):
+        hits += by
+
+    fn bump_then_fail() -> !:
+        hits += 100
+        raise "failed after changing"
+
+fn total_hits(vs: list[Vec]) -> int:
+    var t = 0
+    for v in vs:
+        t += v.hits
+    return t
+
+fn reset(var v: Vec):
+    v.hits = 0
+    v.on = false
+
+fn far(v: Vec) -> bool:
+    return v.len2() > 10.0
+
+var vs: list[Vec] = []
+for i in 0..6:
+    vs.append(Vec(float(i), float(i) * 2.0, i, i % 2 == 0))
+
+var warm = vs                   # streaming loops (field by field) make the compiler pick struct-of-arrays
+for r in 0..3:
+    for i in 0..len(warm):
+        warm[i].x = warm[i].x + warm[i].y * 0.0
+        warm[i].y = warm[i].y + warm[i].x * 0.0
+        warm[i].hits = warm[i].hits + 0
+        warm[i].on = warm[i].on or false
+for i in 0..len(warm):
+    warm[i].x += 0.0
+    warm[i].y -= 0.0
+    warm[i].hits *= 1
+    warm[i].on = warm[i].on and true
+
+fn normalize(var ws: list[Vec]):
+    for i in 0..len(ws):
+        ws[i].x = ws[i].x * 1.0
+        ws[i].y = ws[i].y * 1.0
+        ws[i].x += ws[i].y * 0.0
+        ws[i].y += ws[i].x * 0.0
+        ws[i].hits += ws[i].hits * 0
+        ws[i].on = ws[i].on and ws[i].x >= 0.0
+        ws[i].x -= ws[i].y * 0.0
+        ws[i].y -= ws[i].x * 0.0
+
+normalize(warm)
+print(vs[0], vs[-1].x, len(vs))
+
+vs[1].x = 9.5                      # field write
+vs[2].hits += 40                   # compound field write
+vs[3] = Vec(1.0, 1.0, 7, false)    # whole element write
+vs[4].bump(5)                      # method that changes the element
+reset(vs[5])                       # var argument
+print(vs[1].x, vs[2].hits, vs[3], vs[4].hits, vs[5])
+
+saved = vs                         # shares the buffer
+for i in 0..len(vs):               # checked-once loop: fields and a method
+    vs[i].y += 1.0
+    vs[i].bump()
+print(total_hits(vs), total_hits(saved), saved[0].y, vs[0].y)
+
+vs[0].bump_then_fail() except e:   # the change made before the failure stays
+    print("error:", e)
+print(vs[0].hits)
+
+ok = len(vs) > 100 and vs[1].len2() > 0.0
+also = len(vs) > 0 and far(vs[2])
+print(ok, also)
+
+popped = vs.pop()
+vs.insert(1, popped)
+first = vs.pop(0)
+print(first, len(vs), vs[0].hits)
+
+part = vs[1..3]
+both = part + [Vec(0.5, 0.5, 1, true)]
+var back = both
+back.reverse()
+print(len(part), both[2].x, back[0].x, back == both, back[0] in both)
+
+print([v.hits for v in vs], vs.map(fn(v) => v.x).filter(fn(x) => x > 2.0))
+print(vs.any(fn(v) => v.on), vs.all(fn(v) => v.hits >= 0))
+for i, v in enumerate(vs[0..2]):
+    print(i, v.hits)
+
+var grid: list[list[Vec]] = [[Vec(1.0, 1.0, 1, true)], [Vec(2.0, 2.0, 2, false)]]
+grid[1][0].x = 20.0
+grid[0][0].bump(3)
+print(grid[1][0].x, grid[0][0].hits)
+
+var byname: dict[txt, Vec] = {"a": Vec(1.0, 2.0, 3, true)}
+print(byname.values()[0].hits + vs[0].hits)
+
+unsafe:
+    vs[-1].x = 99.0
+    q = vs[-1]
+    print(q.x, vs[len(vs) - 1].x)
+
+var big: list[Vec] = []
+for i in 0..1000:
+    big.append(Vec(float(i), 0.0, i, true))
+var s = 0
+for i in 0..len(big):
+    s += big[i].hits
+print(s, big[999].x)
+
+# expect: Vec(x=0.0, y=0.0, hits=0, on=true) 5.0 6
+# expect: 9.5 42 Vec(x=1.0, y=1.0, hits=7, on=false) 9 Vec(x=5.0, y=10.0, hits=0, on=false)
+# expect: 65 59 0.0 1.0
+# expect: error: failed after changing
+# expect: 101
+# expect: false true
+# expect: Vec(x=0.0, y=1.0, hits=101, on=true) 5 1
+# expect: 2 0.5 0.5 false true
+# expect: [1, 2, 43, 8, 10] [5.0, 9.5, 4.0]
+# expect: true true
+# expect: 0 1
+# expect: 1 2
+# expect: 20.0 4
+# expect: 4
+# expect: 99.0 99.0
+# expect: 499500 999.0
+# expect-explain: Vec: lists of it are stored as struct-of-arrays

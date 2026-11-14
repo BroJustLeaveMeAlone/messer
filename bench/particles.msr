@@ -1,0 +1,25 @@
+struct P:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    mass: float
+    alive: bool
+
+n = 10_000
+var ps: list[P] = []
+for i in 0..n:
+    ps.append(P(float(i % 100), float(i % 37), float(i % 7) * 0.1, float(i % 11) * 0.1, 1.0 + float(i % 3), true))
+for step in 0..10_000:
+    for i in 0..n:
+        ps[i].vy -= 0.01
+        ps[i].x += ps[i].vx * 0.01
+        ps[i].y += ps[i].vy * 0.01
+var cx = 0.0
+var cy = 0.0
+var m = 0.0
+for p in ps:
+    cx += p.x * p.mass
+    cy += p.y * p.mass
+    m += p.mass
+print("{cx / m:.3} {cy / m:.3}")

@@ -1,0 +1,15 @@
+# Out-of-range access to a struct-of-arrays list panics like any list.
+
+struct V:
+    x: float
+    y: float
+
+var vs = [V(1.0, 2.0), V(3.0, 4.0)]
+for i in 0..len(vs):
+    vs[i].x += 1.0
+print(vs[0].x)
+var k = 5
+print(vs[k].y)
+
+# expect: 2.0
+# expect-panic: index 5 is out of range (length 2)
