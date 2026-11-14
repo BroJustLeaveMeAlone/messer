@@ -224,6 +224,16 @@ copies, folded constants). Notes carry the module's load order and the line;
 `write_report` sorts them and adds a summary. Modules from the standard library
 (`ModuleInfo.is_std`, set by the loader) are left out.
 
+**Dicts** are insertion-ordered: an array of entries `{key, val, hash, alive}`
+plus an open-addressing index (linear probing, at most half full). An index
+slot is 0 (empty), 1 (a removed entry) or `(hash tag << 32) | (entry + 2)`: the
+tag is the top half of the key's hash, so a probe skips almost every
+non-matching slot without touching the entries or the key. Entries keep their
+hash, so growing never rehashes. `find` is always inlined, and the dict
+remembers its last successful lookup (`last`), so `d[k] = d.get(k) + 1`
+hashes once. Text keys use FNV-1a with the high half folded into the low;
+integer keys go through the splitmix64 finalizer.
+
 **Per-type helpers** (generated only for types the program uses): lists get
 `alloc/len/retain/release/unique/push/at/at_mut/pop/insert/slice/concat/sort/repr/eq`;
 dicts get an ordered hash table; enums, optionals, results and interfaces get

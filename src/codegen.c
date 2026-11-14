@@ -3274,8 +3274,8 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "    d.b = msr_alloc(sizeof(%s_buf) + (size_t)cap * sizeof(%s_ent));", D, D);
     emit(g, "    d.b->rc = 1; d.b->len = 0; d.b->n = 0; d.b->cap = cap; d.b->icap = 8; d.b->last = -1;");
     emit(g, "    while (d.b->icap < cap * 2) d.b->icap *= 2;");
-    emit(g, "    d.b->index = msr_alloc((size_t)d.b->icap * sizeof(int64_t));");
-    emit(g, "    memset(d.b->index, 0xFF, (size_t)d.b->icap * sizeof(int64_t));");
+    emit(g, "    d.b->index = msr_alloc((size_t)d.b->icap * sizeof(uint64_t));");
+    emit(g, "    memset(d.b->index, 0, (size_t)d.b->icap * sizeof(uint64_t));");
     emit(g, "    msr_live_bufs++;");
     emit(g, "    return d;");
     emit(g, "}");
@@ -3299,23 +3299,34 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     g->indent--;
     emit(g, "}");
 
-    emit(g, "static int64_t %s__find(%s d, %s k) {", D, D, K);
-    /* d[k] = d.get(k) + 1, `if k in d: d[k] ...`: the same key twice in a row costs one hash */
-    emit(g, "    if (d.b && d.b->last >= 0 && d.b->last < d.b->n && d.b->e[d.b->last].alive && %s) return d.b->last;",
-         eq_code(g, kt, "d.b->e[d.b->last].key", "k"));
-    emit(g, "    if (!d.b) return -1;");
-    emit(g, "    uint64_t mask = (uint64_t)d.b->icap - 1;");
-    emit(g, "    for (uint64_t i = %s__hash(k) & mask;; i = (i + 1) & mask) {", D);
-    emit(g, "        int64_t x = d.b->index[i];");
-    emit(g, "        if (x == -1) return -1;");
-    emit(g, "        if (x >= 0 && %s) return d.b->last = x;", eq_code(g, kt, "d.b->e[x].key", "k"));
+    /* The index: open addressing, linear probing. A slot is 0 (empty), 1 (a
+       removed entry) or (hash tag << 32) | (entry + 2): the tag (the top half
+       of the key's hash) rules out almost every non-matching slot without
+       touching the entries or the key. Entries keep their full hash, so
+       growing never hashes a key again. */
+    emit(g, "static inline __attribute__((always_inline)) int64_t %s__find_h(%s d, %s k, uint64_t h) {", D, D, K);
+    emit(g, "    uint64_t mask = (uint64_t)d.b->icap - 1, tag = h & 0xFFFFFFFF00000000ull;");
+    emit(g, "    for (uint64_t i = h & mask;; i = (i + 1) & mask) {");
+    emit(g, "        uint64_t s = d.b->index[i];");
+    emit(g, "        if (s == 0) return -1;");
+    emit(g, "        if ((s & 0xFFFFFFFF00000000ull) == tag && (uint32_t)s >= 2) {");
+    emit(g, "            int64_t x = (int64_t)(uint32_t)s - 2;");
+    emit(g, "            if (%s) return d.b->last = x;", eq_code(g, kt, "d.b->e[x].key", "k"));
+    emit(g, "        }");
     emit(g, "    }");
     emit(g, "}");
+    emit(g, "static inline __attribute__((always_inline)) int64_t %s__find(%s d, %s k) {", D, D, K);
+    emit(g, "    if (!d.b) return -1;");
+    /* d[k] = d.get(k) + 1, `if k in d: d[k] ...`: the same key twice in a row costs one hash */
+    emit(g, "    if (d.b->last >= 0 && d.b->last < d.b->n && d.b->e[d.b->last].alive && %s) return d.b->last;",
+         eq_code(g, kt, "d.b->e[d.b->last].key", "k"));
+    emit(g, "    return %s__find_h(d, k, %s__hash(k));", D, D);
+    emit(g, "}");
     emit(g, "static void %s__index_put(%s_buf *b, int64_t x) {", D, D);
-    emit(g, "    uint64_t mask = (uint64_t)b->icap - 1;");
-    emit(g, "    uint64_t i = %s__hash(b->e[x].key) & mask;", D);
-    emit(g, "    while (b->index[i] >= 0) i = (i + 1) & mask;");
-    emit(g, "    b->index[i] = x;");
+    emit(g, "    uint64_t mask = (uint64_t)b->icap - 1, h = b->e[x].hash;");
+    emit(g, "    uint64_t i = h & mask;");
+    emit(g, "    while (b->index[i] >= 2) i = (i + 1) & mask; /* empty or removed: reuse */");
+    emit(g, "    b->index[i] = (h & 0xFFFFFFFF00000000ull) | (uint64_t)(x + 2);");
     emit(g, "}");
     emit(g, "static void %s__rebuild(%s_buf *b) {", D, D);
     emit(g, "    int64_t j = 0;");
@@ -3327,10 +3338,10 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "    while (icap < b->cap * 2) icap *= 2;");
     emit(g, "    if (icap != b->icap) {");
     emit(g, "        msr_free(b->index);");
-    emit(g, "        b->index = msr_alloc((size_t)icap * sizeof(int64_t));");
+    emit(g, "        b->index = msr_alloc((size_t)icap * sizeof(uint64_t));");
     emit(g, "        b->icap = icap;");
     emit(g, "    }");
-    emit(g, "    memset(b->index, 0xFF, (size_t)b->icap * sizeof(int64_t));");
+    emit(g, "    memset(b->index, 0, (size_t)b->icap * sizeof(uint64_t));");
     emit(g, "    for (int64_t i = 0; i < b->n; i++) %s__index_put(b, i);", D);
     emit(g, "}");
 
@@ -3383,6 +3394,7 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "int64_t n = d->b->n++;");
     emit(g, "d->b->e[n].key = k;");
     emit(g, "d->b->e[n].val = v;");
+    emit(g, "d->b->e[n].hash = %s__hash(k);", D);
     emit(g, "d->b->e[n].alive = true;");
     emit(g, "d->b->len++;");
     emit(g, "%s__index_put(d->b, n);", D);
@@ -3414,8 +3426,8 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "%s__unique(d);", D);
     emit(g, "int64_t x = %s__find(*d, k);", D);
     emit(g, "uint64_t mask = (uint64_t)d->b->icap - 1;");
-    emit(g, "for (uint64_t i = %s__hash(k) & mask;; i = (i + 1) & mask)", D);
-    emit(g, "    if (d->b->index[i] == x) { d->b->index[i] = -2; break; }");
+    emit(g, "for (uint64_t i = d->b->e[x].hash & mask;; i = (i + 1) & mask)");
+    emit(g, "    if ((uint32_t)d->b->index[i] == (uint32_t)(x + 2)) { d->b->index[i] = 1; break; }");
     emit_release(g, kt, "d->b->e[x].key");
     emit_release(g, vt, "d->b->e[x].val");
     emit(g, "d->b->e[x].alive = false;");
@@ -3741,8 +3753,8 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < ndicts; i++) {
         Type *dt = dict_type_at(i);
         const char *D = ctype(g, dt);
-        emit(g, "typedef struct { %s key; %s val; bool alive; } %s_ent;", ctype(g, dt->key), ctype(g, dt->elem), D);
-        emit(g, "struct %s_buf { int64_t rc, len, n, cap, icap, last; int64_t *index; %s_ent e[]; };", D, D); /* last: entry of the latest lookup */
+        emit(g, "typedef struct { %s key; %s val; uint64_t hash; bool alive; } %s_ent;", ctype(g, dt->key), ctype(g, dt->elem), D);
+        emit(g, "struct %s_buf { int64_t rc, len, n, cap, icap, last; uint64_t *index; %s_ent e[]; };", D, D); /* last: entry of the latest lookup */
     }
     emit(g, "");
 

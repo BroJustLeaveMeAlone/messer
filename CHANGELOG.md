@@ -3,6 +3,14 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
+## Dict redesign
+
+- Index slots hold a tag from the key's hash; entries store their hash;
+  lookups are inlined; lighter hash for text keys
+- wordfreq 146 → 101 ms, missing-key lookups 59% faster, integer keys 16%
+- `dict_stress.msr`: 200,000 random operations, identical to Python's dict
+- Overall: ~1.08× → ~0.98× C
+
 ## Speed round
 
 - A list that a loop only reads and writes as `x[i]` is checked for sharing

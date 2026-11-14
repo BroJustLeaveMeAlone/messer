@@ -16,18 +16,19 @@ Milliseconds, including process start.
 
 | Benchmark | What it stresses | Messer | C | Node | Python | Messer vs C |
 |---|---|---:|---:|---:|---:|---:|
-| binarytrees | allocating and freeing millions of small objects | 296 | 710 | 403 | 1760 | **0.42×** (faster) |
-| fib | recursive calls | 32 | 31 | 324 | 1400 | 1.03× |
-| mandelbrot | float arithmetic in tight loops | 116 | 108 | 332 | 8716 | 1.07× |
-| nbody | structs in a list, float math | 80 | 69 | 350 | 6608 | 1.16× |
-| sieve | indexing and writing a 20M-element list | 127 | 89 | 683 | 3793 | 1.43× |
-| sort | 3M integers | 407 | 393 | 614 | 2034 | 1.04× |
-| strbuild | building an 8 MB text, then splitting it | 126 | 127 | 478 | 386 | **0.99×** |
-| wordfreq | dict with text keys, 3M updates | 150 | 64 | 388 | 1099 | 2.34× |
+| binarytrees | allocating and freeing millions of small objects | 276 | 713 | 419 | 1791 | **0.39×** (faster) |
+| fib | recursive calls | 29 | 30 | 326 | 1416 | 0.97× |
+| mandelbrot | float arithmetic in tight loops | 120 | 109 | 331 | 9779 | 1.10× |
+| nbody | structs in a list, float math | 75 | 73 | 347 | 6556 | 1.03× |
+| sieve | indexing and writing a 20M-element list | 132 | 101 | 688 | 3679 | 1.31× |
+| sort | 3M integers | 402 | 401 | 609 | 2057 | 1.00× |
+| strbuild | building an 8 MB text, then splitting it | 126 | 127 | 477 | 380 | **0.99×** |
+| wordfreq | dict with text keys, 3M updates | 100 | 63 | 390 | 1064 | 1.59× |
 
-**Summary:** about 1.08× C on average (geometric mean), faster than or equal
-to C on 2 of 8, faster than Node on all 8, and about 15× faster than Python on
-average (5×–83×).
+**Summary:** about **0.98× C** on average (geometric mean): on par with C
+overall, faster on allocation-heavy code, still slower on dicts (1.6×) and
+`while` loops over big lists (1.3×). Faster than Node on all 8, and about 17×
+faster than Python on average (3×–87×).
 
 Timing noise on this machine is about ±10% between runs (C's own sieve has
 measured 88–107 ms), so single numbers are rough; changes were judged with
@@ -51,6 +52,21 @@ A/B runs of the same generated C, best of 15.
   (`s += ...` at the top level), CPython takes **about 26 minutes**: its
   in-place append doesn't apply there, so it's quadratic. Messer's `+=` grows
   in place and is linear.
+
+## Dict redesign (measured A/B, same programs before and after)
+
+| Program | Before | After |
+|---|---:|---:|
+| wordfreq (text keys, counting) | 146 ms | 101 ms (−31%) |
+| integer keys, counting | 74 ms | 62 ms (−16%) |
+| lookups that miss | 99 ms | 41 ms (−59%) |
+| insert/remove churn | 80 ms | 78 ms (−3%) |
+
+What did it: index slots carry a tag from the key's hash (probes skip
+non-matching slots without reading entries), entries store their hash (growing
+doesn't rehash), the lookup is always inlined, and text keys use a lighter hash
+finish. Checked against Python: 200,000 random dict operations give identical
+results (`tests/programs/dict_stress.msr`).
 
 ## Speed round (what helped, measured A/B)
 

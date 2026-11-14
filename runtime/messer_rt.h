@@ -416,10 +416,10 @@ MSR_FN uint64_t msr_hash_u64(uint64_t x) { /* splitmix64 finalizer */
     x *= 0x94d049bb133111ebull;
     return x ^ (x >> 31);
 }
-MSR_FN uint64_t msr_hash_txt(msr_txt s) { /* FNV-1a */
+MSR_FN uint64_t msr_hash_txt(msr_txt s) { /* FNV-1a, its high half folded into the low one (dicts mask the low bits) */
     uint64_t h = 1469598103934665603ull;
     for (int64_t i = 0; i < s.len; i++) h = (h ^ (unsigned char)s.ptr[i]) * 1099511628211ull;
-    return msr_hash_u64(h);
+    return h ^ (h >> 32);
 }
 
 /* Python-style index: negative counts from the end. Panics if out of range. */

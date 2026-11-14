@@ -1,0 +1,53 @@
+# Dict stress: random inserts, updates, removes and re-inserts, copies taken
+# along the way, checked against the same steps run by Python.
+var seed = 12345
+fn next(s: int) -> int:
+    return s * 48271 % 2147483647
+
+var d: dict[txt, int] = {}
+var di: dict[int, list[int]] = {}
+var snapshots: list[dict[txt, int]] = []
+var check = 0
+for step in 0..200_000:
+    seed = next(seed)
+    k = seed % 5000
+    key = "k{k}"
+    op = seed % 7
+    if op < 3:
+        d[key] = (d.get(key) ?? 0) + k
+        var l = di.get(k) ?? []
+        l.append(step % 10)
+        di[k] = l
+    elif op < 5:
+        if key in d:
+            d.remove(key)
+            di.remove(k)
+    elif op == 5:
+        check = (check + (d.get(key) ?? -1)) % 1_000_000_007
+    else:
+        if step % 20_000 == 6:
+            snapshots.append(d)
+    if step % 50_000 == 0:
+        var order = 0
+        var pos = 0
+        for kk in d:
+            order = (order * 31 + len(kk) + d[kk] + pos) % 1_000_000_007
+            pos += 1
+        check = (check + order) % 1_000_000_007
+var vsum = 0
+for kk in di:
+    vsum = (vsum + kk * len(di[kk]) + sum(di[kk])) % 1_000_000_007
+var snap_total = 0
+for sn in snapshots:
+    snap_total += len(sn)
+copy = d
+var copy2 = d
+copy2["extra"] = 1
+print(len(d), len(di), check, vsum, len(snapshots), snap_total, copy == d, copy2 == d, len(copy2))
+var keys_order = 0
+for kk in d.keys():
+    keys_order = (keys_order * 131 + len(kk)) % 1_000_000_007
+print(keys_order)
+# Same results as Python's dict for the same steps:
+# expect: 3042 3042 736453167 18769491 2 3036 true false 3043
+# expect: 81167474

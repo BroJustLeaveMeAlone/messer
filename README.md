@@ -121,7 +121,7 @@ reordering and SIMD (phase 5), then a native x86-64 backend (phase 6).
 ## How fast
 
 Measured against C, Node and Python on 8 benchmarks (details in
-[bench/README.md](bench/README.md)): about **1.08× C** on average, faster than C
+[bench/README.md](bench/README.md)): about **0.98× C** on average (on par with C), faster than C
 on allocation-heavy code, faster than Node on all 8, and about **15× faster
 than Python**.
 
