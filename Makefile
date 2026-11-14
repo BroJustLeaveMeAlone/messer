@@ -11,7 +11,7 @@ else
     LDFLAGS =
 endif
 
-CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/loader.c src/check.c src/consteval.c src/codegen.c src/process.c
+CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/loader.c src/check.c src/consteval.c src/codegen.c src/native.c src/process.c
 HDR  = $(wildcard src/*.h)
 
 MESSER  = build/messer$(EXE)
@@ -19,9 +19,18 @@ EMBED   = build/embed$(EXE)
 RUNTIME = build/runtime_embed.c
 TESTS   = build/test_lexer$(EXE)
 
-.PHONY: all test test-lexer test-programs clean
+.PHONY: all test test-lexer test-programs test-native clean
 
-all: $(MESSER)
+NATIVE_RT = build/native_rt.o build/native_rt_release.o
+
+all: $(MESSER) $(NATIVE_RT)
+
+# The runtime for --native programs, prebuilt (with and without overflow checks).
+build/native_rt.o: runtime/native_rt.c runtime/messer_rt.h | build
+	$(CC) -std=gnu11 -O2 -w -Iruntime -c -o $@ runtime/native_rt.c
+
+build/native_rt_release.o: runtime/native_rt.c runtime/messer_rt.h | build
+	$(CC) -std=gnu11 -O2 -w -Iruntime -DMSR_OVERFLOW_CHECKS=0 -c -o $@ runtime/native_rt.c
 
 $(MESSER): $(CORE) src/main.c $(HDR) $(RUNTIME) | build
 	$(CC) $(CFLAGS) -Isrc -o $@ $(CORE) src/main.c $(RUNTIME) $(LDFLAGS)
@@ -36,13 +45,16 @@ $(EMBED): tools/embed.c | build
 $(TESTS): src/token.c src/lexer.c tests/test_lexer.c $(HDR) | build
 	$(CC) $(CFLAGS) -Isrc -o $@ src/token.c src/lexer.c tests/test_lexer.c
 
-test: test-lexer test-programs
+test: test-lexer test-programs test-native
 
 test-lexer: $(TESTS)
 	$(TESTS)
 
 test-programs: $(MESSER)
 	$(MESSER) test tests/programs
+
+test-native: $(MESSER) $(NATIVE_RT)
+	$(MESSER) test tests/programs --native
 
 build:
 	mkdir build

@@ -90,6 +90,19 @@ doesn't rehash), the lookup is always inlined, and text keys use a lighter hash
 finish. Checked against Python: 200,000 random dict operations give identical
 results (`tests/programs/dict_stress.msr`).
 
+## Native backend (phase 6, first slice)
+
+`--native` compiles without the C compiler's optimizer, so it is slower than
+the default backend. Release builds, best of 7, process start included:
+
+| Benchmark | C backend (`-O3`) | `--native` |
+|---|---:|---:|
+| fib | 106 ms | 148 ms |
+| mandelbrot | 191 ms | 408 ms |
+
+The other benchmarks use lists, structs, text or dicts, which the native
+backend doesn't compile yet.
+
 ## Speed round (what helped, measured A/B)
 
 | Change | Effect |

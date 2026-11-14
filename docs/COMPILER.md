@@ -31,9 +31,11 @@ executable that depends only on the C standard library.
 | `src/check.c` | Names, types, inference, mutability, exhaustiveness. Annotates the tree. |
 | `src/consteval.c` | Runs every `const` at compile time (a small interpreter) and stores the result. |
 | `src/codegen.c` | Checked tree → C, including every memory retain/release. |
+| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; the scalar core so far). |
 | `src/process.c` | Running gcc and programs (Windows and POSIX), temp files. |
 | `src/common.c` | Arena allocator, growable arrays, string builder, interning, diagnostics. |
 | `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics. |
+| `runtime/native_rt.c` | The same runtime as an object file for `--native` programs, plus the `msrn_*` functions their assembly calls. |
 | `tools/embed.c` | Bakes the runtime into the compiler as a byte array at build time. |
 
 ---
@@ -431,6 +433,64 @@ txt as a static literal (no allocation), and lists as a literal built before
   longer limits what a constant's expression may contain (only lambdas and
   struct constructors are rejected); a constant is checked with the
   surrounding function's variables hidden.
+
+---
+
+## 7c. The native backend (`native.c`, phase 6)
+
+`messer build --native` replaces the last two steps of the pipeline:
+
+```
+checker ──► native.c ──► file.asm ──► nasm -f win64 ──► .obj ──► link with build/native_rt.o ──► executable
+```
+
+The runtime isn't rewritten: `runtime/native_rt.c` includes `messer_rt.h`
+and adds small exported functions (`msrn_panic`, `msrn_put_i64`,
+`msrn_println`, `msrn_pow_i64`, ...). `make` compiles it twice, with and
+without overflow checks (`build/native_rt.o`, `build/native_rt_release.o`).
+So `--native` programs print floats, pad formatted values and word panics
+exactly like C-backend programs. gcc is still used as the linker for now.
+
+**Scope.** `codegen_native` returns NULL with a reason (`"values of type txt
+yet (tour.msr:10)"`) the first time it meets something outside the slice
+(`unsupported()`), so a program is never half-compiled. Only functions
+reachable from `main` are generated, so an unused standard-library function
+that uses text doesn't block a program.
+
+**Calling convention.** Windows x64 everywhere, also between Messer
+functions: the first four arguments in `rcx, rdx, r8, r9` / `xmm0-xmm3` by
+position, the rest on the stack above 32 bytes of shadow space; results in
+`rax` / `xmm0`. Extern C functions (`math.sin`) are called directly; `sqrt`,
+`isnan` and `isinf` become instructions.
+
+**Per function** (`gen_function`):
+1. `scan_block` finds every scalar local, including hidden ones (a `for`
+   loop's end and step), and weighs each use by 8 per enclosing loop.
+2. The heaviest get callee-saved registers: `rbx rsi rdi r12-r15` for ints and
+   bools, `xmm6-xmm15` for floats. The rest get stack slots `[rbp-n]`.
+3. The body is generated into a buffer; then the frame size is known
+   (saved registers, slots, temporaries, outgoing arguments, 16-byte aligned,
+   pages touched in order when it's over 4 KB) and the prologue is written.
+
+**Expressions** leave their value in `rax` or `xmm0`. Literals and locals
+are used in place as operands (`add rax, rbx`, `mulsd xmm0, [rel F3]`).
+Another intermediate value waits in a scratch register (`r10-r11`,
+`xmm2-xmm4`) when the other operand can't call a function (`calls()`), else
+in a stack slot. Conditions compile to compare-and-jump (`cond_jump`), with
+`and`/`or` short-circuiting and nan comparisons false (`ucomisd` + parity).
+
+**Checks.** `jo` after `add`/`sub`/`imul`/`neg` (unless `--release` or
+`unsafe`), division and shift checks, and `range step can't be 0` jump to
+stubs at the end of the function (`panic_label`) that call `msrn_panic` with
+the C backend's message and the source line. `//` and `%` round toward minus
+infinity inline (`idiv` plus a sign fix-up; a positive constant divisor skips
+the zero and -1 tests). Range loops stop cleanly at the type's limits, like
+the C backend's.
+
+**Testing.** `messer test tests/programs --native` (`make test-native`, part
+of `make test`) runs every test it can compile and skips the rest.
+`tests/programs/native_scalars.msr` exercises the slice's corners and gives
+the same output with both backends, in debug and release.
 
 ---
 

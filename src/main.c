@@ -12,6 +12,7 @@
 #include "check.h"
 #include "codegen.h"
 #include "lexer.h"
+#include "native.h"
 #include "parser.h"
 #include "process.h"
 
@@ -48,12 +49,9 @@ static char *replace_ext(const char *path, const char *suffix) {
 
 /* The standard library: , or lib/ next to the compiler (or one
    level up, as in this repository: build/messer + lib/). */
+static char exe_dir[4096] = "."; /* where the compiler is (native_rt.o is next to it) */
+
 static void find_lib_dir(const char *argv0) {
-    const char *env = getenv("MESSER_LIB");
-    if (env && *env) {
-        loader_set_lib_dir(env);
-        return;
-    }
     char exe[4096];
 #ifdef _WIN32
     DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
@@ -68,6 +66,12 @@ static void find_lib_dir(const char *argv0) {
     if (slash) {
         *slash = '\0';
         dir = exe;
+    }
+    snprintf(exe_dir, sizeof exe_dir, "%s", dir);
+    const char *env = getenv("MESSER_LIB");
+    if (env && *env) {
+        loader_set_lib_dir(env);
+        return;
     }
     const char *tries[2] = {"%s/lib", "%s/../lib"};
     for (int i = 0; i < 2; i++) {
@@ -97,6 +101,8 @@ typedef struct {
     bool release;
     FILE *diag_out; /* where errors are printed */
     StrBuf *explain; /* --explain report, or NULL */
+    bool native;     /* NASM assembly instead of C */
+    bool *not_yet;   /* native: set when the program uses something the native backend lacks */
 } CompileOpts;
 
 /* Source -> C. Returns malloc'd C code, or NULL after printing errors. */
@@ -109,14 +115,59 @@ static char *compile_to_c(const char *path, const CompileOpts *o) {
     if (m.modules.len == 0) {
         fprintf(o->diag_out, "messer: cannot read '%s'\n", path);
     } else if (loaded && check_module(&m, &arena, &diags)) {
-        CodegenOptions co = {!o->release, base_name(path), o->explain};
-        c = codegen_c(&m, &arena, &co);
+        if (o->native) {
+            NativeOptions no = {!o->release, base_name(path)};
+            char *why = NULL;
+            c = codegen_native(&m, &arena, &no, &why);
+            if (!c) {
+                fprintf(o->diag_out, "messer: the native backend can't compile %s; build without --native\n", why);
+                if (o->not_yet) *o->not_yet = true;
+                free(why);
+            }
+        } else {
+            CodegenOptions co = {!o->release, base_name(path), o->explain};
+            c = codegen_c(&m, &arena, &co);
+        }
     } else {
         diags_print(&diags, o->diag_out);
     }
     diags_free(&diags);
     arena_free(&arena);
     return c;
+}
+
+/* Assembly -> executable: NASM, then link with the prebuilt native runtime
+   (the C compiler is only the linker here). */
+static bool assemble(const char *asm_path, const char *exe_path, bool release, const char *log_path) {
+    const char *nasm = getenv("MESSER_NASM");
+    if (!nasm || !*nasm) nasm = "nasm";
+    char *obj = temp_path(".obj");
+    const char *nargv[] = {nasm, "-f", "win64", "-o", obj, asm_path, NULL};
+    int code = run_process(nargv, log_path, log_path);
+    if (code == -1) {
+        fprintf(stderr, "messer: couldn't run the assembler '%s'. Install NASM or set MESSER_NASM.\n", nasm);
+        free(obj);
+        return false;
+    }
+    bool ok = code == 0;
+    if (ok) {
+        char rt[4200];
+        snprintf(rt, sizeof rt, "%s/%s", exe_dir, release ? "native_rt_release.o" : "native_rt.o");
+        FILE *f = fopen(rt, "rb");
+        if (!f) {
+            fprintf(stderr, "messer: the native runtime '%s' is missing (run make)\n", rt);
+            ok = false;
+        } else {
+            fclose(f);
+            const char *largv[] = {c_compiler(), "-o", exe_path, obj, rt, "-lm", "-Wl,--stack,8388608", NULL};
+            code = run_process(largv, log_path, log_path);
+            if (code == -1) fprintf(stderr, "messer: couldn't run the linker '%s'\n", c_compiler());
+            ok = code == 0;
+        }
+    }
+    remove(obj);
+    free(obj);
+    return ok;
 }
 
 /* C file -> executable. Returns true on success. */
@@ -207,19 +258,21 @@ typedef struct {
     bool release;
     bool emit_c;
     bool explain;
+    bool native;
     const char *const *run_args;
     int run_argc;
 } BuildArgs;
 
 static int cmd_build(const BuildArgs *a, bool run) {
     StrBuf report = {0};
-    CompileOpts co = {a->release, stderr, a->explain ? &report : NULL};
+    CompileOpts co = {a->release, stderr, a->explain ? &report : NULL, a->native, NULL};
     char *c = compile_to_c(a->input, &co);
     if (c && a->explain) fputs(sb_cstr(&report), stdout);
     sb_free(&report);
     if (!c) return 1;
 
-    char *c_path = a->emit_c ? replace_ext(a->output ? a->output : a->input, ".c") : temp_path(".c");
+    const char *ext = a->native ? ".asm" : ".c";
+    char *c_path = a->emit_c ? replace_ext(a->output ? a->output : a->input, ext) : temp_path(ext);
     char *exe = run ? temp_path(EXE_SUFFIX)
                     : (a->output ? xstrdup(a->output) : replace_ext(a->input, EXE_SUFFIX));
     char *log = temp_path(".log");
@@ -229,15 +282,16 @@ static int cmd_build(const BuildArgs *a, bool run) {
         fprintf(stderr, "messer: cannot write '%s'\n", c_path);
         goto done;
     }
-    if (!compile_c(c_path, exe, a->release, log)) {
+    if (!(a->native ? assemble(c_path, exe, a->release, log) : compile_c(c_path, exe, a->release, log))) {
         size_t n;
         char *msg = read_file(log, &n);
-        fprintf(stderr, "messer: the C compiler failed on the generated code. This is a bug in Messer.\n");
+        fprintf(stderr, a->native ? "messer: assembling or linking the generated code failed. This is a bug in Messer.\n"
+                                  : "messer: the C compiler failed on the generated code. This is a bug in Messer.\n");
         if (msg) {
             fprintf(stderr, "%s", msg);
             free(msg);
         }
-        if (!a->emit_c) fprintf(stderr, "(generated C kept at %s)\n", c_path);
+        if (!a->emit_c) fprintf(stderr, "(generated %s kept at %s)\n", a->native ? "assembly" : "C", c_path);
         free(c_path);
         c_path = NULL;
         goto done;
@@ -361,7 +415,7 @@ static char *fmt_msg(const char *fmt, const char *arg) {
 }
 
 /* Returns NULL on pass, or a failure description. */
-static char *run_one_test(const char *path, char **got_out, char **want_out) {
+static char *run_one_test(const char *path, char **got_out, char **want_out, bool native, bool *skipped) {
     size_t len;
     char *text = read_file(path, &len);
     if (!text) return xstrdup("cannot read file");
@@ -369,11 +423,21 @@ static char *run_one_test(const char *path, char **got_out, char **want_out) {
     read_expectations(text, &ex);
     free(text);
     char *fail = NULL;
+    bool not_yet = false;
+    if (native && ex.explain_has.len) { /* --explain reports come from the C backend */
+        *skipped = true;
+        sb_free(&ex.out);
+        vec_free(&ex.explain_has);
+        vec_free(&ex.errors);
+        vec_free(&ex.panics);
+        vec_free(&ex.stderr_has);
+        return NULL;
+    }
 
     char *diag_path = temp_path(".diag");
     FILE *df = fopen(diag_path, "wb");
     StrBuf report = {0};
-    CompileOpts co = {false, df ? df : stderr, ex.explain_has.len ? &report : NULL};
+    CompileOpts co = {false, df ? df : stderr, ex.explain_has.len ? &report : NULL, native, &not_yet};
     char *c = compile_to_c(path, &co);
     for (int i = 0; i < ex.explain_has.len && c && !fail; i++)
         if (!strstr(sb_cstr(&report), ex.explain_has.items[i])) {
@@ -386,7 +450,9 @@ static char *run_one_test(const char *path, char **got_out, char **want_out) {
     remove(diag_path);
     free(diag_path);
 
-    if (ex.errors.len) {
+    if (not_yet && !ex.errors.len) {
+        *skipped = true;
+    } else if (ex.errors.len) {
         if (c) {
             fail = xstrdup("expected a compile error, but it compiled");
         } else {
@@ -402,10 +468,11 @@ static char *run_one_test(const char *path, char **got_out, char **want_out) {
         fail = xstrdup("compile errors");
         *got_out = xstrdup(diag);
     } else {
-        char *c_path = temp_path(".c"), *exe = temp_path(EXE_SUFFIX), *log = temp_path(".log");
+        char *c_path = temp_path(native ? ".asm" : ".c"), *exe = temp_path(EXE_SUFFIX), *log = temp_path(".log");
         char *out_path = temp_path(".out"), *err_path = temp_path(".err");
-        if (!write_file(c_path, c, strlen(c)) || !compile_c(c_path, exe, false, log)) {
-            fail = xstrdup("the C compiler failed on the generated code");
+        if (!write_file(c_path, c, strlen(c)) ||
+            !(native ? assemble(c_path, exe, false, log) : compile_c(c_path, exe, false, log))) {
+            fail = xstrdup(native ? "assembling or linking failed" : "the C compiler failed on the generated code");
             *got_out = read_normalized(log);
         } else {
             const char *argv[] = {exe, NULL};
@@ -470,7 +537,7 @@ static char *run_one_test(const char *path, char **got_out, char **want_out) {
 
 static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
-static int cmd_test(const char *dir, const char *filter) {
+static int cmd_test(const char *dir, const char *filter, bool native) {
     DIR *d = opendir(dir);
     if (!d) {
         fprintf(stderr, "messer: cannot open directory '%s'\n", dir);
@@ -491,11 +558,15 @@ static int cmd_test(const char *dir, const char *filter) {
 
     set_env("MESSER_CHECK_LEAKS", "1");
     set_env("MESSER_HASH_SEED", "0"); /* fixed: tests can hold keys that collide on purpose */
-    int failed = 0;
+    int failed = 0, skipped = 0;
     for (int i = 0; i < files.len; i++) {
         char *got = NULL, *want = NULL;
-        char *fail = run_one_test(files.items[i], &got, &want);
-        if (fail) {
+        bool skip = false;
+        char *fail = run_one_test(files.items[i], &got, &want, native, &skip);
+        if (skip) {
+            skipped++;
+            printf("skip  %s\n", base_name(files.items[i]));
+        } else if (fail) {
             failed++;
             printf("FAIL  %s: %s\n", base_name(files.items[i]), fail);
             if (want) show_text("expected", want);
@@ -509,7 +580,8 @@ static int cmd_test(const char *dir, const char *filter) {
         free(want);
         free(files.items[i]);
     }
-    printf("\n%d/%d tests passed\n", files.len - failed, files.len);
+    if (skipped) printf("\n%d/%d tests passed, %d skipped (not supported by the native backend yet)\n", files.len - failed - skipped, files.len - skipped, skipped);
+    else printf("\n%d/%d tests passed\n", files.len - failed, files.len);
     vec_free(&files);
     return failed ? 1 : 0;
 }
@@ -522,15 +594,19 @@ static void usage(FILE *out) {
     fputs("Messer " MESSER_VERSION " - write like Python, run like C\n"
           "\n"
           "usage:\n"
-          "  messer run <file.msr> [args...]    compile and run a program\n"
+          "  messer run <file.msr> [--release] [--native] [args...]\n"
+          "                                     compile and run a program\n"
           "  messer build <file.msr> [options]  compile to an executable\n"
           "      -o <path>      output file (default: next to the source)\n"
           "      --release      optimize; integer overflow is not checked\n"
           "      --emit-c       keep the generated C code (<output>.c)\n"
+          "      --native       generate x86-64 assembly instead of C (NASM; Windows,\n"
+          "                     ints/floats/bools/functions/loops for now)\n"
+          "      --emit-asm     with --native: keep the assembly (<output>.asm)\n"
           "      --explain      report memory and performance decisions\n"
           "  messer explain <file.msr>          only the --explain report\n"
           "  messer check <file.msr>            report errors without compiling\n"
-          "  messer test <dir> [filter]         run test programs (# expect: ...)\n"
+          "  messer test <dir> [filter] [--native]  run test programs (# expect: ...)\n"
           "  messer lex <file.msr>              show tokens\n"
           "  messer parse <file.msr>            show the syntax tree\n"
           "  messer version\n"
@@ -564,10 +640,18 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "lex")) return cmd_lex(argv[2]);
     if (!strcmp(cmd, "parse")) return cmd_parse(argv[2], false);
     if (!strcmp(cmd, "check")) return cmd_parse(argv[2], true);
-    if (!strcmp(cmd, "test")) return cmd_test(argv[2], argc > 3 ? argv[3] : NULL);
+    if (!strcmp(cmd, "test")) {
+        bool native = false;
+        const char *filter = NULL;
+        for (int i = 3; i < argc; i++) {
+            if (!strcmp(argv[i], "--native")) native = true;
+            else filter = argv[i];
+        }
+        return cmd_test(argv[2], filter, native);
+    }
     if (!strcmp(cmd, "explain")) { /* the report alone: no C compiler needed */
         StrBuf report = {0};
-        CompileOpts co = {argc > 3 && !strcmp(argv[3], "--release"), stderr, &report};
+        CompileOpts co = {argc > 3 && !strcmp(argv[3], "--release"), stderr, &report, false, NULL};
         char *c = compile_to_c(argv[2], &co);
         if (c) fputs(sb_cstr(&report), stdout);
         sb_free(&report);
@@ -582,9 +666,9 @@ int main(int argc, char **argv) {
         a.input = argv[2];
         int i = 3;
         if (run) {
-            if (i < argc && !strcmp(argv[i], "--release")) {
-                a.release = true;
-                i++;
+            for (; i < argc && (!strcmp(argv[i], "--release") || !strcmp(argv[i], "--native")); i++) {
+                if (!strcmp(argv[i], "--release")) a.release = true;
+                else a.native = true;
             }
             if (i < argc && !strcmp(argv[i], "--")) i++;
             a.run_args = (const char *const *)argv + i;
@@ -592,7 +676,8 @@ int main(int argc, char **argv) {
         } else {
             for (; i < argc; i++) {
                 if (!strcmp(argv[i], "--release")) a.release = true;
-                else if (!strcmp(argv[i], "--emit-c")) a.emit_c = true;
+                else if (!strcmp(argv[i], "--emit-c") || !strcmp(argv[i], "--emit-asm")) a.emit_c = true;
+                else if (!strcmp(argv[i], "--native")) a.native = true;
                 else if (!strcmp(argv[i], "--explain")) a.explain = true;
                 else if (!strcmp(argv[i], "-o") && i + 1 < argc) a.output = argv[++i];
                 else {

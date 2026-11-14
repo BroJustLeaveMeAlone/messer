@@ -17,10 +17,13 @@ compiler: when a feature lands, it lands here too.
 | `messer build file.msr -o out` | Choose the output path. |
 | `messer build file.msr --release` | Optimize (`-O3`) and turn off integer-overflow checks. |
 | `messer build file.msr --emit-c` | Also keep the generated C (`file.c`), to read or debug. |
+| `messer build file.msr --native` | Generate x86-64 machine code directly (no C compiler step; phase 6, see §20c). |
+| `messer build file.msr --native --emit-asm` | Also keep the generated assembly (`file.asm`). |
 | `messer build file.msr --explain` | Build, and print what the compiler decided about memory and speed (see §20b). |
 | `messer explain file.msr` | Only the `--explain` report (no C compiler needed). |
 | `messer check file.msr` | Report errors only; don't compile. Fast. |
 | `messer test dir [filter]` | Run every `.msr` in `dir` against its `# expect` comments (see §19). |
+| `messer test dir --native` | The same with the native backend; programs it can't compile yet are skipped. |
 | `messer lex file.msr` | Show the tokens (debugging the lexer). |
 | `messer parse file.msr` | Show the syntax tree (debugging the parser). |
 | `messer version` / `messer help` | Version / usage. |
@@ -964,6 +967,35 @@ interface boxing and vtable calls, closures, `with arena` blocks, loops that
 got a region, specialized
 copies of generic functions, and constants computed at compile time. The
 standard library is left out.
+
+## 20c. `--native`: the native backend (phase 6, in progress)
+
+```bash
+messer run fib.msr --native              # assemble with NASM instead of compiling C
+messer build fib.msr --native --release  # no overflow checks
+messer build fib.msr --native --emit-asm # keep fib.asm to read
+```
+
+Messer turns the program into x86-64 assembly itself (Windows x64 for now),
+assembles it with NASM and links it with the prebuilt runtime. Programs behave
+exactly as with the C backend: same output, same panic messages and lines,
+same overflow checks.
+
+**What it compiles so far:** `int`, `float`, `bool`; functions (recursion,
+default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
+`while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
+every operator on those types; `const`; `unsafe:` blocks; `print` with
+interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
+`assert`, `int()`/`float()`, and the `math` functions.
+
+**Not yet:** text values, lists, dicts, structs, enums, optionals, errors,
+tuples, lambdas, methods. Using one stops the build with a clear message
+(`the native backend can't compile values of type txt yet (tour.msr:10)`).
+Build without `--native` for those programs.
+
+**Speed:** about 1.4× (fib) to 2× (mandelbrot) the time of the C backend at
+`-O3`. Locals live in registers, chosen by how often they are used inside
+loops, but there is no optimizer yet. The C backend stays the default.
 
 ---
 

@@ -1,0 +1,202 @@
+# The scalar core, written to stress the native backend (phase 6): every
+# line must print the same with and without --native.
+import math
+
+const BIG = 9_223_372_036_854_775_807
+const SMALL = -BIG - 1
+const HALF = 0.5
+
+fn floor_div_mod(a: int, b: int):
+    print(a, b, a // b, a % b)
+
+fn many(a: int, b: float, c: int, d: float, e: int, f: float, g: bool, h: int) -> float:
+    # arguments past the fourth come on the stack
+    var t = float(a) + b + float(c) + d + float(e) + f + float(h)
+    if g:
+        t = -t
+    return t
+
+fn lots_of_locals(n: int) -> int:
+    # more locals than registers: some live in stack slots
+    var a = n
+    var b = a + 1
+    var c = b + 1
+    var d = c + 1
+    var e = d + 1
+    var f = e + 1
+    var g = f + 1
+    var h = g + 1
+    var i = h + 1
+    var j = i + 1
+    var x1 = 1.5
+    var x2 = x1 * 2.0
+    var x3 = x2 * 2.0
+    var x4 = x3 * 2.0
+    var x5 = x4 * 2.0
+    var x6 = x5 * 2.0
+    var x7 = x6 * 2.0
+    var x8 = x7 * 2.0
+    var x9 = x8 * 2.0
+    var x10 = x9 * 2.0
+    var x11 = x10 * 2.0
+    var x12 = x11 * 2.0
+    for k in 0..3:
+        a += k
+        j += a
+        x12 += x1
+    return a + b + c + d + e + f + g + h + i + j + int(x12) + int(x11)
+
+fn noisy(tag: int, v: bool) -> bool:
+    print("eval", tag)
+    return v
+
+fn ack(m: int, n: int) -> int:
+    if m == 0:
+        return n + 1
+    if n == 0:
+        return ack(m - 1, 1)
+    return ack(m - 1, ack(m, n - 1))
+
+fn collatz(start: int) -> int:
+    var n = start
+    var steps = 0
+    while n != 1:
+        n = n // 2 if n % 2 == 0 else 3 * n + 1
+        steps += 1
+    return steps
+
+# ---- integers ----
+floor_div_mod(7, 2)
+floor_div_mod(-7, 2)
+floor_div_mod(7, -2)
+floor_div_mod(-7, -2)
+floor_div_mod(6, 3)
+floor_div_mod(-6, 3)
+floor_div_mod(SMALL, 7)
+floor_div_mod(5, -1)
+floor_div_mod(SMALL, -1 * 2)
+print(SMALL % -1, BIG // 1, -9 // 4, -9 % 4)
+var x = 13
+print(x << 3, x >> 1, -x >> 1, x & 6, x | 6, x ^ 6, ~x)
+var sh = 62
+print(1 << sh, BIG >> sh)
+print(2 ** 10, 3 ** 0, (-2) ** 5, 10 ** 18)
+print(abs(-5), abs(5), abs(SMALL + 1), min(3, -4), max(3, -4))
+print(BIG, SMALL, BIG - 1 + 1)
+var acc = 0
+for i in 0..10:
+    acc += i * i
+    acc -= 1
+    acc *= 1
+print(acc)
+
+# ---- floats ----
+print(0.1 + 0.2, 1.0 / 3.0, 2.0 ** 0.5, -0.0, 1e300 * 1e10, 100.0, 1.5e-7)
+print(7.5 // 2.0, -7.5 // 2.0, 7.5 % -2.0, -7.5 % 2.0)
+print(math.sqrt(2.0), math.floor(-2.5), math.sin(0.0), math.atan2(1.0, 1.0), math.pow(2.0, 10.0))
+print(abs(-2.5), min(1.5, -0.5), max(1.5, -0.5), HALF)
+nan = math.NAN
+print(nan == nan, nan != nan, nan < 1.0, nan > 1.0, nan <= nan, 1.0 >= nan)
+print(math.is_nan(nan), math.is_nan(1.0), math.is_inf(math.INF), math.is_inf(-math.INF), math.is_inf(nan))
+print(int(3.99), int(-3.99), float(7), 7 / 2, -7 / 2)
+print(many(1, 2.5, 3, 4.5, 5, 6.5, false, 8), many(1, 2.5, 3, 4.5, 5, 6.5, true, 8))
+
+# ---- formatting ----
+pi = 3.14159265
+print("pi={pi:.2} [{42:>6}] [{-42:06}] [{pi:<9.3}] [{true:^7}] [{7:^5}]")
+print("{1.0} {2} {false} {BIG}")
+
+# ---- control flow ----
+print(lots_of_locals(10))
+print(ack(2, 3), collatz(27))
+if noisy(1, false) and noisy(2, true):
+    print("no")
+if noisy(3, true) or noisy(4, true):
+    print("short")
+print(not noisy(5, false) or noisy(6, false))
+var found = -1
+for i in 0..100:
+    if i % 7 != 3:
+        continue
+    if i > 50:
+        found = i
+        break
+print(found)
+var down = 0
+for i in (10..0).step(-3):
+    down = down * 10 + i
+print(down)
+for i in (0..=10).step(5):
+    print("step", i)
+for i in 3..=3:
+    print("once", i)
+for i in 5..2:
+    print("never")
+var limit = 0
+for i in (BIG - 2)..=BIG:
+    limit += 1
+for i in (SMALL + 2..=SMALL).step(-1):
+    limit += 1
+print("limits", limit)
+var st = 4
+for i in (0..20).step(st):
+    st = 100
+    print("st", i)
+var total = 0
+var outer = 0
+while true:
+    outer += 1
+    if outer > 5:
+        break
+    for j in 0..outer:
+        if j == 3:
+            break
+        total += j
+print(outer, total)
+
+# expect: 7 2 3 1
+# expect: -7 2 -4 1
+# expect: 7 -2 -4 -1
+# expect: -7 -2 3 -1
+# expect: 6 3 2 0
+# expect: -6 3 -2 0
+# expect: -9223372036854775808 7 -1317624576693539402 6
+# expect: 5 -1 -5 0
+# expect: -9223372036854775808 -2 4611686018427387904 0
+# expect: 0 9223372036854775807 -3 3
+# expect: 104 6 -7 4 15 11 -14
+# expect: 4611686018427387904 1
+# expect: 1024 1 -32 1000000000000000000
+# expect: 5 5 9223372036854775807 -4 3
+# expect: 9223372036854775807 -9223372036854775808 9223372036854775807
+# expect: 275
+# expect: 0.30000000000000004 0.3333333333333333 1.4142135623730951 -0.0 inf 100.0 1.5e-07
+# expect: 3.0 -4.0 -0.5 0.5
+# expect: 1.4142135623730951 -3.0 0.0 0.7853981633974483 1024.0
+# expect: 2.5 -0.5 1.5 0.5
+# expect: false true false false false false
+# expect: true false true true false
+# expect: 3 -3 7.0 3.5 -3.5
+# expect: 30.5 -30.5
+# expect: pi=3.14 [    42] [-00042] [3.142    ] [ true  ] [  7  ]
+# expect: 1.0 2 false 9223372036854775807
+# expect: 4794
+# expect: 9 111
+# expect: eval 1
+# expect: eval 3
+# expect: short
+# expect: eval 5
+# expect: true
+# expect: 52
+# expect: 10741
+# expect: step 0
+# expect: step 5
+# expect: step 10
+# expect: once 3
+# expect: limits 6
+# expect: st 0
+# expect: st 4
+# expect: st 8
+# expect: st 12
+# expect: st 16
+# expect: 6 10

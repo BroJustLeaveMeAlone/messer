@@ -419,7 +419,7 @@ Every phase produces a working language.
 | **3** ✅ | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` ✅ | `with arena` regions ✅ (inferred regions moved to phase 4) | C |
 | **4** ✅ | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` ✅ | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis), inferred regions for loops ✅ | C |
 | **5** ✅ | Loops checked once + SIMD through the C compiler ✅, field reordering ✅, automatic SoA layout ✅ | | C |
-| **6** | Native backend | | NASM x86-64 |
+| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print); text, lists, structs, ... next | | NASM x86-64 |
 | **7** | Self-hosting: rewrite the compiler in Messer | | |
 
 ### 9.1 Phase 1: what was built (2026-11-13)
@@ -528,6 +528,32 @@ far), methods on enums, calling
 unwrapping (`if not p: return`); at compile time: structs, dicts, optionals,
 errors, `match` and float-to-text.
 
+### 9.6 Phase 6 (in progress): the native backend
+
+**First slice (2026-11-14):** `messer build --native` writes NASM x86-64
+assembly (`src/native.c`), assembles it with NASM and links it with the
+runtime prebuilt as an object (`runtime/native_rt.c`). It covers `int`,
+`float`, `bool`, functions (recursion, stack arguments, extern C math),
+`if`/`while`/range `for`, `break`/`continue`, constants, `unsafe:`, and
+`print` with interpolation and format specs. Anything else is refused with
+the feature and the line.
+
+- **Same behavior as the C backend:** same output, the same panic messages
+  and lines for overflow, division, shifts, steps, `int(nan)` and assertions,
+  and the same exit codes; checked by `tests/programs/native_scalars.msr` in
+  debug and release, and by 21 one-line panic programs compared across both
+  backends.
+- **Code quality without an optimizer:** most-used locals in callee-saved
+  registers (weighted by loop depth), operands used in place, temporaries in
+  scratch registers when no call can intervene, conditions as jumps.
+  fib(35) takes 148 ms against the C backend's 106 ms at `-O3`; mandelbrot
+  takes 2× (gcc reuses `zr*zr` between the loop test and the body; there is
+  no common-subexpression pass here yet).
+- **Next slices:** text values (the runtime's `msr_txt` passed by
+  reference), lists and structs, then the rest of the language. After that:
+  an optimizer pass (common subexpressions, inlining small functions), a
+  Linux (System V) variant, and linking without gcc.
+
 ---
 
 ## 10. Open questions
@@ -627,3 +653,5 @@ errors, `match` and float-to-text.
 | 76 | Loops checked once | `for i in a..b` over lists indexed by `i ± k` gets one bounds test before the loop and two versions of the loop: unchecked (through `restrict` pointers) and ordinary; release builds use `-O3` | Bounds checks themselves are cheap, but they stop the C compiler from vectorizing. Versioning keeps every check's effect (the ordinary loop panics at the same step) while the common case runs at C speed. Value semantics make `restrict` true, which C code can't usually promise |
 | 77 | Field reordering | Struct and enum-variant fields are laid out largest alignment first; structs reachable through `ptr[T]` keep declared order | Less padding means more elements per cache line, for free: no program can observe the order. The exception keeps C interop in `unsafe` predictable |
 | 78 | Struct-of-arrays chosen by the compiler | A `list[S]` is stored as one array per field when S has at least two fields, all numbers or bools, no `ptr[S]` use, and its field uses are mostly in streaming loops (`ps[i].x` where `i` is the loop's own variable and the loop indexes the list no other way) rather than pairwise loops, whole-element access or one-off access. Whole elements are gathered/scattered; a method or `var` argument on `ps[i]` works on a copy that is stored back at the end of the statement (also on the error path) | Field loops touch only the fields they use and vectorize per field (particles: 132 → 91 ms, faster than C's array-of-structs). Value semantics make copy-out/write-back exact, so no program restrictions are needed. Pairwise loops like nbody (`bs[i].x - bs[j].x`) are faster with the ordinary layout (71 vs 93 ms), which is why the choice counts streaming uses. `MESSER_NO_SOA=1` / `MESSER_SOA_ALL=1` force either layout, so tests compare both |
+| 79 | Native backend reuses the C runtime | `--native` generates assembly for the program but links the existing runtime, compiled once into an object; generated code calls `msrn_*` helpers for printing and long operations | Rewriting the runtime in assembly first | Identical float printing, formatting and panic text for free, so the two backends can be compared line by line; the backend grows one language feature at a time, and the runtime can later be written in Messer itself (phase 7) |
+| 80 | Native backend: one slice at a time, refusing the rest | Unsupported features stop the build with the feature and the line; only functions reachable from `main` are compiled | Falling back to the C backend silently; compiling everything up front | A silent fallback would hide what native code covers. Compiling only reachable functions lets programs import the standard library before all of it is supported |

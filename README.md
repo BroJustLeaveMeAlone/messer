@@ -41,6 +41,7 @@ build/messer build examples/fib.msr --release    # -> examples/fib.exe
 |---|---|
 | `messer run file.msr [args]` | compile and run |
 | `messer build file.msr [-o out] [--release] [--emit-c]` | build an executable (and optionally keep the generated C) |
+| `messer build file.msr --native [--emit-asm]` | generate x86-64 assembly directly (NASM) instead of C; ints, floats, bools, functions and loops so far |
 | `messer check file.msr` | report errors only |
 | `messer test dir` | run test programs (see [Testing](#testing)) |
 | `messer lex` / `messer parse` | show tokens / the syntax tree |
@@ -59,7 +60,7 @@ Naive recursive `fib(35)` on the development machine:
 | hand-written C, `gcc -O2` | ~0.20 s |
 | Python 3 | ~1.36 s |
 
-## What works today (phases 1–4 are complete)
+## What works today (phases 1–5 are complete)
 
 - **Python-style syntax:** indentation blocks, `#` comments, `and`/`or`/`not`,
   `x if cond else y`, `for i in 0..10` / `1..=10` / `(10..0).step(-2)`
@@ -115,8 +116,12 @@ Naive recursive `fib(35)` on the development machine:
 - **Helpful errors:** every error points at the code (in the right file) and many
   suggest the fix
 
-Coming next (see [DESIGN.md](DESIGN.md) §9): struct-of-arrays layout, field
-reordering and SIMD (phase 5), then a native x86-64 backend (phase 6).
+Phase 5 (struct-of-arrays layout, field reordering, SIMD) is complete.
+**In progress, phase 6:** a native x86-64 backend (`--native`): Messer writes
+the machine code itself and NASM assembles it. The first slice compiles
+`int`/`float`/`bool` code, functions and loops with output identical to the C
+backend. Then phase 7: the compiler rewritten in Messer (see
+[DESIGN.md](DESIGN.md) §9).
 
 ## How fast
 

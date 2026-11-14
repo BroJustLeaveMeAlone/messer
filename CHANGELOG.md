@@ -3,6 +3,21 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
+## Phase 6 (in progress)
+
+- Native backend, first slice: `messer build/run --native` generates x86-64
+  assembly (NASM, Windows x64) instead of C and links it with the runtime,
+  prebuilt by `make` (`build/native_rt.o`, `build/native_rt_release.o`).
+  Covers `int`/`float`/`bool`, functions, `if`/`while`/range `for`,
+  `break`/`continue`, constants, `unsafe:`, `print` with format specs,
+  `abs`/`min`/`max`/`assert`, conversions and the `math` functions. Output,
+  panic messages, lines and exit codes are identical to the C backend.
+  Programs using anything else are refused with the feature and the line.
+  `--emit-asm` keeps the assembly. `messer test dir --native` (and
+  `make test-native`, part of `make test`) runs what it can and skips the
+  rest. New test `native_scalars.msr`. fib(35): 148 ms native vs 106 ms with
+  C at `-O3`
+
 ## Phase 5
 
 - Struct-of-arrays chosen by the compiler: a `list[S]` of number/bool structs
