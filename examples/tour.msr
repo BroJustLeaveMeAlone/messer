@@ -1,0 +1,108 @@
+# tour.msr: the Messer version of examples/tour.py.
+# Run both and compare: every line is the same except one, on purpose (part 3:
+# in Python `copy = nums` shares the list, in Messer it's a separate copy).
+#   build/messer run examples/tour.msr
+#   python examples/tour.py
+
+import text             # the standard text library (used in part 9); imports go first
+
+# ---- 1. Variables ----------------------------------------------------------
+name = "Dana"           # Messer: name = ... can't be changed later (immutable)
+var age = 30            # var: this one can change
+age = age + 1           # types are inferred: age is an int, name is txt
+print(name, age)
+
+# ---- 2. Text ---------------------------------------------------------------
+greeting = "hi {name}, you are {age}"     # every string can hold {...}, no f needed
+print(greeting, len(greeting), name.upper())
+print("price: {3.14159:.2}")              # :.2 means two decimals (no f)
+
+# ---- 3. Lists ----------------------------------------------------------------
+var nums = [5, 3, 8]    # var, because we change it
+nums.append(1)
+nums.sort()
+print(nums, nums[0], nums[-1], nums[1..3])   # slices use .. instead of :
+var copy = nums         # Messer: a real COPY (cheap: shared until one side changes)
+copy.append(100)
+print(nums)             # nums did NOT change
+
+# ---- 4. Dicts ----------------------------------------------------------------
+var ages = {"amos": 30, "dana": 28}
+ages["noa"] = 5
+print(ages["dana"], ages.get("zoe") ?? 0, len(ages))   # get gives "maybe an int"; ?? gives a default
+for person, years in ages.items():
+    print("{person} is {years}")
+
+# ---- 5. Loops and conditions ---------------------------------------------------
+var total = 0
+for i in 1..=5:         # 1, 2, 3, 4, 5 (1..5 would stop at 4, like range(1, 5))
+    if i % 2 == 0:
+        continue
+    total += i
+print("odd sum:", total)
+
+# ---- 6. Functions (with a default value) -----------------------------------
+fn area(w: float, h: float = 1.0) -> float:   # fn instead of def
+    return w * h
+
+print(area(3.0, 2.0), area(4.0))
+
+# ---- 7. A struct: data plus methods ------------------------------------------
+struct Player:
+    name: txt
+    hp: int = 100
+
+    fn heal(amount: int):   # no self parameter: it's implicit
+        hp += amount        # fields are used directly
+
+var p = Player("Amos")      # var: heal() changes the player
+p.heal(20)
+print(p.name, p.hp)
+
+# ---- 8. "Maybe no value": Player? instead of None ---------------------------
+fn find(players: list[Player], wanted: txt) -> Player?:   # the ? says "might be none"
+    for pl in players:
+        if pl.name == wanted:
+            return pl
+    return none
+
+found = find([p], "Amos")
+if found:                   # the compiler makes you check before using it
+    print("found", found.hp)
+print("no Zoe" if find([p], "Zoe") == none else "Zoe")
+
+# ---- 9. Errors: int! instead of exceptions -----------------------------------
+fn parse_age(s: txt) -> int!:            # the ! says "can fail"
+    n = text.parse_int(s) except:
+        raise "not a number: {s}"
+    return n
+
+a1 = parse_age("42") except e:           # a call that can fail MUST be handled
+    print("failed: {e}")
+    -1
+print(a1)
+a2 = parse_age("x1") except e:
+    print("failed: {e}")
+    -1
+
+# ---- 10. Enums with data + match ---------------------------------------------
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+
+fn shape_area(s: Shape) -> float:
+    match s:                # the compiler checks every case is handled
+        Circle(r): return 3.0 * r * r
+        Rect(w, h): return w * h
+
+print(shape_area(Shape.Circle(2.0)), shape_area(Shape.Rect(2.0, 5.0)))
+
+# ---- 11. Lambdas and comprehensions ---------------------------------------
+double = fn(x: int) => x * 2               # fn(...) => ... instead of lambda
+squares = [x * x for x in 0..5]
+evens = [x for x in squares if x % 2 == 0]
+print(double(21), squares, evens)
+
+# ---- 12. Constants ------------------------------------------------------------
+const LIMIT = 10        # a real constant: computed while compiling, usable everywhere
+print(LIMIT * 2)
