@@ -1,0 +1,48 @@
+# Struct fields are laid out largest first in memory (less padding), but a
+# program never sees that: construction, printing, equality and access all
+# follow the declaration.
+
+struct Mixed:
+    flag: bool
+    count: int
+    ok: bool = true
+    small: i32
+    tag: u8
+
+struct Outer:
+    inner: Mixed
+    name: txt
+    bit: bool
+
+a = Mixed(true, 5, small = -3, tag = 200)
+var b = Mixed(flag = false, count = 7, ok = false, small = 1, tag = 9)
+print(a)
+print(b, a == b)
+b.count += a.count
+b.tag = 255
+print(b.count, b.tag, b.ok, b.small)
+
+var ms = [a, b, Mixed(false, 1, true, 2, 3)]
+ms[2].flag = true
+print(ms[2], len(ms))
+
+o = Outer(a, "out", false)
+print(o, o.inner.small, o == Outer(a, "out", false))
+
+struct Pixel:
+    alpha: bool
+    value: f64
+
+unsafe:
+    px = alloc[Pixel](2)              # reachable through ptr[Pixel]: declared layout kept
+    px[1] = Pixel(true, 2.5)
+    print(px[1])
+    free(px)
+
+# expect: Mixed(flag=true, count=5, ok=true, small=-3, tag=200)
+# expect: Mixed(flag=false, count=7, ok=false, small=1, tag=9) false
+# expect: 12 255 false 1
+# expect: Mixed(flag=true, count=1, ok=true, small=2, tag=3) 3
+# expect: Outer(inner=Mixed(flag=true, count=5, ok=true, small=-3, tag=200), name="out", bit=false) -3 true
+# expect: Pixel(alpha=true, value=2.5)
+# expect-explain: struct_layout.msr:5: struct Mixed: fields reordered in memory, 32 -> 16 bytes

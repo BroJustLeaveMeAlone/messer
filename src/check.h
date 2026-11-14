@@ -53,6 +53,8 @@ FnDecl *fn_value_at(int i);
 
 /* ptr[T] types (raw pointers, unsafe only) are unique too. */
 Type *ptr_of(Type *elem);
+int ptr_type_count(void);
+Type *ptr_type_at(int i);
 
 /* T! types (T may be the void type, for functions declared `-> !`). */
 Type *result_of(Type *inner);

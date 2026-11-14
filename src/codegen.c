@@ -2935,9 +2935,76 @@ static void emit_field_deps(Gen *g, FieldList *fields, TypeList *done) {
     }
 }
 
-static void emit_fields(Gen *g, FieldList *fields) {
+/* ---- field order in memory ----
+   Fields are laid out largest alignment first, which removes padding (a
+   struct {bool, int, bool} takes 16 bytes instead of 24). Constructors use
+   designated initializers and printing/equality follow the declaration, so
+   the order is invisible to programs. Exception: a struct reachable through
+   ptr[T] (unsafe code passing it to C) keeps its declared layout. */
+static int64_t type_align(Type *t) {
+    switch (t->kind) {
+    case TY_INT: case TY_FLOAT: return t->bits / 8;
+    case TY_BOOL: return 1;
+    case TY_STRUCT: {
+        int64_t a = 1;
+        for (int i = 0; i < t->decl->fields.len; i++) {
+            int64_t fa = type_align(t->decl->fields.items[i].type);
+            if (fa > a) a = fa;
+        }
+        return a;
+    }
+    case TY_OPTIONAL: return type_align(t->elem);
+    case TY_TUPLE: {
+        int64_t a = 1;
+        for (int i = 0; i < t->nelems; i++) {
+            int64_t ea = type_align(t->elems[i]);
+            if (ea > a) a = ea;
+        }
+        return a;
+    }
+    default: return 8; /* text, lists, dicts, functions, pointers, enums, results */
+    }
+}
+
+/* Bytes the fields take in this order (for --explain; -1 if not simple). */
+static int64_t layout_size(Gen *g, FieldList *fields, int *order) {
+    int64_t off = 0, maxa = 1;
+    for (int k = 0; k < fields->len; k++) {
+        Type *t = fields->items[order ? order[k] : k].type;
+        int64_t a, sz;
+        if (t->kind == TY_INT || t->kind == TY_FLOAT) a = sz = t->bits / 8;
+        else if (t->kind == TY_BOOL) a = sz = 1;
+        else if (t->kind == TY_TXT) a = 8, sz = 24;
+        else if (t->kind == TY_LIST || t->kind == TY_DICT || t->kind == TY_PTR) a = sz = 8;
+        else return -1;
+        off = (off + a - 1) / a * a + sz;
+        if (a > maxa) maxa = a;
+    }
+    (void)g;
+    return (off + maxa - 1) / maxa * maxa;
+}
+
+static bool keeps_declared_layout(Type *t) {
+    for (int i = 0; i < ptr_type_count(); i++)
+        if (ptr_type_at(i)->elem == t) return true;
+    return false;
+}
+
+static void emit_fields(Gen *g, FieldList *fields, bool reorder) {
+    int *order = arena_alloc(g->arena, sizeof(int) * (size_t)(fields->len + 1));
+    for (int i = 0; i < fields->len; i++) order[i] = i;
+    if (reorder) /* stable insertion sort, largest alignment first */
+        for (int i = 1; i < fields->len; i++) {
+            int x = order[i], j = i - 1;
+            int64_t ax = type_align(fields->items[x].type);
+            while (j >= 0 && type_align(fields->items[order[j]].type) < ax) {
+                order[j + 1] = order[j];
+                j--;
+            }
+            order[j + 1] = x;
+        }
     for (int i = 0; i < fields->len; i++)
-        emit(g, "%s %s;", ctype(g, fields->items[i].type), field_name(g, fields->items[i].name));
+        emit(g, "%s %s;", ctype(g, fields->items[order[i]].type), field_name(g, fields->items[order[i]].name));
 }
 
 /* Define a struct or enum after everything it holds by value. An enum is a
@@ -2975,7 +3042,24 @@ static void emit_type_def(Gen *g, Type *t, TypeList *done) {
         emit_field_deps(g, &sd->fields, done);
         emit(g, "struct %s {", struct_name(g, sd));
         g->indent++;
-        emit_fields(g, &sd->fields);
+        bool fixed = keeps_declared_layout(t);
+        emit_fields(g, &sd->fields, !fixed);
+        if (!fixed && explaining(g)) {
+            int *order = arena_alloc(g->arena, sizeof(int) * (size_t)(sd->fields.len + 1));
+            for (int i = 0; i < sd->fields.len; i++) order[i] = i;
+            for (int i = 1; i < sd->fields.len; i++) {
+                int x = order[i], j = i - 1;
+                while (j >= 0 && type_align(sd->fields.items[order[j]].type) < type_align(sd->fields.items[x].type)) {
+                    order[j + 1] = order[j];
+                    j--;
+                }
+                order[j + 1] = x;
+            }
+            int64_t before = layout_size(g, &sd->fields, NULL), after = layout_size(g, &sd->fields, order);
+            if (before > 0 && after < before)
+                note_in(g, sd->mod, sd->line, "struct %s: fields reordered in memory, %lld -> %lld bytes (no padding)", sd->name,
+                        (long long)before, (long long)after);
+        }
         if (sd->fields.len == 0) emit(g, "char unused_;");
         g->indent--;
         emit(g, "};");
@@ -2998,7 +3082,7 @@ static void emit_type_def(Gen *g, Type *t, TypeList *done) {
             if (!var->fields.len) continue;
             emit(g, "struct {");
             g->indent++;
-            emit_fields(g, &var->fields);
+            emit_fields(g, &var->fields, true);
             g->indent--;
             emit(g, "} %s;", variant_member(g, var));
         }

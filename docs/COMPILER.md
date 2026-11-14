@@ -311,6 +311,16 @@ builtins), so gcc can vectorize these loops. One known limit: 64-bit integer
 multiplication doesn't vectorize on baseline x86-64 (SSE2 has no instruction
 for it; it needs AVX2, which Messer doesn't assume).
 
+## 6e. Field order in memory
+
+`emit_fields` lays struct (and enum variant) fields out by alignment, largest
+first (`type_align`, a stable insertion sort), which removes padding.
+Constructors use designated initializers and repr/eq walk the declared field
+list, so programs can't tell. A struct that is the element of some `ptr[T]`
+(`keeps_declared_layout`, via `ptr_type_at`) keeps its declared order, because
+unsafe code may hand it to C. `--explain` reports structs that got smaller
+(`layout_size`, for fields of simple types).
+
 ## 7a0. Regions for loops (inferred)
 
 - Checker: every `for`/`while` body (not the hidden loops of comprehensions)

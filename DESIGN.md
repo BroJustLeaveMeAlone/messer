@@ -418,7 +418,7 @@ Every phase produces a working language.
 | **2** ✅ | `list`, `dict`, enums + `match`, `T?`, `T!`, interfaces, modules | Copy-on-write for lists and dicts ✅; + ownership and moves (fewer refcount operations) | C |
 | **3** ✅ | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` ✅ | `with arena` regions ✅ (inferred regions moved to phase 4) | C |
 | **4** ✅ | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` ✅ | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis), inferred regions for loops ✅ | C |
-| **5** 🟡 | Loops checked once + SIMD through the C compiler ✅, field reordering, automatic SoA layout | | C |
+| **5** 🟡 | Loops checked once + SIMD through the C compiler ✅, field reordering ✅, automatic SoA layout | | C |
 | **6** | Native backend | | NASM x86-64 |
 | **7** | Self-hosting: rewrite the compiler in Messer | | |
 
@@ -625,3 +625,4 @@ errors, `match` and float-to-text.
 | 74 | Dict index slots carry a hash tag | Slot = (top half of the hash << 32) \| (entry + 2); entries keep their hash; lookups inlined; text keys hashed with FNV-1a folded (ints keep splitmix) | Most probes are rejected from the index alone; growing never rehashes. |
 | 75 | Dicts resist collision attacks | Hashing uses a secret seed per run (from the CPU's RDRAND, else the OS), made lazily with the first dict; a dict whose insert probes past 100 slots switches to SipHash-1-3 with a random 128-bit key | Fast hashing for everyone, and no denial of service from crafted keys: 40,000 attack keys took 1.9 s before (quadratic) and 27 ms after, even when the attacker knows the seed. Iteration is insertion-ordered, so the seed never shows in output; MESSER_HASH_SEED fixes it like PYTHONHASHSEED |
 | 76 | Loops checked once | `for i in a..b` over lists indexed by `i ± k` gets one bounds test before the loop and two versions of the loop: unchecked (through `restrict` pointers) and ordinary; release builds use `-O3` | Bounds checks themselves are cheap, but they stop the C compiler from vectorizing. Versioning keeps every check's effect (the ordinary loop panics at the same step) while the common case runs at C speed. Value semantics make `restrict` true, which C code can't usually promise |
+| 77 | Field reordering | Struct and enum-variant fields are laid out largest alignment first; structs reachable through `ptr[T]` keep declared order | Less padding means more elements per cache line, for free: no program can observe the order. The exception keeps C interop in `unsafe` predictable |

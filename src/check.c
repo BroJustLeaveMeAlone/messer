@@ -300,6 +300,9 @@ static bool ptr_nested(const Type *t) {
     }
 }
 
+int ptr_type_count(void) { return ptr_types.len; }
+Type *ptr_type_at(int i) { return ptr_types.items[i]; }
+
 int result_type_count(void) { return result_types.len; }
 Type *result_type_at(int i) { return result_types.items[i]; }
 

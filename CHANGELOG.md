@@ -11,6 +11,9 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   them. Array math: 164 → 112 ms (C: 95)
 - `--release` builds use `-O3` and plain wrapping arithmetic
 - Loops whose bodies only `break`/`continue` no longer get a memory region
+- Field reordering: struct fields packed by alignment (e.g. 32 → 16 bytes),
+  invisible to programs; `ptr[T]` structs keep their layout; `--explain`
+  reports it; test `struct_layout.msr`
 - New benchmark `bench/arrays` (Messer, C, Node, Python); tests
   `fast_loops.msr` and `fast_loops_panic.msr`
 

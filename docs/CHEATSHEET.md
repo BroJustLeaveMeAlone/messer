@@ -843,6 +843,10 @@ A test also fails if the program leaks memory.
   O(1) for ASCII text; for other text they walk from the start. The `text`
   library's `split`, `count` and `lines` work in bytes and stay linear on any
   text.
+- **Struct fields are packed:** the compiler orders fields in memory to avoid
+  padding (`{bool, int, bool, i32, u8}`: 32 → 16 bytes). Printing,
+  constructors and `==` still follow your declaration. Structs used through
+  `ptr[T]` in `unsafe` code keep the declared order (for C).
 - **Loops over lists check bounds once:** in `for i in a..b`, every `xs[i]`,
   `xs[i + 1]`, `xs[i - 1]` is checked by one test before the loop when the
   lists can't change length inside it; then the loop runs without
