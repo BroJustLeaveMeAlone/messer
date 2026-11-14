@@ -1,0 +1,108 @@
+# Optimizations must never change what a program means. Each case here is
+# one where a faster path is taken (or must not be taken).
+
+# lists written in a loop: checked for sharing once, before the loop
+var a = [1, 2, 3]
+b = a                                    # shared before the loop
+for i in 0..len(a):
+    a[i] *= 10
+print(a, b)
+
+var c = [1, 2, 3]
+var snaps: list[list[int]] = []
+for i in 0..3:                           # c is copied inside: no shortcut
+    c[i] += 100
+    snaps.append(c)
+print(c, snaps)
+
+var d = [5, 6, 7]
+for v in d:                              # iterating d while writing it
+    d[0] += v
+print(d)
+
+fn total(xs: list[int]) -> int:
+    var t = 0
+    for x in xs:
+        t += x
+    return t
+
+var e = [1, 1, 1]
+var seen: list[int] = []
+for i in 0..3:                           # e passed to a function inside
+    e[i] = i * 2
+    seen.append(total(e))
+print(e, seen)
+
+var grid = [[0, 0], [0, 0]]
+saved = grid
+for i in 0..2:
+    for j in 0..2:
+        grid[i][j] = i * 2 + j
+print(grid, saved)
+
+fn fill(var xs: list[int], v: int):
+    for i in 0..len(xs):
+        xs[i] = v
+
+var f = [0, 0, 0]
+g = f
+fill(f, 7)
+print(f, g)
+
+var h = [1, 2]
+var getters: list[fn() -> int] = []
+for i in 0..2:                           # h captured by a lambda: no shortcut
+    h[i] += 1
+    getters.append(fn() => h[0])
+print(h, [x() for x in getters])
+
+# text appends written straight into the text
+var s = "start"
+kept = s                                 # shared: must stay "start"
+for i in 0..3:
+    s += txt(i)
+    s += "[{i * 2:>3}]"
+print(s, kept)
+
+var r = "ab"
+r += "{r}{r}"                            # reads itself: the slow path
+print(r, len(r))
+
+var heb = "שלום"
+heb += txt(5)
+heb += "{heb}"
+print(heb, len(heb), heb[4])
+
+var asc = "abc"
+asc += "{len(asc)}"
+asc += "é"
+print(asc, len(asc), asc[-1])
+
+# dict updates with a borrowed key
+var counts: dict[txt, int] = {}
+words = ["x", "y", "x", "z", "x"]
+for w in words:
+    counts[w] = (counts.get(w) ?? 0) + 1
+var keys = ["k1", "k2"]
+var dd: dict[txt, int] = {}
+dd[keys[0]] = 1
+keys[0] = "changed"
+dd[keys[1]] = 2
+dd[keys[1]] = 3
+print(counts, dd, keys)
+
+# expect: [10, 20, 30] [1, 2, 3]
+# expect: [101, 102, 103] [[101, 2, 3], [101, 102, 3], [101, 102, 103]]
+# expect: [23, 6, 7]
+# expect: [0, 2, 4] [2, 3, 6]
+# expect: [[0, 1], [2, 3]] [[0, 0], [0, 0]]
+# expect: [7, 7, 7] [0, 0, 0]
+# expect: [2, 3] [2, 2]
+# expect: start0[  0]1[  2]2[  4] start
+# expect: ababab 6
+# expect: שלום5שלום5 10 5
+# expect: abc3é 5 é
+# expect: {"x": 3, "y": 1, "z": 1} {"k1": 1, "k2": 3} ["changed", "k2"]
+# expect-explain: opt_semantics.msr:7: loop: list 'a' is checked for sharing once
+# expect-explain: opt_semantics.msr:44: loop: list 'xs' is checked for sharing once
+# expect-explain: opt_semantics.msr:63: txt += in a loop: written straight into the text

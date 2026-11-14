@@ -54,6 +54,7 @@ typedef struct {
     Vec(int) arena_scopes; /* scopes that are with-arena blocks */
     StrBuf *lambdas;       /* generated lambda functions (placed before the program's functions) */
     int unsafe;            /* inside unsafe: no bounds or overflow checks */
+    Vec(Local *) nocow;    /* lists made unshared before the current loop: writes skip the sharing check */
     struct NoteList *notes; /* --explain: what the compiler decided, or NULL */
 } Gen;
 
@@ -779,6 +780,11 @@ static const char *gen_lvalue(Gen *g, Expr *e) {
         }
         CVal i = gen_expr(g, ix);
         if (!i.stable) i = hoist(g, &type_i64, cast(g, i.code, ix->type, &type_i64), false);
+        bool nocow = false;
+        if (obj->kind == EX_NAME && obj->as.name.ref == REF_LOCAL)
+            for (int k = 0; k < g->nocow.len; k++) nocow |= g->nocow.items[k] == obj->as.name.local;
+        if (nocow && g->unsafe) return F("(*%s__at_raw(%s, %s))", list_name(g, obj->type), base, cast(g, i.code, ix->type, &type_i64));
+        if (nocow) return F("(*%s__at_mut_nc(&%s, %s, %d))", list_name(g, obj->type), base, cast(g, i.code, ix->type, &type_i64), e->line);
         if (g->unsafe) return F("(*%s__at_mut_raw(&%s, %s))", list_name(g, obj->type), base, cast(g, i.code, ix->type, &type_i64));
         return F("(*%s__at_mut(&%s, %s, %d))", list_name(g, obj->type), base, cast(g, i.code, ix->type, &type_i64), e->line);
     }
@@ -1447,6 +1453,7 @@ static void gen_lambda_fn(Gen *g, Expr *e) {
     g->fn = fn;
     g->tmp = 0;
     g->unsafe = 0; /* a lambda may run outside the unsafe block it was made in */
+    memset(&g->nocow, 0, sizeof g->nocow);
     memset(&g->temps, 0, sizeof g->temps);
     memset(&g->locals, 0, sizeof g->locals);
     memset(&g->scopes, 0, sizeof g->scopes);
@@ -1487,6 +1494,7 @@ static void gen_lambda_fn(Gen *g, Expr *e) {
     vec_free(&g->defers);
     vec_free(&g->captures);
     vec_free(&g->arena_scopes);
+    vec_free(&g->nocow);
     sb_putn(saved.lambdas, sb_cstr(&buf), buf.len);
     sb_free(&buf);
     int tmp = saved.tmp;
@@ -1943,6 +1951,196 @@ static bool block_allocates(Block *b) {
     return false;
 }
 
+/* ---- lists written in a loop: check for sharing once, before the loop ----
+   A list that a loop only reads and writes through x[i] (and len(x)) can't
+   become shared during the loop: nothing else gets hold of its buffer. So it
+   is made unshared once before the loop, and the writes inside skip the
+   copy-on-write check (bounds are still checked). */
+
+typedef struct {
+    Local *x;
+    int names;    /* every appearance of x */
+    int indexed;  /* x[i] (not a slice) and len(x) */
+    int writes;   /* x[...] as (part of) an assignment target */
+} ListUses;
+
+static void lu_block(ListUses *u, Block *b);
+
+static void lu_expr(ListUses *u, Expr *e) {
+    if (!e) return;
+    switch (e->kind) {
+    case EX_NAME:
+        if (e->as.name.ref == REF_LOCAL && e->as.name.local == u->x) u->names++;
+        break;
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++) lu_expr(u, e->as.interp.parts.items[i].expr);
+        break;
+    case EX_UNARY: lu_expr(u, e->as.unary.operand); break;
+    case EX_BINARY: lu_expr(u, e->as.binary.left); lu_expr(u, e->as.binary.right); break;
+    case EX_COND: lu_expr(u, e->as.cond.cond); lu_expr(u, e->as.cond.then); lu_expr(u, e->as.cond.els); break;
+    case EX_CALL: {
+        Expr *callee = e->as.call.callee, *recv = e->as.call.receiver;
+        if (e->as.call.kind == CALL_BUILTIN && e->as.call.builtin == BI_LEN && e->as.call.args.len == 1) {
+            Expr *a = e->as.call.args.items[0].value;
+            if (a->kind == EX_NAME && a->as.name.ref == REF_LOCAL && a->as.name.local == u->x) u->indexed++;
+        }
+        lu_expr(u, callee);
+        if (recv && !(callee && callee->kind == EX_FIELD && callee->as.field.object == recv)) lu_expr(u, recv);
+        for (int i = 0; i < e->as.call.args.len; i++) lu_expr(u, e->as.call.args.items[i].value);
+        break;
+    }
+    case EX_FIELD: case EX_SAFE_FIELD: lu_expr(u, e->as.field.object); break;
+    case EX_INDEX: {
+        Expr *o = e->as.index.object;
+        if (o->kind == EX_NAME && o->as.name.ref == REF_LOCAL && o->as.name.local == u->x && e->as.index.index->kind != EX_RANGE)
+            u->indexed++;
+        lu_expr(u, o);
+        lu_expr(u, e->as.index.index);
+        break;
+    }
+    case EX_RANGE: lu_expr(u, e->as.range.lo); lu_expr(u, e->as.range.hi); break;
+    case EX_LIST: case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++) lu_expr(u, e->as.list.items.items[i]);
+        break;
+    case EX_DICT:
+        for (int i = 0; i < e->as.dict.keys.len; i++) {
+            lu_expr(u, e->as.dict.keys.items[i]);
+            lu_expr(u, e->as.dict.values.items[i]);
+        }
+        break;
+    case EX_TRY: lu_expr(u, e->as.try_.operand); break;
+    case EX_BOX: lu_expr(u, e->as.box.operand); break;
+    case EX_COMP: if (e->as.comp.loop) lu_block(u, e->as.comp.loop); break;
+    case EX_LAMBDA:
+        for (int i = 0; i < e->as.lambda.captures.len; i++)
+            if (e->as.lambda.captures.items[i] == u->x) u->names += 1000; /* captured: never */
+        break;
+    default: break;
+    }
+}
+
+/* Does this assignment target write into x through x[...]? */
+static bool lu_writes(Expr *t, Local *x) {
+    while (t->kind == EX_FIELD || t->kind == EX_INDEX) {
+        if (t->kind == EX_INDEX && t->as.index.object->kind == EX_NAME && t->as.index.object->as.name.ref == REF_LOCAL &&
+            t->as.index.object->as.name.local == x)
+            return true;
+        t = t->kind == EX_FIELD ? t->as.field.object : t->as.index.object;
+    }
+    return false;
+}
+
+static void lu_stmt(ListUses *u, Stmt *s) {
+    switch (s->kind) {
+    case ST_EXPR: lu_expr(u, s->as.expr.expr); break;
+    case ST_LET: lu_expr(u, s->as.let.init); if (s->as.let.local == u->x) u->names += 1000; break;
+    case ST_ASSIGN:
+        lu_expr(u, s->as.assign.value);
+        lu_expr(u, s->as.assign.target);
+        if (lu_writes(s->as.assign.target, u->x)) u->writes++;
+        if (s->as.assign.declares == u->x) u->names += 1000;
+        break;
+    case ST_IF:
+        for (int i = 0; i < s->as.if_.conds.len; i++) {
+            lu_expr(u, s->as.if_.conds.items[i]);
+            lu_block(u, &s->as.if_.blocks.items[i]);
+        }
+        if (s->as.if_.has_else) lu_block(u, &s->as.if_.else_block);
+        break;
+    case ST_WHILE: lu_expr(u, s->as.while_.cond); lu_block(u, &s->as.while_.body); break;
+    case ST_FOR:
+        lu_expr(u, s->as.for_.iter);
+        lu_expr(u, s->as.for_.lo);
+        lu_expr(u, s->as.for_.hi);
+        lu_expr(u, s->as.for_.step);
+        lu_block(u, &s->as.for_.body);
+        break;
+    case ST_RETURN: lu_expr(u, s->as.ret.value); break;
+    case ST_MATCH:
+        lu_expr(u, s->as.match.subject);
+        for (int i = 0; i < s->as.match.arms.len; i++) lu_block(u, &s->as.match.arms.items[i].body);
+        break;
+    case ST_RAISE: lu_expr(u, s->as.raise.value); break;
+    case ST_COMP_PUSH: lu_expr(u, s->as.push.key); lu_expr(u, s->as.push.value); break;
+    case ST_UNPACK:
+        lu_expr(u, s->as.unpack.value);
+        for (int i = 0; s->as.unpack.locals && i < s->as.unpack.names.len; i++)
+            if (s->as.unpack.locals[i] == u->x) u->names += 1000;
+        break;
+    case ST_DEFER: lu_block(u, &s->as.defer.body); break;
+    case ST_ARENA: lu_block(u, &s->as.arena.body); break;
+    case ST_UNSAFE: lu_block(u, &s->as.unsafe.body); break;
+    default: break;
+    }
+    if (s->except) lu_block(u, &s->except->body);
+}
+
+static void lu_block(ListUses *u, Block *b) {
+    for (int i = 0; i < b->len; i++) lu_stmt(u, b->items[i]);
+}
+
+/* The lists a loop writes into, collected from its assignment targets. */
+typedef Vec(Local *) LocalVec;
+
+static void lu_targets(Block *b, LocalVec *out);
+static void lu_targets_stmt(Stmt *s, LocalVec *out) {
+    if (s->kind == ST_ASSIGN) {
+        Expr *t = s->as.assign.target;
+        while (t->kind == EX_FIELD || t->kind == EX_INDEX) {
+            Expr *o = t->kind == EX_FIELD ? t->as.field.object : t->as.index.object;
+            if (t->kind == EX_INDEX && o->kind == EX_NAME && o->as.name.ref == REF_LOCAL && o->type->kind == TY_LIST &&
+                t->as.index.index->kind != EX_RANGE) {
+                bool have = false;
+                for (int i = 0; i < out->len; i++) have |= out->items[i] == o->as.name.local;
+                if (!have) vec_push(out, o->as.name.local);
+            }
+            t = o;
+        }
+    }
+    switch (s->kind) {
+    case ST_IF:
+        for (int i = 0; i < s->as.if_.blocks.len; i++) lu_targets(&s->as.if_.blocks.items[i], out);
+        if (s->as.if_.has_else) lu_targets(&s->as.if_.else_block, out);
+        break;
+    case ST_WHILE: lu_targets(&s->as.while_.body, out); break;
+    case ST_FOR: lu_targets(&s->as.for_.body, out); break;
+    case ST_MATCH:
+        for (int i = 0; i < s->as.match.arms.len; i++) lu_targets(&s->as.match.arms.items[i].body, out);
+        break;
+    case ST_ARENA: lu_targets(&s->as.arena.body, out); break;
+    case ST_UNSAFE: lu_targets(&s->as.unsafe.body, out); break;
+    default: break;
+    }
+}
+static void lu_targets(Block *b, LocalVec *out) {
+    for (int i = 0; i < b->len; i++) lu_targets_stmt(b->items[i], out);
+}
+
+/* Before a loop: make the qualifying lists unshared once. Returns how many
+   were added to g->nocow (the caller removes them after the loop). */
+static int nocow_begin(Gen *g, Stmt *loop) {
+    Block *body = loop->kind == ST_FOR ? &loop->as.for_.body : &loop->as.while_.body;
+    LocalVec cands = {0};
+    lu_targets(body, &cands);
+    int added = 0;
+    for (int i = 0; i < cands.len; i++) {
+        Local *x = cands.items[i];
+        bool active = false;
+        for (int k = 0; k < g->nocow.len; k++) active |= g->nocow.items[k] == x;
+        for (int k = 0; k < g->captures.len; k++) active |= g->captures.items[k] == x; /* not ours to change */
+        if (active) continue;
+        ListUses u = {x, 0, 0, 0};
+        lu_stmt(&u, loop);
+        if (u.names != u.indexed || !u.writes) continue;
+        emit(g, "%s__unique(&%s);", list_name(g, x->type), local_ref(g, x));
+        note(g, loop->line, "loop: list '%s' is checked for sharing once, before the loop (its writes skip the copy-on-write check)", x->name);
+        vec_push(&g->nocow, x);
+        added++;
+    }
+    vec_free(&cands);
+    return added;
+}
+
 #define LOOP_REGION_BUDGET 262144 /* bytes per iteration from the region; more comes from the heap */
 
 /* A loop body. When the checker found that nothing made in an iteration
@@ -2054,6 +2252,46 @@ static void gen_for(Gen *g, Stmt *s) {
     emit(g, "}");
 }
 
+/* s += "{a}, {b}" or s += txt(x) on a variable: format straight into s's
+   buffer instead of building a temporary text and copying it. Only when the
+   right side doesn't read s (it's empty while being written). */
+static bool gen_append_into(Gen *g, Stmt *s, const char *lv) {
+    Expr *target = s->as.assign.target, *value = s->as.assign.value;
+    if (s->as.assign.op != TOK_PLUS_EQ || target->kind != EX_NAME || target->as.name.ref != REF_LOCAL) return false;
+    bool interp = value->kind == EX_INTERP;
+    bool conv = value->kind == EX_CALL && value->as.call.kind == CALL_CONVERT && value->as.call.conv->kind == TY_TXT;
+    if (!interp && !conv) return false;
+    Scan c = {0};
+    c.counting = target->as.name.local;
+    scan_expr(&c, value);
+    if (c.count) return false;
+    if (interp) {
+        int n = value->as.interp.parts.len;
+        Expr **exprs = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
+        CVal *vals = arena_alloc(g->arena, sizeof(CVal) * (size_t)(n + 1));
+        for (int i = 0; i < n; i++) exprs[i] = value->as.interp.parts.items[i].expr;
+        gen_args(g, exprs, n, vals, false);
+        const char *sb = new_tmp(g);
+        emit(g, "msr_sb %s = msr_sb_take(&%s);", sb, lv);
+        for (int i = 0; i < n; i++) {
+            InterpPart *p = &value->as.interp.parts.items[i];
+            if (p->expr) gen_append(g, F("&%s", sb), vals[i].code, p->expr->type, p->spec, false);
+            else if (p->len > 0) emit(g, "msr_sb_putn(&%s, %s, %d);", sb, c_string(g, p->text, p->len), p->len);
+        }
+        emit(g, "%s = msr_sb_finish(&%s);", lv, sb);
+    } else {
+        Expr *arg = value->as.call.args.items[0].value;
+        CVal a = gen_expr(g, arg);
+        if (!a.stable) a = hoist(g, arg->type, a.code, false);
+        const char *sb = new_tmp(g);
+        emit(g, "msr_sb %s = msr_sb_take(&%s);", sb, lv);
+        gen_append(g, F("&%s", sb), a.code, arg->type, NULL, false);
+        emit(g, "%s = msr_sb_finish(&%s);", lv, sb);
+    }
+    if (g->loops.len) note(g, s->line, "txt += in a loop: written straight into the text (no temporary text)");
+    return true;
+}
+
 static void gen_assign(Gen *g, Stmt *s) {
     Expr *target = s->as.assign.target, *value = s->as.assign.value;
     int m = stmt_begin(g);
@@ -2110,6 +2348,10 @@ static void gen_assign(Gen *g, Stmt *s) {
     default: bin = TOK_SHR; break;
     }
     Type *ot = s->as.assign.operand_type;
+    if (ot->kind == TY_TXT && gen_append_into(g, s, lv)) {
+        stmt_end(g, m);
+        return;
+    }
     if (strstr(lv, "__at_mut") && !has_call(value)) { /* xs[i].f += v: find the element once, not twice */
         const char *p = new_tmp(g);
         emit(g, "%s *%s = &%s;", ctype(g, tt), p, lv);
@@ -2363,7 +2605,8 @@ static void gen_stmt(Gen *g, Stmt *s) {
     case ST_IF:
         gen_if(g, s, 0);
         break;
-    case ST_WHILE:
+    case ST_WHILE: {
+        int nc = nocow_begin(g, s);
         if (is_trivial(s->as.while_.cond)) {
             emit(g, "while (%s) {", gen_expr(g, s->as.while_.cond).code);
             gen_loop_body(g, s, &s->as.while_.body);
@@ -2377,10 +2620,15 @@ static void gen_stmt(Gen *g, Stmt *s) {
             gen_loop_body(g, s, &s->as.while_.body);
             emit(g, "}");
         }
+        g->nocow.len -= nc;
         break;
-    case ST_FOR:
+    }
+    case ST_FOR: {
+        int nc = nocow_begin(g, s);
         gen_for(g, s);
+        g->nocow.len -= nc;
         break;
+    }
     case ST_BREAK:
     case ST_CONTINUE:
         unwind_to(g, vec_last(&g->loops));
@@ -2888,6 +3136,7 @@ static void emit_list_helpers(Gen *g, Type *lt) {
     emit(g, "}");
     emit(g, "static inline %s *%s__at_raw(%s l, int64_t i) { return &l.b->data[i < 0 ? i + l.b->len : i]; }", E, L, L);
     emit(g, "static inline %s *%s__at_mut_raw(%s *l, int64_t i) { %s__unique(l); return &l->b->data[i < 0 ? i + l->b->len : i]; }", E, L, L, L);
+    emit(g, "static inline %s *%s__at_mut_nc(%s *l, int64_t i, int line) { return &l->b->data[msr_index(i, %s__len(*l), line)]; }", E, L, L, L);
     emit(g, "static inline %s *%s__at(%s l, int64_t i, int line) {", E, L, L);
     emit(g, "    return &l.b->data[msr_index(i, %s__len(l), line)];", L);
     emit(g, "}");
@@ -3615,6 +3864,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     vec_free(&g->locals);
     vec_free(&g->scopes);
     vec_free(&g->loops);
+    vec_free(&g->nocow);
     if (g->notes) {
         write_report(g->notes, opts);
         vec_free(&g->notes->items);

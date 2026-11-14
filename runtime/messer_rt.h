@@ -282,7 +282,14 @@ MSR_FN void msr_txt_append(msr_txt *s, msr_txt b) {
 }
 
 MSR_FN bool msr_txt_eq(msr_txt a, msr_txt b) {
-    return a.len == b.len && (a.ptr == b.ptr || memcmp(a.ptr, b.ptr, (size_t)a.len) == 0);
+    if (a.len != b.len) return false;
+    if (a.ptr == b.ptr) return true;
+    if (a.len <= 16) { /* short text (most dict keys): no call into the C library */
+        for (int64_t i = 0; i < a.len; i++)
+            if (a.ptr[i] != b.ptr[i]) return false;
+        return true;
+    }
+    return memcmp(a.ptr, b.ptr, (size_t)a.len) == 0;
 }
 
 /* Byte order of UTF-8 is code point order. */
@@ -587,6 +594,26 @@ MSR_FN msr_txt msr_sb_finish(msr_sb *sb) {
     msr_live_bufs++;
     msr_txt t = {sb->b->data, sb->len, sb->b};
     return t;
+}
+
+/* s += "{a} {b}" / s += txt(x): write straight into s. When nobody else
+   holds s's buffer, the builder takes it over (no copy); s is empty until
+   msr_sb_finish hands the text back. */
+MSR_FN msr_sb msr_sb_take(msr_txt *s) {
+    msr_sb sb = {NULL, 0, 0};
+    msr_strbuf *b = s->buf;
+    if (b && b->rc == 1 && s->ptr == b->data) {
+        msr_hdr *h = (msr_hdr *)b - 1;
+        sb.b = b;
+        sb.len = s->len;
+        sb.cap = (int64_t)h->size - (int64_t)sizeof(msr_strbuf);
+        msr_live_bufs--; /* counted again by msr_sb_finish */
+    } else {
+        msr_sb_putn(&sb, s->ptr, s->len);
+        msr_txt_release(*s);
+    }
+    *s = MSR_LIT("", 0);
+    return sb;
 }
 
 MSR_FN void msr_sb_println(msr_sb *sb) {

@@ -516,7 +516,9 @@ Edge-case probes (numbers, text, collections, gotchas from other languages,
 memory) and a benchmark suite against C, Node and Python (`bench/`). Fixed:
 quadratic `text.split`, silent crashes on stack overflow, double lookups in
 list updates and dicts, missing default/keyword arguments and open-ended
-slices. Result: ~1.13× C on average, 81 test programs.
+slices. Result: ~1.13× C on average, 81 test programs. A speed round after it
+(sharing checks once per loop, appends straight into the text) brought it to
+~1.08× C; two other ideas were measured, didn't help, and were dropped.
 
 ### 9.5 Not built yet
 
@@ -618,3 +620,5 @@ errors, `match` and float-to-text.
 | 69 | Default values evaluated per call | A parameter's default is generated at each call that leaves it out; keyword arguments reorder to parameter order | Python evaluates defaults once, which makes `def f(xs=[])` share one list across calls, one of its best-known traps. Fresh evaluation is what people expect, and with value semantics it costs nothing extra |
 | 70 | ASCII flag on text buffers | Each buffer lazily records whether it's all ASCII; then character positions are byte positions | Characters (not bytes) stay the unit users see, without paying the UTF-8 walk on the common case. Found by benchmarking: a split over 8 MB of text was quadratic |
 | 71 | Crashes become panics | Stack overflow and bad pointers are caught, output is flushed, and a panic message is printed; programs get an 8 MB stack on Windows too | A silent exit code with lost output was the worst failure mode found in testing |
+| 72 | Sharing checks once per loop | A list used inside a loop only as `x[i]` and `len(x)` is made unshared before the loop; its writes then skip the copy-on-write check (bounds are still checked) | Copy-on-write costs a check on every write; when nothing in the loop can share the list, one check before the loop gives the same result. nbody 102 → 76 ms |
+| 73 | Appends write into the text | `s += "{...}"` and `s += txt(x)` format directly into `s` | The temporary text was most of the cost of building text. strbuild matches C |

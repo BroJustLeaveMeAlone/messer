@@ -3,6 +3,18 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
+## Speed round
+
+- A list that a loop only reads and writes as `x[i]` is checked for sharing
+  once before the loop instead of on every write (nbody 102 → 77 ms)
+- `s += "{...}"` and `s += txt(x)` write straight into `s` (text building now
+  matches C)
+- Short text comparisons avoid a C library call
+- New test `opt_semantics.msr`: the tricky cases for these shortcuts give the
+  same results as before; all tests also compared between debug and release
+  builds
+- Overall: ~1.13× → ~1.08× C
+
 ## Testing round (after phase 4)
 
 - Benchmark suite in `bench/` (Messer, C, Node, Python): about 1.13× C on

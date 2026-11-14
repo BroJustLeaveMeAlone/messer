@@ -246,6 +246,25 @@ missing parameters' default expressions as `Arg`s marked `is_default`; those
 are not checked again (they belong to the callee's module), and codegen simply
 generates them at the call, so each call evaluates its own default.
 
+## 6c. Speed: sharing checks per loop, fused appends
+
+- **Lists written in a loop** (`nocow_begin`, before each `for`/`while`):
+  candidates are the local lists that appear in an assignment target as
+  `x[...]`. `lu_stmt` counts every appearance of `x` in the loop against the
+  ones that are `x[i]` (not a slice) or `len(x)`; if they match (nothing copies
+  `x`, passes it, iterates it, captures it or reassigns it) and the loop
+  writes, codegen emits `L__unique(&x)` once before the loop and puts `x` in
+  `Gen.nocow`. Inside, `gen_lvalue` uses `L__at_mut_nc` (bounds check, no
+  sharing check). `x` can't become shared during the loop, so this is exact.
+- **`s += "{...}"` / `s += txt(x)`** on a variable (`gen_append_into`): the
+  right side's values are computed first, then `msr_sb_take` turns `s` into a
+  text builder (taking its buffer over when `s` is its only owner), the parts
+  are formatted into it, and `msr_sb_finish` makes it `s` again. Skipped when
+  the right side reads `s`.
+- Short `txt` comparisons (16 bytes or less) don't call `memcmp`; list
+  helpers are `static inline`; `msr_index` and the sharing check are marked
+  unlikely to fail.
+
 ## 7a0. Regions for loops (inferred)
 
 - Checker: every `for`/`while` body (not the hidden loops of comprehensions)
