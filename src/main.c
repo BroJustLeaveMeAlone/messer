@@ -126,7 +126,7 @@ static bool compile_c(const char *c_path, const char *exe_path, bool release, co
 #else
     const char *stack = "-lm";
 #endif
-    const char *argv[] = {c_compiler(), "-std=gnu11", release ? "-O2" : "-O1", "-w", "-o", exe_path, c_path, "-lm", stack, NULL};
+    const char *argv[] = {c_compiler(), "-std=gnu11", release ? "-O3" : "-O1", "-w", "-o", exe_path, c_path, "-lm", stack, NULL};
     int code = run_process(argv, log_path, log_path);
     if (code == -1) {
         fprintf(stderr, "messer: couldn't run the C compiler '%s'. Install gcc or set MESSER_CC.\n", c_compiler());

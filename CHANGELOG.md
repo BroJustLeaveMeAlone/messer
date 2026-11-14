@@ -3,6 +3,17 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
+## Phase 5 (in progress)
+
+- Loops checked once: `for i in a..b` over lists indexed by `i`, `i + k`,
+  `i - k` test all bounds before the loop and run without per-element checks
+  (or as the ordinary loop when the test fails); the C compiler can vectorize
+  them. Array math: 164 → 112 ms (C: 95)
+- `--release` builds use `-O3` and plain wrapping arithmetic
+- Loops whose bodies only `break`/`continue` no longer get a memory region
+- New benchmark `bench/arrays` (Messer, C, Node, Python); tests
+  `fast_loops.msr` and `fast_loops_panic.msr`
+
 ## Dicts resist collision attacks
 
 - Dict hashing uses a secret random seed per run (CPU RDRAND, else the OS),

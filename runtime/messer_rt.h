@@ -770,13 +770,16 @@ MSR_FN msr_txt msr_input(msr_txt prompt) {
         return r;                                                                \
     }
 #else
+/* --release: no checks, wrap around (same result as the overflow builtins
+   give, but plain arithmetic, which the C compiler can vectorize) */
 #define MSR_ARITH(NAME, BUILTIN, SYM, CT, UT)                                    \
     MSR_FN CT msr_##NAME(CT a, CT b, int line) {                                \
         (void)line;                                                              \
-        CT r;                                                                    \
-        BUILTIN(a, b, &r);                                                       \
-        return r;                                                                \
+        return (CT)((uint64_t)(a) MSR_OP_##BUILTIN (uint64_t)(b));               \
     }
+#define MSR_OP___builtin_add_overflow +
+#define MSR_OP___builtin_sub_overflow -
+#define MSR_OP___builtin_mul_overflow *
 #endif
 
 #define MSR_INT_OPS(T, CT, UT, MIN, BITS, SIGNED)                                         \

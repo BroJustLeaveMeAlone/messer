@@ -1,0 +1,16 @@
+# An index that goes out of range inside a loop that would be checked once:
+# the check fails, the ordinary loop runs, and it panics at the same
+# iteration, with the same message, after the same output.
+
+xs = [1, 2, 3, 4]
+var diffs: list[int] = []
+for i in 0..len(xs):
+    print("step {i}")
+    diffs.append(xs[i + 1] - xs[i])      # i + 1 == 4 on the last step
+print(diffs)
+
+# expect: step 0
+# expect: step 1
+# expect: step 2
+# expect: step 3
+# expect-panic: index 4 is out of range (length 4)

@@ -55,6 +55,7 @@ typedef struct {
     StrBuf *lambdas;       /* generated lambda functions (placed before the program's functions) */
     int unsafe;            /* inside unsafe: no bounds or overflow checks */
     Vec(Local *) nocow;    /* lists made unshared before the current loop: writes skip the sharing check */
+    Vec(struct FastIdx { Local *list; Local *var; const char *ptr; }) fast; /* inside a checked-once loop: xs[i] is ptr[i] */
     struct NoteList *notes; /* --explain: what the compiler decided, or NULL */
 } Gen;
 
@@ -762,6 +763,22 @@ static const char *local_ref(Gen *g, Local *l) {
     return l->by_ref ? F("(*%s)", local_name(g, l)) : local_name(g, l);
 }
 
+/* Is this xs[i + k] inside a loop whose bounds were checked once? Then its
+   element is (ptr)[i + k], no check. */
+static const char *fast_ptr(Gen *g, Expr *e) {
+    if (!g->fast.len || e->kind != EX_INDEX) return NULL;
+    Expr *o = e->as.index.object, *ix = e->as.index.index;
+    if (o->kind != EX_NAME || o->as.name.ref != REF_LOCAL) return NULL;
+    Expr *v = ix;
+    if (ix->kind == EX_BINARY && (ix->as.binary.op == TOK_PLUS || ix->as.binary.op == TOK_MINUS) &&
+        ix->as.binary.right->kind == EX_INT)
+        v = ix->as.binary.left;
+    if (v->kind != EX_NAME || v->as.name.ref != REF_LOCAL) return NULL;
+    for (int k = 0; k < g->fast.len; k++)
+        if (g->fast.items[k].list == o->as.name.local && g->fast.items[k].var == v->as.name.local) return g->fast.items[k].ptr;
+    return NULL;
+}
+
 /* An assignable C expression for a name/field/index chain. Indexing goes
    through at_mut, which makes a shared list buffer unique first (copy on write). */
 static const char *gen_lvalue(Gen *g, Expr *e) {
@@ -780,6 +797,8 @@ static const char *gen_lvalue(Gen *g, Expr *e) {
         }
         CVal i = gen_expr(g, ix);
         if (!i.stable) i = hoist(g, &type_i64, cast(g, i.code, ix->type, &type_i64), false);
+        const char *fp = fast_ptr(g, e);
+        if (fp) return F("(%s)[%s]", fp, cast(g, i.code, ix->type, &type_i64));
         bool nocow = false;
         if (obj->kind == EX_NAME && obj->as.name.ref == REF_LOCAL)
             for (int k = 0; k < g->nocow.len; k++) nocow |= g->nocow.items[k] == obj->as.name.local;
@@ -1454,6 +1473,7 @@ static void gen_lambda_fn(Gen *g, Expr *e) {
     g->tmp = 0;
     g->unsafe = 0; /* a lambda may run outside the unsafe block it was made in */
     memset(&g->nocow, 0, sizeof g->nocow);
+    memset(&g->fast, 0, sizeof g->fast);
     memset(&g->temps, 0, sizeof g->temps);
     memset(&g->locals, 0, sizeof g->locals);
     memset(&g->scopes, 0, sizeof g->scopes);
@@ -1495,6 +1515,7 @@ static void gen_lambda_fn(Gen *g, Expr *e) {
     vec_free(&g->captures);
     vec_free(&g->arena_scopes);
     vec_free(&g->nocow);
+    vec_free(&g->fast);
     sb_putn(saved.lambdas, sb_cstr(&buf), buf.len);
     sb_free(&buf);
     int tmp = saved.tmp;
@@ -1760,6 +1781,8 @@ static CVal gen_expr(Gen *g, Expr *e) {
         if (has_call(ix)) o = materialize(g, o, obj->type);
         CVal i = gen_expr(g, ix);
         const char *ic = cast(g, i.code, ix->type, &type_i64);
+        const char *fp = is_list ? fast_ptr(g, e) : NULL;
+        if (fp) return val(F("(%s)[%s]", fp, ic), false);
         if (is_list && g->unsafe) return val(F("(*%s__at_raw(%s, %s))", list_name(g, obj->type), o.code, ic), false);
         if (is_list) return val(F("(*%s__at(%s, %s, %d))", list_name(g, obj->type), o.code, ic, e->line), false);
         return val(F("msr_txt_char_at(%s, %s, %d)", o.code, ic, e->line), false);
@@ -1941,6 +1964,7 @@ static bool stmt_allocates(Stmt *s) {
     case ST_DEFER: return block_allocates(&s->as.defer.body);
     case ST_UNSAFE: return block_allocates(&s->as.unsafe.body);
     case ST_ARENA: return false; /* has its own region */
+    case ST_BREAK: case ST_CONTINUE: case ST_PASS: return false;
     default: return true;
     }
 }
@@ -2141,6 +2165,192 @@ static int nocow_begin(Gen *g, Stmt *loop) {
     return added;
 }
 
+/* ---- loops checked once ----
+   for i in lo..hi whose body indexes lists as xs[i], xs[i + k], xs[i - k]:
+   if a single check before the loop shows every such index is in range,
+   a copy of the loop without per-element checks runs, reaching the elements
+   through restrict pointers (two different lists never share memory once
+   the written ones are unshared, which is what lets the C compiler use
+   SIMD). Otherwise the ordinary loop runs and panics where it always did. */
+
+typedef struct {
+    Local *list;
+    int64_t lo, hi; /* smallest and largest k */
+} FastCand;
+
+typedef struct {
+    Local *var;
+    Vec(FastCand) c;
+    bool bad;
+} FastScan;
+
+static bool index_offset(Expr *ix, Local *var, int64_t *off) {
+    if (ix->kind == EX_NAME && ix->as.name.ref == REF_LOCAL && ix->as.name.local == var) {
+        *off = 0;
+        return true;
+    }
+    if (ix->kind == EX_BINARY && (ix->as.binary.op == TOK_PLUS || ix->as.binary.op == TOK_MINUS) &&
+        ix->as.binary.right->kind == EX_INT && ix->as.binary.right->as.int_lit.value < 1000000 &&
+        ix->as.binary.left->kind == EX_NAME && ix->as.binary.left->as.name.ref == REF_LOCAL &&
+        ix->as.binary.left->as.name.local == var) {
+        int64_t k = (int64_t)ix->as.binary.right->as.int_lit.value;
+        *off = ix->as.binary.op == TOK_PLUS ? k : -k;
+        return true;
+    }
+    return false;
+}
+
+static void fs_block(FastScan *f, Block *b);
+
+static void fs_expr(FastScan *f, Expr *e) {
+    if (!e || f->bad) return;
+    switch (e->kind) {
+    case EX_INDEX: {
+        Expr *o = e->as.index.object, *ix = e->as.index.index;
+        int64_t off;
+        if (o->kind == EX_NAME && o->as.name.ref == REF_LOCAL && o->type->kind == TY_LIST && ix->kind != EX_RANGE &&
+            index_offset(ix, f->var, &off)) {
+            bool have = false;
+            for (int i = 0; i < f->c.len; i++)
+                if (f->c.items[i].list == o->as.name.local) {
+                    have = true;
+                    if (off < f->c.items[i].lo) f->c.items[i].lo = off;
+                    if (off > f->c.items[i].hi) f->c.items[i].hi = off;
+                }
+            if (!have) {
+                FastCand fc = {o->as.name.local, off, off};
+                vec_push(&f->c, fc);
+            }
+        }
+        fs_expr(f, o);
+        fs_expr(f, ix);
+        break;
+    }
+    case EX_LAMBDA: case EX_COMP: f->bad = true; break; /* would be generated twice */
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++) fs_expr(f, e->as.interp.parts.items[i].expr);
+        break;
+    case EX_UNARY: fs_expr(f, e->as.unary.operand); break;
+    case EX_BINARY: fs_expr(f, e->as.binary.left); fs_expr(f, e->as.binary.right); break;
+    case EX_COND: fs_expr(f, e->as.cond.cond); fs_expr(f, e->as.cond.then); fs_expr(f, e->as.cond.els); break;
+    case EX_CALL:
+        fs_expr(f, e->as.call.callee);
+        if (e->as.call.receiver) fs_expr(f, e->as.call.receiver);
+        for (int i = 0; i < e->as.call.args.len; i++) fs_expr(f, e->as.call.args.items[i].value);
+        break;
+    case EX_FIELD: case EX_SAFE_FIELD: fs_expr(f, e->as.field.object); break;
+    case EX_LIST: case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++) fs_expr(f, e->as.list.items.items[i]);
+        break;
+    case EX_DICT:
+        for (int i = 0; i < e->as.dict.keys.len; i++) {
+            fs_expr(f, e->as.dict.keys.items[i]);
+            fs_expr(f, e->as.dict.values.items[i]);
+        }
+        break;
+    case EX_TRY: fs_expr(f, e->as.try_.operand); break;
+    case EX_BOX: fs_expr(f, e->as.box.operand); break;
+    default: break;
+    }
+}
+
+static void fs_stmt(FastScan *f, Stmt *s) {
+    if (f->bad) return;
+    switch (s->kind) {
+    case ST_FOR: case ST_WHILE: case ST_DEFER: f->bad = true; return; /* innermost loops only */
+    case ST_EXPR: fs_expr(f, s->as.expr.expr); break;
+    case ST_LET: fs_expr(f, s->as.let.init); break;
+    case ST_ASSIGN: fs_expr(f, s->as.assign.value); fs_expr(f, s->as.assign.target); break;
+    case ST_IF:
+        for (int i = 0; i < s->as.if_.conds.len; i++) {
+            fs_expr(f, s->as.if_.conds.items[i]);
+            fs_block(f, &s->as.if_.blocks.items[i]);
+        }
+        if (s->as.if_.has_else) fs_block(f, &s->as.if_.else_block);
+        break;
+    case ST_RETURN: fs_expr(f, s->as.ret.value); break;
+    case ST_MATCH:
+        fs_expr(f, s->as.match.subject);
+        for (int i = 0; i < s->as.match.arms.len; i++) fs_block(f, &s->as.match.arms.items[i].body);
+        break;
+    case ST_RAISE: fs_expr(f, s->as.raise.value); break;
+    case ST_UNPACK: fs_expr(f, s->as.unpack.value); break;
+    case ST_ARENA: fs_block(f, &s->as.arena.body); break;
+    case ST_UNSAFE: fs_block(f, &s->as.unsafe.body); break;
+    case ST_COMP_PUSH: f->bad = true; break;
+    default: break;
+    }
+    if (s->except) fs_block(f, &s->except->body);
+}
+
+static void fs_block(FastScan *f, Block *b) {
+    for (int i = 0; i < b->len && !f->bad; i++) fs_stmt(f, b->items[i]);
+}
+
+static void gen_loop_body(Gen *g, Stmt *loop, Block *b);
+
+/* for v in lo..hi (no step, end excluded): emit the checked-once version
+   and the ordinary one. Returns false (emitting nothing) if it doesn't apply. */
+static bool gen_for_fast(Gen *g, Stmt *s, const char *ct, const char *var, const char *lo, const char *hi) {
+    FastScan f = {s->as.for_.local, {0}, false};
+    fs_block(&f, &s->as.for_.body);
+    StrBuf cond = {0};
+    int start = g->fast.len;
+    for (int i = 0; !f.bad && i < f.c.len; i++) {
+        FastCand *fc = &f.c.items[i];
+        Local *x = fc->list;
+        bool captured = false, nocow = false;
+        for (int k = 0; k < g->captures.len; k++) captured |= g->captures.items[k] == x;
+        for (int k = 0; k < g->nocow.len; k++) nocow |= g->nocow.items[k] == x;
+        if (captured) continue;
+        ListUses u = {x, 0, 0, 0};
+        lu_stmt(&u, s);
+        if (u.names != u.indexed) continue;  /* could change length or be shared during the loop */
+        if (u.writes && !nocow) continue;    /* writes must not copy the buffer mid-loop */
+        const char *L = list_name(g, x->type), *ref = local_ref(g, x);
+        sb_printf(&cond, "%s%s + (%lld) >= 0 && %s <= %s__len(%s) - (%lld)", cond.len ? " && " : "", lo, (long long)fc->lo,
+                  hi, L, ref, (long long)fc->hi);
+        struct FastIdx fi = {x, s->as.for_.local, new_tmp(g)};
+        vec_push(&g->fast, fi);
+    }
+    if (f.bad || g->fast.len == start) {
+        vec_free(&f.c);
+        sb_free(&cond);
+        g->fast.len = start;
+        return false;
+    }
+    emit(g, "if (%s) {", sb_cstr(&cond));
+    g->indent++;
+    StrBuf names = {0};
+    for (int k = start; k < g->fast.len; k++) {
+        struct FastIdx *fi = &g->fast.items[k];
+        const char *ref = local_ref(g, fi->list);
+        emit(g, "%s *restrict %s = (%s).b ? (%s).b->data : NULL;", ctype(g, fi->list->type->elem), fi->ptr, ref, ref);
+        sb_printf(&names, "%s'%s'", names.len ? ", " : "", fi->list->name);
+    }
+    note(g, s->line, "loop: bounds of %s checked once before the loop; no per-element checks (the C compiler can use SIMD)",
+         sb_cstr(&names));
+    emit(g, "for (%s %s = %s; %s < %s; %s++) {", ct, var, lo, var, hi, var);
+    gen_loop_body(g, s, &s->as.for_.body);
+    emit(g, "}");
+    g->indent--;
+    g->fast.len = start;
+    emit(g, "} else {");
+    g->indent++;
+    struct NoteList *notes = g->notes; /* the same body again: don't report it twice */
+    g->notes = NULL;
+    emit(g, "for (%s %s = %s; %s < %s; %s++) {", ct, var, lo, var, hi, var);
+    gen_loop_body(g, s, &s->as.for_.body);
+    emit(g, "}");
+    g->notes = notes;
+    g->indent--;
+    emit(g, "}");
+    vec_free(&f.c);
+    sb_free(&cond);
+    sb_free(&names);
+    return true;
+}
+
 #define LOOP_REGION_BUDGET 262144 /* bytes per iteration from the region; more comes from the heap */
 
 /* A loop body. When the checker found that nothing made in an iteration
@@ -2226,6 +2436,11 @@ static void gen_for(Gen *g, Stmt *s) {
     stmt_end(g, m);
     const char *var = local_name(g, l);
 
+    if (!step && !s->as.for_.inclusive && gen_for_fast(g, s, ct, var, lo, hi)) {
+        g->indent--;
+        emit(g, "}");
+        return;
+    }
     if (!step && !s->as.for_.inclusive) {
         emit(g, "for (%s %s = %s; %s < %s; %s++) {", ct, var, lo, var, hi, var);
     } else {
@@ -3892,6 +4107,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     vec_free(&g->scopes);
     vec_free(&g->loops);
     vec_free(&g->nocow);
+    vec_free(&g->fast);
     if (g->notes) {
         write_report(g->notes, opts);
         vec_free(&g->notes->items);

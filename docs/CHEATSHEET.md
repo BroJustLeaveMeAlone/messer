@@ -15,7 +15,7 @@ compiler: when a feature lands, it lands here too.
 | `messer run file.msr --release` | Compile optimized (no overflow checks) and run. |
 | `messer build file.msr` | Build an executable next to the source (`file.exe` / `file`). |
 | `messer build file.msr -o out` | Choose the output path. |
-| `messer build file.msr --release` | Optimize (`-O2`) and turn off integer-overflow checks. |
+| `messer build file.msr --release` | Optimize (`-O3`) and turn off integer-overflow checks. |
 | `messer build file.msr --emit-c` | Also keep the generated C (`file.c`), to read or debug. |
 | `messer build file.msr --explain` | Build, and print what the compiler decided about memory and speed (see §20b). |
 | `messer explain file.msr` | Only the `--explain` report (no C compiler needed). |
@@ -843,6 +843,12 @@ A test also fails if the program leaks memory.
   O(1) for ASCII text; for other text they walk from the start. The `text`
   library's `split`, `count` and `lines` work in bytes and stay linear on any
   text.
+- **Loops over lists check bounds once:** in `for i in a..b`, every `xs[i]`,
+  `xs[i + 1]`, `xs[i - 1]` is checked by one test before the loop when the
+  lists can't change length inside it; then the loop runs without
+  per-element checks, and the C compiler can use SIMD on it. If the test
+  fails, the ordinary loop runs and stops with the usual panic at the same
+  step. `messer explain` lists these loops.
 - **`s += x` on text** grows the text in place when nothing else shares it, so
   building a long text in a loop is linear (2 million appends: ~30 ms).
 - **Regions for loops, automatically:** when nothing a loop iteration

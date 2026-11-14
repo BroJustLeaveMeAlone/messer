@@ -282,6 +282,35 @@ generates them at the call, so each call evaluates its own default.
   helpers are `static inline`; `msr_index` and the sharing check are marked
   unlikely to fail.
 
+## 6d. Loops checked once (loop versioning)
+
+`gen_for` hands `for v in lo..hi` (no step, end excluded) to `gen_for_fast`.
+`fs_block` scans the body for `xs[v]`, `xs[v + k]`, `xs[v - k]` (k a literal)
+on local lists, recording the smallest and largest k per list; nested loops,
+lambdas, comprehensions and `defer` make the loop ineligible (the body is
+generated twice). A list qualifies when `lu_stmt` shows it's used only as
+`x[i]`/`len(x)` in the loop (so its length can't change) and, if written, it
+is in `Gen.nocow` (made unshared before the loop, so writes don't move the
+buffer). The output is
+
+```
+if (lo + kmin >= 0 && hi <= L__len(xs) - kmax && ...) {
+    T *restrict p = xs.b ? xs.b->data : NULL; ...
+    for (v = lo; v < hi; v++) { body with xs[v + k] as p[v + k] }
+} else {
+    for (v = lo; v < hi; v++) { the ordinary body }
+}
+```
+
+`fast_ptr` maps an index expression to its pointer while `Gen.fast` is set.
+`restrict` is exact here: a written list is unshared, so no other list
+variable can point at its buffer. The second copy is generated with
+`g->notes = NULL` so `--explain` reports the loop once. Release builds use
+`-O3`, and `--release` arithmetic is plain wrapping arithmetic (no overflow
+builtins), so gcc can vectorize these loops. One known limit: 64-bit integer
+multiplication doesn't vectorize on baseline x86-64 (SSE2 has no instruction
+for it; it needs AVX2, which Messer doesn't assume).
+
 ## 7a0. Regions for loops (inferred)
 
 - Checker: every `for`/`while` body (not the hidden loops of comprehensions)

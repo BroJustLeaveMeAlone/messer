@@ -11,24 +11,26 @@ powershell -File bench\run.ps1 nbody sieve  # some
 
 ## Results (2026-11-14)
 
-Windows 10, gcc 15.2 (`-O2`), Messer `--release`, Node 24, CPython 3.12.
+Windows 10, gcc 15.2 (C: `-O2`; Messer `--release`: `-O3`), Node 24, CPython 3.12.
 Milliseconds, including process start.
 
 | Benchmark | What it stresses | Messer | C | Node | Python | Messer vs C |
 |---|---|---:|---:|---:|---:|---:|
-| binarytrees | allocating and freeing millions of small objects | 276 | 713 | 419 | 1791 | **0.39×** (faster) |
-| fib | recursive calls | 29 | 30 | 326 | 1416 | 0.97× |
-| mandelbrot | float arithmetic in tight loops | 120 | 109 | 331 | 9779 | 1.10× |
-| nbody | structs in a list, float math | 75 | 73 | 347 | 6556 | 1.03× |
-| sieve | indexing and writing a 20M-element list | 132 | 101 | 688 | 3679 | 1.31× |
-| sort | 3M integers | 402 | 401 | 609 | 2057 | 1.00× |
-| strbuild | building an 8 MB text, then splitting it | 126 | 127 | 477 | 380 | **0.99×** |
-| wordfreq | dict with text keys, 3M updates | 100 | 63 | 390 | 1064 | 1.59× |
+| arrays | float and int math over cache-sized lists (SIMD) | 113 | 96 | 489 | 10880 | 1.18× |
+| binarytrees | allocating and freeing millions of small objects | 266 | 708 | 424 | 1765 | **0.38×** (faster) |
+| fib | recursive calls | 30 | 33 | 322 | 1368 | 0.91× |
+| mandelbrot | float arithmetic in tight loops | 116 | 109 | 335 | 9198 | 1.06× |
+| nbody | structs in a list, float math | 69 | 68 | 349 | 6644 | 1.01× |
+| sieve | indexing and writing a 20M-element list | 107 | 94 | 690 | 3748 | 1.14× |
+| sort | 3M integers | 402 | 396 | 614 | 2090 | 1.02× |
+| strbuild | building an 8 MB text, then splitting it | 127 | 131 | 479 | 438 | **0.97×** |
+| wordfreq | dict with text keys, 3M updates | 103 | 63 | 386 | 1035 | 1.63× |
 
-**Summary:** about **0.98× C** on average (geometric mean): on par with C
-overall, faster on allocation-heavy code, still slower on dicts (1.6×) and
-`while` loops over big lists (1.3×). Faster than Node on all 8, and about 17×
-faster than Python on average (3×–87×).
+**Summary:** about **0.95× C** on the original 8 and **0.98×** with `arrays`
+(geometric mean): on par with C overall, faster on allocation-heavy code,
+still slower on dicts (1.6×). Faster than Node on all 9, and about 20× faster
+than Python on average (3×–96×). Python's `arrays` uses list comprehensions
+per pass (an index loop takes minutes).
 
 Timing noise on this machine is about ±10% between runs (C's own sieve has
 measured 88–107 ms), so single numbers are rough; changes were judged with
@@ -52,6 +54,18 @@ A/B runs of the same generated C, best of 15.
   (`s += ...` at the top level), CPython takes **about 26 minutes**: its
   in-place append doesn't apply there, so it's quadratic. Messer's `+=` grows
   in place and is linear.
+
+## Phase 5: loops checked once (measured A/B)
+
+| Change | Effect |
+|---|---|
+| `for i in a..b` with `xs[i ± k]`: one bounds test before the loop, then an unchecked copy of the loop through `restrict` pointers | arrays 164 → 127 ms |
+| `--release` builds use `-O3` instead of `-O2` (same generated C, best of 15) | arrays −13%, sieve −9%, binarytrees and fib −3%, nbody +1.5%, the rest equal |
+
+The float loop in `arrays` is vectorized now; the `int64` one isn't,
+because baseline x86-64 (SSE2) has no 64-bit vector multiply (gcc vectorizes
+it only with `-march=x86-64-v3`, which would break older CPUs). Integer
+add/shift loops and 32-bit multiplies do vectorize.
 
 ## Dict redesign (measured A/B, same programs before and after)
 
