@@ -366,6 +366,7 @@ static bool has_call(Expr *e) {
     case EX_COND: return has_call(e->as.cond.cond) || has_call(e->as.cond.then) || has_call(e->as.cond.els);
     case EX_FIELD: return has_call(e->as.field.object);
     case EX_BOX: return has_call(e->as.box.operand);
+    case EX_COMP: return true; /* runs a loop */
     case EX_INDEX: return has_call(e->as.index.object) || has_call(e->as.index.index);
     case EX_RANGE: return has_call(e->as.range.lo) || has_call(e->as.range.hi);
     case EX_LIST:
@@ -987,6 +988,18 @@ static CVal gen_expr(Gen *g, Expr *e) {
         if (e->type->kind == TY_VOID) return val("", true);
         return val(F("(%s).val", r.code), true); /* borrowed from the result temporary */
     }
+    case EX_COMP: { /* the checker made the loop; run it into the hidden result */
+        Local *res = e->as.comp.result;
+        const char *r = local_name(g, res);
+        emit(g, "%s %s = {NULL};", ctype(g, e->type), r);
+        Owned o = {r, e->type};
+        vec_push(&g->temps, o); /* freed with the statement unless stored */
+        emit(g, "{");
+        gen_block(g, e->as.comp.loop);
+        emit(g, "}");
+        CVal v = {r, true, true};
+        return v;
+    }
     case EX_BOX: { /* Circle -> Shape: copy the struct into a shared box */
         Expr *x = e->as.box.operand;
         CVal v = gen_expr(g, x);
@@ -1500,6 +1513,24 @@ static void gen_stmt(Gen *g, Stmt *s) {
         return;
     }
     switch (s->kind) {
+    case ST_COMP_PUSH: {
+        int m = stmt_begin(g);
+        Local *res = s->as.push.target;
+        Type *t = res->type;
+        const char *r = local_name(g, res);
+        Expr *v = s->as.push.value, *k = s->as.push.key;
+        const char *kc = NULL;
+        if (k) { /* key first, like Python */
+            kc = cast(g, type_is_managed(k->type) ? gen_owned(g, k) : gen_expr(g, k).code, k->type, t->key);
+            kc = hoist(g, t->key, kc, false).code;
+        }
+        const char *vc = cast(g, type_is_managed(v->type) ? gen_owned(g, v) : gen_expr(g, v).code, v->type, t->elem);
+        if (type_is_managed(t->elem)) vc = hoist(g, t->elem, vc, false).code;
+        if (k) emit(g, "%s__set(&%s, %s, %s);", ctype(g, t), r, kc, vc);
+        else emit(g, "%s__push(&%s, %s);", ctype(g, t), r, vc);
+        stmt_end(g, m);
+        break;
+    }
     case ST_RAISE: {
         int m = stmt_begin(g);
         const char *err = gen_owned(g, s->as.raise.value);

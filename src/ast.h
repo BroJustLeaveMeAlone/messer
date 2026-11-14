@@ -122,6 +122,7 @@ typedef enum {
     EX_DICT,
     EX_TRY,
     EX_BOX, /* added by the checker: a struct value used as an interface */
+    EX_COMP, /* [x * 2 for x in xs if x > 0]  /  {k: v for ...} */
 } ExprKind;
 
 typedef struct {
@@ -131,6 +132,14 @@ typedef struct {
     const char *spec; /* format spec after ':' (raw), or NULL */
     int line, col;
 } InterpPart;
+
+/* one `for x in iter` or `if cond` clause of a comprehension */
+typedef struct {
+    bool is_if;
+    const char *var; /* for: the loop variable */
+    int line, col;
+    Expr *expr;      /* for: what it loops over; if: the condition */
+} CompClause;
 
 typedef struct {
     const char *name; /* keyword argument name, or NULL */
@@ -280,6 +289,15 @@ struct Expr {
         struct {
             Expr *operand; /* the struct value */
         } box;
+        struct {
+            bool is_dict;
+            Expr *key;  /* dict comprehensions */
+            Expr *elem; /* the element (or the dict value) */
+            Vec(CompClause) clauses;
+            /* set by the checker: the loop that builds the result */
+            Block *loop;
+            Local *result;
+        } comp;
     } as;
 };
 
@@ -302,6 +320,7 @@ typedef enum {
     ST_PASS,
     ST_MATCH,
     ST_RAISE,
+    ST_COMP_PUSH, /* made by the checker: add one element to a comprehension's result */
 } StmtKind;
 
 /* match patterns:  _   Circle(r)   Shape.Circle(_)   Empty   42   -1   "quit"   true */
@@ -379,6 +398,7 @@ struct Stmt {
             int var_line, var_col;
             Expr *iter;
             Block body;
+            bool synthetic; /* made for a comprehension: its variable may reuse an outer name */
             /* set by the checker */
             Local *local;
             int iter_kind; /* FOR_RANGE, FOR_LIST, FOR_TXT */
@@ -396,6 +416,11 @@ struct Stmt {
         struct {
             Expr *value;
         } raise;
+        struct {
+            Local *target;
+            Expr *key; /* dict comprehensions */
+            Expr *value;
+        } push;
     } as;
 };
 

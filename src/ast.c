@@ -100,6 +100,15 @@ static Expr *clone_expr(Arena *a, const Expr *e) {
         break;
     case EX_TRY: c->as.try_.operand = clone_expr(a, e->as.try_.operand); break;
     case EX_BOX: c->as.box.operand = clone_expr(a, e->as.box.operand); break;
+    case EX_COMP:
+        c->as.comp.key = clone_expr(a, e->as.comp.key);
+        c->as.comp.elem = clone_expr(a, e->as.comp.elem);
+        CLONE_VEC(a, c->as.comp.clauses);
+        for (int i = 0; i < c->as.comp.clauses.len; i++)
+            c->as.comp.clauses.items[i].expr = clone_expr(a, c->as.comp.clauses.items[i].expr);
+        c->as.comp.loop = NULL;
+        c->as.comp.result = NULL;
+        break;
     default: break;
     }
     return c;
@@ -314,6 +323,21 @@ static void dump_expr(const Expr *e, FILE *out) {
         }
         fputc(')', out);
         break;
+    case EX_COMP:
+        fputs(e->as.comp.is_dict ? "(dict-comp " : "(list-comp ", out);
+        if (e->as.comp.key) {
+            dump_expr(e->as.comp.key, out);
+            fputc(':', out);
+        }
+        dump_expr(e->as.comp.elem, out);
+        for (int i = 0; i < e->as.comp.clauses.len; i++) {
+            const CompClause *cl = &e->as.comp.clauses.items[i];
+            if (cl->is_if) fputs(" if ", out);
+            else fprintf(out, " for %s in ", cl->var);
+            dump_expr(cl->expr, out);
+        }
+        fputc(')', out);
+        break;
     case EX_BOX:
         fputs("(box ", out);
         dump_expr(e->as.box.operand, out);
@@ -389,6 +413,9 @@ static void dump_stmt(const Stmt *s, FILE *out, int depth) {
         fputs("(return ", out);
         dump_expr(s->as.ret.value, out);
         fputs(")\n", out);
+        break;
+    case ST_COMP_PUSH:
+        fputs("(push)\n", out);
         break;
     case ST_RAISE:
         fputs("(raise ", out);

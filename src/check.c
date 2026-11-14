@@ -928,6 +928,11 @@ static bool mentions(Expr *e, Local *l, bool want_self) {
     case EX_FIELD: return mentions(e->as.field.object, l, want_self);
     case EX_INDEX: return mentions(e->as.index.object, l, want_self) || mentions(e->as.index.index, l, want_self);
     case EX_BOX: return mentions(e->as.box.operand, l, want_self);
+    case EX_COMP:
+        if (mentions(e->as.comp.key, l, want_self) || mentions(e->as.comp.elem, l, want_self)) return true;
+        for (int i = 0; i < e->as.comp.clauses.len; i++)
+            if (mentions(e->as.comp.clauses.items[i].expr, l, want_self)) return true;
+        return false;
     case EX_RANGE: return mentions(e->as.range.lo, l, want_self) || mentions(e->as.range.hi, l, want_self);
     case EX_LIST:
         for (int i = 0; i < e->as.list.items.len; i++)
@@ -2241,6 +2246,57 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
     }
     case EX_BOX:
         return e->type;
+    case EX_COMP: {
+        /* [elem for x in xs if c] is checked (and later compiled) as a loop that
+           adds each element to a hidden result variable */
+        if (c->in_const) {
+            err(c, e->line, e->col, "comprehensions aren't allowed in constants");
+            return set(e, &type_error);
+        }
+        static int counter;
+        push_scope(c);
+        Local *res = new_local(c, intern_cstr(arena_printf(c->arena, "__comp%d", ++counter)), NULL, true, e->line, e->col);
+        bool is_dict = e->as.comp.is_dict;
+        if (expected && expected->kind == (is_dict ? TY_DICT : TY_LIST)) res->type = expected;
+        Stmt *push = arena_new(c->arena, Stmt);
+        push->kind = ST_COMP_PUSH;
+        push->line = e->line;
+        push->col = e->col;
+        push->as.push.target = res;
+        push->as.push.key = e->as.comp.key;
+        push->as.push.value = e->as.comp.elem;
+        Block inner = {0};
+        vec_push(&inner, push);
+        for (int i = e->as.comp.clauses.len - 1; i >= 0; i--) {
+            CompClause *cl = &e->as.comp.clauses.items[i];
+            Stmt *s = arena_new(c->arena, Stmt);
+            s->line = cl->line;
+            s->col = cl->col;
+            if (cl->is_if) {
+                s->kind = ST_IF;
+                vec_push(&s->as.if_.conds, cl->expr);
+                vec_push(&s->as.if_.blocks, inner);
+            } else {
+                s->kind = ST_FOR;
+                s->as.for_.var = cl->var;
+                s->as.for_.var_line = cl->line;
+                s->as.for_.var_col = cl->col;
+                s->as.for_.iter = cl->expr;
+                s->as.for_.body = inner;
+                s->as.for_.synthetic = true;
+            }
+            memset(&inner, 0, sizeof inner);
+            vec_push(&inner, s);
+        }
+        Block *loop = arena_new(c->arena, Block);
+        *loop = inner;
+        check_block(c, loop);
+        pop_scope(c);
+        e->as.comp.loop = loop;
+        e->as.comp.result = res;
+        if (!res->type) res->type = &type_error;
+        return set(e, res->type);
+    }
     case EX_TRY: {
         Expr *x = e->as.try_.operand;
         FnDecl *fn = c->fn;
@@ -2707,7 +2763,7 @@ static void check_for(Checker *c, Stmt *s) {
     }
 
     push_scope(c);
-    if (can_declare(c, s->as.for_.var, s->as.for_.var_line, s->as.for_.var_col)) {}
+    if (!s->as.for_.synthetic) can_declare(c, s->as.for_.var, s->as.for_.var_line, s->as.for_.var_col);
     Local *l = new_local(c, s->as.for_.var, t, false, s->as.for_.var_line, s->as.for_.var_col);
     s->as.for_.local = l;
     vec_push(&c->loopvars, l);
@@ -2808,6 +2864,40 @@ static void check_stmt(Checker *c, Stmt *s) {
     case ST_MATCH:
         check_match(c, s);
         break;
+    case ST_COMP_PUSH: {
+        Local *res = s->as.push.target;
+        Type *want = res->type;
+        if (want && is_error(want)) break;
+        if (s->as.push.key) { /* {k: v for ...} */
+            Expr *k = s->as.push.key, *v = s->as.push.value;
+            Type *kt = check_expr(c, k, want ? want->key : NULL);
+            Type *vt = check_expr(c, v, want ? want->elem : NULL);
+            if (want) {
+                expect_type(c, k, want->key, "dict key");
+                expect_type(c, v, want->elem, "dict value");
+            } else if (is_error(kt) || is_error(vt)) {
+                res->type = &type_error;
+            } else if (!type_is_hashable(kt)) {
+                err(c, k->line, k->col, "dict keys must be integers, txt or bool, not %s", kt->name);
+                res->type = &type_error;
+            } else if (vt->kind == TY_VOID) {
+                err(c, v->line, v->col, "this doesn't produce a value to put in the dict");
+                res->type = &type_error;
+            } else {
+                res->type = dict_of(kt, vt);
+            }
+        } else {
+            Expr *v = s->as.push.value;
+            Type *t = check_expr(c, v, want ? want->elem : NULL);
+            if (want) expect_type(c, v, want->elem, "list element");
+            else if (is_error(t)) res->type = &type_error;
+            else if (t->kind == TY_VOID) {
+                err(c, v->line, v->col, "this doesn't produce a value to put in the list");
+                res->type = &type_error;
+            } else res->type = list_of(t);
+        }
+        break;
+    }
     case ST_RAISE: {
         Expr *v = s->as.raise.value;
         Type *t = check_expr(c, v, &type_errval);

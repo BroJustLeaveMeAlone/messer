@@ -140,6 +140,12 @@ Runs in passes over the whole program:
   restoring the caller's checker state). Copies go to `Module.instances` and are
   named `fn_add__1`, `fn_add__2`... in C. If no return type is written, the first
   `return` sets it (`infer_ret`).
+- **Comprehensions** (`EX_COMP`) are rewritten by the checker into an ordinary loop
+  (`ST_FOR` / `ST_IF` nested in clause order) around an `ST_COMP_PUSH` statement
+  that adds to a hidden `__compN` variable. The result's type comes from the first
+  element checked (or the expected type). Codegen declares the variable, registers it
+  as an owned temporary, and emits the loop: everything else (scopes, `try`,
+  release on failure) is the normal machinery.
 
 ---
 

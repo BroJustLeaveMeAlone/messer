@@ -293,6 +293,20 @@ ys = xs            # a copy (cheap: shared until one side changes)
 | `xs.sort()` | sort in place (numbers or txt) |
 | `xs.contains(v)` | bool |
 
+**Comprehensions** build a list from a loop:
+
+```msr
+squares = [x * x for x in 0..10]
+evens   = [x for x in xs if x % 2 == 0]
+pairs   = ["{a}{b}" for a in "xy" for b in 1..=2]    # several for / if clauses
+grid    = [[r * 3 + c for c in 0..3] for r in 0..2]
+names   = [p.name for p in people if p.age >= 18]
+```
+
+The loop variable belongs to the comprehension (it may reuse an outer name).
+The element type comes from the elements, or from the expected type
+(`xs: list[float] = [n for n in ints]`). `try` works inside.
+
 Changing methods need a `var` list. Lists can nest (`list[list[int]]`) and a
 struct may hold a list of itself (trees).
 
@@ -326,6 +340,8 @@ for name in ages:
 | `d.contains(k)` | bool |
 
 Keys: integer types, txt or bool. Order: insertion order (like Python 3.7+).
+
+**Dict comprehensions:** `{w: len(w) for w in words if len(w) > 3}`.
 
 ---
 
@@ -592,7 +608,6 @@ var while with`
 
 | Feature | Phase |
 |---|---|
-| Comprehensions (`[x * x for x in xs if x > 0]`) | 3 |
 | Tuples (`(a, b) = f()`) | 3 |
 | Lambdas (`fn(x) => x * 2`) | 3 |
 | Standard library (math, files, text parsing, random, time) | 3 |
