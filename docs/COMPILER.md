@@ -235,6 +235,35 @@ with a step use an overflow-safe loop.
 
 ---
 
+## 7a0. Regions for loops (inferred)
+
+- Checker: every `for`/`while` body (not the hidden loops of comprehensions)
+  opens a `RegionCand` on `Checker.regions`, remembering `locals.len` at the
+  start of the body. `region_escape` runs at the same places as the
+  `with arena` checks (assignments and unpacking into existing variables,
+  `var` arguments, mutating built-in methods, user methods on a receiver or on
+  `self`): a write rooted at a managed variable declared before the body (or at
+  `self` of a managed struct) clears `ok` for that candidate. User methods are
+  only known to mutate at the end, so their candidates are recorded in
+  `Deferred.spoil` and cleared then. `raise`, `try` and returning a managed
+  value clear all open candidates (`region_spoil_all`). When the body is done,
+  `Stmt.region = ok`. Lambdas, generic copies and constants get their own
+  empty candidate list.
+- Codegen: `gen_loop_body` emits `msr_region_begin_budget(262144)` at the top
+  of the body when `Stmt.region` is set and the body can allocate
+  (`block_allocates`), and marks the body scope as an arena scope, so
+  `unwind_to` ends the region on every exit (end of iteration, `continue`,
+  `break`, `return`).
+- Runtime: regions have a budget (0 = unlimited for `with arena`); past it,
+  allocations come from the heap with `in_region = 0` and are freed by
+  reference counting as usual. Ended regions keep their 64 KB chunks (up to 16)
+  and region structs in pools, so starting a region per iteration costs a
+  couple of pointer moves. `msr_native_fail` builds its error text outside any
+  region, because it outlives the call.
+- Refcounting still runs inside regions; `msr_free` ignores region memory.
+  That's why a missed escape would be a bug: the checker rules above are what
+  keep values from outliving their iteration.
+
 ## 7a. `unsafe`
 
 - Parser: `unsafe:` → `ST_UNSAFE` with a block. Types: `ptr[T]` is `TY_PTR`

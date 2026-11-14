@@ -3,7 +3,7 @@
 Everything you can write and run today, on one page. Kept in sync with the
 compiler: when a feature lands, it lands here too.
 
-> Version 0.5 (phases 1–4; inferred regions still to come).
+> Version 0.6 (phases 1–4 complete).
 
 ---
 
@@ -805,6 +805,17 @@ A test also fails if the program leaks memory.
   `cur = ""` cost nothing extra.
 - **`s += x` on text** grows the text in place when nothing else shares it, so
   building a long text in a loop is linear (2 million appends: ~30 ms).
+- **Regions for loops, automatically:** when nothing a loop iteration
+  allocates outlives the iteration (it only changes numbers outside the loop,
+  or nothing), each iteration gets its own region: allocations are pointer
+  bumps and are freed together at the end of the iteration. A loop that
+  stores text, lists or dicts into variables from outside it (appending to an
+  outside list, assigning an outside text, a `var` argument, a method that
+  changes `self`), returns them, or uses `raise`/`try` keeps normal memory
+  management. Each iteration takes at most 256 KB from its region; anything
+  beyond that is managed normally, so a long iteration can't pile up memory.
+  Typical text-processing loops run about 30% faster. `messer explain` lists
+  the loops that got one.
 
 **`with arena`** (opt in): everything allocated inside the block, including by
 the functions it calls, comes from one memory region that's freed in one go
@@ -881,15 +892,17 @@ explain_demo.msr:14: 'out' moved (its last use): no copy, no reference count cha
 explain_demo.msr:16: const TABLE computed at compile time: a list of 256 items, filled in before main
 explain_demo.msr:21: txt += in a loop: appends in place while the text isn't shared (no copy per step)
 explain_demo.msr:24: Circle boxed as Shape: one heap copy; its methods are called through a vtable
+explain_demo.msr:25: loop: each iteration gets its own memory region (allocations are pointer bumps, freed together)
 explain_demo.msr:26: Shape.area(): dynamic call through a vtable (can't be inlined)
 explain_demo.msr:28: 'names' shared (+1 reference; used again later); a write to either side copies first
 explain_demo.msr:30: closure: copies 'rate' into a heap environment (one allocation)
 
-summary: 3 moved, 2 shared, 1 boxed, 1 closures, 1 vtable calls; integer overflow checks on (use --release to turn them off)
+summary: 3 moved, 2 shared, 1 boxed, 1 closures, 1 vtable calls, 1 loops with regions; integer overflow checks on (use --release to turn them off)
 ```
 
 It reports moves and shares (with the reason a value couldn't be moved),
-interface boxing and vtable calls, closures, `with arena` blocks, specialized
+interface boxing and vtable calls, closures, `with arena` blocks, loops that
+got a region, specialized
 copies of generic functions, and constants computed at compile time. The
 standard library is left out.
 
@@ -909,6 +922,5 @@ var while with`
 
 | Feature | Phase |
 |---|---|
-| Regions chosen by the compiler (without `with arena`) | 4 |
 | Automatic struct-of-arrays, SIMD | 5 |
 | Native x86-64 backend | 6 |

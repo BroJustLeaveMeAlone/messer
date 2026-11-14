@@ -417,7 +417,7 @@ Every phase produces a working language.
 | **1** ✅ | Lexer, parser, type inference, functions, structs, control flow, `int/float/bool/txt` | Stack + compiler-inserted refcounting for text | C |
 | **2** ✅ | `list`, `dict`, enums + `match`, `T?`, `T!`, interfaces, modules | Copy-on-write for lists and dicts ✅; + ownership and moves (fewer refcount operations) | C |
 | **3** ✅ | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` ✅ | `with arena` regions ✅ (inferred regions moved to phase 4) | C |
-| **4** 🟡 | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` ✅ | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis); + inferred regions | C |
+| **4** ✅ | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` ✅ | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis), inferred regions for loops ✅ | C |
 | **5** | Automatic SoA layout, field reordering, SIMD | | C |
 | **6** | Native backend | | NASM x86-64 |
 | **7** | Self-hosting: rewrite the compiler in Messer | | |
@@ -485,7 +485,7 @@ Every phase produces a working language.
   end; the checker proves nothing managed escapes.
 - 63 test programs, all leak-checked.
 
-### 9.4 Phase 4 so far
+### 9.4 Phase 4: what was built
 
 - **`--explain`** (`messer explain file.msr`, or `build --explain`): every
   decision that costs or saves memory and time, per line, with reasons, and a
@@ -504,11 +504,16 @@ Every phase produces a working language.
   pointers to and from `extern fn`, and no bounds or overflow checks inside.
   Pointers can't leave the block (checked on every expression).
 - No `&T` (decision 67).
-- 69 test programs, all leak-checked.
+- **Inferred regions:** a loop whose iterations keep nothing they allocate
+  gets a region per iteration, with a 256 KB budget and pooled chunks
+  (decision 68). Text-heavy loops: 183 → 124 ms; even a loop with one tiny
+  allocation per iteration: 694 → 485 ms.
+- 71 test programs, all leak-checked.
 
 ### 9.5 Not built yet
 
-Inferred regions (the compiler choosing `with arena` by itself), methods on enums, calling
+Regions for whole functions or call trees (only loop iterations get them so
+far), methods on enums, calling
 `Type.method()`, `except` inside a larger expression, flow-sensitive
 unwrapping (`if not p: return`); at compile time: structs, dicts, optionals,
 errors, `match` and float-to-text.
@@ -601,3 +606,4 @@ errors, `match` and float-to-text.
 | 65 | In-place `txt +=` | Grow the buffer when its reference count is 1, otherwise copy | Same idea as copy-on-write lists and Perceus-style reuse: value semantics stay exact, and the common accumulation loop becomes linear |
 | 66 | `unsafe` | A lexical block where `ptr[T]` values, `alloc`/`free`, unchecked indexing and wrapping arithmetic are allowed; pointers can never leave the block (not returned, stored, captured or passed to Messer functions; only to `extern fn`) | Gives C-level control and C interop where someone asks for it, while the rest of the program keeps every guarantee: unsafety can't spread through values, and functions called from the block stay checked |
 | 67 | No `&T` borrows | Dropped from the plan | Every parameter is already a read-only borrow (no copy, no reference count) and `var` parameters cover mutation, so `&T` would add syntax with no new meaning. `&T` in a type now gets an error that says so |
+| 68 | Inferred regions for loops | Each iteration of a loop gets its own region when the `with arena` escape rules hold for its body (checked silently, per loop) and the body allocates; regions have a 256 KB budget, after which memory comes from the heap; finished regions return their chunks to a pool | Loop iterations are where values most often "die together" (§6.2 tier 1). Reusing the arena checker makes the inference exactly as safe as `with arena`. The budget bounds memory for long iterations, and pooling makes a region per iteration cheap enough to win even on tiny loops |

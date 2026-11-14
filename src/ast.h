@@ -413,6 +413,7 @@ typedef struct {
 struct Stmt {
     StmtKind kind;
     int line, col;
+    bool region; /* ST_FOR / ST_WHILE, set by the checker: each iteration gets its own memory region */
     ExceptClause *except; /* ST_EXPR, ST_LET, ST_ASSIGN: handles a T! value */
     union {
         struct {

@@ -413,7 +413,18 @@ typedef struct {
     const char *recv_name;
     ModuleInfo *mod;
     bool arena_outer; /* the receiver holds memory from outside a with-arena block */
+    Vec(Stmt *) spoil; /* loops that lose their region if the method turns out to change the receiver */
 } Deferred;
+
+/* A loop whose body might get its own region per iteration: it qualifies
+   while nothing inside stores region memory somewhere outside the body. */
+typedef struct {
+    int base; /* locals.len when the body starts */
+    Stmt *loop;
+    bool ok;
+} RegionCand;
+
+typedef Vec(RegionCand) RegionList;
 
 typedef struct {
     StructDecl *s;
@@ -451,6 +462,7 @@ typedef struct {
     struct LambdaCtx *lambda; /* the lambda being checked (innermost) */
     IntList arenas;           /* locals.len where each open `with arena` block starts */
     int unsafe_depth;         /* inside unsafe: blocks */
+    RegionList regions;       /* loops being checked that may get a region per iteration */
     const char *n_self, *n_step, *n_main;
 } Checker;
 
@@ -1081,6 +1093,45 @@ static Mutability mutability(Checker *c, Expr *e, Local **root, bool *self_roote
     }
 }
 
+/* Writing to this (rooted at root / self) could store memory from inside a
+   candidate loop body somewhere that outlives the iteration: those loops
+   don't get a region. With d, only note them (the method may not change it). */
+static void region_escape(Checker *c, Local *root, bool self_rooted, Deferred *d) {
+    for (int k = 0; k < c->regions.len; k++) {
+        RegionCand *rc = &c->regions.items[k];
+        if (!rc->ok) continue;
+        bool outside;
+        if (self_rooted) {
+            outside = c->fn && c->fn->owner && c->fn->owner->is_managed;
+        } else {
+            if (!root || !type_is_managed(root->type)) continue;
+            outside = true;
+            for (int i = c->locals.len - 1; i >= rc->base; i--)
+                if (c->locals.items[i] == root) outside = false;
+        }
+        if (!outside) continue;
+        if (d) vec_push(&d->spoil, rc->loop);
+        else rc->ok = false;
+    }
+}
+
+/* A for/while body starts: it's a candidate for a per-iteration region
+   (not the hidden loops of comprehensions, which fill a result outside). */
+static void region_open(Checker *c, Stmt *loop) {
+    RegionCand rc = {c->locals.len, loop, !(loop->kind == ST_FOR && loop->as.for_.synthetic)};
+    vec_push(&c->regions, rc);
+}
+
+static void region_close(Checker *c, Stmt *loop) {
+    RegionCand rc = c->regions.items[--c->regions.len];
+    loop->region = rc.ok;
+}
+
+/* raise, try or returning a managed value: no region for any open candidate. */
+static void region_spoil_all(Checker *c) {
+    for (int k = 0; k < c->regions.len; k++) c->regions.items[k].ok = false;
+}
+
 /* Inside with arena, could writing to this (rooted at root / self) store
    region memory somewhere that outlives the block? */
 static bool arena_outer(Checker *c, Local *root, bool self_rooted) {
@@ -1708,6 +1759,7 @@ static void check_fn_args(Checker *c, Expr *e, FnDecl *fn, const char *what, boo
                 continue;
             }
             e->as.call.has_var_arg = true;
+            region_escape(c, root, self_rooted, NULL);
             if (arena_outer(c, root, self_rooted)) arena_error(c, name, a->value->line, a->value->col, "pass as var");
             if (self_rooted) {
                 var_self = true;
@@ -1816,6 +1868,8 @@ static void record_method_call(Checker *c, Expr *e, FnDecl *m, Expr *recv) {
     d.mod = c->cur_mod;
     if (!recv) { /* implicit self */
         d.recv = MUT_YES;
+        d.arena_outer = arena_outer(c, NULL, true);
+        region_escape(c, NULL, true, &d);
         if (c->fn) vec_push(&c->fn->self_calls, m);
         vec_push(&c->deferred, d);
         return;
@@ -1824,6 +1878,7 @@ static void record_method_call(Checker *c, Expr *e, FnDecl *m, Expr *recv) {
     bool self_rooted;
     d.recv = mutability(c, recv, &root, &self_rooted, &d.recv_name);
     d.arena_outer = arena_outer(c, root, self_rooted);
+    region_escape(c, root, self_rooted, &d);
     if (self_rooted && c->fn) vec_push(&c->fn->self_calls, m);
     vec_push(&c->deferred, d);
 }
@@ -1879,6 +1934,8 @@ static Type *check_lambda(Checker *c, Expr *e, Type **want_params, int want_n, T
     int saved_loops = c->loop_depth;
     int saved_unsafe = c->unsafe_depth;
     c->unsafe_depth = 0; /* the lambda may run outside the unsafe block */
+    RegionList saved_regions = c->regions; /* nor is it part of the loop around it */
+    memset(&c->regions, 0, sizeof c->regions);
     Expr *saved_allow = c->allow_result_for;
     LambdaCtx lc = {c->locals.len, e, saved_fn, c->lambda};
     c->lambda = &lc;
@@ -1895,6 +1952,8 @@ static Type *check_lambda(Checker *c, Expr *e, Type **want_params, int want_n, T
     c->fn = saved_fn;
     c->loop_depth = saved_loops;
     c->unsafe_depth = saved_unsafe;
+    vec_free(&c->regions);
+    c->regions = saved_regions;
     c->allow_result_for = saved_allow;
 
     if (!fn->ret) fn->ret = is_error(bt) ? &type_error : bt;
@@ -1941,6 +2000,8 @@ static void check_instance_body(Checker *c, FnDecl *inst) {
     bool in_const = c->in_const;
     int loop_depth = c->loop_depth;
     int unsafe_depth = c->unsafe_depth;
+    RegionList regions = c->regions;
+    memset(&c->regions, 0, sizeof c->regions);
     Expr *allow = c->allow_result_for;
     LocalList locals = c->locals;
     IntList scopes = c->scopes;
@@ -1965,6 +2026,8 @@ static void check_instance_body(Checker *c, FnDecl *inst) {
     c->loopvars = loopvars;
     c->fn = fn;
     c->unsafe_depth = unsafe_depth;
+    vec_free(&c->regions);
+    c->regions = regions;
     c->in_const = in_const;
     c->loop_depth = loop_depth;
     c->allow_result_for = allow;
@@ -2248,6 +2311,7 @@ static Type *check_call(Checker *c, Expr *e) {
                         explain_immutable(c, m, rname ? rname : "", obj->line, obj->col,
                                           arena_printf(c->arena, "call '%s()' on", name));
                     if (self_rooted && c->fn) c->fn->writes_self = true;
+                    region_escape(c, root, self_rooted, NULL);
                     if (arena_outer(c, root, self_rooted)) arena_error(c, rname, obj->line, obj->col, arena_printf(c->arena, "call '%s()' on", name));
                     e->as.call.has_var_arg = true;
                 }
@@ -2818,6 +2882,7 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
     case EX_TRY: {
         Expr *x = e->as.try_.operand;
         if (c->in_defer) err(c, e->line, e->col, "'try' can't pass errors out of a deferred block; use except");
+        region_spoil_all(c);
         if (c->arenas.len) err(c, e->line, e->col, "'try' can't pass errors out of 'with arena' (their memory is freed with the block); use except");
         FnDecl *fn = c->fn;
         bool can_propagate = fn_can_fail(c);
@@ -3196,6 +3261,7 @@ static void check_assign(Checker *c, Stmt *s) {
         return;
     }
     if (self_rooted && c->fn) c->fn->writes_self = true;
+    region_escape(c, root, self_rooted, NULL);
     if (arena_outer(c, root, self_rooted)) arena_error(c, name, target->line, target->col, "change");
 
     if (op == TOK_EQ) {
@@ -3322,7 +3388,9 @@ static void check_for(Checker *c, Stmt *s) {
     s->as.for_.local = l;
     vec_push(&c->loopvars, l);
     c->loop_depth++;
+    region_open(c, s);
     check_block(c, &s->as.for_.body);
+    region_close(c, s);
     c->loop_depth--;
     c->loopvars.len--;
     pop_scope(c);
@@ -3367,7 +3435,9 @@ static void check_stmt(Checker *c, Stmt *s) {
     case ST_WHILE:
         check_cond(c, s->as.while_.cond, "while condition");
         c->loop_depth++;
+        region_open(c, s);
         check_block(c, &s->as.while_.body);
+        region_close(c, s);
         c->loop_depth--;
         break;
     case ST_FOR:
@@ -3400,6 +3470,7 @@ static void check_stmt(Checker *c, Stmt *s) {
         }
         Type *ret = fn && fn->ret ? fn->ret : &type_void;
         Type *core = ret->kind == TY_RESULT ? ret->elem : ret;
+        if (v && type_is_managed(core)) region_spoil_all(c);
         if (c->arenas.len && v && type_is_managed(core))
             err(c, s->line, s->col, "can't return %s from inside 'with arena': its memory is freed when the block ends", core->name);
         if (!v) {
@@ -3473,7 +3544,7 @@ static void check_stmt(Checker *c, Stmt *s) {
                 Local *l = r.local;
                 if (l->narrowed_from) explain_immutable(c, MUT_NARROWED, name, s->line, col, "change");
                 else if (!l->is_var) explain_immutable(c, l->is_param ? MUT_PARAM : MUT_IMMUTABLE, name, s->line, col, "change");
-                else if (arena_outer(c, l, false))
+                else if ((region_escape(c, l, false, NULL), arena_outer(c, l, false)))
                     arena_error(c, name, s->line, col, "change");
                 else if (l->type != t->elems[i] && !widens(t->elems[i], l->type))
                     err(c, s->line, col, "'%s' is %s, but this element is %s", name, l->type->name, t->elems[i]->name);
@@ -3527,6 +3598,7 @@ static void check_stmt(Checker *c, Stmt *s) {
     case ST_RAISE: {
         Expr *v = s->as.raise.value;
         if (c->in_defer) err(c, s->line, s->col, "a deferred block can't raise; handle the error inside it with except");
+        region_spoil_all(c);
         if (c->arenas.len) err(c, s->line, s->col, "can't raise inside 'with arena' (the error's memory is freed with the block); handle it with except");
         Type *t = check_expr(c, v, &type_errval);
         if (!is_error(t) && t->kind != TY_ERRVAL && t->kind != TY_TXT)
@@ -3576,6 +3648,8 @@ static void check_const(Checker *c, ConstDecl *cd) {
     IntList arenas = c->arenas;
     struct LambdaCtx *lambda = c->lambda;
     int loop_depth = c->loop_depth;
+    RegionList regions = c->regions;
+    memset(&c->regions, 0, sizeof c->regions);
     memset(&c->locals, 0, sizeof c->locals);
     memset(&c->scopes, 0, sizeof c->scopes);
     memset(&c->loopvars, 0, sizeof c->loopvars);
@@ -3608,6 +3682,8 @@ static void check_const(Checker *c, ConstDecl *cd) {
     c->arenas = arenas;
     c->lambda = lambda;
     c->loop_depth = loop_depth;
+    vec_free(&c->regions);
+    c->regions = regions;
     c->fn = saved_fn;
     c->in_const = saved_const;
     enter_module(c, saved_mod);
@@ -4009,6 +4085,9 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     vec_free(&c->conversions);
     for (int i = 0; i < c->deferred.len; i++) {
         Deferred *d = &c->deferred.items[i];
+        if (d->method->is_mutating)
+            for (int k = 0; k < d->spoil.len; k++) d->spoil.items[k]->region = false;
+        vec_free(&d->spoil);
         if (!d->method->is_mutating) continue;
         d->call->as.call.has_var_arg = true;
         if (d->arena_outer) {
@@ -4029,6 +4108,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     vec_free(&c->scopes);
     vec_free(&c->loopvars);
     vec_free(&c->deferred);
+    vec_free(&c->regions);
     /* 7. constants: computed now, at compile time */
     if (diags->errors == 0) eval_consts(m, arena, diags);
     return diags->errors == 0;

@@ -1,0 +1,13 @@
+# A method that changes self can't be called on self inside with arena.
+
+struct Log:
+    lines: list[txt]
+
+    fn add(x: txt):
+        lines.append(x)
+
+    fn add_many():
+        with arena:
+            add("from inside")
+
+# expect-error: can't call 'add()' on 'self' inside 'with arena'

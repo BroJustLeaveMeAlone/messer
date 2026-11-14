@@ -64,7 +64,7 @@ typedef struct {
 
 struct NoteList {
     Vec(Note) items;
-    int moves, shares, boxes, closures, vcalls;
+    int moves, shares, boxes, closures, vcalls, regions;
 };
 
 static CVal gen_expr(Gen *g, Expr *e);
@@ -1863,9 +1863,89 @@ static void gen_if(Gen *g, Stmt *s, int i) {
     }
 }
 
-static void gen_loop_body(Gen *g, Block *b) {
+/* Could running this allocate managed memory? (Calls might, so they count.) */
+static bool expr_allocates(Expr *e) {
+    if (!e) return false;
+    switch (e->kind) {
+    case EX_CALL: case EX_INTERP: case EX_LIST: case EX_DICT: case EX_COMP: case EX_LAMBDA: case EX_BOX:
+        return true;
+    case EX_TUPLE:
+        if (type_is_managed(e->type)) return true;
+        for (int i = 0; i < e->as.list.items.len; i++)
+            if (expr_allocates(e->as.list.items.items[i])) return true;
+        return false;
+    case EX_BINARY:
+        if (e->as.binary.op == TOK_PLUS && e->as.binary.operand_type &&
+            (e->as.binary.operand_type->kind == TY_TXT || e->as.binary.operand_type->kind == TY_LIST))
+            return true;
+        return expr_allocates(e->as.binary.left) || expr_allocates(e->as.binary.right);
+    case EX_UNARY: return expr_allocates(e->as.unary.operand);
+    case EX_COND: return expr_allocates(e->as.cond.cond) || expr_allocates(e->as.cond.then) || expr_allocates(e->as.cond.els);
+    case EX_FIELD: case EX_SAFE_FIELD: return expr_allocates(e->as.field.object);
+    case EX_INDEX: return e->as.index.index->kind == EX_RANGE || expr_allocates(e->as.index.object) || expr_allocates(e->as.index.index);
+    case EX_TRY: return expr_allocates(e->as.try_.operand);
+    default: return false;
+    }
+}
+
+static bool block_allocates(Block *b);
+
+static bool stmt_allocates(Stmt *s) {
+    if (s->except) return true;
+    switch (s->kind) {
+    case ST_EXPR: return expr_allocates(s->as.expr.expr);
+    case ST_LET: return expr_allocates(s->as.let.init);
+    case ST_ASSIGN:
+        if (s->as.assign.op != TOK_EQ && s->as.assign.operand_type &&
+            (s->as.assign.operand_type->kind == TY_TXT || s->as.assign.operand_type->kind == TY_LIST))
+            return true;
+        return expr_allocates(s->as.assign.value) || expr_allocates(s->as.assign.target);
+    case ST_IF:
+        for (int i = 0; i < s->as.if_.conds.len; i++)
+            if (expr_allocates(s->as.if_.conds.items[i]) || block_allocates(&s->as.if_.blocks.items[i])) return true;
+        return s->as.if_.has_else && block_allocates(&s->as.if_.else_block);
+    case ST_WHILE: return expr_allocates(s->as.while_.cond) || block_allocates(&s->as.while_.body);
+    case ST_FOR: return expr_allocates(s->as.for_.iter) || block_allocates(&s->as.for_.body);
+    case ST_RETURN: return expr_allocates(s->as.ret.value);
+    case ST_MATCH:
+        if (expr_allocates(s->as.match.subject)) return true;
+        for (int i = 0; i < s->as.match.arms.len; i++)
+            if (block_allocates(&s->as.match.arms.items[i].body)) return true;
+        return false;
+    case ST_UNPACK: return expr_allocates(s->as.unpack.value);
+    case ST_DEFER: return block_allocates(&s->as.defer.body);
+    case ST_UNSAFE: return block_allocates(&s->as.unsafe.body);
+    case ST_ARENA: return false; /* has its own region */
+    default: return true;
+    }
+}
+
+static bool block_allocates(Block *b) {
+    for (int i = 0; i < b->len; i++)
+        if (stmt_allocates(b->items[i])) return true;
+    return false;
+}
+
+#define LOOP_REGION_BUDGET 262144 /* bytes per iteration from the region; more comes from the heap */
+
+/* A loop body. When the checker found that nothing made in an iteration
+   outlives it, and the body allocates, each iteration gets a region: its
+   allocations are pointer bumps, freed together when the iteration ends. */
+static void gen_loop_body(Gen *g, Stmt *loop, Block *b) {
     vec_push(&g->loops, g->scopes.len);
-    gen_block(g, b);
+    if (loop->region && block_allocates(b)) {
+        note(g, loop->line, "loop: each iteration gets its own memory region (allocations are pointer bumps, freed together)");
+        if (g->notes && explaining(g)) g->notes->regions++;
+        g->indent++;
+        emit(g, "msr_region_begin_budget(%d);", LOOP_REGION_BUDGET);
+        scope_push(g);
+        vec_push(&g->arena_scopes, g->scopes.len - 1);
+        for (int i = 0; i < b->len; i++) gen_stmt(g, b->items[i]);
+        scope_pop(g, !ends_with_jump(b));
+        g->indent--;
+    } else {
+        gen_block(g, b);
+    }
     g->loops.len--;
 }
 
@@ -1905,7 +1985,7 @@ static void gen_for_each(Gen *g, Stmt *s) {
         emit(g, "msr_txt %s = {%s.ptr + %s, %s, %s.buf};", var, snap, i, n, snap);
         g->indent--;
     }
-    gen_loop_body(g, &s->as.for_.body);
+    gen_loop_body(g, s, &s->as.for_.body);
     emit(g, "}");
     scope_pop(g, true);
     g->indent--;
@@ -1951,7 +2031,7 @@ static void gen_for(Gen *g, Stmt *s) {
         emit(g, "%s %s = %s;", ct, var, it);
         g->indent--;
     }
-    gen_loop_body(g, &s->as.for_.body);
+    gen_loop_body(g, s, &s->as.for_.body);
     emit(g, "}");
     g->indent--;
     emit(g, "}");
@@ -2264,7 +2344,7 @@ static void gen_stmt(Gen *g, Stmt *s) {
     case ST_WHILE:
         if (is_trivial(s->as.while_.cond)) {
             emit(g, "while (%s) {", gen_expr(g, s->as.while_.cond).code);
-            gen_loop_body(g, &s->as.while_.body);
+            gen_loop_body(g, s, &s->as.while_.body);
             emit(g, "}");
         } else {
             emit(g, "for (;;) {");
@@ -2272,7 +2352,7 @@ static void gen_stmt(Gen *g, Stmt *s) {
             const char *c = gen_condition(g, s->as.while_.cond);
             emit(g, "if (!(%s)) break;", c);
             g->indent--;
-            gen_loop_body(g, &s->as.while_.body);
+            gen_loop_body(g, s, &s->as.while_.body);
             emit(g, "}");
         }
         break;
@@ -3299,8 +3379,8 @@ static void write_report(struct NoteList *nl, const CodegenOptions *opts) {
     StrBuf *r = opts->explain;
     qsort(nl->items.items, (size_t)nl->items.len, sizeof(Note), cmp_note);
     for (int i = 0; i < nl->items.len; i++) sb_printf(r, "%s\n", nl->items.items[i].text);
-    sb_printf(r, "\nsummary: %d moved, %d shared, %d boxed, %d closures, %d vtable calls; integer overflow checks %s\n",
-              nl->moves, nl->shares, nl->boxes, nl->closures, nl->vcalls,
+    sb_printf(r, "\nsummary: %d moved, %d shared, %d boxed, %d closures, %d vtable calls, %d loops with regions; integer overflow checks %s\n",
+              nl->moves, nl->shares, nl->boxes, nl->closures, nl->vcalls, nl->regions,
               opts->overflow_checks ? "on (use --release to turn them off)" : "off (--release)");
 }
 

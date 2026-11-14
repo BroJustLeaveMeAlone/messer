@@ -1,0 +1,112 @@
+# Regions the compiler adds by itself: a loop whose iterations keep nothing
+# they allocate gets a fresh region per iteration. Loops that store into
+# something from outside the loop don't, and every program stays correct.
+import text
+
+var total = 0
+for i in 0..1000:                                  # region: only an int leaves
+    words = text.split("w{i} x y {i * 2}", " ")
+    total += len(words) + len(words[0])
+print(total)
+
+var longest = ""
+for w in ["kiwi", "banana", "fig"]:                # no region: stores into longest
+    candidate = w.upper()
+    if len(candidate) > len(longest):
+        longest = candidate
+print(longest)
+
+var out: list[txt] = []
+for i in 0..3:                                     # no region: appends to out
+    out.append("item {i}")
+print(out)
+
+var counts: dict[txt, int] = {}
+for w in ["a", "b", "a"]:                          # no region: writes counts
+    counts[w] = (counts.get(w) ?? 0) + 1
+print(counts)
+
+var rows = 0
+for i in 0..3:                                     # region (outer)
+    var acc: list[txt] = []
+    for j in 0..4:                                 # no region: appends to acc
+        acc.append("{i}-{j}")
+    rows += len(acc)
+print(rows)
+
+fn first_long(xs: list[txt]) -> txt:
+    for x in xs:                                   # no region: returns text
+        t = x.trim()
+        if len(t) > 3:
+            return t
+    return ""
+
+print(first_long(["  ab ", " abcd "]))
+
+var n = 0
+var skipped = 0
+while n < 10:                                      # region, with continue and break
+    n += 1
+    label = "n={n}"
+    if n % 3 == 0:
+        skipped += 1
+        continue
+    if label == "n=8":
+        break
+print(n, skipped)
+
+var big_total = 0
+for round in 0..3:                                 # region: more than the budget per iteration
+    var s = ""
+    for k in 0..40_000:
+        s += "abcdefgh"
+    big_total += len(s)
+print(big_total)
+
+struct Bag:
+    items: list[txt]
+
+    fn add(x: txt):
+        items.append(x)
+
+    fn fill(n: int):
+        for i in 0..n:                             # no region: add() changes self
+            add("v{i}")
+
+var bag = Bag([])
+bag.fill(3)
+print(bag.items)
+
+fn set_first(var xs: list[txt], v: txt):
+    xs[0] = v
+
+var names = ["x", "y"]
+for i in 0..2:                                     # no region: passes names as var
+    set_first(names, "n{i}")
+print(names)
+
+var errors = 0
+for s in ["1", "x", "3"]:                          # region: errors handled inside
+    v = text.parse_int(s) except:
+        errors += 1
+        continue
+    total += v
+print(errors, total)
+
+# expect: 7890
+# expect: BANANA
+# expect: ["item 0", "item 1", "item 2"]
+# expect: {"a": 2, "b": 1}
+# expect: 12
+# expect: abcd
+# expect: 8 2
+# expect: 960000
+# expect: ["v0", "v1", "v2"]
+# expect: ["n1", "y"]
+# expect: 1 7894
+# expect-explain: regions.msr:7: loop: each iteration gets its own memory region
+# expect-explain: regions.msr:30: loop: each iteration gets its own memory region
+# expect-explain: regions.msr:48: loop: each iteration gets its own memory region
+# expect-explain: regions.msr:59: loop: each iteration gets its own memory region
+# expect-explain: regions.msr:89: loop: each iteration gets its own memory region
+# expect-explain: 5 loops with regions

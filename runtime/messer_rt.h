@@ -74,28 +74,45 @@ typedef struct msr_chunk {
 typedef struct msr_region {
     msr_chunk *chunks;
     struct msr_region *outer;
+    size_t used;   /* bytes handed out so far */
+    size_t budget; /* 0: unlimited (with arena); otherwise past this, use the heap */
 } msr_region;
 
+#define MSR_CHUNK 65536
+
 static msr_region *msr_region_top;
+static msr_chunk *msr_chunk_pool;   /* finished regions keep their chunks for the next one */
+static int msr_chunk_pool_n;
+static msr_region *msr_region_pool;
 
 static void *msr_alloc(size_t n) {
-    if (msr_region_top) {
+    msr_region *r = msr_region_top;
+    if (r) {
         size_t need = (sizeof(msr_hdr) + n + 15) & ~(size_t)15;
-        msr_chunk *c = msr_region_top->chunks;
-        if (!c || c->used + need > c->cap) {
-            size_t cap = need > 65536 ? need : 65536;
-            c = malloc(sizeof(msr_chunk) + cap);
-            if (!c) msr_panic("out of memory", 0);
-            c->next = msr_region_top->chunks;
-            c->used = 0;
-            c->cap = cap;
-            msr_region_top->chunks = c;
+        if (!r->budget || r->used + need <= r->budget) {
+            msr_chunk *c = r->chunks;
+            if (!c || c->used + need > c->cap) {
+                if (need <= MSR_CHUNK && msr_chunk_pool) {
+                    c = msr_chunk_pool;
+                    msr_chunk_pool = c->next;
+                    msr_chunk_pool_n--;
+                } else {
+                    size_t cap = need > MSR_CHUNK ? need : MSR_CHUNK;
+                    c = malloc(sizeof(msr_chunk) + cap);
+                    if (!c) msr_panic("out of memory", 0);
+                    c->cap = cap;
+                }
+                c->next = r->chunks;
+                c->used = 0;
+                r->chunks = c;
+            }
+            msr_hdr *h = (msr_hdr *)(c->data + c->used);
+            c->used += need;
+            r->used += need;
+            h->size = n;
+            h->in_region = 1;
+            return h + 1;
         }
-        msr_hdr *h = (msr_hdr *)(c->data + c->used);
-        c->used += need;
-        h->size = n;
-        h->in_region = 1;
-        return h + 1;
     }
     msr_hdr *h = malloc(sizeof(msr_hdr) + (n ? n : 1));
     if (!h) msr_panic("out of memory", 0);
@@ -103,7 +120,6 @@ static void *msr_alloc(size_t n) {
     h->in_region = 0;
     return h + 1;
 }
-
 MSR_FN void msr_free(void *p) {
     if (!p) return;
     msr_hdr *h = (msr_hdr *)p - 1;
@@ -124,25 +140,39 @@ MSR_FN void *msr_realloc(void *p, size_t n) {
     return q;
 }
 
-MSR_FN void msr_region_begin(void) {
-    msr_region *r = malloc(sizeof(msr_region));
-    if (!r) msr_panic("out of memory", 0);
+/* budget 0: everything until the end of the block (with arena). Otherwise
+   (regions the compiler adds to loops) only the first `budget` bytes, so a
+   long iteration can't pile up memory: the rest is freed as usual. */
+MSR_FN void msr_region_begin_budget(size_t budget) {
+    msr_region *r = msr_region_pool;
+    if (r) msr_region_pool = r->outer;
+    else if (!(r = malloc(sizeof(msr_region)))) msr_panic("out of memory", 0);
     r->chunks = NULL;
+    r->used = 0;
+    r->budget = budget;
     r->outer = msr_region_top;
     msr_region_top = r;
 }
+
+MSR_FN void msr_region_begin(void) { msr_region_begin_budget(0); }
 
 MSR_FN void msr_region_end(void) {
     msr_region *r = msr_region_top;
     for (msr_chunk *c = r->chunks; c;) {
         msr_chunk *next = c->next;
-        free(c); /* chunks come from malloc, not msr_alloc */
+        if (c->cap == MSR_CHUNK && msr_chunk_pool_n < 16) { /* keep it for the next region */
+            c->next = msr_chunk_pool;
+            msr_chunk_pool = c;
+            msr_chunk_pool_n++;
+        } else {
+            free(c); /* chunks come from malloc, not msr_alloc */
+        }
         c = next;
     }
     msr_region_top = r->outer;
-    free(r);
+    r->outer = msr_region_pool;
+    msr_region_pool = r;
 }
-
 /* Raw memory for unsafe blocks: alloc[T](n) / free(p). Plain zeroed C
    memory, outside regions and reference counting: the program frees it. */
 MSR_FN void *msr_raw_alloc(int64_t n, size_t size, int line) {
@@ -699,7 +729,10 @@ MSR_FN void msr_native_fail(const char *fmt, ...) {
     msr_txt_release(msr_native_err);
     char *p;
     int64_t n = (int64_t)strlen(buf);
+    msr_region *saved = msr_region_top; /* kept across calls: never region memory */
+    msr_region_top = NULL;
     msr_native_err = msr_txt_new(n, &p);
+    msr_region_top = saved;
     memcpy(p, buf, (size_t)n);
     msr_native_failed = true;
 }

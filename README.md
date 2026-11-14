@@ -59,7 +59,7 @@ Naive recursive `fib(35)` on the development machine:
 | hand-written C, `gcc -O2` | ~0.20 s |
 | Python 3 | ~1.36 s |
 
-## What works today (phases 1–3 are complete, phase 4 is under way)
+## What works today (phases 1–4 are complete)
 
 - **Python-style syntax:** indentation blocks, `#` comments, `and`/`or`/`not`,
   `x if cond else y`, `for i in 0..10` / `1..=10` / `(10..0).step(-2)`
@@ -115,8 +115,8 @@ Naive recursive `fib(35)` on the development machine:
 - **Helpful errors:** every error points at the code (in the right file) and many
   suggest the fix
 
-Coming next (see [DESIGN.md](DESIGN.md) §9): regions the compiler picks by
-itself, then struct-of-arrays layout and SIMD (phase 5) and a native backend.
+Coming next (see [DESIGN.md](DESIGN.md) §9): struct-of-arrays layout, field
+reordering and SIMD (phase 5), then a native x86-64 backend (phase 6).
 
 ## How memory works
 
@@ -130,8 +130,9 @@ every program ends with zero live allocations.
 
 The compiler avoids most of that work: a variable's last use moves its value
 (no counting at all), `s += x` grows text in place, lists and dicts copy only
-when a shared one is changed, and `with arena` turns a whole block's
-allocations into pointer bumps freed at once. `messer explain` shows which of
+when a shared one is changed, loops whose iterations keep nothing get a
+memory region per iteration automatically, and `with arena` does the same for
+any block you choose. `messer explain` shows which of
 these happened where.
 
 ## Project layout

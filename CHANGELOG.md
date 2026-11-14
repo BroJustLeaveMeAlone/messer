@@ -3,7 +3,7 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
-## Phase 4 (in progress)
+## Phase 4
 
 - `--explain` and `messer explain`: a line-by-line report of memory and speed
   decisions (moves, shares and why, boxing, vtable calls, closures, arenas,
@@ -17,6 +17,11 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   for `extern fn`, no bounds or overflow checks inside; pointers can't leave
 - `&T` is gone from the plan: parameters are already borrowed (error explains)
 - `return` inside `unsafe` / `with arena` counts for "returns on every path"
+- Inferred regions: loops whose iterations keep nothing they allocate get a
+  region per iteration automatically (~30% faster text-heavy loops)
+- Region chunks are pooled; regions can have a budget
+- Fixed: a method that changes `self`, called on `self` inside `with arena`,
+  wasn't rejected
 
 ## Phase 3
 
