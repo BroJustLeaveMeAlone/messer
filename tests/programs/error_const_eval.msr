@@ -1,0 +1,31 @@
+# Constants that can't be computed at compile time.
+
+fn boom(n: int) -> int:
+    return 100 // n
+
+fn forever() -> int:
+    var i = 0
+    while true:
+        i += 1
+    return i
+
+fn shout(s: txt):
+    print(s)
+
+fn first(xs: list[int]) -> int:
+    return xs[5]
+
+const A = boom(0)
+const B = forever()
+const C = 9_223_372_036_854_775_807 + 1
+const D = first([1, 2])
+const F = loop_a()
+
+fn loop_a() -> int:
+    return F + 1
+
+# expect-error: constant 'A' can't be computed at compile time: division by zero (in boom
+# expect-error: constant 'B' can't be computed at compile time: more than 50 million steps
+# expect-error: constant 'C' can't be computed at compile time: integer overflow in +
+# expect-error: constant 'D' can't be computed at compile time: index out of range (in first
+# expect-error: constant 'F' can't be computed at compile time: it depends on itself

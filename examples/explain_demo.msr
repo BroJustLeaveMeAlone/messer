@@ -1,0 +1,31 @@
+interface Shape:
+    fn area() -> float
+
+struct Circle:
+    r: float
+
+    fn area() -> float:
+        return 3.14159 * self.r * self.r
+
+fn squares(n: int) -> list[int]:
+    var out: list[int] = []
+    for i in 0..n:
+        out.append(i * i)
+    return out
+
+const TABLE = squares(256)
+
+fn report(names: list[txt]) -> txt:
+    var s = ""
+    for n in names:
+        s += n + ";"
+    return s
+
+shapes: list[Shape] = [Circle(1.0)]
+for sh in shapes:
+    print(sh.area())
+names = ["a", "b"]
+copy = names
+rate = 2
+scale = fn(x: int) => x * rate
+print(report(names), copy, TABLE[3], scale(4))

@@ -102,6 +102,14 @@ struct Local {
     bool by_ref;   /* passed as a pointer: var params and struct params */
     Local *narrowed_from; /* inside `if p:`, the unwrapped p shadows the optional one */
     int id;
+    /* set by codegen's last-use scan (moves instead of copies) */
+    bool movable;      /* declared by `x = e` / `var x = e` / unpacking: owns its value */
+    bool no_move;      /* used by a defer or captured by a lambda */
+    int decl_loops;    /* loops around the declaration */
+    int last_loops;    /* loops around the last use */
+    int last_stmt_uses; /* uses inside the statement of the last use */
+    Expr *last_use;
+    Stmt *last_stmt;
 };
 
 /* ------------------------------------------------------------------ */
@@ -263,6 +271,7 @@ struct Expr {
             int field;
             Builtin builtin;
             Type *conv; /* REF_TYPE */
+            bool overwritten_next; /* set by codegen: the next statement assigns this variable, so this use may move it */
         } name;
         struct {
             TokenKind op;
@@ -566,6 +575,7 @@ struct ConstDecl {
     Expr *value;
     Type *type; /* set by the checker */
     int visit;  /* 0 = unchecked, 1 = in progress, 2 = done */
+    Expr *folded; /* the value computed at compile time (a literal or a list of them) */
 };
 
 /* import geometry [as geo]   /   from geometry import Circle, area */
@@ -585,6 +595,7 @@ struct ModuleInfo {
     Source *src;
     Vec(ImportDecl) imports;
     bool is_root;
+    bool is_std; /* from the standard library (left out of --explain) */
 };
 
 typedef struct {

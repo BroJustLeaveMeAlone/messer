@@ -3,6 +3,17 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
+## Phase 4 (in progress)
+
+- `--explain` and `messer explain`: a line-by-line report of memory and speed
+  decisions (moves, shares and why, boxing, vtable calls, closures, arenas,
+  generic copies, constants); `# expect-explain:` in tests
+- Constants are computed at compile time and may call functions, loop, build
+  lists and use comprehensions; lists of numbers/bools/txt can be constants
+- Moves on last use: no reference counting when a variable's last use stores it
+- `s += x` on text grows in place (building text in a loop is linear)
+- The compiler runs with a 64 MB stack on Windows (deep compile-time recursion)
+
 ## Phase 3
 
 - Generic functions: `fn add(a, b)` (one compiled copy per type combination;

@@ -96,6 +96,7 @@ static const char *c_compiler(void) {
 typedef struct {
     bool release;
     FILE *diag_out; /* where errors are printed */
+    StrBuf *explain; /* --explain report, or NULL */
 } CompileOpts;
 
 /* Source -> C. Returns malloc'd C code, or NULL after printing errors. */
@@ -108,7 +109,7 @@ static char *compile_to_c(const char *path, const CompileOpts *o) {
     if (m.modules.len == 0) {
         fprintf(o->diag_out, "messer: cannot read '%s'\n", path);
     } else if (loaded && check_module(&m, &arena, &diags)) {
-        CodegenOptions co = {!o->release, base_name(path)};
+        CodegenOptions co = {!o->release, base_name(path), o->explain};
         c = codegen_c(&m, &arena, &co);
     } else {
         diags_print(&diags, o->diag_out);
@@ -200,13 +201,17 @@ typedef struct {
     const char *output;
     bool release;
     bool emit_c;
+    bool explain;
     const char *const *run_args;
     int run_argc;
 } BuildArgs;
 
 static int cmd_build(const BuildArgs *a, bool run) {
-    CompileOpts co = {a->release, stderr};
+    StrBuf report = {0};
+    CompileOpts co = {a->release, stderr, a->explain ? &report : NULL};
     char *c = compile_to_c(a->input, &co);
+    if (c && a->explain) fputs(sb_cstr(&report), stdout);
+    sb_free(&report);
     if (!c) return 1;
 
     char *c_path = a->emit_c ? replace_ext(a->output ? a->output : a->input, ".c") : temp_path(".c");
@@ -270,6 +275,7 @@ typedef struct {
     StrList errors;
     StrList panics;
     StrList stderr_has;
+    StrList explain_has; /* # expect-explain: lines the --explain report must contain */
     int exit_code; /* expected exit code when not panicking (default 0) */
 } Expectations;
 
@@ -306,6 +312,8 @@ static void read_expectations(const char *text, Expectations *ex) {
                 vec_push(&ex->panics, copy_n(hash + 14, rest - 14));
             } else if (rest >= 15 && strncmp(hash, "expect-stderr: ", 15) == 0) {
                 vec_push(&ex->stderr_has, copy_n(hash + 15, rest - 15));
+            } else if (rest >= 16 && strncmp(hash, "expect-explain: ", 16) == 0) {
+                vec_push(&ex->explain_has, copy_n(hash + 16, rest - 16));
             } else if (rest >= 13 && strncmp(hash, "expect-exit: ", 13) == 0) {
                 ex->exit_code = atoi(hash + 13);
             }
@@ -359,8 +367,15 @@ static char *run_one_test(const char *path, char **got_out, char **want_out) {
 
     char *diag_path = temp_path(".diag");
     FILE *df = fopen(diag_path, "wb");
-    CompileOpts co = {false, df ? df : stderr};
+    StrBuf report = {0};
+    CompileOpts co = {false, df ? df : stderr, ex.explain_has.len ? &report : NULL};
     char *c = compile_to_c(path, &co);
+    for (int i = 0; i < ex.explain_has.len && c && !fail; i++)
+        if (!strstr(sb_cstr(&report), ex.explain_has.items[i])) {
+            fail = fmt_msg("missing in the --explain report: %s", ex.explain_has.items[i]);
+            *got_out = xstrdup(sb_cstr(&report));
+        }
+    sb_free(&report);
     if (df) fclose(df);
     char *diag = read_normalized(diag_path);
     remove(diag_path);
@@ -376,6 +391,8 @@ static char *run_one_test(const char *path, char **got_out, char **want_out) {
                     *got_out = xstrdup(diag);
                 }
         }
+    } else if (fail) {
+        /* the report was wrong */
     } else if (!c) {
         fail = xstrdup("compile errors");
         *got_out = xstrdup(diag);
@@ -438,6 +455,8 @@ static char *run_one_test(const char *path, char **got_out, char **want_out) {
     for (int i = 0; i < ex.errors.len; i++) free(ex.errors.items[i]);
     for (int i = 0; i < ex.panics.len; i++) free(ex.panics.items[i]);
     for (int i = 0; i < ex.stderr_has.len; i++) free(ex.stderr_has.items[i]);
+    for (int i = 0; i < ex.explain_has.len; i++) free(ex.explain_has.items[i]);
+    vec_free(&ex.explain_has);
     vec_free(&ex.errors);
     vec_free(&ex.panics);
     vec_free(&ex.stderr_has);
@@ -502,6 +521,8 @@ static void usage(FILE *out) {
           "      -o <path>      output file (default: next to the source)\n"
           "      --release      optimize; integer overflow is not checked\n"
           "      --emit-c       keep the generated C code (<output>.c)\n"
+          "      --explain      report memory and performance decisions\n"
+          "  messer explain <file.msr>          only the --explain report\n"
           "  messer check <file.msr>            report errors without compiling\n"
           "  messer test <dir> [filter]         run test programs (# expect: ...)\n"
           "  messer lex <file.msr>              show tokens\n"
@@ -538,6 +559,16 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "parse")) return cmd_parse(argv[2], false);
     if (!strcmp(cmd, "check")) return cmd_parse(argv[2], true);
     if (!strcmp(cmd, "test")) return cmd_test(argv[2], argc > 3 ? argv[3] : NULL);
+    if (!strcmp(cmd, "explain")) { /* the report alone: no C compiler needed */
+        StrBuf report = {0};
+        CompileOpts co = {argc > 3 && !strcmp(argv[3], "--release"), stderr, &report};
+        char *c = compile_to_c(argv[2], &co);
+        if (c) fputs(sb_cstr(&report), stdout);
+        sb_free(&report);
+        int rc = c ? 0 : 1;
+        free(c);
+        return rc;
+    }
 
     if (!strcmp(cmd, "build") || !strcmp(cmd, "run")) {
         bool run = !strcmp(cmd, "run");
@@ -556,6 +587,7 @@ int main(int argc, char **argv) {
             for (; i < argc; i++) {
                 if (!strcmp(argv[i], "--release")) a.release = true;
                 else if (!strcmp(argv[i], "--emit-c")) a.emit_c = true;
+                else if (!strcmp(argv[i], "--explain")) a.explain = true;
                 else if (!strcmp(argv[i], "-o") && i + 1 < argc) a.output = argv[++i];
                 else {
                     fprintf(stderr, "messer: unknown option '%s'\n", argv[i]);

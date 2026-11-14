@@ -1,0 +1,82 @@
+# Constants are computed at compile time: they can call functions, loop and
+# build lists, and the program only contains the finished values.
+
+fn fib(n: int) -> int:
+    var a = 0
+    var b = 1
+    for _ in 0..n:
+        t = a + b
+        a = b
+        b = t
+    return a
+
+fn is_prime(n: int) -> bool:
+    if n < 2:
+        return false
+    var d = 2
+    while d * d <= n:
+        if n % d == 0:
+            return false
+        d += 1
+    return true
+
+fn fact(n: int) -> int:
+    return 1 if n <= 1 else n * fact(n - 1)
+
+const FIB_50 = fib(50)
+const PRIMES = [n for n in 2..60 if is_prime(n)]
+const SQUARES: list[int] = [i * i for i in 0..10]
+const FACT_20 = fact(20)
+const GREETING = "hello " + "world".upper() if false else "hi " + txt(FIB_50)
+const LABEL = "{len(PRIMES)} primes, last {PRIMES[-1]}"
+const HALF = 7 / 2
+const NEG = -(2 ** 62) * 2
+const BYTES: list[u8] = [255, 0, 128]
+const TABLE = build_table()
+const WORDS = ["kiwi", "fig"] + ["apple"]
+const STARS = "*".repeat(3)
+const BIG_SUM = sum([i for i in 0..=1000])
+
+fn build_table() -> list[list[int]]:
+    var rows: list[list[int]] = []
+    for i in 1..4:
+        var row: list[int] = []
+        for j in 1..4:
+            row.append(i * j)
+        rows.append(row)
+    rows[0][0] = -1
+    return rows
+
+print(FIB_50, FACT_20)
+print(PRIMES)
+print(SQUARES, len(SQUARES))
+print(GREETING)
+print(LABEL)
+print(HALF, NEG)
+print(BYTES)
+print(TABLE)
+print(WORDS, STARS, BIG_SUM)
+
+var copy = SQUARES             # constants are values like any other
+copy.append(100)
+print(len(copy), len(SQUARES))
+
+fn lookup(i: int) -> int:
+    return SQUARES[i]
+
+print(lookup(9))
+
+# expect: 12586269025 2432902008176640000
+# expect: [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59]
+# expect: [0, 1, 4, 9, 16, 25, 36, 49, 64, 81] 10
+# expect: hi 12586269025
+# expect: 17 primes, last 59
+# expect: 3.5 -9223372036854775808
+# expect: [255, 0, 128]
+# expect: [[-1, 2, 3], [2, 4, 6], [3, 6, 9]]
+# expect: ["kiwi", "fig", "apple"] *** 500500
+# expect: 11 10
+# expect: 81
+# expect-explain: const_eval.msr:26: const FIB_50 computed at compile time: 12586269025
+# expect-explain: const_eval.msr:27: const PRIMES computed at compile time: a list of 17 items
+# expect-explain: const_eval.msr:31: const LABEL computed at compile time: a text of 18 bytes

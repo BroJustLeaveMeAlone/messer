@@ -1,0 +1,5 @@
+# A lambda can't be a constant.
+
+const E = fn(x: int) => x
+
+# expect-error: lambdas aren't allowed in constants

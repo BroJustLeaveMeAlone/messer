@@ -5,11 +5,13 @@ CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -O2
 
 ifeq ($(OS),Windows_NT)
     EXE = .exe
+    LDFLAGS = -Wl,--stack,67108864
 else
     EXE =
+    LDFLAGS =
 endif
 
-CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/loader.c src/check.c src/codegen.c src/process.c
+CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/loader.c src/check.c src/consteval.c src/codegen.c src/process.c
 HDR  = $(wildcard src/*.h)
 
 MESSER  = build/messer$(EXE)
@@ -22,7 +24,7 @@ TESTS   = build/test_lexer$(EXE)
 all: $(MESSER)
 
 $(MESSER): $(CORE) src/main.c $(HDR) $(RUNTIME) | build
-	$(CC) $(CFLAGS) -Isrc -o $@ $(CORE) src/main.c $(RUNTIME)
+	$(CC) $(CFLAGS) -Isrc -o $@ $(CORE) src/main.c $(RUNTIME) $(LDFLAGS)
 
 # The runtime is compiled into the messer executable as a byte array.
 $(RUNTIME): runtime/messer_rt.h $(EMBED) | build

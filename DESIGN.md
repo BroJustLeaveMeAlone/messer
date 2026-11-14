@@ -417,7 +417,7 @@ Every phase produces a working language.
 | **1** ✅ | Lexer, parser, type inference, functions, structs, control flow, `int/float/bool/txt` | Stack + compiler-inserted refcounting for text | C |
 | **2** ✅ | `list`, `dict`, enums + `match`, `T?`, `T!`, interfaces, modules | Copy-on-write for lists and dicts ✅; + ownership and moves (fewer refcount operations) | C |
 | **3** ✅ | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` ✅ | `with arena` regions ✅ (inferred regions moved to phase 4) | C |
-| **4** | `--explain`, compile-time execution, `unsafe` | + Reuse analysis | C |
+| **4** 🟡 | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis); + inferred regions | C |
 | **5** | Automatic SoA layout, field reordering, SIMD | | C |
 | **6** | Native backend | | NASM x86-64 |
 | **7** | Self-hosting: rewrite the compiler in Messer | | |
@@ -485,11 +485,29 @@ Every phase produces a working language.
   end; the checker proves nothing managed escapes.
 - 63 test programs, all leak-checked.
 
-### 9.4 Not built yet
+### 9.4 Phase 4 so far
 
-Methods on enums, `unsafe`, borrows (`&T`), calling `Type.method()`, `except`
-inside a larger expression, flow-sensitive unwrapping (`if not p: return`),
-inferred regions.
+- **`--explain`** (`messer explain file.msr`, or `build --explain`): every
+  decision that costs or saves memory and time, per line, with reasons, and a
+  summary. Tests can check it with `# expect-explain:`.
+- **Moves on last use:** storing a variable at its last use (or right before
+  it's reassigned) moves the value instead of adding a reference. Besides
+  saving the retain/release pair, the moved value stays uniquely owned, so a
+  later change to it doesn't trigger a copy-on-write copy.
+- **In-place `txt +=`:** a text nobody else holds grows in its own buffer with
+  doubling capacity: building text in a loop went from quadratic to linear
+  (100k appends: 333 ms → 27 ms; 2M appends: over 20 s → 33 ms).
+- **Compile-time constants:** `const` runs real code (functions, loops, lists,
+  comprehensions) in an interpreter inside the compiler; the program contains
+  only the result.
+- 67 test programs, all leak-checked.
+
+### 9.5 Not built yet
+
+`unsafe`, borrows (`&T`), inferred regions, methods on enums, calling
+`Type.method()`, `except` inside a larger expression, flow-sensitive
+unwrapping (`if not p: return`); at compile time: structs, dicts, optionals,
+errors, `match` and float-to-text.
 
 ---
 
@@ -573,3 +591,7 @@ inferred regions.
 | 59 | Lambdas | `fn(x) => expr` (one expression); function types `fn(T) -> R`; parameter types inferred from use | Short and Python-like (but `fn` instead of `lambda`, matching function declarations) |
 | 60 | Closures | Captured variables are copied when the lambda is made and can't be changed by it | Value semantics: no shared mutable state, no surprises, safe to store and pass anywhere |
 | 61 | `with arena` | A dynamic region: every allocation while the block runs (also in called functions) comes from bump-allocated chunks freed at block end; the checker forbids managed values escaping (stores to outer variables, returns, raise/try) | Gives C-arena speed for throwaway work without any unsafety; dynamic scope means library code benefits without changes; refcounting stays on, so values freed early inside the block still behave correctly |
+| 62 | `--explain` | A report built from notes the code generator writes at the moment it decides (move or share, box, closure, arena, generic copy, folded constant), with the reason when the cheap option wasn't possible | The report can't drift from what the compiler really does, and "why wasn't this moved" is the question a user needs answered |
+| 63 | Constants run at compile time | `const` may call any of the program's functions; an interpreter in the compiler runs them, and a constant that can't be computed is a compile error with the reason | §7.3's promise with no new syntax: `const` already means "fixed before the program runs", so making it really computed then (instead of at startup) is the natural meaning. Errors instead of a silent run-time fallback keep `const` predictable |
+| 64 | Moves on last use | Decided per use from a source-order scan: last use at the declaration's loop depth, or a use followed by reassignment; never for parameters, loop/pattern variables, captures or variables used by `defer` | Simple, local and safe rules catch the common cases (`return out`, building a struct, the append-then-reset flush) without a full data-flow analysis; anything uncertain falls back to sharing, which is always correct |
+| 65 | In-place `txt +=` | Grow the buffer when its reference count is 1, otherwise copy | Same idea as copy-on-write lists and Perceus-style reuse: value semantics stay exact, and the common accumulation loop becomes linear |

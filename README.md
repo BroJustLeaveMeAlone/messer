@@ -59,7 +59,7 @@ Naive recursive `fib(35)` on the development machine:
 | hand-written C, `gcc -O2` | ~0.20 s |
 | Python 3 | ~1.36 s |
 
-## What works today (phases 1 and 2 are complete)
+## What works today (phases 1–3 are complete, phase 4 is under way)
 
 - **Python-style syntax:** indentation blocks, `#` comments, `and`/`or`/`not`,
   `x if cond else y`, `for i in 0..10` / `1..=10` / `(10..0).step(-2)`
@@ -79,7 +79,8 @@ Naive recursive `fib(35)` on the development machine:
   printing as `Player(name="Amos", hp=100)`
 - **Mutation is checked:** the compiler infers which methods change their struct
   and only allows calling them on `var` values
-- **Constants:** `const SIZE = 4`
+- **Constants run at compile time:** `const PRIMES = [n for n in 2..100 if is_prime(n)]`
+  calls your function while compiling; the program only contains the finished list
 - **Lists:** `[1, 2, 3]`, `xs[-1]`, `xs[1..3]`, `append`/`pop`/`insert`/`sort`/
   `reverse`, `in`, `+`, `==`, `sum`, `for x in xs`. Copying is cheap and safe:
   copies share memory until one side changes (copy on write)
@@ -97,12 +98,23 @@ Naive recursive `fib(35)` on the development machine:
   methods fits automatically, checked at compile time; `list[Shape]` holds mixed shapes
 - **Modules:** `import geometry` (loads `geometry.msr` next to your file),
   `import geometry as geo`, `from geometry import Circle`; `_names` are private
+- **Generic functions:** leave out parameter types (`fn add(a, b)`) and each use
+  compiles a specialized copy, as fast as hand-typed code
+- **Lambdas and closures:** `nums.map(fn(x) => x * x)`, `filter`, `any`, `all`,
+  function types `fn(int) -> int`
+- **Comprehensions and tuples:** `[x * x for x in xs if x > 0]`, `{k: v for ...}`,
+  `return a, b`, `q, r = divmod(17, 5)`, `enumerate`, `zip`, `d.items()`
+- **`defer`** and **`with arena`** (everything allocated in the block is freed
+  in one go, and the compiler proves nothing escapes)
+- **Standard library** written in Messer: `math`, `text`, `fs`, `time`,
+  `random`, `sys`; `extern fn` calls C directly
+- **`--explain`:** `messer explain app.msr` shows, line by line, what was moved,
+  shared, boxed or computed at compile time, and why
 - **Helpful errors:** every error points at the code (in the right file) and many
   suggest the fix
 
-Coming next (phase 3, see [DESIGN.md](DESIGN.md) §9): generic functions,
-lambdas, comprehensions, tuples, a standard library, and the smarter memory
-tiers (regions with `with arena`, reuse analysis, struct-of-arrays layout).
+Coming next (see [DESIGN.md](DESIGN.md) §9): `unsafe` and borrows, inferred
+regions, then struct-of-arrays layout and SIMD (phase 5) and a native backend.
 
 ## How memory works
 
@@ -114,6 +126,12 @@ at the end of their block, and `return`/`break`/`continue` free everything
 they leave. Nothing is left for a garbage collector. The test suite checks that
 every program ends with zero live allocations.
 
+The compiler avoids most of that work: a variable's last use moves its value
+(no counting at all), `s += x` grows text in place, lists and dicts copy only
+when a shared one is changed, and `with arena` turns a whole block's
+allocations into pointer bumps freed at once. `messer explain` shows which of
+these happened where.
+
 ## Project layout
 
 ```
@@ -121,11 +139,12 @@ src/
   lexer.c     text -> tokens (INDENT/DEDENT, interpolated strings)
   parser.c    tokens -> syntax tree, with error recovery
   loader.c    the main file plus every module it imports
-lib/                  the standard library, written in Messer (math, text, fs, time, random, sys)
   check.c     names, type inference, mutability, errors
-  codegen.c   syntax tree -> C, including all memory management
+  consteval.c runs constants at compile time
+  codegen.c   syntax tree -> C, including all memory management (+ --explain)
   process.c   running gcc and programs (Windows + POSIX)
   main.c      the `messer` command
+lib/                  the standard library, written in Messer (math, text, fs, time, random, sys)
 runtime/messer_rt.h   embedded in every program: text, math, printing, panics
 tools/embed.c         bakes the runtime into the compiler
 tests/                lexer unit tests + Messer test programs

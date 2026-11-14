@@ -203,6 +203,32 @@ MSR_FN msr_txt msr_txt_concat(msr_txt a, msr_txt b) {
     return t;
 }
 
+/* s += b. When nobody else holds s's buffer it grows in place (doubling, so a
+   loop of appends is linear); otherwise a new text is built, as usual. */
+MSR_FN void msr_txt_append(msr_txt *s, msr_txt b) {
+    if (b.len == 0) return;
+    msr_strbuf *buf = s->buf;
+    if (buf && buf->rc == 1 && s->ptr == buf->data && b.buf != buf) {
+        msr_hdr *h = (msr_hdr *)buf - 1;
+        int64_t cap = (int64_t)h->size - (int64_t)sizeof(msr_strbuf) - 1;
+        int64_t need = s->len + b.len;
+        if (need > cap) {
+            int64_t nc = cap * 2 > need ? cap * 2 : need;
+            if (nc < 16) nc = 16;
+            buf = msr_realloc(buf, sizeof(msr_strbuf) + (size_t)nc + 1);
+            s->buf = buf;
+            s->ptr = buf->data;
+        }
+        memcpy(buf->data + s->len, b.ptr, (size_t)b.len);
+        buf->data[need] = '\0';
+        s->len = need;
+        return;
+    }
+    msr_txt t = msr_txt_concat(*s, b);
+    msr_txt_release(*s);
+    *s = t;
+}
+
 MSR_FN bool msr_txt_eq(msr_txt a, msr_txt b) {
     return a.len == b.len && (a.ptr == b.ptr || memcmp(a.ptr, b.ptr, (size_t)a.len) == 0);
 }

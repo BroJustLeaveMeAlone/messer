@@ -3,7 +3,7 @@
 Everything you can write and run today, on one page. Kept in sync with the
 compiler: when a feature lands, it lands here too.
 
-> Version 0.2 (phases 1–2, phase 3 in progress).
+> Version 0.4 (phases 1–3, phase 4 in progress).
 
 ---
 
@@ -17,6 +17,8 @@ compiler: when a feature lands, it lands here too.
 | `messer build file.msr -o out` | Choose the output path. |
 | `messer build file.msr --release` | Optimize (`-O2`) and turn off integer-overflow checks. |
 | `messer build file.msr --emit-c` | Also keep the generated C (`file.c`), to read or debug. |
+| `messer build file.msr --explain` | Build, and print what the compiler decided about memory and speed (see §20b). |
+| `messer explain file.msr` | Only the `--explain` report (no C compiler needed). |
 | `messer check file.msr` | Report errors only; don't compile. Fast. |
 | `messer test dir [filter]` | Run every `.msr` in `dir` against its `# expect` comments (see §19). |
 | `messer lex file.msr` | Show the tokens (debugging the lexer). |
@@ -68,11 +70,33 @@ print("hello {name}")
 | `x: u8 = 200` | Immutable with an explicit type. |
 | `var xs: list[int] = []` | Mutable, explicit type (needed for empty collections). |
 | `x = 6` | Reassign — only if `x` was declared with `var`. |
-| `const MAX = 100` | Compile-time constant (numbers, bools, txt; no function calls). |
+| `const MAX = 100` | Constant, **computed at compile time** (see below). |
 
 - Variables live until the end of their **block** (not the whole function).
   Use `x = a if cond else b` to choose a value.
 - A local may shadow a built-in function name (`sum`, `max`, `input`...).
+
+**Constants run at compile time.** A `const` can call your functions, loop and
+build lists; the compiler runs it and puts only the result in the program, so
+lookup tables cost nothing at run time.
+
+```msr
+fn is_prime(n: int) -> bool:
+    ...
+const PRIMES = [n for n in 2..100 if is_prime(n)]   # a finished list in the program
+const LIMIT = 2 ** 20
+const NAME = "build " + txt(LIMIT)
+```
+
+- A constant holds a number, bool, txt, or a list of those.
+- At compile time you can use: arithmetic and comparisons, `if`/`while`/`for`,
+  your own functions (plain parameters; no methods, `var` parameters, `match`,
+  optionals or errors yet), list literals and comprehensions, `append`, `len`,
+  `abs`, `min`, `max`, `sum`, `contains`, `repeat`, conversions, and
+  interpolation of ints, bools and txt.
+- If it can't be computed, it's a compile error that says why: overflow,
+  division by zero, an index out of range, more than 50 million steps, or
+  something not supported at compile time (`print`, files, float-to-text...).
 
 ---
 
@@ -755,6 +779,7 @@ Put expectations in comments; `messer test dir` checks every `.msr` file in `dir
 | `# expect-panic: text` | must panic (exit 101) with `text` on stderr |
 | `# expect-exit: N` | must exit with code `N` |
 | `# expect-stderr: text` | stderr must contain `text` |
+| `# expect-explain: text` | the `--explain` report must contain `text` |
 
 A test also fails if the program leaks memory.
 
@@ -770,6 +795,13 @@ A test also fails if the program leaks memory.
 - Copies are cheap: lists and dicts share memory until one side changes
   (copy on write), so values never change behind your back.
 - You never write `free`, and there is no garbage collector.
+- **Moves:** when a variable's value is stored somewhere (another variable, a
+  list, a struct, a `return`) at its **last use**, or right before the variable
+  gets a new value, the value is moved: no copy, no reference counting. So
+  `return out`, `Person(name, tags)` and `parts.append(cur)` followed by
+  `cur = ""` cost nothing extra.
+- **`s += x` on text** grows the text in place when nothing else shares it, so
+  building a long text in a loop is linear (2 million appends: ~30 ms).
 
 **`with arena`** (opt in): everything allocated inside the block, including by
 the functions it calls, comes from one memory region that's freed in one go
@@ -795,6 +827,31 @@ The compiler stops anything from outliving the block:
 
 ---
 
+## 20b. `--explain`: what did the compiler decide?
+
+`messer explain file.msr` (or `messer build file.msr --explain`) lists the
+decisions that affect speed and memory, line by line, then a summary
+(from `examples/explain_demo.msr`, shortened):
+
+```
+explain_demo.msr:14: 'out' moved (its last use): no copy, no reference count change
+explain_demo.msr:16: const TABLE computed at compile time: a list of 256 items, filled in before main
+explain_demo.msr:21: txt += in a loop: appends in place while the text isn't shared (no copy per step)
+explain_demo.msr:24: Circle boxed as Shape: one heap copy; its methods are called through a vtable
+explain_demo.msr:26: Shape.area(): dynamic call through a vtable (can't be inlined)
+explain_demo.msr:28: 'names' shared (+1 reference; used again later); a write to either side copies first
+explain_demo.msr:30: closure: copies 'rate' into a heap environment (one allocation)
+
+summary: 3 moved, 2 shared, 1 boxed, 1 closures, 1 vtable calls; integer overflow checks on (use --release to turn them off)
+```
+
+It reports moves and shares (with the reason a value couldn't be moved),
+interface boxing and vtable calls, closures, `with arena` blocks, specialized
+copies of generic functions, and constants computed at compile time. The
+standard library is left out.
+
+---
+
 ## 21. Keywords
 
 `and as break const continue defer elif else enum except extern false fn for from if
@@ -809,6 +866,6 @@ var while with`
 
 | Feature | Phase |
 |---|---|
-| `unsafe`, `&T` borrows, `--explain` | 4 |
+| `unsafe`, `&T` borrows | 4 |
 | Automatic struct-of-arrays, SIMD | 5 |
 | Native x86-64 backend | 6 |

@@ -1,0 +1,118 @@
+# Moves: a variable's last use hands its value over instead of sharing it,
+# and txt += grows the text in place. Values must behave exactly as before.
+
+fn build(n: int) -> list[int]:
+    var out: list[int] = []
+    for i in 0..n:
+        out.append(i * i)
+    return out                       # moved out: no copy
+
+a = build(5)
+var b = a                            # a is used again below: shared
+b.append(99)                         # copy on write: a keeps its value
+print(a, b)
+
+var c = b                            # b's last use: moved
+c.append(100)
+print(c)
+
+struct Person:
+    name: txt
+    tags: list[txt]
+
+label = "dana"
+var tags = ["x"]
+p = Person(label, tags)              # both moved into the struct
+print(p)
+
+var words: list[txt] = []
+var cur = ""
+for ch in "ab cd  e":
+    if ch == " ":
+        if len(cur) > 0:
+            words.append(cur)        # replaced by the next statement: moved
+            cur = ""
+    else:
+        cur += ch
+if len(cur) > 0:
+    words.append(cur)
+print(words, cur)
+
+var s = "start"
+keep = s                             # shared: s changes later
+s += "-more"
+s += s                               # appending a text to itself
+print(keep, s)
+
+var big = ""
+for i in 0..1000:
+    big += "ab"                      # in place: linear, not quadratic
+print(len(big), big[0..6])
+
+t = "  padded  ".trim()
+var u = t
+u += "!"                             # u is a view into a shared buffer: copies
+print("[{t}] [{u}]")
+
+var names = ["amos", "dana"]
+copy = names
+names[0] += "!"
+print(names, copy)
+
+struct Box:
+    label: txt
+
+var bx = Box("box")
+old = bx
+bx.label += "ed"
+print(bx.label, old.label)
+
+fn twice(x: txt) -> list[txt]:
+    return [x, x]
+
+v = "hi"
+print(twice(v), [v, v])
+
+w = "captured"
+f = fn() => w + "!"
+print(f(), w)
+
+fn deferred() -> txt:
+    msg = "bye"
+    defer print("defer sees {msg}")
+    return msg
+
+print(deferred())
+
+var acc: list[list[int]] = []
+for i in 0..3:
+    row = [i, i + 1]
+    acc.append(row)                  # row is declared in the loop: moved
+print(acc)
+
+# expect: [0, 1, 4, 9, 16] [0, 1, 4, 9, 16, 99]
+# expect: [0, 1, 4, 9, 16, 99, 100]
+# expect: Person(name="dana", tags=["x"])
+# expect: ["ab", "cd", "e"] e
+# expect: start start-morestart-more
+# expect: 2000 ababab
+# expect: [padded] [padded!]
+# expect: ["amos!", "dana"] ["amos", "dana"]
+# expect: boxed box
+# expect: ["hi", "hi"] ["hi", "hi"]
+# expect: captured! captured
+# expect: defer sees bye
+# expect: bye
+# expect: [[0, 1], [1, 2], [2, 3]]
+# expect-explain: moves.msr:8: 'out' moved (its last use)
+# expect-explain: moves.msr:11: 'a' shared (+1 reference; used again later)
+# expect-explain: moves.msr:15: 'b' moved (its last use)
+# expect-explain: moves.msr:25: 'label' moved
+# expect-explain: moves.msr:25: 'tags' moved
+# expect-explain: moves.msr:33: 'cur' moved (replaced by the next statement)
+# expect-explain: moves.msr:36: txt += in a loop
+# expect-explain: moves.msr:74: 'v' shared (+1 reference; used again later)
+# expect-explain: moves.msr:74: 'v' shared (+1 reference; used twice in this statement)
+# expect-explain: moves.msr:77: closure: copies 'w'
+# expect-explain: moves.msr:83: 'msg' shared (+1 reference; used by a defer or a lambda)
+# expect-explain: moves.msr:90: 'row' moved

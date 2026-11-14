@@ -97,6 +97,7 @@ static ModuleInfo *load(Loader *L, const char *path, const char *name, bool is_r
             continue;
         }
         im->target = load(L, child, im->module, false);
+        if (im->target && std_lib_dir && strncmp(child, std_lib_dir, strlen(std_lib_dir)) == 0) im->target->is_std = true;
         L->diags->src = src;
         if (!im->target) diag_error(L->diags, im->line, im->col, "can't find module '%s' (looked for %s)", im->module, child);
     }

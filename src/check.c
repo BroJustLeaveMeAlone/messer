@@ -13,6 +13,7 @@
  */
 
 #include "check.h"
+#include "consteval.h"
 
 #include <math.h>
 #include <string.h>
@@ -569,8 +570,8 @@ static bool is_captured(Checker *c, Local *l) {
 
 static Resolved resolve(Checker *c, const char *name) {
     Resolved r = {0};
-    if (!c->in_const) {
-        Local *l = find_local(c, name);
+    {
+        Local *l = find_local(c, name); /* inside a constant only its own (comprehension) variables exist */
         if (l) {
             if (c->lambda) note_capture(c, l);
             r.ref = REF_LOCAL;
@@ -2010,10 +2011,6 @@ static Type *check_call(Checker *c, Expr *e) {
         callee->type = &type_void;
         switch (r.ref) {
         case REF_FN:
-            if (c->in_const) {
-                err(c, e->line, e->col, "constants must be computable at compile time: no function calls");
-                return &type_error;
-            }
             if (r.fn->is_generic) return check_generic_call(c, e, r.fn);
             e->as.call.kind = CALL_FN;
             e->as.call.fn = r.fn;
@@ -2033,10 +2030,6 @@ static Type *check_call(Checker *c, Expr *e) {
             }
             return check_constructor(c, e, r.strukt);
         case REF_BUILTIN:
-            if (c->in_const) {
-                err(c, e->line, e->col, "constants must be computable at compile time: no function calls");
-                return &type_error;
-            }
             return check_builtin(c, e, r.builtin, NULL);
         case REF_TYPE:
             return check_convert(c, e, r.conv);
@@ -2228,8 +2221,6 @@ static Type *check_name(Checker *c, Expr *e) {
     }
     if (c->lambda && c->lambda->outer_fn && c->lambda->outer_fn->owner && find_field(c->lambda->outer_fn->owner, e->as.name.name) >= 0)
         err(c, e->line, e->col, "lambdas can't use the fields of self yet; copy '%s' into a variable first", e->as.name.name);
-    else if (c->in_const && find_local(c, e->as.name.name))
-        err(c, e->line, e->col, "constants can't use variables");
     else if (e->as.name.name == c->n_self)
         err(c, e->line, e->col, "'self' only exists inside methods");
     else if (e->as.name.name == intern_cstr("True") || e->as.name.name == intern_cstr("False"))
@@ -2274,10 +2265,7 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
     case EX_STRING:
         return set(e, &type_txt);
     case EX_INTERP:
-        if (c->in_const) {
-            err(c, e->line, e->col, "string interpolation isn't allowed in constants");
-            return set(e, &type_error);
-        }
+
         for (int i = 0; i < e->as.interp.parts.len; i++) {
             InterpPart *p = &e->as.interp.parts.items[i];
             if (!p->expr) continue;
@@ -2644,10 +2632,7 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
     case EX_COMP: {
         /* [elem for x in xs if c] is checked (and later compiled) as a loop that
            adds each element to a hidden result variable */
-        if (c->in_const) {
-            err(c, e->line, e->col, "comprehensions aren't allowed in constants");
-            return set(e, &type_error);
-        }
+
         static int counter;
         push_scope(c);
         Local *res = new_local(c, intern_cstr(arena_printf(c->arena, "__comp%d", ++counter)), NULL, true, e->line, e->col);
@@ -3420,6 +3405,11 @@ static void check_block(Checker *c, Block *b) {
 /* Declarations                                                        */
 /* ------------------------------------------------------------------ */
 
+static bool const_type_ok(Type *t) {
+    if (t->kind == TY_LIST) return const_type_ok(t->elem);
+    return t->kind == TY_INT || t->kind == TY_FLOAT || t->kind == TY_BOOL || t->kind == TY_TXT;
+}
+
 static void check_const(Checker *c, ConstDecl *cd) {
     if (cd->visit == 2) return;
     if (cd->visit == 1) {
@@ -3432,8 +3422,23 @@ static void check_const(Checker *c, ConstDecl *cd) {
     enter_module(c, cd->mod);
     FnDecl *saved_fn = c->fn;
     bool saved_const = c->in_const;
+    /* a constant may be checked in the middle of a function: it sees none of
+       that function's variables, only its own comprehension variables */
+    LocalList locals = c->locals;
+    IntList scopes = c->scopes;
+    LocalList loopvars = c->loopvars;
+    IntList arenas = c->arenas;
+    struct LambdaCtx *lambda = c->lambda;
+    int loop_depth = c->loop_depth;
+    memset(&c->locals, 0, sizeof c->locals);
+    memset(&c->scopes, 0, sizeof c->scopes);
+    memset(&c->loopvars, 0, sizeof c->loopvars);
+    memset(&c->arenas, 0, sizeof c->arenas);
+    c->lambda = NULL;
+    c->loop_depth = 0;
     c->fn = NULL;
     c->in_const = true;
+    push_scope(c);
     Type *t;
     if (cd->ann) {
         t = resolve_type(c, cd->ann);
@@ -3442,11 +3447,21 @@ static void check_const(Checker *c, ConstDecl *cd) {
     } else {
         t = check_expr(c, cd->value, NULL);
     }
-    if (!is_error(t) && t->kind != TY_INT && t->kind != TY_FLOAT && t->kind != TY_BOOL && t->kind != TY_TXT) {
-        err(c, cd->line, cd->col, "constants can hold numbers, bools and txt (for now), not %s", t->name);
+    if (!is_error(t) && !const_type_ok(t)) {
+        err(c, cd->line, cd->col, "constants can hold numbers, bools, txt and lists of them, not %s", t->name);
         t = &type_error;
     }
     cd->type = t;
+    vec_free(&c->locals);
+    vec_free(&c->scopes);
+    vec_free(&c->loopvars);
+    vec_free(&c->arenas);
+    c->locals = locals;
+    c->scopes = scopes;
+    c->loopvars = loopvars;
+    c->arenas = arenas;
+    c->lambda = lambda;
+    c->loop_depth = loop_depth;
     c->fn = saved_fn;
     c->in_const = saved_const;
     enter_module(c, saved_mod);
@@ -3844,5 +3859,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     vec_free(&c->scopes);
     vec_free(&c->loopvars);
     vec_free(&c->deferred);
+    /* 7. constants: computed now, at compile time */
+    if (diags->errors == 0) eval_consts(m, arena, diags);
     return diags->errors == 0;
 }

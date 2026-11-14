@@ -23,12 +23,13 @@ executable that depends only on the C standard library.
 
 | File | Job |
 |---|---|
-| `src/main.c` | The `messer` command: run, build, check, test, lex, parse. |
+| `src/main.c` | The `messer` command: run, build, check, explain, test, lex, parse. |
 | `src/loader.c` | Loads the main file and every module it imports (once each), detects cycles. |
 | `src/lexer.c` | Text → tokens. Python-style INDENT/DEDENT/NEWLINE, interpolated strings, bracket tracking. |
 | `src/parser.c` | Tokens → syntax tree (AST). Recursive descent + precedence climbing, error recovery. |
 | `src/ast.h`, `src/ast.c` | The tree's types; `ast_dump` for `messer parse`. |
 | `src/check.c` | Names, types, inference, mutability, exhaustiveness. Annotates the tree. |
+| `src/consteval.c` | Runs every `const` at compile time (a small interpreter) and stores the result. |
 | `src/codegen.c` | Checked tree → C, including every memory retain/release. |
 | `src/process.c` | Running gcc and programs (Windows and POSIX), temp files. |
 | `src/common.c` | Arena allocator, growable arrays, string builder, interning, diagnostics. |
@@ -182,7 +183,23 @@ value first if a later argument contains a call.
 - Managed values: `txt`, lists, dicts, `Error`, `T!`, interfaces, and anything
   holding them.
 - Storing (variable, field, element, return) needs an **owned** value:
-  `gen_owned` moves a fresh temporary or retains a borrowed one.
+  `gen_owned` moves a fresh temporary or retains a borrowed one. A variable read
+  at its last use is **moved** instead: `_tN = v_x; v_x = (T){0};` (no retain
+  now; the release at the end of the block sees an empty value and does
+  nothing).
+- **Last-use scan** (`scan_fn`, run per function before generating it): walks
+  the body in source order and records, per `Local`, the last use, the loops
+  around it and around the declaration, and how many uses its statement has.
+  A use may move when it is the last one, at the same loop depth as the
+  declaration (no later iteration reads it), the only use in its statement,
+  and the variable owns its value (declared by `=`/`var`/unpacking, not a
+  parameter, loop or pattern variable, not captured, not used by a `defer`, not
+  unwrapped by `if p:`). `mark_overwrite` adds the other case: a use followed by
+  a statement that assigns the variable (`parts.append(cur)` then `cur = ""`)
+  moves too, even in a loop. `no_move_reason` gives `--explain` its reasons.
+- `s += x` on txt calls `msr_txt_append`, which grows the buffer in place when
+  its reference count is 1 (doubling the capacity, stored in the allocation
+  header), and builds a new text otherwise.
 - Temporaries are released at the end of their statement (`stmt_begin` /
   `stmt_end`); variables when their block ends (`scope_push` / `scope_pop`).
 - Leaving scopes goes through `unwind_to`: for each scope left (innermost first)
@@ -201,6 +218,12 @@ value first if a later argument contains a call.
   rejects stores of managed values into anything declared outside the block,
   managed returns, `raise` and `try` inside it.
 
+**`--explain`:** `CodegenOptions.explain` turns on `note()` calls at each
+decision (moves and shares, boxing, vtable calls, closures, arenas, generic
+copies, folded constants). Notes carry the module's load order and the line;
+`write_report` sorts them and adds a summary. Modules from the standard library
+(`ModuleInfo.is_std`, set by the loader) are left out.
+
 **Per-type helpers** (generated only for types the program uses): lists get
 `alloc/len/retain/release/unique/push/at/at_mut/pop/insert/slice/concat/sort/repr/eq`;
 dicts get an ordered hash table; enums, optionals, results and interfaces get
@@ -209,6 +232,33 @@ retain/release/repr/eq as needed.
 **Control flow:** `match` becomes an `if`/`else if` chain (so `break` still exits
 the loop). Conditions with temporaries are computed into a bool first. Ranges
 with a step use an overflow-safe loop.
+
+---
+
+## 7b. Compile-time constants (`consteval.c`)
+
+After a successful check, `eval_consts` runs each constant's expression with a
+tree-walking interpreter and stores the result as a literal expression in
+`ConstDecl.folded` (`EX_INT`/`EX_FLOAT`/`EX_BOOL`/`EX_STRING`, or `EX_LIST` of
+them). Codegen then emits numbers and bools as `static const` C initializers,
+txt as a static literal (no allocation), and lists as a literal built before
+`main`.
+
+- Values: `Value` (int bits + type, double, bool, txt in the arena, `VList`).
+  Lists are copied when stored, so changing one in place is always safe.
+- Frames are `(Local *, Value)` slots; calls get a fresh frame. Supported:
+  numbers, bools, txt, lists; `if`/`while`/`for` (ranges, lists, txt), `break`,
+  `continue`, `return`; user functions with plain parameters; comprehensions;
+  `len`, `abs`, `min`, `max`, `sum`, `append`, `contains`, `repeat`,
+  conversions; interpolation of ints, bools and txt.
+- Arithmetic follows the runtime exactly (checked overflow per integer type via
+  128-bit math, Python-style `//` and `%`, `/` gives a float).
+- Anything else, a panic, more than 50 million steps, recursion deeper than
+  1000 calls, or a constant that depends on itself through a function is a
+  compile error naming the constant and where it failed. The checker no
+  longer limits what a constant's expression may contain (only lambdas and
+  struct constructors are rejected); a constant is checked with the
+  surrounding function's variables hidden.
 
 ---
 

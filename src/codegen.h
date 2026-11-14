@@ -6,6 +6,7 @@
 typedef struct {
     bool overflow_checks; /* integer overflow panics (debug builds) */
     const char *source_name; /* shown in panic messages */
+    StrBuf *explain;         /* if set: the --explain report is written here */
 } CodegenOptions;
 
 /* Generate a complete, self-contained C program for a checked module.
