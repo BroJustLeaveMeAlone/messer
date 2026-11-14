@@ -98,11 +98,6 @@ static void sync(Parser *p) {
     p->panicking = false;
 }
 
-static void unsupported(Parser *p, Token *t, const char *what, int phase) {
-    /* "'match' is ..." but "enums are ..." */
-    bool plural = what[strlen(what) - 1] != '\'';
-    error_tok(p, t, "%s %s not supported yet (planned for phase %d)", what, plural ? "are" : "is", phase);
-}
 
 static const char *tok_name(Token *t) { return intern(t->start, (size_t)t->length); }
 
@@ -589,7 +584,15 @@ static Expr *parse_postfix(Parser *p, Expr *e) {
             advance(p);
             Expr *ix = new_expr(p, EX_INDEX, t->line, t->col);
             ix->as.index.object = e;
-            ix->as.index.index = parse_expr(p);
+            if (check(p, TOK_DOTDOT) || check(p, TOK_DOTDOTEQ)) { /* xs[..3]: from the start */
+                Token *op = advance(p);
+                Expr *r = new_expr(p, EX_RANGE, op->line, op->col);
+                r->as.range.inclusive = op->kind == TOK_DOTDOTEQ;
+                r->as.range.hi = check(p, TOK_RBRACKET) ? NULL : parse_expr(p);
+                ix->as.index.index = r;
+            } else {
+                ix->as.index.index = parse_expr(p);
+            }
             expect(p, TOK_RBRACKET, "']'");
             e = ix;
         } else {
@@ -665,7 +668,7 @@ static Expr *parse_binary(Parser *p, int min_prec) {
         if (op->kind == TOK_DOTDOT || op->kind == TOK_DOTDOTEQ) {
             Expr *r = new_expr(p, EX_RANGE, op->line, op->col);
             r->as.range.lo = left;
-            r->as.range.hi = parse_binary(p, prec + 1);
+            r->as.range.hi = check(p, TOK_RBRACKET) ? NULL : parse_binary(p, prec + 1); /* xs[2..]: to the end */
             r->as.range.inclusive = op->kind == TOK_DOTDOTEQ;
             left = r;
             continue;
@@ -1041,7 +1044,9 @@ static void parse_statement(Parser *p, Block *out) {
         compound = true;
         break;
     }
-    case TOK_FN: unsupported(p, t, "nested functions", 3); break;
+    case TOK_FN:
+        error_tok(p, t, "functions can't be declared inside functions; use a lambda (name = fn(x) => ...) or a top-level function");
+        break;
     case TOK_STRUCT: case TOK_CONST: case TOK_IMPORT: case TOK_FROM: case TOK_ENUM:
     case TOK_INTERFACE: case TOK_AT:
         error_tok(p, t, "'%.*s' must be at the top level of the file, not inside a block", t->length, t->start);
@@ -1096,10 +1101,7 @@ static FnDecl *parse_fn(Parser *p, StructDecl *owner, bool header_only) {
                 return NULL;
             }
             if (accept(p, TOK_COLON)) prm.type_expr = parse_type(p);
-            if (check(p, TOK_EQ)) {
-                unsupported(p, cur(p), "default parameter values", 2);
-                return NULL;
-            }
+            if (accept(p, TOK_EQ)) prm.default_value = parse_expr(p);
             vec_push(&fn->params, prm);
         } while (accept(p, TOK_COMMA));
     }
@@ -1262,7 +1264,7 @@ static EnumDecl *parse_enum(Parser *p) {
             advance(p);
             expect(p, TOK_NEWLINE, "end of line");
         } else if (t->kind == TOK_FN) {
-            unsupported(p, t, "methods on enums", 3);
+            error_tok(p, t, "enums can't have methods yet; write a function that takes the enum and uses match");
         } else {
             error_tok(p, t, "expected a variant (e.g. Circle(r: float) or Empty) in enum %s, found %s", ed->name,
                       describe(p, t));

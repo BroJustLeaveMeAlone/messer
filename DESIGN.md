@@ -510,6 +510,14 @@ Every phase produces a working language.
   allocation per iteration: 694 → 485 ms.
 - 71 test programs, all leak-checked.
 
+### 9.4b Testing round
+
+Edge-case probes (numbers, text, collections, gotchas from other languages,
+memory) and a benchmark suite against C, Node and Python (`bench/`). Fixed:
+quadratic `text.split`, silent crashes on stack overflow, double lookups in
+list updates and dicts, missing default/keyword arguments and open-ended
+slices. Result: ~1.13× C on average, 81 test programs.
+
 ### 9.5 Not built yet
 
 Regions for whole functions or call trees (only loop iterations get them so
@@ -607,3 +615,6 @@ errors, `match` and float-to-text.
 | 66 | `unsafe` | A lexical block where `ptr[T]` values, `alloc`/`free`, unchecked indexing and wrapping arithmetic are allowed; pointers can never leave the block (not returned, stored, captured or passed to Messer functions; only to `extern fn`) | Gives C-level control and C interop where someone asks for it, while the rest of the program keeps every guarantee: unsafety can't spread through values, and functions called from the block stay checked |
 | 67 | No `&T` borrows | Dropped from the plan | Every parameter is already a read-only borrow (no copy, no reference count) and `var` parameters cover mutation, so `&T` would add syntax with no new meaning. `&T` in a type now gets an error that says so |
 | 68 | Inferred regions for loops | Each iteration of a loop gets its own region when the `with arena` escape rules hold for its body (checked silently, per loop) and the body allocates; regions have a 256 KB budget, after which memory comes from the heap; finished regions return their chunks to a pool | Loop iterations are where values most often "die together" (§6.2 tier 1). Reusing the arena checker makes the inference exactly as safe as `with arena`. The budget bounds memory for long iterations, and pooling makes a region per iteration cheap enough to win even on tiny loops |
+| 69 | Default values evaluated per call | A parameter's default is generated at each call that leaves it out; keyword arguments reorder to parameter order | Python evaluates defaults once, which makes `def f(xs=[])` share one list across calls, one of its best-known traps. Fresh evaluation is what people expect, and with value semantics it costs nothing extra |
+| 70 | ASCII flag on text buffers | Each buffer lazily records whether it's all ASCII; then character positions are byte positions | Characters (not bytes) stay the unit users see, without paying the UTF-8 walk on the common case. Found by benchmarking: a split over 8 MB of text was quadratic |
+| 71 | Crashes become panics | Stack overflow and bad pointers are caught, output is flushed, and a panic message is printed; programs get an 8 MB stack on Windows too | A silent exit code with lost output was the worst failure mode found in testing |

@@ -1,0 +1,17 @@
+size = 1200
+var inside = 0
+for py in 0..size:
+    ci = 2.0 * float(py) / float(size) - 1.0
+    for px in 0..size:
+        cr = 2.0 * float(px) / float(size) - 1.5
+        var zr = 0.0
+        var zi = 0.0
+        var k = 0
+        while k < 50 and zr * zr + zi * zi <= 4.0:
+            t = zr * zr - zi * zi + cr
+            zi = 2.0 * zr * zi + ci
+            zr = t
+            k += 1
+        if k == 50:
+            inside += 1
+print(inside)

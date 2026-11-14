@@ -1,0 +1,42 @@
+# Default parameter values and keyword arguments.
+
+fn greet(name: txt, greeting: txt = "hello", times: int = 1) -> txt:
+    return "{greeting}, {name}".repeat(times)
+
+print(greet("dana"))
+print(greet("dana", "hi"))
+print(greet("dana", times = 2))
+print(greet(greeting = "yo", name = "amos"))
+
+# Python's mutable default bug can't happen: the default is new every call
+fn add_item(x: int, into: list[int] = []) -> list[int]:
+    var xs = into
+    xs.append(x)
+    return xs
+
+print(add_item(1), add_item(2), add_item(3, [9]))
+
+struct Counter:
+    n: int
+
+    fn bump(by: int = 1) -> int:
+        n += by
+        return n
+
+var c = Counter(0)
+print(c.bump(), c.bump(5), c.bump(by = 10))
+
+const LIMIT = 3
+fn tries(n: int = LIMIT * 2) -> int:
+    return n
+print(tries(), tries(1))
+const T = tries()
+print(T)
+# expect: hello, dana
+# expect: hi, dana
+# expect: hello, danahello, dana
+# expect: yo, amos
+# expect: [1] [2] [9, 3]
+# expect: 1 6 16
+# expect: 6 1
+# expect: 6

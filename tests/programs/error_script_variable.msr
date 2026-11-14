@@ -1,0 +1,7 @@
+RATE = 3
+fn f() -> int:
+    return RATE
+print(f())
+
+# expect-error: undefined name 'RATE': top-level variables belong to the script
+# expect-error: make it a constant (const RATE = ...)

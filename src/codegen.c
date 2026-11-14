@@ -1744,8 +1744,8 @@ static CVal gen_expr(Gen *g, Expr *e) {
             CVal bv[2];
             if (has_call(ix)) o = materialize(g, o, obj->type);
             gen_args(g, bounds, 2, bv, false);
-            const char *a = cast(g, bv[0].code, bounds[0]->type, &type_i64);
-            const char *b = cast(g, bv[1].code, bounds[1]->type, &type_i64);
+            const char *a = bounds[0] ? cast(g, bv[0].code, bounds[0]->type, &type_i64) : "INT64_C(0)";
+            const char *b = bounds[1] ? cast(g, bv[1].code, bounds[1]->type, &type_i64) : "INT64_MAX";
             if (is_list) return hoist(g, obj->type, F("%s__slice(%s, %s, %s)", list_name(g, obj->type), o.code, a, b), true);
             return val(F("msr_txt_slice(%s, %s, %s)", o.code, a, b), false); /* a view: borrowed */
         }
@@ -1867,7 +1867,24 @@ static void gen_if(Gen *g, Stmt *s, int i) {
 static bool expr_allocates(Expr *e) {
     if (!e) return false;
     switch (e->kind) {
-    case EX_CALL: case EX_INTERP: case EX_LIST: case EX_DICT: case EX_COMP: case EX_LAMBDA: case EX_BOX:
+    case EX_CALL:
+        if (e->as.call.kind == CALL_BUILTIN) {
+            switch (e->as.call.builtin) { /* these never allocate */
+            case BI_LEN: case BI_ABS: case BI_MIN: case BI_MAX: case BI_CONTAINS: case BI_STARTS_WITH:
+            case BI_ENDS_WITH: case BI_GET: case BI_ASSERT:
+                for (int i = 0; i < e->as.call.args.len; i++)
+                    if (expr_allocates(e->as.call.args.items[i].value)) return true;
+                return expr_allocates(e->as.call.receiver);
+            default: return true;
+            }
+        }
+        if (e->as.call.kind == CALL_CONVERT && e->as.call.conv->kind != TY_TXT) {
+            for (int i = 0; i < e->as.call.args.len; i++)
+                if (expr_allocates(e->as.call.args.items[i].value)) return true;
+            return false;
+        }
+        return true;
+    case EX_INTERP: case EX_LIST: case EX_DICT: case EX_COMP: case EX_LAMBDA: case EX_BOX:
         return true;
     case EX_TUPLE:
         if (type_is_managed(e->type)) return true;
@@ -2093,6 +2110,11 @@ static void gen_assign(Gen *g, Stmt *s) {
     default: bin = TOK_SHR; break;
     }
     Type *ot = s->as.assign.operand_type;
+    if (strstr(lv, "__at_mut") && !has_call(value)) { /* xs[i].f += v: find the element once, not twice */
+        const char *p = new_tmp(g);
+        emit(g, "%s *%s = &%s;", ctype(g, tt), p, lv);
+        lv = F("(*%s)", p);
+    }
     CVal rv = gen_expr(g, value);
     Type *rt = (bin == TOK_SHL || bin == TOK_SHR) ? value->type : ot;
     const char *code = binop(g, bin, ot, cast(g, lv, tt, ot), cast(g, rv.code, value->type, rt), s->line);
@@ -2805,7 +2827,7 @@ static void emit_list_helpers(Gen *g, Type *lt) {
     emit(g, "    msr_live_bufs++;");
     emit(g, "    return l;");
     emit(g, "}");
-    emit(g, "static int64_t %s__len(%s l) { return l.b ? l.b->len : 0; }", L, L);
+    emit(g, "static inline int64_t %s__len(%s l) { return l.b ? l.b->len : 0; }", L, L);
     emit(g, "static void %s__retain(%s *l) { if (l->b) l->b->rc++; }", L, L);
 
     emit(g, "static void %s__release(%s *l) {", L, L);
@@ -2840,8 +2862,8 @@ static void emit_list_helpers(Gen *g, Type *lt) {
     g->indent--;
     emit(g, "}");
 
-    emit(g, "static void %s__unique(%s *l) {", L, L);
-    emit(g, "    if (l->b && l->b->rc > 1) {");
+    emit(g, "static inline void %s__unique(%s *l) {", L, L);
+    emit(g, "    if (__builtin_expect(l->b && l->b->rc > 1, 0)) {");
     emit(g, "        %s n = %s__copy(l->b->data, l->b->len, l->b->cap);", L, L);
     emit(g, "        l->b->rc--;");
     emit(g, "        *l = n;");
@@ -2864,12 +2886,12 @@ static void emit_list_helpers(Gen *g, Type *lt) {
     emit(g, "    %s__reserve(l, 1);", L);
     emit(g, "    l->b->data[l->b->len++] = v;");
     emit(g, "}");
-    emit(g, "static %s *%s__at_raw(%s l, int64_t i) { return &l.b->data[i < 0 ? i + l.b->len : i]; }", E, L, L);
-    emit(g, "static %s *%s__at_mut_raw(%s *l, int64_t i) { %s__unique(l); return &l->b->data[i < 0 ? i + l->b->len : i]; }", E, L, L, L);
-    emit(g, "static %s *%s__at(%s l, int64_t i, int line) {", E, L, L);
+    emit(g, "static inline %s *%s__at_raw(%s l, int64_t i) { return &l.b->data[i < 0 ? i + l.b->len : i]; }", E, L, L);
+    emit(g, "static inline %s *%s__at_mut_raw(%s *l, int64_t i) { %s__unique(l); return &l->b->data[i < 0 ? i + l->b->len : i]; }", E, L, L, L);
+    emit(g, "static inline %s *%s__at(%s l, int64_t i, int line) {", E, L, L);
     emit(g, "    return &l.b->data[msr_index(i, %s__len(l), line)];", L);
     emit(g, "}");
-    emit(g, "static %s *%s__at_mut(%s *l, int64_t i, int line) {", E, L, L);
+    emit(g, "static inline %s *%s__at_mut(%s *l, int64_t i, int line) {", E, L, L);
     emit(g, "    int64_t k = msr_index(i, %s__len(*l), line);", L);
     emit(g, "    %s__unique(l);", L);
     emit(g, "    return &l->b->data[k];");
@@ -3001,7 +3023,7 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "    if (cap < 4) cap = 4;");
     emit(g, "    %s d;", D);
     emit(g, "    d.b = msr_alloc(sizeof(%s_buf) + (size_t)cap * sizeof(%s_ent));", D, D);
-    emit(g, "    d.b->rc = 1; d.b->len = 0; d.b->n = 0; d.b->cap = cap; d.b->icap = 8;");
+    emit(g, "    d.b->rc = 1; d.b->len = 0; d.b->n = 0; d.b->cap = cap; d.b->icap = 8; d.b->last = -1;");
     emit(g, "    while (d.b->icap < cap * 2) d.b->icap *= 2;");
     emit(g, "    d.b->index = msr_alloc((size_t)d.b->icap * sizeof(int64_t));");
     emit(g, "    memset(d.b->index, 0xFF, (size_t)d.b->icap * sizeof(int64_t));");
@@ -3029,12 +3051,15 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "}");
 
     emit(g, "static int64_t %s__find(%s d, %s k) {", D, D, K);
+    /* d[k] = d.get(k) + 1, `if k in d: d[k] ...`: the same key twice in a row costs one hash */
+    emit(g, "    if (d.b && d.b->last >= 0 && d.b->last < d.b->n && d.b->e[d.b->last].alive && %s) return d.b->last;",
+         eq_code(g, kt, "d.b->e[d.b->last].key", "k"));
     emit(g, "    if (!d.b) return -1;");
     emit(g, "    uint64_t mask = (uint64_t)d.b->icap - 1;");
     emit(g, "    for (uint64_t i = %s__hash(k) & mask;; i = (i + 1) & mask) {", D);
     emit(g, "        int64_t x = d.b->index[i];");
     emit(g, "        if (x == -1) return -1;");
-    emit(g, "        if (x >= 0 && %s) return x;", eq_code(g, kt, "d.b->e[x].key", "k"));
+    emit(g, "        if (x >= 0 && %s) return d.b->last = x;", eq_code(g, kt, "d.b->e[x].key", "k"));
     emit(g, "    }");
     emit(g, "}");
     emit(g, "static void %s__index_put(%s_buf *b, int64_t x) {", D, D);
@@ -3048,6 +3073,7 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "    for (int64_t i = 0; i < b->n; i++)");
     emit(g, "        if (b->e[i].alive) b->e[j++] = b->e[i];");
     emit(g, "    b->n = j;");
+    emit(g, "    b->last = -1;");
     emit(g, "    int64_t icap = 8;");
     emit(g, "    while (icap < b->cap * 2) icap *= 2;");
     emit(g, "    if (icap != b->icap) {");
@@ -3467,7 +3493,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
         Type *dt = dict_type_at(i);
         const char *D = ctype(g, dt);
         emit(g, "typedef struct { %s key; %s val; bool alive; } %s_ent;", ctype(g, dt->key), ctype(g, dt->elem), D);
-        emit(g, "struct %s_buf { int64_t rc, len, n, cap, icap; int64_t *index; %s_ent e[]; };", D, D);
+        emit(g, "struct %s_buf { int64_t rc, len, n, cap, icap, last; int64_t *index; %s_ent e[]; };", D, D); /* last: entry of the latest lookup */
     }
     emit(g, "");
 

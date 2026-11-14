@@ -190,6 +190,8 @@ MSR_FN void msr_raw_free(void *p) { free(p); }
 
 typedef struct msr_strbuf {
     int64_t rc;
+    int64_t len;   /* bytes of text in data */
+    int64_t ascii; /* -1: not known yet, 0: has non-ASCII bytes, 1: all ASCII (then characters = bytes) */
     char data[];
 } msr_strbuf;
 
@@ -218,6 +220,8 @@ MSR_FN void msr_txt_release(msr_txt s) {
 MSR_FN msr_txt msr_txt_new(int64_t len, char **out) {
     msr_strbuf *b = msr_alloc(sizeof(msr_strbuf) + (size_t)len + 1);
     b->rc = 1;
+    b->len = len;
+    b->ascii = -1;
     b->data[len] = '\0';
     msr_live_bufs++;
     *out = b->data;
@@ -262,6 +266,13 @@ MSR_FN void msr_txt_append(msr_txt *s, msr_txt b) {
         }
         memcpy(buf->data + s->len, b.ptr, (size_t)b.len);
         buf->data[need] = '\0';
+        buf->len = need;
+        if (buf->ascii == 1)
+            for (int64_t i = 0; i < b.len; i++)
+                if ((unsigned char)b.ptr[i] & 0x80) {
+                    buf->ascii = 0;
+                    break;
+                }
         s->len = need;
         return;
     }
@@ -282,8 +293,24 @@ MSR_FN int msr_txt_cmp(msr_txt a, msr_txt b) {
     return a.len < b.len ? -1 : a.len > b.len;
 }
 
+/* Characters are counted in code points, which in UTF-8 means walking the
+   bytes. Most text is ASCII, where a character is a byte: each buffer finds
+   that out once (ascii flag) and then lengths and positions are O(1). */
+MSR_FN bool msr_bytes_ascii(const char *p, int64_t n) {
+    unsigned char acc = 0;
+    for (int64_t i = 0; i < n; i++) acc |= (unsigned char)p[i];
+    return acc < 0x80;
+}
+
+MSR_FN bool msr_txt_ascii(msr_txt s) {
+    if (!s.buf) return msr_bytes_ascii(s.ptr, s.len); /* literals and their views */
+    if (s.buf->ascii < 0) s.buf->ascii = msr_bytes_ascii(s.buf->data, s.buf->len);
+    return s.buf->ascii == 1;
+}
+
 /* Number of characters (code points). */
 MSR_FN int64_t msr_txt_len(msr_txt s) {
+    if (msr_txt_ascii(s)) return s.len;
     int64_t n = 0;
     for (int64_t i = 0; i < s.len; i++) n += ((unsigned char)s.ptr[i] & 0xC0) != 0x80;
     return n;
@@ -391,7 +418,7 @@ MSR_FN uint64_t msr_hash_txt(msr_txt s) { /* FNV-1a */
 /* Python-style index: negative counts from the end. Panics if out of range. */
 MSR_FN int64_t msr_index(int64_t i, int64_t len, int line) {
     int64_t k = i < 0 ? i + len : i;
-    if (k < 0 || k >= len) msr_panicf(line, "index %" PRId64 " is out of range (length %" PRId64 ")", i, len);
+    if (__builtin_expect((uint64_t)k >= (uint64_t)len, 0)) msr_panicf(line, "index %" PRId64 " is out of range (length %" PRId64 ")", i, len);
     return k;
 }
 
@@ -411,6 +438,7 @@ MSR_FN int64_t msr_utf8_len(unsigned char c) {
 
 /* Byte offset of character number `ch` (clamped to the end). */
 MSR_FN int64_t msr_char_offset(msr_txt s, int64_t ch) {
+    if (msr_txt_ascii(s)) return ch < s.len ? ch : s.len;
     int64_t off = 0;
     while (ch > 0 && off < s.len) {
         off += msr_utf8_len((unsigned char)s.ptr[off]);
@@ -553,6 +581,8 @@ MSR_FN msr_txt msr_sb_finish(msr_sb *sb) {
         return MSR_LIT("", 0);
     }
     sb->b->rc = 1;
+    sb->b->len = sb->len;
+    sb->b->ascii = -1;
     sb->b->data[sb->len] = '\0';
     msr_live_bufs++;
     msr_txt t = {sb->b->data, sb->len, sb->b};
@@ -670,6 +700,7 @@ MSR_FN msr_txt msr_input(msr_txt prompt) {
         double t = trunc(v);                                                               \
         double lo = SIGNED ? -ldexp(1.0, BITS - 1) : 0.0;                                  \
         double hi = SIGNED ? ldexp(1.0, BITS - 1) : ldexp(1.0, BITS);                      \
+        if (v != v) msr_panicf(line, "nan (not a number) can't be converted to " #T);         \
         if (!(t >= lo && t < hi)) msr_panicf(line, "%g doesn't fit in " #T, v);             \
         return (CT)t;                                                                      \
     }
@@ -765,12 +796,31 @@ MSR_FN msr_txt msr_txt_from(const char *s, int64_t n) {
 
 /* ---- text ---- */
 
+/* Byte-position helpers for the text library (split and friends work in
+   bytes, so they stay linear on any text). Separators found by msr_find
+   always start on a character boundary. */
+MSR_FN int64_t msr_txt_find_byte(msr_txt s, msr_txt sub, int64_t from) {
+    if (from < 0) from = 0;
+    if (from > s.len) return -1;
+    return msr_find(s, sub, from);
+}
+MSR_FN int64_t msr_txt_byte_len(msr_txt s) { return s.len; }
+MSR_FN msr_txt msr_txt_bytes(msr_txt s, int64_t a, int64_t b) { /* a view: +1 for the caller */
+    if (a < 0) a = 0;
+    if (b > s.len) b = s.len;
+    if (b <= a) return MSR_LIT("", 0);
+    msr_txt_retain(s);
+    msr_txt t = {s.ptr + a, b - a, s.buf};
+    return t;
+}
+
 /* Character position of sub in s, searching from character `from`; -1 if absent. */
 MSR_FN int64_t msr_txt_find(msr_txt s, msr_txt sub, int64_t from) {
     if (from < 0) from = 0;
     int64_t off = msr_char_offset(s, from);
     int64_t at = msr_find(s, sub, off);
     if (at < 0) return -1;
+    if (msr_txt_ascii(s)) return at;
     int64_t chars = from;
     for (int64_t i = off; i < at; i++) chars += ((unsigned char)s.ptr[i] & 0xC0) != 0x80;
     return chars;
@@ -933,6 +983,63 @@ MSR_FN void msr_exit(int64_t code) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Crashes: recursion that's too deep, or a bad pointer in unsafe code. */
+/* Instead of dying silently (and losing buffered output), flush what  */
+/* the program printed and panic with a message.                       */
+/* ------------------------------------------------------------------ */
+
+static void msr_crash(const char *what) {
+    fflush(stdout);
+    fputs("panic: ", stderr);
+    fputs(what, stderr);
+    fputs("\n", stderr);
+    fflush(stderr);
+    _exit(101);
+}
+
+#ifdef _WIN32
+typedef struct { unsigned long code; } msr_exc_record; /* the start of EXCEPTION_RECORD */
+typedef struct { msr_exc_record *rec; void *ctx; } msr_exc_pointers;
+__declspec(dllimport) void *__stdcall AddVectoredExceptionHandler(unsigned long, long(__stdcall *)(msr_exc_pointers *));
+__declspec(dllimport) int __stdcall SetThreadStackGuarantee(unsigned long *);
+
+static long __stdcall msr_on_exception(msr_exc_pointers *ep) {
+    unsigned long code = ep->rec->code;
+    if (code == 0xC00000FDul) msr_crash("stack overflow: the recursion is too deep (or never ends)");
+    if (code == 0xC0000005ul) msr_crash("invalid memory access (a bad pointer in unsafe code, or a bug in Messer)");
+    return 0; /* not ours: keep looking */
+}
+
+static void msr_install_crash_handler(void) {
+    unsigned long reserve = 64 * 1024; /* stack kept free for the handler after an overflow */
+    SetThreadStackGuarantee(&reserve);
+    AddVectoredExceptionHandler(1, msr_on_exception);
+}
+#else
+#include <signal.h>
+
+static void msr_on_signal(int sig) {
+    (void)sig;
+    msr_crash("stack overflow (the recursion is too deep) or invalid memory access (a bad pointer in unsafe code)");
+}
+
+static void msr_install_crash_handler(void) {
+    static char alt[64 * 1024]; /* the handler runs here, since the normal stack may be full */
+    stack_t ss;
+    ss.ss_sp = alt;
+    ss.ss_size = sizeof alt;
+    ss.ss_flags = 0;
+    sigaltstack(&ss, NULL);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = msr_on_signal;
+    sa.sa_flags = SA_ONSTACK;
+    sigaction(SIGSEGV, &sa, NULL);
+    sigaction(SIGBUS, &sa, NULL);
+}
+#endif
+
+/* ------------------------------------------------------------------ */
 /* Program start and end                                               */
 /* ------------------------------------------------------------------ */
 
@@ -943,6 +1050,7 @@ MSR_FN void msr_rt_init(int argc, char **argv) {
     SetConsoleOutputCP(65001); /* UTF-8 */
 #endif
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
+    msr_install_crash_handler();
 }
 
 MSR_FN int msr_rt_exit(int code) {

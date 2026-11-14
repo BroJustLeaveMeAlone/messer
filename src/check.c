@@ -1726,7 +1726,75 @@ static Type *check_convert(Checker *c, Expr *e, Type *to) {
     return to;
 }
 
+/* Keyword arguments go to their parameter's position, and parameters left
+   out get their default value (a fresh evaluation at each call). Returns
+   false after reporting an error. */
+static bool arrange_args(Checker *c, Expr *e, FnDecl *fn, const char *what) {
+    int np = fn->params.len, n = e->as.call.args.len;
+    bool any_kw = false;
+    for (int i = 0; i < n; i++) any_kw |= e->as.call.args.items[i].name != NULL;
+    if (!any_kw && n >= np) return true; /* the usual case (too many: reported by the caller) */
+    Arg *slots = arena_alloc(c->arena, sizeof(Arg) * (size_t)(np + 1));
+    memset(slots, 0, sizeof(Arg) * (size_t)(np + 1));
+    bool *set = arena_alloc(c->arena, (size_t)(np + 1));
+    memset(set, 0, (size_t)(np + 1));
+    bool ok = true, seen_kw = false;
+    int pos = 0;
+    for (int i = 0; i < n; i++) {
+        Arg *a = &e->as.call.args.items[i];
+        if (!a->name) {
+            if (seen_kw) {
+                err(c, a->line, a->col, "positional arguments must come before keyword arguments");
+                ok = false;
+            } else if (pos >= np) {
+                err(c, a->line, a->col, "%s takes %d argument%s, got more", what, np, np == 1 ? "" : "s");
+                ok = false;
+            } else {
+                slots[pos] = *a;
+                set[pos++] = true;
+            }
+            continue;
+        }
+        seen_kw = true;
+        int k = -1;
+        for (int j = 0; j < np; j++)
+            if (fn->params.items[j].name == a->name) k = j;
+        if (k < 0) {
+            err(c, a->line, a->col, "%s has no parameter named '%s'", what, a->name);
+            ok = false;
+        } else if (set[k]) {
+            err(c, a->line, a->col, "argument '%s' is given twice", a->name);
+            ok = false;
+        } else {
+            slots[k] = *a;
+            slots[k].name = NULL;
+            set[k] = true;
+        }
+    }
+    for (int k = 0; k < np && ok; k++) {
+        if (set[k]) continue;
+        Param *p = &fn->params.items[k];
+        if (!p->default_value) {
+            err(c, e->line, e->col, "%s is missing argument '%s'", what, p->name);
+            ok = false;
+            continue;
+        }
+        slots[k].value = p->default_value;
+        slots[k].line = e->line;
+        slots[k].col = e->col;
+        slots[k].is_default = true;
+    }
+    if (!ok) {
+        for (int i = 0; i < n; i++) check_expr(c, e->as.call.args.items[i].value, NULL);
+        return false;
+    }
+    e->as.call.args.len = 0;
+    for (int k = 0; k < np; k++) vec_push(&e->as.call.args, slots[k]);
+    return true;
+}
+
 static void check_fn_args(Checker *c, Expr *e, FnDecl *fn, const char *what, bool args_checked) {
+    if (!args_checked && !arrange_args(c, e, fn, what)) return;
     int n = e->as.call.args.len;
     if (n != fn->params.len)
         err(c, e->line, e->col, "%s takes %d argument%s, got %d", what, fn->params.len,
@@ -1737,11 +1805,12 @@ static void check_fn_args(Checker *c, Expr *e, FnDecl *fn, const char *what, boo
     for (int i = 0; i < n; i++) {
         Arg *a = &e->as.call.args.items[i];
         if (a->name) {
-            err(c, a->line, a->col, "keyword arguments are only for struct constructors (for now)");
+            err(c, a->line, a->col, "keyword arguments work with named functions, methods and constructors, not here");
             continue;
         }
         Param *p = i < fn->params.len ? &fn->params.items[i] : NULL;
         Type *pt = p && p->local ? p->local->type : NULL;
+        if (a->is_default) continue; /* checked with the function's signature */
         if (!args_checked) check_expr(c, a->value, pt);
         if (!p || !pt) continue;
         if (p->is_var) {
@@ -2104,7 +2173,7 @@ static Type *check_generic_call(Checker *c, Expr *e, FnDecl *g) {
     for (int i = 0; i < n; i++) {
         Arg *a = &e->as.call.args.items[i];
         Param *p = &g->params.items[i];
-        if (a->name) err(c, a->line, a->col, "keyword arguments are only for struct constructors (for now)");
+        if (a->name) err(c, a->line, a->col, "keyword arguments work with named functions, methods and constructors, not here");
         Type *want = NULL;
         if (p->type_expr) {
             ModuleInfo *mod = c->cur_mod;
@@ -2340,6 +2409,8 @@ static Type *check_call(Checker *c, Expr *e) {
     return &type_error;
 }
 
+static bool script_declares(Checker *c, const char *name);
+
 static Type *check_name(Checker *c, Expr *e) {
     Resolved r = resolve_ref(c, e);
     store_resolved(e, r);
@@ -2402,9 +2473,26 @@ static Type *check_name(Checker *c, Expr *e) {
         err(c, e->line, e->col, "undefined name '%s' (Messer writes true and false in lowercase)", e->as.name.name);
     else if (e->as.name.name == intern_cstr("None"))
         err(c, e->line, e->col, "undefined name 'None' (Messer writes none in lowercase)");
-    else
+    else if (c->fn && !c->fn->is_script && script_declares(c, e->as.name.name)) {
+        err(c, e->line, e->col, "undefined name '%s': top-level variables belong to the script, not to functions", e->as.name.name);
+        diag_note(c->diags, e->line, e->col, "make it a constant (const %s = ...) to use it everywhere, or pass it as a parameter",
+                  e->as.name.name);
+    } else
         err(c, e->line, e->col, "undefined name '%s'", e->as.name.name);
     return &type_error;
+}
+
+/* Does the main file's top-level code declare a variable with this name? */
+static bool script_declares(Checker *c, const char *name) {
+    Block *b = &c->mod->script;
+    for (int i = 0; i < b->len; i++) {
+        Stmt *s = b->items[i];
+        if (s->kind == ST_LET && s->as.let.name == name) return true;
+        if (s->kind == ST_ASSIGN && s->as.assign.op == TOK_EQ && s->as.assign.target->kind == EX_NAME &&
+            s->as.assign.target->as.name.name == name)
+            return true;
+    }
+    return false;
 }
 
 static bool fn_can_fail(Checker *c) {
@@ -2704,6 +2792,7 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
         if (ix->kind == EX_RANGE) { /* slice: xs[a..b] */
             Expr *bounds[2] = {ix->as.range.lo, ix->as.range.hi};
             for (int i = 0; i < 2; i++) {
+                if (!bounds[i]) continue; /* xs[..b] / xs[a..] */
                 Type *bt = check_expr(c, bounds[i], &type_i64);
                 if (!is_error(bt) && !type_is_int(bt))
                     err(c, bounds[i]->line, bounds[i]->col, "slice bounds must be integers, got %s", bt->name);
@@ -3361,6 +3450,11 @@ static void check_for(Checker *c, Stmt *s) {
             err(c, it->line, it->col, "for loops go over ranges (0..n), lists, dicts or txt, not %s", it_t->name);
         }
     }
+    if (range && (!range->as.range.lo || !range->as.range.hi)) {
+        err(c, range->line, range->col, "a range in a for loop needs both ends, e.g. 0..n");
+        range = NULL;
+        t = &type_error;
+    }
     if (range) {
         Expr *lo = range->as.range.lo, *hi = range->as.range.hi;
         check_expr(c, lo, NULL);
@@ -3735,6 +3829,57 @@ static void check_enum_layout(Checker *c, EnumDecl *ed) {
     ed->visit = 2;
 }
 
+/* A default value is generated again at every call that uses it, so it
+   can't contain code that becomes a function or a hidden loop. */
+static bool default_ok(Expr *e) {
+    if (!e) return true;
+    switch (e->kind) {
+    case EX_LAMBDA: case EX_COMP: return false;
+    case EX_UNARY: return default_ok(e->as.unary.operand);
+    case EX_BINARY: return default_ok(e->as.binary.left) && default_ok(e->as.binary.right);
+    case EX_COND: return default_ok(e->as.cond.cond) && default_ok(e->as.cond.then) && default_ok(e->as.cond.els);
+    case EX_FIELD: case EX_SAFE_FIELD: return default_ok(e->as.field.object);
+    case EX_INDEX: return default_ok(e->as.index.object) && default_ok(e->as.index.index);
+    case EX_LIST: case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++)
+            if (!default_ok(e->as.list.items.items[i])) return false;
+        return true;
+    case EX_DICT:
+        for (int i = 0; i < e->as.dict.keys.len; i++)
+            if (!default_ok(e->as.dict.keys.items[i]) || !default_ok(e->as.dict.values.items[i])) return false;
+        return true;
+    case EX_CALL:
+        for (int i = 0; i < e->as.call.args.len; i++)
+            if (!default_ok(e->as.call.args.items[i].value)) return false;
+        return default_ok(e->as.call.callee);
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++)
+            if (!default_ok(e->as.interp.parts.items[i].expr)) return false;
+        return true;
+    default: return true;
+    }
+}
+
+static void check_defaults(Checker *c, FnDecl *fn) {
+    bool seen = false;
+    for (int i = 0; i < fn->params.len; i++) {
+        Param *p = &fn->params.items[i];
+        if (!p->default_value) {
+            if (seen) err(c, p->line, p->col, "parameter '%s' needs a default value too: parameters with defaults come last", p->name);
+            continue;
+        }
+        seen = true;
+        Expr *d = p->default_value;
+        if (fn->is_extern) err(c, d->line, d->col, "extern functions can't have default values");
+        else if (p->is_var) err(c, d->line, d->col, "var parameters can't have default values");
+        else if (!default_ok(d)) err(c, d->line, d->col, "a default value can't contain a lambda or a comprehension");
+        else {
+            check_expr(c, d, p->local->type);
+            expect_type(c, d, p->local->type, arena_printf(c->arena, "default value of '%s'", p->name));
+        }
+    }
+}
+
 static void check_signature(Checker *c, FnDecl *fn) {
     enter_module(c, fn->mod);
     bool untyped = false;
@@ -3752,6 +3897,10 @@ static void check_signature(Checker *c, FnDecl *fn) {
     }
     if (untyped && !fn->owner) { /* generic: each use gets its own checked copy */
         fn->is_generic = true;
+        for (int i = 0; i < fn->params.len; i++)
+            if (fn->params.items[i].default_value)
+                err(c, fn->params.items[i].line, fn->params.items[i].col,
+                    "a parameter with a default value needs a type (generic functions can't have defaults yet)");
         for (int i = 0; i < fn->params.len; i++)
             for (int j = 0; j < i; j++)
                 if (fn->params.items[j].name == fn->params.items[i].name)
@@ -4006,6 +4155,9 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
             check_signature(c, md);
             if (md->is_generic) err(c, md->line, md->col, "interface methods need parameter types");
             for (int p = 0; p < md->params.len; p++)
+                if (md->params.items[p].default_value)
+                    err(c, md->params.items[p].line, md->params.items[p].col, "interface methods can't have default values");
+            for (int p = 0; p < md->params.len; p++)
                 if (md->params.items[p].is_var)
                     err(c, md->params.items[p].line, md->params.items[p].col, "interface methods can't take var parameters");
         }
@@ -4025,7 +4177,19 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     for (int i = 0; i < m->structs.len; i++) check_struct_layout(c, m->structs.items[i]);
     for (int i = 0; i < m->enums.len; i++) check_enum_layout(c, m->enums.items[i]);
 
-    /* 4. constants and field defaults */
+    /* 4. parameter defaults, constants and field defaults (types are all known now) */
+    c->fn = NULL;
+    c->locals.len = 0;
+    for (int i = 0; i < m->structs.len; i++)
+        for (int k = 0; k < m->structs.items[i]->methods.len; k++) {
+            enter_module(c, m->structs.items[i]->mod);
+            check_defaults(c, m->structs.items[i]->methods.items[k]);
+        }
+    for (int i = 0; i < m->fns.len; i++)
+        if (!m->fns.items[i]->is_generic) {
+            enter_module(c, m->fns.items[i]->mod);
+            check_defaults(c, m->fns.items[i]);
+        }
     for (int i = 0; i < m->consts.len; i++) check_const(c, m->consts.items[i]);
     for (int i = 0; i < m->structs.len; i++) {
         StructDecl *sd = m->structs.items[i];

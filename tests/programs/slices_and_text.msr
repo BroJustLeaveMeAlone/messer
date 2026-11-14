@@ -1,0 +1,22 @@
+# Open-ended slices, and text tools that stay fast on long non-ASCII text.
+import text
+
+s = "hello"
+xs = [1, 2, 3, 4]
+print(s[1..], s[..2], s[-3..], s[..-1], xs[2..], xs[..1], xs[..], s[..])
+n = 1
+print(xs[n + 1..], s[..n * 2])
+
+var heb = ""
+for i in 0..200_000:
+    heb += "שלום{i},"
+parts = text.split(heb, ",")
+print(len(parts), parts[3], text.count(heb, "ום"), len(heb), heb[5], heb[-3..])
+print(text.split("a,b,,c", ","), text.split("", ","), text.split("x", ","), text.lines("a\r\nb\n"))
+print(text.split("אבג--דה--", "--"), text.count("ababab", "ab"), text.find("שלום עולם", "עו"))
+
+# expect: ello he llo hell [3, 4] [1] [1, 2, 3, 4] hello
+# expect: [3, 4] he
+# expect: 200001 שלום3 200000 2088890 , 99,
+# expect: ["a", "b", "", "c"] [""] ["x"] ["a", "b"]
+# expect: ["אבג", "דה", ""] 3 5

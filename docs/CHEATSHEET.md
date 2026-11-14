@@ -196,6 +196,7 @@ lines"""
 | `len(s)` | number of **characters** (`len("שלום") == 4`) |
 | `s[0]`, `s[-1]` | one character (as txt) |
 | `s[1..4]` | characters 1 to 3 (slices clamp like Python) |
+| `s[2..]`, `s[..3]`, `s[-2..]` | from 2 to the end, the first 3, the last 2 (lists too) |
 | `"ell" in s` / `not in` | contains |
 | `for ch in s:` | each character |
 | `s == t`, `s < t` | compare |
@@ -276,6 +277,26 @@ reset(hero)                       # the caller must pass a var variable
 ```
 
 - Parameters are read-only unless marked `var`.
+- Top-level variables of the script aren't visible inside functions; share a
+  value with `const` or pass it as a parameter.
+
+**Default values and keyword arguments:**
+
+```msr
+fn greet(name: txt, greeting: txt = "hello", times: int = 1) -> txt:
+    return "{greeting}, {name}".repeat(times)
+
+greet("dana")                        # "hello, dana"
+greet("dana", times = 2)             # skip a default by naming the next one
+greet(greeting = "yo", name = "amos")
+```
+
+- Parameters with defaults come last; `var` parameters can't have one.
+- A default is evaluated **at each call** that leaves it out, so
+  `fn add(x: int, into: list[int] = [])` gets a fresh list every time (no
+  Python-style shared mutable default).
+- Positional arguments come before keyword arguments. Works for functions,
+  methods and constructors (generic functions: positional only, no defaults yet).
 
 **Generic functions:** leave a parameter's type out and the function works for
 any type that fits its body. Each combination of argument types gets its own
@@ -766,8 +787,16 @@ Errors read like `can't read 'x.txt': No such file or directory`.
 | `range step can't be 0` | `(a..b).step(0)` |
 | `random range is empty` | `random.between(lo, hi)` with `hi < lo` |
 | `assertion failed: msg` | `assert` |
+| `nan (not a number) can't be converted to i64` | `int(x)` where `x` is NaN |
+| `stack overflow: the recursion is too deep (or never ends)` | runaway recursion (programs get an 8 MB stack) |
+| `invalid memory access` | a bad pointer inside `unsafe` |
 
-Every panic also prints the file and line: `at program.msr:12`.
+Every panic also prints the file and line: `at program.msr:12` (except stack
+overflows and bad pointers, which are caught as crashes). Whatever the program
+printed before a panic is always kept.
+
+**Float division by zero doesn't panic:** `1.0 / 0.0` is `inf`, as in IEEE
+754 (integer division by zero does panic).
 
 ---
 
@@ -803,6 +832,11 @@ A test also fails if the program leaks memory.
   gets a new value, the value is moved: no copy, no reference counting. So
   `return out`, `Person(name, tags)` and `parts.append(cur)` followed by
   `cur = ""` cost nothing extra.
+- **Text positions are characters, at byte speed for ASCII:** every text
+  buffer remembers whether it's all ASCII, so `len`, `s[i]` and slices are
+  O(1) for ASCII text; for other text they walk from the start. The `text`
+  library's `split`, `count` and `lines` work in bytes and stay linear on any
+  text.
 - **`s += x` on text** grows the text in place when nothing else shares it, so
   building a long text in a loop is linear (2 million appends: ~30 ms).
 - **Regions for loops, automatically:** when nothing a loop iteration

@@ -3,6 +3,23 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
+## Testing round (after phase 4)
+
+- Benchmark suite in `bench/` (Messer, C, Node, Python): about 1.13× C on
+  average, faster than C on allocation-heavy code, ~15× faster than Python
+- Default parameter values (evaluated at each call) and keyword arguments for
+  functions and methods
+- Open-ended slices: `s[2..]`, `s[..3]`, `xs[..]`
+- Stack overflow and bad pointers panic with a message instead of a silent
+  crash, and keep what was already printed; 8 MB stack on Windows
+- Text: ASCII buffers get O(1) `len`/index/slice; `text.split`/`count` are
+  linear on any text (were quadratic)
+- Faster lists (one lookup for `xs[i].f += v`, inlined helpers) and dicts
+  (repeated lookup of the same key is free)
+- Clearer errors: top-level variables used in functions, nested functions,
+  methods on enums, `int(nan)`
+- 10 new test programs from edge-case probes (81 in total)
+
 ## Phase 4
 
 - `--explain` and `messer explain`: a line-by-line report of memory and speed

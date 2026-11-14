@@ -235,6 +235,17 @@ with a step use an overflow-safe loop.
 
 ---
 
+## 6b. Default values and keyword arguments
+
+Parsed into `Param.default_value`. Defaults are checked in phase 4 (after all
+types are known, before constants) by `check_defaults`: they must come last,
+can't be on `var`, extern or interface parameters, and can't contain lambdas
+or comprehensions (their generated code would be emitted twice). At each call,
+`arrange_args` puts keyword arguments in parameter order and appends the
+missing parameters' default expressions as `Arg`s marked `is_default`; those
+are not checked again (they belong to the callee's module), and codegen simply
+generates them at the call, so each call evaluates its own default.
+
 ## 7a0. Regions for loops (inferred)
 
 - Checker: every `for`/`while` body (not the hidden loops of comprehensions)
@@ -320,7 +331,16 @@ txt as a static literal (no allocation), and lists as a literal built before
 ## 8. Runtime (`runtime/messer_rt.h`)
 
 - `msr_txt`: a view `{ptr, len, buf}` into a reference-counted buffer (or a
-  literal, `buf == NULL`); views can share a buffer (`trim`, slices).
+  literal, `buf == NULL`); views can share a buffer (`trim`, slices). A buffer
+  (`msr_strbuf`) knows its byte length and an `ascii` flag (-1 until first
+  needed): for ASCII text, character positions are byte positions, so
+  `msr_txt_len`, `msr_char_offset` and `msr_txt_find` are O(1)/direct. The
+  text library uses byte-position natives (`msr_txt_find_byte`,
+  `msr_txt_bytes`, `msr_txt_byte_len`) so split/count are linear on any text.
+- Crashes: `msr_install_crash_handler` (a vectored exception handler with a
+  reserved stack on Windows, `sigaltstack` + `SIGSEGV`/`SIGBUS` elsewhere)
+  turns a stack overflow or a bad pointer into a panic that first flushes
+  stdout. Programs are linked with an 8 MB stack on Windows.
 - `msr_sb`: the text builder behind `print`, interpolation and `txt(x)`.
 - Checked arithmetic per integer type (`msr_add_i64`...), Python-style `//` and `%`.
 - Shortest round-trip float printing, format-spec padding.

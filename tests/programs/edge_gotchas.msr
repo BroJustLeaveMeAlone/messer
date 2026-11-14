@@ -1,0 +1,64 @@
+# Gotchas from other languages, and how Messer behaves.
+
+# Python/JS/Go late-binding closures: each lambda should see its own i
+fns = [fn() => i for i in 0..3]
+print([f() for f in fns])
+var handlers: list[fn() -> int] = []
+for i in 0..3:
+    handlers.append(fn() => i * 10)
+print([h() for h in handlers])
+# precedence traps
+print(-2 ** 2, 2 ** 3 ** 2, not 1 == 2, 6 & 1 == 0)
+print(1 < 2 and 2 < 3, 10 - 2 - 3, 100 // 10 // 5, 2 * 3 % 4)
+# range evaluated once (C/JS while-style surprise)
+var n = 3
+var count = 0
+for i in 0..n:
+    n += 10
+    count += 1
+print(count, n)
+# defer sees the value at exit (unlike Go, which evaluates arguments early)
+fn show() -> int:
+    var x = 1
+    defer print("defer sees", x)
+    x = 2
+    return x
+print(show())
+# dict changed while iterating
+var d = {"a": 1, "b": 2}
+for k in d:
+    d["c" + k] = 0
+print(len(d))
+# shadowing a builtin, then using it
+sum = 5
+print(sum)
+# struct copy in a list (C# struct-in-list gotcha: modifying a copy)
+struct C:
+    v: int
+var cs = [C(1), C(2)]
+cs[0].v = 10
+var c0 = cs[1]
+c0.v = 99
+print(cs)
+# float range / accumulation
+var acc = 0.0
+for _ in 0..10:
+    acc += 0.1
+print(acc, acc == 1.0)
+# integer types mixing
+big = 1000
+small: u8 = 200
+print(int(small) + 100)
+
+# expect: [0, 1, 2]
+# expect: [0, 10, 20]
+# expect: -4 512 true true
+# expect: true 5 2 2
+# expect: 3 33
+# expect: defer sees 2
+# expect: 2
+# expect: 4
+# expect: 5
+# expect: [C(v=10), C(v=2)]
+# expect: 0.9999999999999999 false
+# expect: 300

@@ -121,7 +121,12 @@ static char *compile_to_c(const char *path, const CompileOpts *o) {
 
 /* C file -> executable. Returns true on success. */
 static bool compile_c(const char *c_path, const char *exe_path, bool release, const char *log_path) {
-    const char *argv[] = {c_compiler(), "-std=gnu11", release ? "-O2" : "-O1", "-w", "-o", exe_path, c_path, "-lm", NULL};
+#ifdef _WIN32
+    const char *stack = "-Wl,--stack,8388608"; /* 8 MB, like Linux, for deep recursion */
+#else
+    const char *stack = "-lm";
+#endif
+    const char *argv[] = {c_compiler(), "-std=gnu11", release ? "-O2" : "-O1", "-w", "-o", exe_path, c_path, "-lm", stack, NULL};
     int code = run_process(argv, log_path, log_path);
     if (code == -1) {
         fprintf(stderr, "messer: couldn't run the C compiler '%s'. Install gcc or set MESSER_CC.\n", c_compiler());

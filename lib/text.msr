@@ -6,6 +6,10 @@ extern "msr_parse_int" fn _parse_int(s: txt) -> int
 extern "msr_parse_float" fn _parse_float(s: txt) -> float
 extern "msr_native_ok" fn _ok() -> bool
 extern "msr_native_error" fn _error() -> txt
+# byte positions: linear on any text (character positions in UTF-8 need a walk)
+extern "msr_txt_find_byte" fn _find_byte(s: txt, sub: txt, start: int) -> int
+extern "msr_txt_byte_len" fn _byte_len(s: txt) -> int
+extern "msr_txt_bytes" fn _bytes(s: txt, start: int, end: int) -> txt
 
 # where sub first appears in s (a character position), or none
 fn find(s: txt, sub: txt) -> int?:
@@ -19,10 +23,11 @@ fn count(s: txt, sub: txt) -> int:
     if sub == "":
         return 0
     var n = 0
-    var i = find_from(s, sub, 0)
+    step = _byte_len(sub)
+    var i = _find_byte(s, sub, 0)
     while i >= 0:
         n += 1
-        i = find_from(s, sub, i + len(sub))
+        i = _find_byte(s, sub, i + step)
     return n
 
 # split("a,b,,c", ",") == ["a", "b", "", "c"];  split("ab", "") == ["a", "b"]
@@ -30,13 +35,14 @@ fn split(s: txt, sep: txt) -> list[txt]:
     if sep == "":
         return [ch for ch in s]
     var parts: list[txt] = []
+    step = _byte_len(sep)
     var start = 0
-    var i = find_from(s, sep, 0)
+    var i = _find_byte(s, sep, 0)
     while i >= 0:
-        parts.append(s[start..i])
-        start = i + len(sep)
-        i = find_from(s, sep, start)
-    parts.append(s[start..len(s)])
+        parts.append(_bytes(s, start, i))
+        start = i + step
+        i = _find_byte(s, sep, start)
+    parts.append(_bytes(s, start, _byte_len(s)))
     return parts
 
 # split on runs of spaces, tabs and newlines; no empty pieces

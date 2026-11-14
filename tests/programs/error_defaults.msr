@@ -1,0 +1,39 @@
+# Default values and keyword arguments: mistakes.
+
+fn f(a: int, b: int = 2, c: int = 3) -> int:
+    return a + b + c
+
+print(f())
+print(f(1, d = 4))
+print(f(1, b = 2, b = 3))
+print(f(b = 1, 5))
+print(f(1, 2, 3, 4))
+
+fn g(a: int = 1, b: int) -> int:
+    return a + b
+
+fn h(var xs: list[int] = []):
+    pass
+
+fn k(n: int = "ten") -> int:
+    return n
+
+fn m(f: fn(int) -> int = fn(x) => x) -> int:
+    return 0
+
+fn gen(x = 5):
+    pass
+
+extern fn ext(n: int = 1) -> int
+
+# expect-error: f() is missing argument 'a'
+# expect-error: f() has no parameter named 'd'
+# expect-error: argument 'b' is given twice
+# expect-error: positional arguments must come before keyword arguments
+# expect-error: f() takes 3 arguments, got 4
+# expect-error: parameter 'b' needs a default value too: parameters with defaults come last
+# expect-error: var parameters can't have default values
+# expect-error: default value of 'n'
+# expect-error: a default value can't contain a lambda or a comprehension
+# expect-error: a parameter with a default value needs a type
+# expect-error: extern functions can't have default values

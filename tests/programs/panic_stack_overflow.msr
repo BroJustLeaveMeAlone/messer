@@ -1,0 +1,10 @@
+# Recursion that never ends: the output so far is kept, then a clear panic.
+
+fn down(n: int) -> int:
+    return down(n + 1) + 1
+
+print("before")
+print(down(0))
+
+# expect: before
+# expect-panic: stack overflow

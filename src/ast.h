@@ -155,6 +155,7 @@ typedef struct {
     int line, col;
     TypeExpr *type_expr;
     bool is_var;
+    Expr *default_value; /* fn f(n: int = 10): evaluated at each call that leaves it out, or NULL */
     Local *local; /* set by the checker */
 } Param;
 
@@ -173,6 +174,7 @@ typedef struct {
     const char *name; /* keyword argument name, or NULL */
     Expr *value;
     int line, col;
+    bool is_default; /* filled in by the checker from the parameter's default (already checked) */
 } Arg;
 
 typedef enum {

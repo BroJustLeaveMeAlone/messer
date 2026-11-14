@@ -1,0 +1,92 @@
+# Memory under stress: deep recursion, big trees, moves, closures, regions.
+
+fn depth(n: int) -> int:
+    if n == 0:
+        return 0
+    return 1 + depth(n - 1)
+print(depth(100_000))
+
+struct Tree:
+    kids: list[Tree]
+    label: txt
+
+fn build(d: int) -> Tree:
+    if d == 0:
+        return Tree([], "leaf")
+    return Tree([build(d - 1), build(d - 1)], "node {d}")
+
+fn count(t: Tree) -> int:
+    var n = 1
+    for k in t.kids:
+        n += count(k)
+    return n
+
+var total = 0
+for i in 0..20:
+    t = build(12)
+    total += count(t)
+print(total)
+
+# moves across branches and loops
+fn pick(flag: bool) -> list[txt]:
+    a = ["x", "y"]
+    b = ["z"]
+    if flag:
+        return a
+    var c = b
+    c.append("w")
+    return c
+print(pick(true), pick(false))
+
+var keep: list[list[int]] = []
+for i in 0..5:
+    row = [i, i]
+    var copy = row
+    copy.append(0)
+    keep.append(row)
+    keep.append(copy)
+print(len(keep), keep[1], keep[8])
+
+# closures stored and called later, captured lists
+var fs: list[fn() -> int] = []
+for i in 0..3:
+    data = [i, i * 2]
+    fs.append(fn() => len(data) + data[1])
+print([f() for f in fs])
+
+# interface boxes created in a loop with a region
+interface Shape:
+    fn area() -> float
+struct Sq:
+    s: float
+    fn area() -> float:
+        return s * s
+var areas = 0.0
+for i in 0..1000:
+    sh: Shape = Sq(float(i % 3))
+    areas += sh.area()
+print(areas)
+
+# huge text in a region loop (over the budget)
+var lens = 0
+for i in 0..5:
+    t = "ab".repeat(500_000)
+    u = t + t
+    lens += len(u)
+print(lens)
+
+# swap and self-assignment with moves
+var a = "first"
+var b = "second"
+a, b = b, a
+var s = "same"
+s = s
+print(a, b, s)
+# expect: 100000
+# expect: 163820
+# expect: ["x", "y"] ["z", "w"]
+# expect: 10 [0, 0, 0] [4, 4]
+# expect: [2, 4, 6]
+# expect: 1665.0
+# expect: 10000000
+# expect: second first same

@@ -1,0 +1,4 @@
+inf = 1e308 * 10.0
+print(int(inf - inf))
+
+# expect-panic: nan (not a number) can't be converted to i64
