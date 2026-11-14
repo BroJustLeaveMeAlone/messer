@@ -983,20 +983,26 @@ same overflow checks.
 
 **What it compiles so far:** `int`, `float`, `bool` and `txt` (concatenation,
 `+=`, comparisons, `in`, `len`, `s[i]`, `s[a..b]`, the text methods, f-strings,
-`txt(x)`, `for c in s`); functions (recursion, text parameters and results,
+`txt(x)`, `for c in s`); lists of numbers, bools, text or lists (literals,
+comprehensions, `xs[i]`, `xs[i] = v`, `xs[a..b]`, `+`, `==`, `in`,
+`append`/`insert`/`pop`/`clear`/`reverse`/`sort`/`sum`, `for x in xs`,
+`var` list parameters); functions (recursion, text and list parameters and results,
 default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
 `assert`, `int()`/`float()`, and the `math` functions.
 
-**Not yet:** lists, dicts, structs, enums, optionals, errors, tuples,
-lambdas, methods, the `text` module. Using one stops the build with a clear
-message (`the native backend can't compile values of type list[int] yet (app.msr:3)`).
+**Not yet:** dicts, structs, enums, optionals, errors, tuples, lambdas,
+methods, `i8`-`u64`/`f32`, `var` number parameters, the `text` module. Using one
+stops the build with a clear message (`the native backend can't compile values
+of type dict[txt, int] yet (app.msr:3)`).
 Build without `--native` for those programs.
 
 **Speed:** about 1.4× (fib) to 2× (mandelbrot) the time of the C backend at
-`-O3` on number crunching; appending text runs at nearly the same speed (117 vs 110 ms). Locals live in registers, chosen by how often they are used inside
+`-O3` on number crunching; appending text and sorting a list run at nearly
+the same speed (117 vs 110 ms, 431 vs 410 ms); loops over arrays take up to
+4× (gcc vectorizes them; native code still checks bounds on every access). Locals live in registers, chosen by how often they are used inside
 loops, but there is no optimizer yet. The C backend stays the default.
 
 ---

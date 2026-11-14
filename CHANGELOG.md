@@ -5,6 +5,16 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, third slice: lists of numbers, bools, text and lists.
+  Literals, comprehensions, `xs[i]` and `xs[i] = v` (nested too, compound
+  assignment), slices, `+`, `==`, `in`, `append`/`insert`/`pop`/`clear`/
+  `reverse`/`sort`/`sum`, `for x in xs`, list parameters and results, `var`
+  list and text parameters. One runtime serves every list type; element
+  access is inline with a bounds check. Copy on write, loop snapshots and
+  evaluation order match the C backend. The sieve, arrays and sort
+  benchmarks compile natively (sort: 431 ms vs 410 ms with C). New test
+  `native_lists.msr`
+
 - Native backend, second slice: text. `txt` locals, parameters and results,
   `+`, `+=`, comparisons, `in`, `len`, indexing and slicing (by character),
   `upper`/`lower`/`trim`/`replace`/`repeat`/`contains`/`starts_with`/

@@ -419,7 +419,7 @@ Every phase produces a working language.
 | **3** ✅ | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` ✅ | `with arena` regions ✅ (inferred regions moved to phase 4) | C |
 | **4** ✅ | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` ✅ | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis), inferred regions for loops ✅ | C |
 | **5** ✅ | Loops checked once + SIMD through the C compiler ✅, field reordering ✅, automatic SoA layout ✅ | | C |
-| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print), text ✅; lists, structs, ... next | Text: compiler-inserted reference counting in the generated assembly | NASM x86-64 |
+| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print), text ✅, lists ✅; structs, dicts, ... next | Text and lists: compiler-inserted reference counting in the generated assembly; one runtime for every list type | NASM x86-64 |
 | **7** | Self-hosting: rewrite the compiler in Messer | | |
 
 ### 9.1 Phase 1: what was built (2026-11-13)
@@ -557,7 +557,19 @@ the feature and the line.
   self-assignment, appends to shared text, returns from inside loops and
   temporaries in loop conditions. Appending a million numbers: 117 ms native
   vs 110 ms with C (171 ms before formatting straight into the text).
-- **Next slices:** lists and structs, then the rest of the language. After that:
+- **Third slice, lists (2026-11-15):** lists of numbers, bools, text and
+  lists: literals, comprehensions, indexing and element assignment (nested
+  too), slices, `+`, `==`, `in`, the list methods, `for x in xs`, `var` list
+  parameters. One runtime buffer layout names its element kind, so a single
+  set of functions serves every list type (decision 82). Copy on write,
+  snapshot loops, the evaluation order of `xs[i] = v` and reading `m` before
+  `m.pop()` in an argument list all match the C backend, checked by
+  `native_lists.msr` and 14 panic and aliasing programs compared across
+  both backends. The sieve, arrays and sort benchmarks now compile natively:
+  sort 431 ms vs 410 ms (C), sieve 204 vs 127, arrays 487 vs 122 (gcc
+  vectorizes; native code checks bounds on every access).
+- **Next slices:** structs, then dicts and the rest of the language; then an
+  optimizer pass (bounds checks once per loop, common subexpressions). After that:
   an optimizer pass (common subexpressions, inlining small functions), a
   Linux (System V) variant, and linking without gcc.
 
@@ -663,3 +675,4 @@ the feature and the line.
 | 79 | Native backend reuses the C runtime | `--native` generates assembly for the program but links the existing runtime, compiled once into an object; generated code calls `msrn_*` helpers for printing and long operations | Rewriting the runtime in assembly first | Identical float printing, formatting and panic text for free, so the two backends can be compared line by line; the backend grows one language feature at a time, and the runtime can later be written in Messer itself (phase 7) |
 | 80 | Native backend: one slice at a time, refusing the rest | Unsupported features stop the build with the feature and the line; only functions reachable from `main` are compiled | Falling back to the C backend silently; compiling everything up front | A silent fallback would hide what native code covers. Compiling only reachable functions lets programs import the standard library before all of it is supported |
 | 81 | Native txt: owned locals, borrowed parameters, statement temporaries | A txt stays in memory and is passed by address; each local owns one reference (new value made owned, old released, then copied); parameters are borrowed; results come through a hidden out address; temporaries die at the end of their statement, and conditions that make them release them before jumping | Moves on last use and per-block lifetimes like the C backend | The simplest rule that is provably balanced, with the leak check as the proof. Locals living until the function ends costs some memory, not correctness; the C backend's finer lifetimes can come later with the optimizer |
+| 82 | Native lists: one generic runtime | A native list is a pointer to a buffer `{rc, len, cap, kind, data[]}` whose `kind` names the element type; every list operation is one runtime function for all element types, and the generated code reads and writes elements inline with a bounds check and a slow path into the runtime | Generating helpers per list type as the C backend does | Assembly per list type would multiply the backend's size for every element type; with the kind in the buffer, release, copy, compare, sort and print recurse through nested lists by themselves. Inline element access keeps the hot path out of the runtime |

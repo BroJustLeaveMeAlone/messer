@@ -103,8 +103,18 @@ the default backend. Release builds, best of 7, process start included:
 Text (no benchmark program yet, measured with small loops): one million
 `s += txt(i * 7)` appends take 117 ms native vs 110 ms with C; a loop that
 makes several temporary texts per round takes about 2× (each temporary is a
-call into the runtime, which C inlines). The other benchmarks use lists,
-structs or dicts, which the native backend doesn't compile yet.
+call into the runtime, which C inlines). With lists (third slice):
+
+| Benchmark | C backend (`-O3`) | `--native` |
+|---|---:|---:|
+| sort | 410 ms | 431 ms |
+| sieve | 127 ms | 204 ms |
+| arrays | 122 ms | 487 ms |
+
+Sorting is a call into the same `qsort`, so it matches. The array loops are
+where gcc's optimizer wins: it checks bounds once per loop and vectorizes,
+while native code checks every access. The other benchmarks use structs or
+dicts, which the native backend doesn't compile yet.
 
 ## Speed round (what helped, measured A/B)
 

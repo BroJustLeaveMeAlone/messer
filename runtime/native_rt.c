@@ -99,3 +99,265 @@ int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
     *c = v;
     return off + n;
 }
+/* ---- lists ----
+   A list is a pointer to one buffer (NULL when empty) that names its element
+   kind, so these functions work for every element type, nested lists
+   included. Copy on write: a list shared by several variables is copied
+   before the first change. Generated code passes the address of the list
+   variable (NL **) and reads elements in place at data + i * size. */
+
+enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST };
+
+typedef struct NL {
+    int64_t rc, len, cap, kind;
+    _Alignas(8) char data[];
+} NL;
+
+static int64_t ek_size(int64_t k) { return k == EK_BOOL ? 1 : k == EK_TXT ? 24 : 8; }
+#define NL_AT(b, i) ((b)->data + (i) * ek_size((b)->kind))
+
+void msrn_list_release(NL **l);
+
+static void ev_retain(int64_t k, void *p) {
+    if (k == EK_TXT) msr_txt_retain(*(T *)p);
+    else if (k == EK_LIST && *(NL **)p) (*(NL **)p)->rc++;
+}
+static void ev_release(int64_t k, void *p) {
+    if (k == EK_TXT) msr_txt_release(*(T *)p);
+    else if (k == EK_LIST) msrn_list_release((NL **)p);
+}
+
+static NL *nl_alloc(int64_t kind, int64_t cap) {
+    NL *b = msr_alloc(sizeof(NL) + (size_t)(cap * ek_size(kind)));
+    b->rc = 1;
+    b->len = 0;
+    b->cap = cap;
+    b->kind = kind;
+    msr_live_bufs++;
+    return b;
+}
+
+/* a new buffer with n elements from src (retained) */
+static NL *nl_copy(int64_t kind, const char *src, int64_t n, int64_t cap) {
+    NL *r = nl_alloc(kind, cap > n ? cap : n);
+    int64_t sz = ek_size(kind);
+    if (n) memcpy(r->data, src, (size_t)(n * sz));
+    r->len = n;
+    if (kind >= EK_TXT)
+        for (int64_t i = 0; i < n; i++) ev_retain(kind, r->data + i * sz);
+    return r;
+}
+
+void msrn_list_retain(NL **l) {
+    if (*l) (*l)->rc++;
+}
+void msrn_list_release(NL **l) {
+    NL *b = *l;
+    if (!b || --b->rc > 0) return;
+    if (b->kind >= EK_TXT)
+        for (int64_t i = 0; i < b->len; i++) ev_release(b->kind, NL_AT(b, i));
+    msr_free(b);
+    msr_live_bufs--;
+}
+
+static void nl_unique(NL **l) {
+    NL *b = *l;
+    if (b && b->rc > 1) {
+        NL *n = nl_copy(b->kind, b->data, b->len, b->cap);
+        b->rc--;
+        *l = n;
+    }
+}
+
+static void nl_reserve(NL **l, int64_t kind, int64_t extra) {
+    nl_unique(l);
+    NL *b = *l;
+    if (!b) {
+        *l = nl_alloc(kind, extra > 4 ? extra : 4);
+        return;
+    }
+    if (b->len + extra <= b->cap) return;
+    int64_t cap = b->cap * 2;
+    if (cap < b->len + extra) cap = b->len + extra;
+    b = msr_realloc(b, sizeof(NL) + (size_t)(cap * ek_size(b->kind)));
+    b->cap = cap;
+    *l = b;
+}
+
+void msrn_list_reserve(NL **l, int64_t kind, int64_t n) { nl_reserve(l, kind, n); }
+
+/* append: returns the new element's slot, for the caller to fill (owned) */
+void *msrn_list_push(NL **l, int64_t kind) {
+    nl_reserve(l, kind, 1);
+    NL *b = *l;
+    return NL_AT(b, b->len++);
+}
+
+void msrn_index_fail(int64_t i, int64_t len, int64_t line) {
+    msr_panicf((int)line, "index %" PRId64 " is out of range (length %" PRId64 ")", i, len);
+}
+
+/* the element xs[i] for reading (negative i counts from the end) */
+void *msrn_list_at(NL **l, int64_t i, int64_t line) {
+    NL *b = *l;
+    int64_t k = msr_index(i, b ? b->len : 0, (int)line);
+    return NL_AT(b, k);
+}
+
+/* the element xs[i] for writing: the list is made unshared first */
+void *msrn_list_at_mut(NL **l, int64_t i, int64_t line) {
+    int64_t k = msr_index(i, *l ? (*l)->len : 0, (int)line);
+    nl_unique(l);
+    return NL_AT(*l, k);
+}
+
+void msrn_list_pop(NL **l, int64_t i, int64_t has_index, int64_t line, void *out) {
+    int64_t n = *l ? (*l)->len : 0;
+    if (n == 0) msr_panic("pop() from an empty list", (int)line);
+    int64_t k = has_index ? msr_index(i, n, (int)line) : n - 1;
+    nl_unique(l);
+    NL *b = *l;
+    int64_t sz = ek_size(b->kind);
+    memcpy(out, NL_AT(b, k), (size_t)sz);
+    memmove(NL_AT(b, k), NL_AT(b, k + 1), (size_t)((n - k - 1) * sz));
+    b->len--;
+}
+
+void *msrn_list_insert(NL **l, int64_t i, int64_t kind) {
+    int64_t n = *l ? (*l)->len : 0;
+    if (i < 0) i += n;
+    if (i < 0) i = 0;
+    if (i > n) i = n;
+    nl_reserve(l, kind, 1);
+    NL *b = *l;
+    int64_t sz = ek_size(b->kind);
+    memmove(NL_AT(b, i + 1), NL_AT(b, i), (size_t)((n - i) * sz));
+    b->len++;
+    return NL_AT(b, i);
+}
+
+void msrn_list_clear(NL **l) {
+    msrn_list_release(l);
+    *l = NULL;
+}
+
+void msrn_list_reverse(NL **l) {
+    nl_unique(l);
+    NL *b = *l;
+    if (!b) return;
+    int64_t sz = ek_size(b->kind);
+    char tmp[24];
+    for (int64_t i = 0, j = b->len - 1; i < j; i++, j--) {
+        memcpy(tmp, NL_AT(b, i), (size_t)sz);
+        memcpy(NL_AT(b, i), NL_AT(b, j), (size_t)sz);
+        memcpy(NL_AT(b, j), tmp, (size_t)sz);
+    }
+}
+
+static int nl_cmp_int(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+static int nl_cmp_float(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+static int nl_cmp_bool(const void *a, const void *b) {
+    bool x = *(const bool *)a, y = *(const bool *)b;
+    return (x > y) - (x < y);
+}
+static int nl_cmp_txt(const void *a, const void *b) { return msr_txt_cmp(*(const T *)a, *(const T *)b); }
+
+void msrn_list_sort(NL **l) {
+    nl_unique(l);
+    NL *b = *l;
+    if (!b || b->len < 2) return;
+    int (*cmp)(const void *, const void *) = b->kind == EK_INT     ? nl_cmp_int
+                                             : b->kind == EK_FLOAT ? nl_cmp_float
+                                             : b->kind == EK_BOOL  ? nl_cmp_bool
+                                                                   : nl_cmp_txt;
+    qsort(b->data, (size_t)b->len, (size_t)ek_size(b->kind), cmp);
+}
+
+void msrn_list_slice(NL **out, NL **l, int64_t a, int64_t b) {
+    NL *s = *l;
+    msr_slice_bounds(&a, &b, s ? s->len : 0);
+    *out = a >= b ? NULL : nl_copy(s->kind, NL_AT(s, a), b - a, 0);
+}
+
+void msrn_list_concat(NL **out, NL **x, NL **y) {
+    NL *a = *x, *b = *y;
+    int64_t nx = a ? a->len : 0, ny = b ? b->len : 0;
+    if (nx + ny == 0) {
+        *out = NULL;
+        return;
+    }
+    NL *src = nx ? a : b;
+    NL *r = nl_copy(src->kind, a ? a->data : NULL, nx, nx + ny);
+    int64_t sz = ek_size(src->kind);
+    for (int64_t i = 0; i < ny; i++) {
+        memcpy(NL_AT(r, r->len), NL_AT(b, i), (size_t)sz);
+        ev_retain(r->kind, NL_AT(r, r->len));
+        r->len++;
+    }
+    *out = r;
+}
+
+int64_t msrn_list_eq(NL **x, NL **y);
+
+static bool ev_eq(int64_t k, const void *a, const void *b) {
+    switch (k) {
+    case EK_INT: return *(const int64_t *)a == *(const int64_t *)b;
+    case EK_FLOAT: return *(const double *)a == *(const double *)b;
+    case EK_BOOL: return *(const bool *)a == *(const bool *)b;
+    case EK_TXT: return msr_txt_eq(*(const T *)a, *(const T *)b);
+    default: return msrn_list_eq((NL **)a, (NL **)b);
+    }
+}
+
+int64_t msrn_list_eq(NL **x, NL **y) {
+    NL *a = *x, *b = *y;
+    int64_t n = a ? a->len : 0;
+    if (n != (b ? b->len : 0)) return 0;
+    for (int64_t i = 0; i < n; i++)
+        if (!ev_eq(a->kind, NL_AT(a, i), NL_AT(b, i))) return 0;
+    return 1;
+}
+
+int64_t msrn_list_contains(NL **l, const void *v) {
+    NL *b = *l;
+    for (int64_t i = 0; b && i < b->len; i++)
+        if (ev_eq(b->kind, NL_AT(b, i), v)) return 1;
+    return 0;
+}
+
+static void nl_repr(msr_sb *sb, NL *b) {
+    msr_sb_putc(sb, '[');
+    for (int64_t i = 0; b && i < b->len; i++) {
+        if (i) msr_sb_cstr(sb, ", ");
+        void *p = NL_AT(b, i);
+        switch (b->kind) {
+        case EK_INT: msr_sb_i64(sb, *(int64_t *)p); break;
+        case EK_FLOAT: msr_sb_f64(sb, *(double *)p); break;
+        case EK_BOOL: msr_sb_bool(sb, *(bool *)p); break;
+        case EK_TXT: msr_sb_txt_repr(sb, *(T *)p); break;
+        default: nl_repr(sb, *(NL **)p); break;
+        }
+    }
+    msr_sb_putc(sb, ']');
+}
+void msrn_put_list(NL **l) { nl_repr(&msrn_line, *l); }
+
+int64_t msrn_list_sum_i64(NL **l, int64_t line) {
+    NL *b = *l;
+    int64_t s = 0;
+    for (int64_t i = 0; b && i < b->len; i++) s = msr_add_i64(s, ((int64_t *)b->data)[i], (int)line);
+    (void)line;
+    return s;
+}
+double msrn_list_sum_f64(NL **l) {
+    NL *b = *l;
+    double s = 0;
+    for (int64_t i = 0; b && i < b->len; i++) s += ((double *)b->data)[i];
+    return s;
+}

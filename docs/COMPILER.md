@@ -505,6 +505,36 @@ write owned results to an `out` address.
 - `messer test` runs every program with the leak check, which proves the
   counting: a missed release fails the test with exit code 102.
 
+**Lists.** A list variable holds a pointer to a runtime buffer
+`{rc, len, cap, kind, data[]}` (NULL when empty). `kind` names the element
+type (int, float, bool, txt, list), so one set of runtime functions
+(`msrn_list_*` in `runtime/native_rt.c`) releases, copies, compares, sorts
+and prints every list type, nested lists included. Lists follow the same
+ownership rules as text (they are "managed": `MK_LIST` beside `MK_TXT`).
+- **Reading `xs[i]`** (`elem_read_addr` → `elem_at`) checks inline that the
+  list isn't empty and `0 <= i < len`, then addresses `data + i * size`.
+  Anything else (a negative index, out of range) goes to an out-of-line slow
+  path that calls `msrn_list_at`, which handles negatives and panics with the
+  C backend's message.
+- **Writing** adds a test that the buffer isn't shared (`rc == 1`); otherwise
+  `msrn_list_at_mut` copies it first (copy on write). `lvalue_indices`
+  computes every index of `grid[i][j]` first (innermost first, like the C
+  backend), then the value is computed, then `lvalue_walk` finds the element.
+  A txt or list element's old value is released before the new one is stored.
+- **Elements read as txt or lists** (`names[i]`, `grid[i]`) are copied into a
+  temporary with +1, so changing the list later in the statement can't pull
+  the value away.
+- **Borrowed operands are read before later calls** (`stable()`): in
+  `print(m, m.pop())` or `f(xs, g())`, a borrowed list or text gets its own
+  reference when something after it can call a function, as in the C backend.
+- **Comprehensions:** the checker already turned them into a loop that pushes
+  into a hidden local; `gen_list` empties that local, runs the loop, and moves
+  the result into a temporary.
+- **`for x in xs`** loops over its own reference (a snapshot), so changing
+  `xs` inside the loop copies the list instead of disturbing the loop.
+- `var` list and txt parameters get the address of the caller's variable,
+  which is how managed parameters are passed anyway.
+
 **Checks.** `jo` after `add`/`sub`/`imul`/`neg` (unless `--release` or
 `unsafe`), division and shift checks, and `range step can't be 0` jump to
 stubs at the end of the function (`panic_label`) that call `msrn_panic` with
@@ -515,8 +545,9 @@ the C backend's.
 
 **Testing.** `messer test tests/programs --native` (`make test-native`, part
 of `make test`) runs every test it can compile and skips the rest.
-`tests/programs/native_scalars.msr` and `native_text.msr` exercise the
-corners and give the same output with both backends, in debug and release.
+`tests/programs/native_scalars.msr`, `native_text.msr` and
+`native_lists.msr` exercise the corners and give the same output with both
+backends, in debug and release.
 
 ---
 
