@@ -31,6 +31,7 @@ compiler: when a feature lands, it lands here too.
 |---|---|
 | `MESSER_CC` | C compiler to use (default `gcc`; e.g. `clang`). |
 | `MESSER_CHECK_LEAKS` | If set, a program that ends with live text/list/dict memory exits with code 102. `messer test` sets it. |
+| `MESSER_HASH_SEED` | Fixes the secret seed of dict hashing (a number), for reproducible debugging. Normally it's random per run. `messer test` sets it to 0. Output never depends on it. |
 
 **Exit codes of a compiled program**
 
@@ -414,6 +415,11 @@ struct may hold a list of itself (trees).
 ---
 
 ## 10. Dicts — `dict[K, V]`
+
+- Dicts keep insertion order, and they're safe against keys chosen to
+  collide (a classic way to slow servers down): hashing uses a secret random
+  seed per run, and a dict that still sees heavy collisions switches itself to
+  SipHash. Nothing a program prints depends on the seed.
 
 ```msr
 var ages = {"amos": 30, "dana": 28}
@@ -859,7 +865,7 @@ which helps loops that build and throw away lots of text or lists.
 ```
 for path in files:
     with arena:
-        content = fs.read(path) except ""
+        content = fs.read(path) except: ""
         words = text.words(content)
         total += len(words)          # an int can leave the block
 ```

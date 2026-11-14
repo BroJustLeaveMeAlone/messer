@@ -3250,9 +3250,9 @@ static void emit_list_helpers(Gen *g, Type *lt) {
 /* the buffer until one side writes (copy on write).                   */
 /* ------------------------------------------------------------------ */
 
-static const char *hash_code(Gen *g, Type *k, const char *code) {
-    if (k->kind == TY_TXT) return F("msr_hash_txt(%s)", code);
-    return F("msr_hash_u64((uint64_t)(%s))", code);
+static const char *hash_code(Gen *g, Type *k, const char *code, bool strong) {
+    if (k->kind == TY_TXT) return F(strong ? "msr_hash_txt_strong(%s)" : "msr_hash_txt(%s)", code);
+    return F(strong ? "msr_hash_u64_strong((uint64_t)(%s))" : "msr_hash_u64((uint64_t)(%s))", code);
 }
 
 static void emit_dict_protos(Gen *g, Type *dt) {
@@ -3267,12 +3267,15 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     const char *D = ctype(g, dt), *K = ctype(g, dt->key), *V = ctype(g, dt->elem);
     Type *kt = dt->key, *vt = dt->elem;
 
-    emit(g, "static uint64_t %s__hash(%s k) { return %s; }", D, K, hash_code(g, kt, "k"));
+    /* strong: this dict saw a probe longer than MSR_PROBE_LIMIT and switched to SipHash */
+    emit(g, "static inline uint64_t %s__hash(const %s_buf *b, %s k) { return __builtin_expect(b->strong, 0) ? %s : %s; }", D, D, K,
+         hash_code(g, kt, "k", true), hash_code(g, kt, "k", false));
     emit(g, "static %s %s__alloc(int64_t cap) {", D, D);
     emit(g, "    if (cap < 4) cap = 4;");
+    emit(g, "    if (__builtin_expect(!msr_hash_ready, 0)) msr_hash_init();");
     emit(g, "    %s d;", D);
     emit(g, "    d.b = msr_alloc(sizeof(%s_buf) + (size_t)cap * sizeof(%s_ent));", D, D);
-    emit(g, "    d.b->rc = 1; d.b->len = 0; d.b->n = 0; d.b->cap = cap; d.b->icap = 8; d.b->last = -1;");
+    emit(g, "    d.b->rc = 1; d.b->len = 0; d.b->n = 0; d.b->cap = cap; d.b->icap = 8; d.b->last = -1; d.b->strong = 0;");
     emit(g, "    while (d.b->icap < cap * 2) d.b->icap *= 2;");
     emit(g, "    d.b->index = msr_alloc((size_t)d.b->icap * sizeof(uint64_t));");
     emit(g, "    memset(d.b->index, 0, (size_t)d.b->icap * sizeof(uint64_t));");
@@ -3320,13 +3323,16 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     /* d[k] = d.get(k) + 1, `if k in d: d[k] ...`: the same key twice in a row costs one hash */
     emit(g, "    if (d.b->last >= 0 && d.b->last < d.b->n && d.b->e[d.b->last].alive && %s) return d.b->last;",
          eq_code(g, kt, "d.b->e[d.b->last].key", "k"));
-    emit(g, "    return %s__find_h(d, k, %s__hash(k));", D, D);
+    emit(g, "    return %s__find_h(d, k, %s__hash(d.b, k));", D, D);
     emit(g, "}");
-    emit(g, "static void %s__index_put(%s_buf *b, int64_t x) {", D, D);
+    /* returns how many occupied slots it had to step over */
+    emit(g, "static int64_t %s__index_put(%s_buf *b, int64_t x) {", D, D);
     emit(g, "    uint64_t mask = (uint64_t)b->icap - 1, h = b->e[x].hash;");
     emit(g, "    uint64_t i = h & mask;");
-    emit(g, "    while (b->index[i] >= 2) i = (i + 1) & mask; /* empty or removed: reuse */");
+    emit(g, "    int64_t steps = 0;");
+    emit(g, "    while (b->index[i] >= 2) { i = (i + 1) & mask; steps++; } /* empty or removed: reuse */");
     emit(g, "    b->index[i] = (h & 0xFFFFFFFF00000000ull) | (uint64_t)(x + 2);");
+    emit(g, "    return steps;");
     emit(g, "}");
     emit(g, "static void %s__rebuild(%s_buf *b) {", D, D);
     emit(g, "    int64_t j = 0;");
@@ -3344,11 +3350,20 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "    memset(b->index, 0, (size_t)b->icap * sizeof(uint64_t));");
     emit(g, "    for (int64_t i = 0; i < b->n; i++) %s__index_put(b, i);", D);
     emit(g, "}");
+    /* Under attack (keys that collide on purpose): from now on this dict uses
+       SipHash with the program's secret key. Every key is hashed again. */
+    emit(g, "static __attribute__((noinline, cold)) void %s__harden(%s_buf *b) {", D, D);
+    emit(g, "    b->strong = 1;");
+    emit(g, "    for (int64_t i = 0; i < b->n; i++)");
+    emit(g, "        if (b->e[i].alive) b->e[i].hash = %s__hash(b, b->e[i].key);", D);
+    emit(g, "    %s__rebuild(b);", D);
+    emit(g, "}");
 
     emit(g, "static void %s__unique(%s *d) {", D, D);
     g->indent++;
     emit(g, "if (!d->b || d->b->rc == 1) return;");
     emit(g, "%s c = %s__alloc(d->b->cap);", D, D);
+    emit(g, "c.b->strong = d->b->strong; /* the copied hashes were made with it */");
     emit(g, "for (int64_t i = 0; i < d->b->n; i++) {");
     g->indent++;
     emit(g, "if (!d->b->e[i].alive) continue;");
@@ -3394,10 +3409,10 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "int64_t n = d->b->n++;");
     emit(g, "d->b->e[n].key = k;");
     emit(g, "d->b->e[n].val = v;");
-    emit(g, "d->b->e[n].hash = %s__hash(k);", D);
+    emit(g, "d->b->e[n].hash = %s__hash(d->b, k);", D);
     emit(g, "d->b->e[n].alive = true;");
     emit(g, "d->b->len++;");
-    emit(g, "%s__index_put(d->b, n);", D);
+    emit(g, "if (__builtin_expect(%s__index_put(d->b, n) > MSR_PROBE_LIMIT, 0) && !d->b->strong) %s__harden(d->b);", D, D);
     g->indent--;
     emit(g, "}");
 
@@ -3754,7 +3769,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
         Type *dt = dict_type_at(i);
         const char *D = ctype(g, dt);
         emit(g, "typedef struct { %s key; %s val; uint64_t hash; bool alive; } %s_ent;", ctype(g, dt->key), ctype(g, dt->elem), D);
-        emit(g, "struct %s_buf { int64_t rc, len, n, cap, icap, last; uint64_t *index; %s_ent e[]; };", D, D); /* last: entry of the latest lookup */
+        emit(g, "struct %s_buf { int64_t rc, len, n, cap, icap, last, strong; uint64_t *index; %s_ent e[]; };", D, D); /* last: entry of the latest lookup */
     }
     emit(g, "");
 

@@ -490,6 +490,7 @@ static int cmd_test(const char *dir, const char *filter) {
     qsort(files.items, (size_t)files.len, sizeof(char *), cmp_str);
 
     set_env("MESSER_CHECK_LEAKS", "1");
+    set_env("MESSER_HASH_SEED", "0"); /* fixed: tests can hold keys that collide on purpose */
     int failed = 0;
     for (int i = 0; i < files.len; i++) {
         char *got = NULL, *want = NULL;

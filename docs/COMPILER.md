@@ -232,7 +232,14 @@ non-matching slot without touching the entries or the key. Entries keep their
 hash, so growing never rehashes. `find` is always inlined, and the dict
 remembers its last successful lookup (`last`), so `d[k] = d.get(k) + 1`
 hashes once. Text keys use FNV-1a with the high half folded into the low;
-integer keys go through the splitmix64 finalizer.
+integer keys go through the splitmix64 finalizer. Both start from a secret
+seed (`msr_hash_seed`), made when the first dict is created (`msr_hash_init`:
+the CPU's RDRAND, else `rand_s` / `/dev/urandom`; `MESSER_HASH_SEED` fixes
+it). `index_put` counts the occupied slots it steps over; past
+`MSR_PROBE_LIMIT` (100) the dict calls `__harden`: it sets `strong`, rehashes
+every entry with SipHash-1-3 under a random 128-bit key, and rebuilds the
+index. `__hash` picks the function per dict; copies keep the flag. The
+SipHash code is checked against the official SipHash-2-4 vectors.
 
 **Per-type helpers** (generated only for types the program uses): lists get
 `alloc/len/retain/release/unique/push/at/at_mut/pop/insert/slice/concat/sort/repr/eq`;

@@ -3,6 +3,16 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
+## Dicts resist collision attacks
+
+- Dict hashing uses a secret random seed per run (CPU RDRAND, else the OS),
+  created with the first dict, so programs without dicts pay nothing
+- A dict that sees a very long probe switches itself to SipHash-1-3 with a
+  random key: 40,000 crafted integer keys took 1.9 s before, 27 ms now
+- `MESSER_HASH_SEED` fixes the seed (tests use 0); output never depends on it
+- New test `dict_collisions.msr` with real colliding keys
+- Fixed a wrong `except` example in the cheat sheet
+
 ## Dict redesign
 
 - Index slots hold a tag from the key's hash; entries store their hash;

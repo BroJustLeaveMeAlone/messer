@@ -7,6 +7,9 @@
  * print and string interpolation, checked integer arithmetic, conversions.
  */
 
+#ifdef _WIN32
+#define _CRT_RAND_S /* rand_s: the operating system's random numbers */
+#endif
 #include <inttypes.h>
 #include <math.h>
 #include <stdarg.h>
@@ -15,6 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifndef MSR_OVERFLOW_CHECKS
 #define MSR_OVERFLOW_CHECKS 1
@@ -409,18 +413,136 @@ MSR_FN void msr_env_release(msr_env *e) {
 }
 
 /* Hashing for dict keys. */
-MSR_FN uint64_t msr_hash_u64(uint64_t x) { /* splitmix64 finalizer */
+/* ---- Hashing for dicts ----
+   Keys are hashed with a secret seed chosen at random when the program
+   starts, so nobody can prepare keys that collide in advance. If a dict
+   still sees a very long probe while inserting (someone found collisions
+   anyway), that dict switches to SipHash-1-3 with a random 128-bit key: a
+   hash designed for exactly this. The seed never changes what a program
+   prints (dicts iterate in insertion order). MESSER_HASH_SEED=<number> fixes
+   it, for tests and reproducible debugging (like Python's PYTHONHASHSEED). */
+
+static uint64_t msr_hash_seed, msr_sip_k0, msr_sip_k1;
+
+/* With a good hash and a half-empty table, a probe this long practically
+   never happens by chance; when it does, the dict switches to SipHash. */
+#define MSR_PROBE_LIMIT 100
+
+#if defined(__x86_64__)
+#include <cpuid.h>
+/* The CPU's own random number generator: no system call, no DLL to load. */
+__attribute__((target("rdrnd"))) static bool msr_rdrand(uint64_t *out) {
+    unsigned long long v;
+    for (int tries = 0; tries < 16; tries++)
+        if (__builtin_ia32_rdrand64_step(&v)) {
+            *out = v;
+            return true;
+        }
+    return false;
+}
+static bool msr_cpu_random(void *p, size_t n) {
+    unsigned a, b, c, d;
+    if (!__get_cpuid(1, &a, &b, &c, &d) || !((c >> 30) & 1)) return false;
+    unsigned char *out = p;
+    for (size_t i = 0; i < n; i += 8) {
+        uint64_t v;
+        if (!msr_rdrand(&v)) return false;
+        memcpy(out + i, &v, n - i < 8 ? n - i : 8);
+    }
+    return true;
+}
+#else
+static bool msr_cpu_random(void *p, size_t n) { (void)p; (void)n; return false; }
+#endif
+
+static void msr_os_random(void *p, size_t n) {
+    unsigned char *b = p;
+    if (msr_cpu_random(p, n)) return;
+#ifdef _WIN32
+    for (size_t i = 0; i < n; i += 4) {
+        unsigned int r = 0;
+        rand_s(&r);
+        for (size_t k = 0; k < 4 && i + k < n; k++) b[i + k] = (unsigned char)(r >> (8 * k));
+    }
+#else
+    FILE *f = fopen("/dev/urandom", "rb");
+    size_t got = f ? fread(b, 1, n, f) : 0;
+    if (f) fclose(f);
+    for (size_t i = got; i < n; i++) b[i] = (unsigned char)(clock() * 2654435761u + (uintptr_t)&got * (i + 1) + i);
+#endif
+}
+
+static bool msr_hash_ready; /* the seed is made when the first dict is (programs without dicts never pay for it) */
+
+static void msr_hash_init(void) {
+    msr_hash_ready = true;
+    uint64_t k[3];
+    msr_os_random(k, sizeof k);
+    const char *fixed = getenv("MESSER_HASH_SEED");
+    if (fixed && *fixed) {
+        uint64_t v = strtoull(fixed, NULL, 10);
+        k[0] = v;
+        k[1] = v * 0x9E3779B97F4A7C15ull + 1;
+        k[2] = v * 0xC2B2AE3D27D4EB4Full + 2;
+    }
+    msr_hash_seed = k[0];
+    msr_sip_k0 = k[1];
+    msr_sip_k1 = k[2];
+}
+
+MSR_FN uint64_t msr_mix64(uint64_t x) { /* splitmix64 finalizer */
     x ^= x >> 30;
     x *= 0xbf58476d1ce4e5b9ull;
     x ^= x >> 27;
     x *= 0x94d049bb133111ebull;
     return x ^ (x >> 31);
 }
-MSR_FN uint64_t msr_hash_txt(msr_txt s) { /* FNV-1a, its high half folded into the low one (dicts mask the low bits) */
-    uint64_t h = 1469598103934665603ull;
+
+/* The fast hashes (every dict starts with these). */
+MSR_FN uint64_t msr_hash_u64(uint64_t x) { return msr_mix64(x ^ msr_hash_seed); }
+MSR_FN uint64_t msr_hash_txt(msr_txt s) { /* FNV-1a from a seeded start, its high half folded into the low */
+    uint64_t h = 1469598103934665603ull ^ msr_hash_seed;
     for (int64_t i = 0; i < s.len; i++) h = (h ^ (unsigned char)s.ptr[i]) * 1099511628211ull;
     return h ^ (h >> 32);
 }
+
+/* SipHash-1-3 (Aumasson and Bernstein; the variant Rust uses for its maps). */
+#define MSR_ROTL(x, b) (uint64_t)(((x) << (b)) | ((x) >> (64 - (b))))
+#define MSR_SIPROUND                                                                   \
+    do {                                                                               \
+        v0 += v1; v1 = MSR_ROTL(v1, 13); v1 ^= v0; v0 = MSR_ROTL(v0, 32);              \
+        v2 += v3; v3 = MSR_ROTL(v3, 16); v3 ^= v2;                                     \
+        v0 += v3; v3 = MSR_ROTL(v3, 21); v3 ^= v0;                                     \
+        v2 += v1; v1 = MSR_ROTL(v1, 17); v1 ^= v2; v2 = MSR_ROTL(v2, 32);              \
+    } while (0)
+
+static uint64_t msr_siphash13(const void *data, size_t len) {
+    const unsigned char *in = data;
+    uint64_t v0 = 0x736f6d6570736575ull ^ msr_sip_k0, v1 = 0x646f72616e646f6dull ^ msr_sip_k1;
+    uint64_t v2 = 0x6c7967656e657261ull ^ msr_sip_k0, v3 = 0x7465646279746573ull ^ msr_sip_k1;
+    size_t end = len - len % 8;
+    for (size_t i = 0; i < end; i += 8) {
+        uint64_t m;
+        memcpy(&m, in + i, 8);
+        v3 ^= m;
+        MSR_SIPROUND;
+        v0 ^= m;
+    }
+    uint64_t b = (uint64_t)len << 56;
+    for (size_t i = 0; i < len % 8; i++) b |= (uint64_t)in[end + i] << (8 * i);
+    v3 ^= b;
+    MSR_SIPROUND;
+    v0 ^= b;
+    v2 ^= 0xff;
+    MSR_SIPROUND;
+    MSR_SIPROUND;
+    MSR_SIPROUND;
+    return v0 ^ v1 ^ v2 ^ v3;
+}
+
+/* The strong hashes (a dict switches to them under attack). */
+MSR_FN uint64_t msr_hash_u64_strong(uint64_t x) { return msr_siphash13(&x, 8); }
+MSR_FN uint64_t msr_hash_txt_strong(msr_txt s) { return msr_siphash13(s.ptr, (size_t)s.len); }
 
 /* Python-style index: negative counts from the end. Panics if out of range. */
 MSR_FN int64_t msr_index(int64_t i, int64_t len, int line) {
