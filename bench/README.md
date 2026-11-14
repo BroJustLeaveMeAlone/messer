@@ -100,8 +100,11 @@ the default backend. Release builds, best of 7, process start included:
 | fib | 106 ms | 148 ms |
 | mandelbrot | 191 ms | 408 ms |
 
-The other benchmarks use lists, structs, text or dicts, which the native
-backend doesn't compile yet.
+Text (no benchmark program yet, measured with small loops): one million
+`s += txt(i * 7)` appends take 117 ms native vs 110 ms with C; a loop that
+makes several temporary texts per round takes about 2× (each temporary is a
+call into the runtime, which C inlines). The other benchmarks use lists,
+structs or dicts, which the native backend doesn't compile yet.
 
 ## Speed round (what helped, measured A/B)
 

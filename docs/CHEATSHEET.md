@@ -981,20 +981,22 @@ assembles it with NASM and links it with the prebuilt runtime. Programs behave
 exactly as with the C backend: same output, same panic messages and lines,
 same overflow checks.
 
-**What it compiles so far:** `int`, `float`, `bool`; functions (recursion,
+**What it compiles so far:** `int`, `float`, `bool` and `txt` (concatenation,
+`+=`, comparisons, `in`, `len`, `s[i]`, `s[a..b]`, the text methods, f-strings,
+`txt(x)`, `for c in s`); functions (recursion, text parameters and results,
 default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
 `assert`, `int()`/`float()`, and the `math` functions.
 
-**Not yet:** text values, lists, dicts, structs, enums, optionals, errors,
-tuples, lambdas, methods. Using one stops the build with a clear message
-(`the native backend can't compile values of type txt yet (tour.msr:10)`).
+**Not yet:** lists, dicts, structs, enums, optionals, errors, tuples,
+lambdas, methods, the `text` module. Using one stops the build with a clear
+message (`the native backend can't compile values of type list[int] yet (app.msr:3)`).
 Build without `--native` for those programs.
 
 **Speed:** about 1.4× (fib) to 2× (mandelbrot) the time of the C backend at
-`-O3`. Locals live in registers, chosen by how often they are used inside
+`-O3` on number crunching; appending text runs at nearly the same speed (117 vs 110 ms). Locals live in registers, chosen by how often they are used inside
 loops, but there is no optimizer yet. The C backend stays the default.
 
 ---

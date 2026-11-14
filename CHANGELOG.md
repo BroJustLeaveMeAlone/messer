@@ -5,6 +5,15 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, second slice: text. `txt` locals, parameters and results,
+  `+`, `+=`, comparisons, `in`, `len`, indexing and slicing (by character),
+  `upper`/`lower`/`trim`/`replace`/`repeat`/`contains`/`starts_with`/
+  `ends_with`, f-strings and `txt(x)` as values, `for c in s`, computed
+  `assert` messages, `input`. The generated assembly does its own reference
+  counting; every test run checks that it balances. `s += "{...}"` and
+  `s += txt(x)` format straight into `s` (1M appends: 117 ms, C backend
+  110 ms). New test `native_text.msr`
+
 - Native backend, first slice: `messer build/run --native` generates x86-64
   assembly (NASM, Windows x64) instead of C and links it with the runtime,
   prebuilt by `make` (`build/native_rt.o`, `build/native_rt_release.o`).

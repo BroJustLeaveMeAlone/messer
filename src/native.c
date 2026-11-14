@@ -3,11 +3,19 @@
  * the Windows x64 calling convention. NASM assembles it; the result is linked
  * with the runtime (runtime/native_rt.c, prebuilt when the compiler is built).
  *
- * This first slice covers the scalar core of the language: int, float and
- * bool values, functions (including recursion and extern C math functions),
- * if / while / for over ranges, break / continue / return, constants, unsafe
- * blocks, and print with interpolation and format specs. Anything else stops
- * the build with a clear message instead of producing wrong code.
+ * Covered so far: int, float and bool values; txt values (literals, +, +=,
+ * comparisons, in, len, indexing, slicing, methods, interpolation, txt(x),
+ * for c in s); functions (recursion, extern C math, txt parameters and
+ * results); if / while / for, break / continue / return, constants, unsafe
+ * blocks, and print with format specs. Anything else stops the build with a
+ * clear message instead of producing wrong code.
+ *
+ * txt values live in memory as the runtime's {ptr, len, buf} and are passed
+ * by address. Every txt local owns one reference (assignment: make the new
+ * value owned, release the old one, copy); parameters are borrowed; results
+ * come back through a hidden first argument. Temporaries are released at the
+ * end of their statement, and conditions that make them are decided first,
+ * so no jump can skip a release.
  *
  * Code shape (no optimizer, so the generator itself avoids waste):
  *  - each function's most used scalar locals live in callee-saved registers
@@ -36,10 +44,22 @@ static const char *ARG_I[4] = {"rcx", "rdx", "r8", "r9"};
 typedef struct {
     const void *key; /* a Local, or a hidden value (a for loop's end and step) */
     bool isf;
+    bool txt; /* a txt value: 24 bytes {ptr, len, buf} in the slot, never a register */
+    bool ptr; /* a txt parameter: the slot holds the caller's address (borrowed) */
     double weight;
     int reg; /* -1: a stack slot */
     int off; /* the slot: [rbp - off] */
 } Home;
+
+/* Where a txt value is. Owned temporaries are released at the end of the
+   statement unless something takes them over (moved). */
+enum { TV_LOCAL, TV_PARAM, TV_STATIC, TV_TEMP };
+typedef struct {
+    int kind;
+    int off;    /* TV_LOCAL, TV_PARAM: the slot */
+    int k;      /* TV_STATIC: string index; TV_TEMP: temporary number */
+    bool owned; /* TV_TEMP holds a reference of its own */
+} TV;
 
 typedef struct {
     const char *s;
@@ -71,6 +91,12 @@ typedef struct {
     int ret_label;
     double weight;
     int iscratch, fscratch; /* temporaries held in r10-r11 / xmm2-xmm4 */
+    int fn_id;              /* names this function's TT symbol (where txt temporaries start) */
+    Vec(bool) tlive;        /* per txt temporary: holds a reference to release */
+    int tt, tt_max;         /* txt temporaries in use / most at once */
+    int out_off;            /* txt-returning function: slot with the caller's result address */
+    int save_off;           /* slot that keeps rax/xmm0 while txt locals are released */
+    Vec(int) tslits;        /* strings that need a static txt {ptr, len, NULL} (label TS<n>) */
 } N;
 
 /* ------------------------------------------------------------------ */
@@ -123,6 +149,8 @@ static bool is_flt(const Type *t) { return t && t->kind == TY_FLOAT && t->bits =
 static bool is_bool(const Type *t) { return t && t->kind == TY_BOOL; }
 static bool is_intlike(const Type *t) { return is_int(t) || is_bool(t); }
 static bool is_scalar(const Type *t) { return is_int(t) || is_flt(t) || is_bool(t); }
+static bool is_txt(const Type *t) { return t && t->kind == TY_TXT; }
+static bool is_value(const Type *t) { return is_scalar(t) || is_txt(t); } /* what this backend handles */
 static bool is_mem(const char *op) { return op && op[0] == 'q'; }
 
 static int float_index(N *g, double v) {
@@ -201,8 +229,8 @@ static Home *home_of(N *g, const void *key) {
 }
 
 static void add_home(N *g, const void *key, Type *t) {
-    if (!is_scalar(t) || home_of(g, key)) return;
-    Home h = {key, is_flt(t), 0, -1, 0};
+    if (!is_value(t) || home_of(g, key)) return;
+    Home h = {key, is_flt(t), is_txt(t), false, 0, -1, 0};
     vec_push(&g->homes, h);
 }
 
@@ -249,6 +277,80 @@ static const char *fop(N *g, Expr *e) {
     return NULL;
 }
 
+/* ------------------------------------------------------------------ */
+/* txt values in memory                                                */
+/* ------------------------------------------------------------------ */
+
+static int static_txt(N *g, const char *s, int n) {
+    int k = str_index(g, s, n);
+    for (int i = 0; i < g->tslits.len; i++)
+        if (g->tslits.items[i] == k) return k;
+    vec_push(&g->tslits, k);
+    return k;
+}
+
+static const char *temp_addr(N *g, int k) { return F(g, "[rbp-(TT%d+%d)]", g->fn_id, 24 * (k + 1)); }
+
+/* A new txt temporary; it starts empty (buf == NULL), so releasing it is
+   harmless even on a path that never filled it. */
+static TV new_temp(N *g) {
+    TV t = {TV_TEMP, 0, g->tt, true};
+    if (g->tt == g->tlive.len) vec_push(&g->tlive, false);
+    g->tlive.items[g->tt] = true;
+    if (++g->tt > g->tt_max) g->tt_max = g->tt;
+    return t;
+}
+
+/* Put the address of a txt value in reg. */
+static void tv_addr(N *g, TV v, const char *reg) {
+    switch (v.kind) {
+    case TV_LOCAL: emit(g, "lea %s, [rbp-%d]", reg, v.off); return;
+    case TV_PARAM: emit(g, "mov %s, qword [rbp-%d]", reg, v.off); return;
+    case TV_STATIC: emit(g, "lea %s, [rel TS%d]", reg, v.k); return;
+    default: emit(g, "lea %s, %s", reg, temp_addr(g, v.k)); return;
+    }
+}
+
+/* Release the temporaries made since mark; their slots go back to empty. */
+static void release_temps(N *g, int mark) {
+    for (int k = g->tt - 1; k >= mark; k--) {
+        if (g->tlive.items[k]) {
+            emit(g, "lea rcx, %s", temp_addr(g, k));
+            emit(g, "call msrn_txt_release");
+            emit(g, "mov qword [rbp-(TT%d+%d)+16], 0", g->fn_id, 24 * (k + 1));
+        }
+    }
+    g->tt = mark;
+}
+
+/* Copy the 24 bytes of src to the address in r11 (uses r10, rax). */
+static void copy_txt_to_r11(N *g, TV src) {
+    tv_addr(g, src, "r10");
+    for (int i = 0; i < 24; i += 8) {
+        emit(g, "mov rax, qword [r10+%d]", i);
+        emit(g, "mov qword [r11+%d], rax", i);
+    }
+}
+
+/* A temporary handed over to its new owner: no release, and its slot is
+   emptied so a later release of it does nothing. */
+static void moved(N *g, TV v) {
+    if (v.kind != TV_TEMP) return;
+    g->tlive.items[v.k] = false;
+    emit(g, "mov qword [rbp-(TT%d+%d)+16], 0", g->fn_id, 24 * (v.k + 1));
+}
+
+/* *(r11 after reload) = v as an owned value: borrowed values get +1. */
+static void give_txt(N *g, TV v, const char *dst_lea) {
+    if (!(v.kind == TV_TEMP && v.owned)) {
+        tv_addr(g, v, "rcx");
+        emit(g, "call msrn_txt_retain");
+    }
+    emit(g, "%s", dst_lea);
+    copy_txt_to_r11(g, v);
+    moved(g, v);
+}
+
 /* A panic stub at the end of the function; returns its label. */
 static int panic_label(N *g, const char *msg, int line) {
     int l = new_label(g);
@@ -265,6 +367,34 @@ static void gen_int(N *g, Expr *e);
 static void gen_flt(N *g, Expr *e);
 static void cond_jump(N *g, Expr *e, int label, bool when);
 static void gen_call(N *g, Expr *e);
+static TV gen_txt(N *g, Expr *e);
+
+/* Two txt operands, then rcx = &a, rdx = &b. */
+static void txt_pair(N *g, Expr *a, Expr *b) {
+    TV x = gen_txt(g, a);
+    TV y = gen_txt(g, b);
+    tv_addr(g, x, "rcx");
+    tv_addr(g, y, "rdx");
+}
+
+/* rax = (l <op> r) for txt operands, as 0 or 1 */
+static void txt_compare(N *g, TokenKind op, Expr *l, Expr *r) {
+    if (op == TOK_IN) { /* "ab" in s */
+        txt_pair(g, r, l);
+        emit(g, "call msrn_txt_contains");
+        return;
+    }
+    txt_pair(g, l, r);
+    if (op == TOK_EQEQ || op == TOK_BANGEQ) {
+        emit(g, "call msrn_txt_eq");
+        if (op == TOK_BANGEQ) emit(g, "xor eax, 1");
+        return;
+    }
+    emit(g, "call msrn_txt_cmp");
+    emit(g, "cmp rax, 0");
+    emit(g, "set%s al", op == TOK_LT ? "l" : op == TOK_LE ? "le" : op == TOK_GT ? "g" : "ge");
+    emit(g, "movzx eax, al");
+}
 
 static const char *expr_what(Expr *e) {
     switch (e->kind) {
@@ -296,6 +426,8 @@ static void unsupported_expr(N *g, Expr *e) {
    If not, a temporary can wait in a scratch register instead of memory. */
 static bool calls(Expr *e) {
     if (!e) return false;
+    if (is_txt(e->type)) return true; /* txt work goes through the runtime */
+    if (e->kind == EX_BINARY && is_txt(e->as.binary.operand_type)) return true;
     switch (e->kind) {
     case EX_UNARY: return calls(e->as.unary.operand);
     case EX_COND: return calls(e->as.cond.cond) || calls(e->as.cond.then) || calls(e->as.cond.els);
@@ -493,6 +625,10 @@ static void cond_jump(N *g, Expr *e, int label, bool when) {
                 emit(g, "j%s L%d", cc_of(op, when), label);
             } else if (is_flt(ot)) {
                 cmp_flt_jump(g, op, l, r, label, when);
+            } else if (is_txt(ot)) {
+                txt_compare(g, op, l, r);
+                emit(g, "test rax, rax");
+                emit(g, "j%s L%d", when ? "nz" : "z", label);
             } else {
                 unsupported(g, e->line, "comparing %s values", ot ? ot->name : "these");
             }
@@ -561,6 +697,14 @@ static void gen_int_binary(N *g, Expr *e) {
     TokenKind op = e->as.binary.op;
     Expr *l = e->as.binary.left, *r = e->as.binary.right;
     Type *ot = e->as.binary.operand_type;
+    if ((is_cmp(op) && is_txt(ot)) || (op == TOK_IN && is_txt(r->type))) {
+        txt_compare(g, op, l, r);
+        return;
+    }
+    if (op == TOK_IN) {
+        unsupported(g, e->line, "'in' on %s", r->type->name);
+        return;
+    }
     if (op == TOK_AND || op == TOK_OR || (is_cmp(op) && !is_intlike(ot))) {
         int f = new_label(g), end = new_label(g);
         cond_jump(g, e, f, false);
@@ -825,14 +969,34 @@ static const char *fn_symbol(N *g, FnDecl *fn) {
     return s;
 }
 
+/* An int operand for a runtime call: a literal or local in place, anything
+   else computed now into a stack slot (counted in *pushed). */
+static const char *int_src(N *g, Expr *e, int *pushed) {
+    const char *s = iop(g, e, false);
+    if (s) return s;
+    gen_int(g, e);
+    int t = push_tmp(g);
+    (*pushed)++;
+    s = tmp_op(g, t);
+    emit(g, "mov %s, rax", s);
+    return s;
+}
+
 /* Arguments in the Windows x64 convention: the first four in rcx, rdx, r8,
    r9 or xmm0-xmm3 (by position), the rest on the stack above the 32-byte
-   shadow space. Arguments that aren't literals or locals are computed first
-   into stack slots, so later arguments can't disturb them. */
-static void pass_args(N *g, Expr **args, Type **types, int n) {
+   shadow space. A txt goes as the address of the caller's value (borrowed).
+   A function returning txt gets the address of the result's temporary first
+   (out). Arguments that aren't literals or locals are computed first, so
+   later arguments can't disturb them. */
+static void pass_args(N *g, Expr **args, Type **types, int n, const TV *out) {
     const char **src = arena_alloc(g->arena, sizeof(char *) * (size_t)(n + 1));
-    int pushed = 0;
+    TV *tv = arena_alloc(g->arena, sizeof(TV) * (size_t)(n + 1));
+    int pushed = 0, shift = out ? 1 : 0;
     for (int i = 0; i < n && !g->why; i++) {
+        if (is_txt(types[i])) {
+            tv[i] = gen_txt(g, args[i]);
+            continue;
+        }
         bool f = is_flt(types[i]);
         src[i] = f ? (is_flt(args[i]->type) ? fop(g, args[i]) : NULL) : iop(g, args[i], false);
         if (!src[i]) {
@@ -843,58 +1007,72 @@ static void pass_args(N *g, Expr **args, Type **types, int n) {
             emit(g, f ? "movsd %s, xmm0" : "mov %s, rax", src[i]);
         }
     }
-    if (n > g->stack_args) g->stack_args = n;
-    for (int i = 4; i < n; i++) {
-        if (is_flt(types[i])) {
+    if (n + shift > g->stack_args) g->stack_args = n + shift;
+    for (int i = 0; i < n; i++) {
+        int pos = i + shift;
+        if (pos < 4) continue;
+        if (is_txt(types[i])) {
+            tv_addr(g, tv[i], "rax");
+            emit(g, "mov qword [rsp+%d], rax", 8 * pos);
+        } else if (is_flt(types[i])) {
             emit(g, "movsd xmm5, %s", src[i]);
-            emit(g, "movsd qword [rsp+%d], xmm5", 8 * i);
+            emit(g, "movsd qword [rsp+%d], xmm5", 8 * pos);
         } else {
             emit(g, "mov rax, %s", src[i]);
-            emit(g, "mov qword [rsp+%d], rax", 8 * i);
+            emit(g, "mov qword [rsp+%d], rax", 8 * pos);
         }
     }
-    for (int i = 0; i < n && i < 4; i++) {
-        if (is_flt(types[i])) emit(g, "movsd xmm%d, %s", i, src[i]);
-        else emit(g, "mov %s, %s", ARG_I[i], src[i]);
+    for (int i = 0; i < n; i++) {
+        int pos = i + shift;
+        if (pos >= 4) continue;
+        if (is_txt(types[i])) tv_addr(g, tv[i], ARG_I[pos]);
+        else if (is_flt(types[i])) emit(g, "movsd xmm%d, %s", pos, src[i]);
+        else emit(g, "mov %s, %s", ARG_I[pos], src[i]);
     }
+    if (out) tv_addr(g, *out, "rcx");
     g->tmp -= pushed;
 }
 
-static void gen_fn_call(N *g, Expr *e) {
+/* A call of a Messer or extern function. A txt result comes back in a new
+   temporary (returned); other results in rax / xmm0. */
+static TV gen_fn_call(N *g, Expr *e) {
+    TV none = {TV_STATIC, 0, 0, false};
     FnDecl *fn = e->as.call.fn;
     int n = e->as.call.args.len;
     if (!fn) {
         unsupported(g, e->line, "calling %s", call_name(e));
-        return;
+        return none;
     }
     Expr **args = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
     Type **types = arena_alloc(g->arena, sizeof(Type *) * (size_t)(n + 1));
+    bool any_txt = is_txt(fn->ret);
     for (int i = 0; i < n; i++) {
         Param *p = &fn->params.items[i];
         args[i] = e->as.call.args.items[i].value;
         types[i] = p->local ? p->local->type : args[i]->type;
-        if (!is_scalar(types[i]) || p->is_var) {
+        if (!is_value(types[i]) || p->is_var) {
             unsupported(g, args[i]->line, p->is_var ? "var parameters" : "passing %s values", types[i]->name);
-            return;
+            return none;
         }
+        any_txt |= is_txt(types[i]);
     }
-    if (fn->ret->kind != TY_VOID && !is_scalar(fn->ret)) {
+    if (fn->ret->kind != TY_VOID && !is_value(fn->ret)) {
         unsupported(g, e->line, "functions that return %s", fn->ret->name);
-        return;
+        return none;
     }
     if (fn->is_extern) {
         const char *c = fn->c_name;
         if (!strcmp(c, "sqrt") && n == 1) { /* one instruction, same result as the C function */
             gen_flt(g, args[0]);
             emit(g, "sqrtsd xmm0, xmm0");
-            return;
+            return none;
         }
         if (!strcmp(c, "isnan") && n == 1) {
             gen_flt(g, args[0]);
             emit(g, "ucomisd xmm0, xmm0");
             emit(g, "setp al");
             emit(g, "movzx eax, al");
-            return;
+            return none;
         }
         if (!strcmp(c, "isinf") && n == 1) {
             gen_flt(g, args[0]);
@@ -904,81 +1082,88 @@ static void gen_fn_call(N *g, Expr *e) {
             emit(g, "setnp cl");
             emit(g, "and al, cl");
             emit(g, "movzx eax, al");
-            return;
+            return none;
         }
-        if (!strncmp(c, "msr_", 4)) {
+        if (!strncmp(c, "msr_", 4) || any_txt) {
             unsupported(g, e->line, "the library function %s", fn->name);
-            return;
+            return none;
         }
-        pass_args(g, args, types, n);
+        pass_args(g, args, types, n, NULL);
         need_extern(g, c);
         emit(g, "call $%s", c);
         if (is_bool(fn->ret)) emit(g, "movzx eax, al");
-        return;
+        return none;
     }
     const char *sym = fn_symbol(g, fn);
-    pass_args(g, args, types, n);
+    if (is_txt(fn->ret)) {
+        TV r = new_temp(g);
+        pass_args(g, args, types, n, &r);
+        emit(g, "call %s", sym);
+        return r;
+    }
+    pass_args(g, args, types, n, NULL);
     emit(g, "call %s", sym);
+    return none;
 }
 
+/* ---- print, interpolation, txt(x): a list of pieces written to the
+   runtime's text buffer. Every value is computed before the first piece is
+   written (a call inside could print or build text too). */
+
 typedef struct {
-    int kind; /* 0 text, 1 value */
+    int kind; /* 0 literal bytes, 1 scalar, 2 txt */
     const char *bytes;
     int len;
     Expr *e;
-    const char *src;
+    const char *src; /* scalar: where the value is */
+    TV tv;           /* txt */
     const char *spec;
 } Piece;
+typedef Vec(Piece) Pieces;
 
-/* print(a, b, "x {y:.2}"): every value is computed first (a call inside
-   could print too), then written to the runtime's line buffer in order. */
-static void gen_print(N *g, Expr *e) {
-    Vec(Piece) ps = {0};
-    int pushed = 0;
-    for (int i = 0; i < e->as.call.args.len; i++) {
-        Expr *a = e->as.call.args.items[i].value;
-        if (i) {
-            Piece sp = {0, " ", 1, NULL, NULL, NULL};
-            vec_push(&ps, sp);
-        }
-        int nparts = a->kind == EX_INTERP ? a->as.interp.parts.len : 1;
-        for (int k = 0; k < nparts; k++) {
-            Expr *x = a;
-            const char *spec = NULL;
-            if (a->kind == EX_INTERP) {
-                InterpPart *ip = &a->as.interp.parts.items[k];
-                if (ip->text) {
-                    Piece t = {0, ip->text, ip->len, NULL, NULL, NULL};
-                    vec_push(&ps, t);
-                    continue;
-                }
-                x = ip->expr;
-                spec = ip->spec;
-            }
-            if (x->kind == EX_STRING) {
-                Piece t = {0, x->as.str.bytes, x->as.str.len, NULL, NULL, NULL};
-                vec_push(&ps, t);
-                continue;
-            }
-            if (!is_scalar(x->type)) {
-                unsupported(g, x->line, "printing %s values", x->type->name);
-                vec_free(&ps);
-                return;
-            }
-            const char *src = is_flt(x->type) ? fop(g, x) : iop(g, x, false);
-            if (!src) {
-                gen_as(g, x, x->type);
-                int t = push_tmp(g);
-                pushed++;
-                src = tmp_op(g, t);
-                emit(g, is_flt(x->type) ? "movsd %s, xmm0" : "mov %s, rax", src);
-            }
-            Piece v = {1, NULL, 0, x, src, spec};
-            vec_push(&ps, v);
-        }
+static bool add_piece(N *g, Pieces *ps, Expr *x, const char *spec, int *pushed) {
+    if (x->kind == EX_STRING && !spec) {
+        Piece t = {0, x->as.str.bytes, x->as.str.len, NULL, NULL, {0}, NULL};
+        vec_push(ps, t);
+        return true;
     }
-    for (int i = 0; i < ps.len; i++) {
-        Piece *p = &ps.items[i];
+    if (x->kind == EX_INTERP && !spec) { /* nested: its parts go straight in */
+        for (int k = 0; k < x->as.interp.parts.len; k++) {
+            InterpPart *ip = &x->as.interp.parts.items[k];
+            if (ip->text) {
+                Piece t = {0, ip->text, ip->len, NULL, NULL, {0}, NULL};
+                vec_push(ps, t);
+            } else if (!add_piece(g, ps, ip->expr, ip->spec, pushed)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (is_txt(x->type)) {
+        Piece v = {2, NULL, 0, x, NULL, gen_txt(g, x), spec};
+        vec_push(ps, v);
+        return true;
+    }
+    if (!is_scalar(x->type)) {
+        unsupported(g, x->line, "printing or formatting %s values", x->type->name);
+        return false;
+    }
+    const char *src = is_flt(x->type) ? fop(g, x) : iop(g, x, false);
+    if (!src) {
+        gen_as(g, x, x->type);
+        int t = push_tmp(g);
+        (*pushed)++;
+        src = tmp_op(g, t);
+        emit(g, is_flt(x->type) ? "movsd %s, xmm0" : "mov %s, rax", src);
+    }
+    Piece v = {1, NULL, 0, x, src, {0}, spec};
+    vec_push(ps, v);
+    return true;
+}
+
+static void emit_pieces(N *g, Pieces *ps, int *pushed) {
+    for (int i = 0; i < ps->len; i++) {
+        Piece *p = &ps->items[i];
         if (p->kind == 0) {
             if (p->len == 0) continue;
             emit(g, "lea rcx, [rel S%d]", str_index(g, p->bytes, p->len));
@@ -992,12 +1177,15 @@ static void gen_print(N *g, Expr *e) {
         if (fs.width > 0) {
             emit(g, "call msrn_mark");
             int t = push_tmp(g);
-            pushed++;
+            (*pushed)++;
             start = tmp_op(g, t);
             emit(g, "mov %s, rax", start);
         }
         Type *t = p->e->type;
-        if (is_flt(t)) {
+        if (p->kind == 2) {
+            tv_addr(g, p->tv, "rcx");
+            emit(g, "call msrn_put_txt");
+        } else if (is_flt(t)) {
             emit(g, "movsd xmm0, %s", p->src);
             if (fs.precision >= 0) {
                 emit(g, "mov edx, %d", fs.precision);
@@ -1019,17 +1207,69 @@ static void gen_print(N *g, Expr *e) {
             emit(g, "call msrn_pad");
         }
     }
-    emit(g, "call msrn_println");
+}
+
+static void gen_print(N *g, Expr *e) {
+    Pieces ps = {0};
+    int pushed = 0;
+    bool ok = true;
+    for (int i = 0; i < e->as.call.args.len && ok; i++) {
+        if (i) {
+            Piece sp = {0, " ", 1, NULL, NULL, {0}, NULL};
+            vec_push(&ps, sp);
+        }
+        ok = add_piece(g, &ps, e->as.call.args.items[i].value, NULL, &pushed);
+    }
+    if (ok) {
+        emit_pieces(g, &ps, &pushed);
+        emit(g, "call msrn_println");
+    }
     g->tmp -= pushed;
     vec_free(&ps);
 }
 
+/* "a {x} b" or txt(x) as a value: a new temporary. */
+static TV gen_built_txt(N *g, Expr *x) {
+    Pieces ps = {0};
+    int pushed = 0;
+    TV t = {TV_STATIC, 0, 0, false};
+    if (add_piece(g, &ps, x, NULL, &pushed)) {
+        emit_pieces(g, &ps, &pushed);
+        t = new_temp(g);
+        tv_addr(g, t, "rcx");
+        emit(g, "call msrn_finish");
+    }
+    g->tmp -= pushed;
+    vec_free(&ps);
+    return t;
+}
+
+/* Builtins with an int, float or bool result (or none). */
 static void gen_builtin(N *g, Expr *e) {
     int n = e->as.call.args.len;
+    Expr *recv = e->as.call.receiver;
     Expr *a0 = n > 0 ? e->as.call.args.items[0].value : NULL;
     Expr *a1 = n > 1 ? e->as.call.args.items[1].value : NULL;
     switch (e->as.call.builtin) {
     case BI_PRINT: gen_print(g, e); return;
+    case BI_LEN:
+        if (a0 && is_txt(a0->type)) {
+            TV s = gen_txt(g, a0);
+            tv_addr(g, s, "rcx");
+            emit(g, "call msrn_txt_len");
+            return;
+        }
+        break;
+    case BI_CONTAINS:
+    case BI_STARTS_WITH:
+    case BI_ENDS_WITH:
+        if (recv && is_txt(recv->type) && a0 && is_txt(a0->type)) {
+            txt_pair(g, recv, a0);
+            emit(g, "call %s", e->as.call.builtin == BI_CONTAINS ? "msrn_txt_contains"
+                              : e->as.call.builtin == BI_STARTS_WITH ? "msrn_txt_starts_with" : "msrn_txt_ends_with");
+            return;
+        }
+        break;
     case BI_ABS:
         if (is_flt(e->type)) {
             gen_flt(g, a0);
@@ -1067,17 +1307,17 @@ static void gen_builtin(N *g, Expr *e) {
     case BI_ASSERT: {
         int ok = new_label(g);
         cond_jump(g, a0, ok, true);
-        const char *msg = "assertion failed";
-        if (a1) {
-            if (a1->kind != EX_STRING) {
-                unsupported(g, a1->line, "assert messages that aren't plain text");
-                return;
-            }
-            msg = F(g, "assertion failed: %.*s", a1->as.str.len, a1->as.str.bytes);
+        if (a1 && a1->kind != EX_STRING) { /* a computed message */
+            TV m = gen_txt(g, a1);
+            tv_addr(g, m, "rcx");
+            emit(g, "mov edx, %d", e->line);
+            emit(g, "call msrn_assert_fail");
+        } else {
+            const char *msg = a1 ? F(g, "assertion failed: %.*s", a1->as.str.len, a1->as.str.bytes) : "assertion failed";
+            emit(g, "lea rcx, [rel S%d]", str_index(g, msg, (int)strlen(msg)));
+            emit(g, "mov edx, %d", e->line);
+            emit(g, "call msrn_panic");
         }
-        emit(g, "lea rcx, [rel S%d]", str_index(g, msg, (int)strlen(msg)));
-        emit(g, "mov edx, %d", e->line);
-        emit(g, "call msrn_panic");
         put_label(g, ok);
         return;
     }
@@ -1106,6 +1346,7 @@ static void gen_convert(N *g, Expr *e) {
     unsupported(g, e->line, "converting %s to %s", a->type->name, to->name);
 }
 
+/* Calls with an int, float or bool result, or none. */
 static void gen_call(N *g, Expr *e) {
     if (g->why) return;
     switch (e->as.call.kind) {
@@ -1121,12 +1362,180 @@ static void gen_call(N *g, Expr *e) {
 }
 
 /* ------------------------------------------------------------------ */
+/* txt expressions: each returns where its value is                    */
+/* ------------------------------------------------------------------ */
+
+static TV gen_txt_call(N *g, Expr *e) {
+    TV none = {TV_STATIC, 0, 0, false};
+    int n = e->as.call.args.len;
+    Expr *recv = e->as.call.receiver;
+    Expr *a0 = n > 0 ? e->as.call.args.items[0].value : NULL;
+    Expr *a1 = n > 1 ? e->as.call.args.items[1].value : NULL;
+    if (e->as.call.kind == CALL_FN) return gen_fn_call(g, e);
+    if (e->as.call.kind == CALL_CONVERT) { /* txt(x): formatted like print */
+        if (is_txt(a0->type)) return gen_txt(g, a0);
+        return gen_built_txt(g, a0);
+    }
+    if (e->as.call.kind != CALL_BUILTIN) {
+        gen_call(g, e); /* reports what isn't supported */
+        return none;
+    }
+    switch (e->as.call.builtin) {
+    case BI_UPPER:
+    case BI_LOWER:
+    case BI_TRIM: {
+        TV s = gen_txt(g, recv);
+        TV t = new_temp(g);
+        tv_addr(g, t, "rcx");
+        tv_addr(g, s, "rdx");
+        Builtin b = e->as.call.builtin;
+        emit(g, "call %s", b == BI_UPPER ? "msrn_txt_upper" : b == BI_LOWER ? "msrn_txt_lower" : "msrn_txt_trim");
+        return t;
+    }
+    case BI_REPLACE: {
+        TV s = gen_txt(g, recv), x = gen_txt(g, a0), y = gen_txt(g, a1);
+        TV t = new_temp(g);
+        tv_addr(g, t, "rcx");
+        tv_addr(g, s, "rdx");
+        tv_addr(g, x, "r8");
+        tv_addr(g, y, "r9");
+        emit(g, "call msrn_txt_replace");
+        return t;
+    }
+    case BI_REPEAT: {
+        TV s = gen_txt(g, recv);
+        int pushed = 0;
+        const char *k = int_src(g, a0, &pushed);
+        TV t = new_temp(g);
+        emit(g, "mov r8, %s", k);
+        tv_addr(g, t, "rcx");
+        tv_addr(g, s, "rdx");
+        emit(g, "mov r9d, %d", e->line);
+        emit(g, "call msrn_txt_repeat");
+        g->tmp -= pushed;
+        return t;
+    }
+    case BI_INPUT: {
+        TV p = a0 ? gen_txt(g, a0) : (TV){TV_STATIC, 0, static_txt(g, "", 0), false};
+        TV t = new_temp(g);
+        tv_addr(g, t, "rcx");
+        tv_addr(g, p, "rdx");
+        emit(g, "call msrn_input");
+        return t;
+    }
+    default: unsupported(g, e->line, "%s(...)", call_name(e)); return none;
+    }
+}
+
+static TV gen_txt(N *g, Expr *e) {
+    TV none = {TV_STATIC, 0, 0, false};
+    if (g->why) return none;
+    if (!is_txt(e->type)) {
+        unsupported_expr(g, e);
+        return none;
+    }
+    Expr *x = folded(e);
+    switch (x->kind) {
+    case EX_STRING: {
+        TV v = {TV_STATIC, 0, static_txt(g, x->as.str.bytes, x->as.str.len), false};
+        return v;
+    }
+    case EX_NAME: {
+        Home *h = x->as.name.ref == REF_LOCAL ? home_of(g, x->as.name.local) : NULL;
+        if (!h) {
+            unsupported(g, x->line, "the name '%s' here", x->as.name.name);
+            return none;
+        }
+        TV v = {h->ptr ? TV_PARAM : TV_LOCAL, h->off, 0, false};
+        return v;
+    }
+    case EX_INTERP: return gen_built_txt(g, x);
+    case EX_BINARY: {
+        if (x->as.binary.op != TOK_PLUS) break;
+        TV a = gen_txt(g, x->as.binary.left), b = gen_txt(g, x->as.binary.right);
+        TV t = new_temp(g);
+        tv_addr(g, t, "rcx");
+        tv_addr(g, a, "rdx");
+        tv_addr(g, b, "r8");
+        emit(g, "call msrn_txt_concat");
+        return t;
+    }
+    case EX_COND: {
+        TV t = new_temp(g);
+        int f = new_label(g), end = new_label(g);
+        cond_jump(g, x->as.cond.cond, f, false);
+        TV a = gen_txt(g, x->as.cond.then);
+        give_txt(g, a, F(g, "lea r11, %s", temp_addr(g, t.k)));
+        emit(g, "jmp L%d", end);
+        put_label(g, f);
+        TV b = gen_txt(g, x->as.cond.els);
+        give_txt(g, b, F(g, "lea r11, %s", temp_addr(g, t.k)));
+        put_label(g, end);
+        return t;
+    }
+    case EX_INDEX: {
+        Expr *obj = x->as.index.object, *ix = x->as.index.index;
+        if (!is_txt(obj->type)) break;
+        TV s = gen_txt(g, obj);
+        int pushed = 0;
+        if (ix->kind == EX_RANGE) { /* s[a..b]: a view of s */
+            const char *a = ix->as.range.lo ? int_src(g, ix->as.range.lo, &pushed) : "0";
+            const char *b = ix->as.range.hi ? int_src(g, ix->as.range.hi, &pushed) : "0x7fffffffffffffff";
+            TV t = new_temp(g);
+            emit(g, "mov r8, %s", a);
+            emit(g, "mov r9, %s", b);
+            tv_addr(g, t, "rcx");
+            tv_addr(g, s, "rdx");
+            emit(g, "call msrn_txt_slice");
+            g->tmp -= pushed;
+            return t;
+        }
+        const char *i = int_src(g, ix, &pushed);
+        TV t = new_temp(g);
+        emit(g, "mov r8, %s", i);
+        tv_addr(g, t, "rcx");
+        tv_addr(g, s, "rdx");
+        emit(g, "mov r9d, %d", x->line);
+        emit(g, "call msrn_txt_char_at");
+        g->tmp -= pushed;
+        return t;
+    }
+    case EX_CALL: return gen_txt_call(g, x);
+    default: break;
+    }
+    unsupported_expr(g, x);
+    return none;
+}
+
+/* ------------------------------------------------------------------ */
 /* Statements                                                          */
 /* ------------------------------------------------------------------ */
 
 static void gen_block(N *g, Block *b);
+static bool mentions(Expr *e, Local *l);
+
+/* local = e for txt: the new value is made owned (borrowed ones get +1),
+   then the old value is released, then the new one is copied in. In that
+   order, s = s and s = s + "x" are both right. */
+static void store_txt(N *g, Home *h, Expr *e) {
+    TV v = gen_txt(g, e);
+    if (g->why) return;
+    if (!(v.kind == TV_TEMP && v.owned)) {
+        tv_addr(g, v, "rcx");
+        emit(g, "call msrn_txt_retain");
+    }
+    emit(g, "lea rcx, [rbp-%d]", h->off);
+    emit(g, "call msrn_txt_release");
+    emit(g, "lea r11, [rbp-%d]", h->off);
+    copy_txt_to_r11(g, v);
+    moved(g, v);
+}
 
 static void store(N *g, Home *h, Expr *e) {
+    if (h->txt) {
+        store_txt(g, h, e);
+        return;
+    }
     const char *dst = home_op(g, h);
     if (h->isf) {
         const char *op = fop(g, e);
@@ -1183,6 +1592,33 @@ static void gen_assign(N *g, Stmt *s) {
         return;
     }
     TokenKind bin = compound_op(s->as.assign.op);
+    if (h->txt) {
+        if (bin != TOK_PLUS) {
+            unsupported(g, s->line, "this operator on txt");
+            return;
+        }
+        bool fmt = v->kind == EX_INTERP || (v->kind == EX_CALL && v->as.call.kind == CALL_CONVERT && !is_txt(v->as.call.args.items[0].value->type));
+        if (fmt && !mentions(v, t->as.name.local)) { /* format straight into s (it's empty meanwhile) */
+            Pieces ps = {0};
+            int pushed = 0;
+            Expr *x = v->kind == EX_INTERP ? v : v->as.call.args.items[0].value;
+            if (add_piece(g, &ps, x, NULL, &pushed)) {
+                emit(g, "lea rcx, [rbp-%d]", h->off);
+                emit(g, "call msrn_take");
+                emit_pieces(g, &ps, &pushed);
+                emit(g, "lea rcx, [rbp-%d]", h->off);
+                emit(g, "call msrn_finish");
+            }
+            g->tmp -= pushed;
+            vec_free(&ps);
+            return;
+        }
+        TV b = gen_txt(g, v); /* s += b: grows s in place when nobody shares it */
+        tv_addr(g, b, "rdx");
+        emit(g, "lea rcx, [rbp-%d]", h->off);
+        emit(g, "call msrn_txt_append");
+        return;
+    }
     if (!h->isf && (bin == TOK_PLUS || bin == TOK_MINUS) && is_int(t->type)) { /* x += 1: in place */
         const char *dst = home_op(g, h), *op = iop(g, v, true);
         if (op && !(is_mem(dst) && is_mem(op))) {
@@ -1203,6 +1639,71 @@ static void gen_assign(N *g, Stmt *s) {
     store(g, h, x);
 }
 
+/* Does e read local l? */
+static bool mentions(Expr *e, Local *l) {
+    if (!e) return false;
+    switch (e->kind) {
+    case EX_NAME: return e->as.name.ref == REF_LOCAL && e->as.name.local == l;
+    case EX_INT:
+    case EX_FLOAT:
+    case EX_BOOL:
+    case EX_STRING:
+    case EX_NONE: return false;
+    case EX_UNARY: return mentions(e->as.unary.operand, l);
+    case EX_BINARY: return mentions(e->as.binary.left, l) || mentions(e->as.binary.right, l);
+    case EX_COND: return mentions(e->as.cond.cond, l) || mentions(e->as.cond.then, l) || mentions(e->as.cond.els, l);
+    case EX_INDEX: return mentions(e->as.index.object, l) || mentions(e->as.index.index, l);
+    case EX_RANGE: return mentions(e->as.range.lo, l) || mentions(e->as.range.hi, l);
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++)
+            if (mentions(e->as.interp.parts.items[i].expr, l)) return true;
+        return false;
+    case EX_CALL:
+        if (mentions(e->as.call.receiver, l)) return true;
+        for (int i = 0; i < e->as.call.args.len; i++)
+            if (mentions(e->as.call.args.items[i].value, l)) return true;
+        return false;
+    default: return true; /* unsure: assume it does */
+    }
+}
+
+/* Does computing e make txt temporaries? */
+static bool makes_txt(Expr *e) {
+    if (!e) return false;
+    if (is_txt(e->type) && e->kind != EX_STRING && e->kind != EX_NAME) return true;
+    switch (e->kind) {
+    case EX_UNARY: return makes_txt(e->as.unary.operand);
+    case EX_BINARY: return makes_txt(e->as.binary.left) || makes_txt(e->as.binary.right);
+    case EX_COND: return makes_txt(e->as.cond.cond) || makes_txt(e->as.cond.then) || makes_txt(e->as.cond.els);
+    case EX_INDEX: return makes_txt(e->as.index.object) || makes_txt(e->as.index.index);
+    case EX_RANGE: return makes_txt(e->as.range.lo) || makes_txt(e->as.range.hi);
+    case EX_CALL:
+        if (makes_txt(e->as.call.receiver)) return true;
+        for (int i = 0; i < e->as.call.args.len; i++)
+            if (makes_txt(e->as.call.args.items[i].value)) return true;
+        return false;
+    default: return false;
+    }
+}
+
+/* The condition of an if or while. When it makes txt temporaries, it is
+   decided first and they are released before jumping, so a break or a
+   loop's next round can't skip their release. */
+static void cond_stmt(N *g, Expr *c, int label, bool when) {
+    if (!makes_txt(c)) {
+        cond_jump(g, c, label, when);
+        return;
+    }
+    int mark = g->tt;
+    gen_int(g, c);
+    int t = push_tmp(g);
+    emit(g, "mov %s, rax", tmp_op(g, t));
+    release_temps(g, mark);
+    emit(g, "cmp %s, 0", tmp_op(g, t));
+    emit(g, "j%s L%d", when ? "ne" : "e", label);
+    g->tmp--;
+}
+
 static void cmp_homes(N *g, Home *a, Home *b) {
     const char *x = home_op(g, a), *y = home_op(g, b);
     if (is_mem(x) && is_mem(y)) {
@@ -1220,9 +1721,39 @@ static void gen_loop_body(N *g, Block *b, int brk, int cont) {
     g->cont.len--;
 }
 
+/* for c in s: the loop keeps its own reference to s; each round the runtime
+   moves c to the next character (a view sharing s's buffer). */
+static void gen_for_txt(N *g, Stmt *s) {
+    Home *v = home_of(g, s->as.for_.local), *it = home_of(g, &s->as.for_.iter), *off = home_of(g, &s->as.for_.step);
+    if (!v || !it || !off) {
+        unsupported(g, s->line, "this loop");
+        return;
+    }
+    int mark = g->tt;
+    store_txt(g, it, s->as.for_.iter);
+    release_temps(g, mark);
+    emit(g, "mov %s, 0", home_op(g, off));
+    int cond = new_label(g), end = new_label(g);
+    put_label(g, cond);
+    emit(g, "lea rcx, [rbp-%d]", v->off);
+    emit(g, "lea rdx, [rbp-%d]", it->off);
+    emit(g, "mov r8, %s", home_op(g, off));
+    emit(g, "call msrn_txt_next");
+    emit(g, "test rax, rax");
+    emit(g, "js L%d", end);
+    emit(g, "mov %s, rax", home_op(g, off));
+    gen_loop_body(g, &s->as.for_.body, end, cond);
+    emit(g, "jmp L%d", cond);
+    put_label(g, end);
+}
+
 static void gen_for(N *g, Stmt *s) {
+    if (s->as.for_.iter_kind == FOR_TXT) {
+        gen_for_txt(g, s);
+        return;
+    }
     if (s->as.for_.iter_kind != FOR_RANGE) {
-        unsupported(g, s->line, "for loops over lists, text or dicts");
+        unsupported(g, s->line, "for loops over lists or dicts");
         return;
     }
     Local *l = s->as.for_.local;
@@ -1235,9 +1766,6 @@ static void gen_for(N *g, Stmt *s) {
     store(g, v, s->as.for_.lo);
     store(g, hi, s->as.for_.hi);
     if (step) store(g, step, s->as.for_.step);
-    v = home_of(g, l); /* store() may have grown the list of homes? no, but stay safe */
-    hi = home_of(g, &s->as.for_.hi);
-    step = s->as.for_.step ? home_of(g, &s->as.for_.step) : NULL;
     bool incl = s->as.for_.inclusive;
     int top = new_label(g), cont = new_label(g), cond = new_label(g), end = new_label(g);
     if (!step && !incl) { /* for i in a..b: i + 1 can't overflow while i < b */
@@ -1290,16 +1818,45 @@ static void gen_for(N *g, Stmt *s) {
     put_label(g, end);
 }
 
-static void gen_stmt(N *g, Stmt *s) {
-    if (g->why) return;
-    if (s->except) {
-        unsupported(g, s->line, "except");
-        return;
+/* return: every live temporary of the enclosing statements is released (a
+   for loop's range may still hold some), keeping rax / xmm0. */
+static void release_all_for_return(N *g) {
+    bool any = false;
+    for (int k = 0; k < g->tt; k++) any |= g->tlive.items[k];
+    if (!any) return;
+    emit(g, "mov qword [rbp-%d], rax", g->save_off);
+    emit(g, "movsd qword [rbp-%d], xmm0", g->save_off - 8);
+    for (int k = g->tt - 1; k >= 0; k--) {
+        if (!g->tlive.items[k]) continue;
+        emit(g, "lea rcx, %s", temp_addr(g, k));
+        emit(g, "call msrn_txt_release");
     }
+    emit(g, "mov rax, qword [rbp-%d]", g->save_off);
+    emit(g, "movsd xmm0, qword [rbp-%d]", g->save_off - 8);
+}
+
+static void gen_return(N *g, Stmt *s) {
+    Expr *v = s->as.ret.value;
+    if (v && is_txt(g->fn->ret)) { /* into the caller's result temporary */
+        TV r = gen_txt(g, v);
+        give_txt(g, r, F(g, "mov r11, qword [rbp-%d]", g->out_off));
+    } else if (v) {
+        if (!is_scalar(g->fn->ret)) {
+            unsupported(g, s->line, "returning %s values", g->fn->ret->name);
+            return;
+        }
+        gen_as(g, v, g->fn->ret);
+    }
+    release_all_for_return(g);
+    emit(g, "jmp L%d", g->ret_label);
+}
+
+static void gen_stmt_inner(N *g, Stmt *s) {
     switch (s->kind) {
     case ST_EXPR: {
         Expr *x = s->as.expr.expr;
-        if (x->kind == EX_CALL) gen_call(g, x);
+        if (is_txt(x->type)) gen_txt(g, x);
+        else if (x->kind == EX_CALL) gen_call(g, x);
         else if (is_flt(x->type)) gen_flt(g, x);
         else gen_int(g, x);
         return;
@@ -1318,7 +1875,7 @@ static void gen_stmt(N *g, Stmt *s) {
                 return;
             }
             int next = new_label(g);
-            cond_jump(g, s->as.if_.conds.items[i], next, false);
+            cond_stmt(g, s->as.if_.conds.items[i], next, false);
             gen_block(g, &s->as.if_.blocks.items[i]);
             if (i < n - 1 || s->as.if_.has_else) emit(g, "jmp L%d", end);
             put_label(g, next);
@@ -1333,25 +1890,16 @@ static void gen_stmt(N *g, Stmt *s) {
         put_label(g, top);
         gen_loop_body(g, &s->as.while_.body, end, cond);
         put_label(g, cond);
-        cond_jump(g, s->as.while_.cond, top, true);
+        cond_stmt(g, s->as.while_.cond, top, true);
         put_label(g, end);
         return;
     }
     case ST_FOR: gen_for(g, s); return;
     case ST_BREAK: emit(g, "jmp L%d", vec_last(&g->brk)); return;
     case ST_CONTINUE: emit(g, "jmp L%d", vec_last(&g->cont)); return;
-    case ST_RETURN:
-        if (s->as.ret.value) {
-            if (!is_scalar(g->fn->ret)) {
-                unsupported(g, s->line, "returning %s values", g->fn->ret->name);
-                return;
-            }
-            gen_as(g, s->as.ret.value, g->fn->ret);
-        }
-        emit(g, "jmp L%d", g->ret_label);
-        return;
+    case ST_RETURN: gen_return(g, s); return;
     case ST_PASS: return;
-    case ST_ARENA: gen_block(g, &s->as.arena.body); return; /* scalar code allocates nothing */
+    case ST_ARENA: gen_block(g, &s->as.arena.body); return; /* reference counting frees the same values */
     case ST_UNSAFE: {
         bool was = g->unsafe;
         g->unsafe = true;
@@ -1365,6 +1913,18 @@ static void gen_stmt(N *g, Stmt *s) {
     case ST_DEFER: unsupported(g, s->line, "defer"); return;
     case ST_COMP_PUSH: unsupported(g, s->line, "comprehensions"); return;
     }
+}
+
+/* Temporaries made by a statement are released when it ends. */
+static void gen_stmt(N *g, Stmt *s) {
+    if (g->why) return;
+    if (s->except) {
+        unsupported(g, s->line, "except");
+        return;
+    }
+    int mark = g->tt;
+    gen_stmt_inner(g, s);
+    if (!g->why) release_temps(g, mark);
 }
 
 static void gen_block(N *g, Block *b) {
@@ -1399,6 +1959,14 @@ static void scan_expr(N *g, Expr *e) {
         return;
     case EX_INTERP:
         for (int i = 0; i < e->as.interp.parts.len; i++) scan_expr(g, e->as.interp.parts.items[i].expr);
+        return;
+    case EX_INDEX:
+        scan_expr(g, e->as.index.object);
+        scan_expr(g, e->as.index.index);
+        return;
+    case EX_RANGE:
+        scan_expr(g, e->as.range.lo);
+        scan_expr(g, e->as.range.hi);
         return;
     default: return;
     }
@@ -1440,6 +2008,11 @@ static void scan_stmt(N *g, Stmt *s) {
             scan_expr(g, s->as.for_.hi);
             scan_expr(g, s->as.for_.step);
         } else {
+            if (s->as.for_.iter_kind == FOR_TXT) { /* the character, the text, the byte offset */
+                add_home(g, s->as.for_.local, s->as.for_.local->type);
+                add_home(g, &s->as.for_.iter, &type_txt);
+                add_home(g, &s->as.for_.step, &type_i64);
+            }
             scan_expr(g, s->as.for_.iter);
         }
         g->weight = w * 8 > 1e12 ? 1e12 : w * 8;
@@ -1475,13 +2048,15 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     g->tmp = g->tmp_max = 0;
     g->stack_args = 0;
     g->unsafe = false;
+    g->tt = g->tt_max = 0;
+    g->iscratch = g->fscratch = 0;
     g->brk.len = g->cont.len = 0;
     g->body.len = 0;
     g->cold.len = 0;
     if (g->body.data) g->body.data[0] = '\0';
     if (g->cold.data) g->cold.data[0] = '\0';
 
-    if (fn->ret->kind != TY_VOID && !is_scalar(fn->ret)) {
+    if (fn->ret->kind != TY_VOID && !is_value(fn->ret)) {
         unsupported(g, fn->line, "functions that return %s", fn->ret->name);
         return;
     }
@@ -1494,11 +2069,12 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     g->weight = 1;
     for (int i = 0; i < fn->params.len; i++) {
         Param *p = &fn->params.items[i];
-        if (!is_scalar(p->local->type) || p->is_var) {
+        if (!is_value(p->local->type) || p->is_var) {
             unsupported(g, p->line, p->is_var ? "var parameters" : "parameters of type %s", p->local->type->name);
             return;
         }
         add_home(g, p->local, p->local->type);
+        if (is_txt(p->local->type)) home_of(g, p->local)->ptr = true; /* the caller's address */
         use(g, p->local, 1);
     }
     scan_block(g, &fn->body);
@@ -1511,6 +2087,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     int ni = 0, nf = 0;
     for (int i = 0; i < nh; i++) {
         Home *h = order[i];
+        if (h->txt) continue; /* txt values stay in memory */
         if (h->isf && nf < N_FREGS) h->reg = nf++;
         else if (!h->isf && ni < N_IREGS) h->reg = ni++;
     }
@@ -1524,32 +2101,51 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         off = (off + 15) & ~15;
         fsave[i] = off += 16;
     }
-    for (int i = 0; i < nh; i++)
-        if (g->homes.items[i].reg < 0) g->homes.items[i].off = off += 8;
-    g->locals_top = off;
-
-    /* 4. the body: parameters move to their homes first */
-    g->ret_label = new_label(g);
-    for (int i = 0; i < fn->params.len && i < 4; i++) {
-        Home *h = home_of(g, fn->params.items[i].local);
-        if (h->isf) emit(g, "movsd %s, xmm%d", home_op(g, h), i);
-        else emit(g, "mov %s, %s", home_op(g, h), ARG_I[i]);
+    bool has_txt = false;
+    for (int i = 0; i < nh; i++) {
+        Home *h = &g->homes.items[i];
+        if (h->reg >= 0) continue;
+        h->off = off += (h->txt && !h->ptr) ? 24 : 8;
+        has_txt |= h->txt && !h->ptr;
     }
-    for (int i = 4; i < fn->params.len; i++) {
+    bool ret_txt = is_txt(fn->ret);
+    if (ret_txt) g->out_off = off += 8;
+    g->save_off = off += 16;
+    g->locals_top = off;
+    g->fn_id = g->label + 1;
+
+    /* 4. the body: parameters move to their homes first (after the result
+       address, when the function returns txt); txt locals start empty */
+    g->ret_label = new_label(g);
+    int shift = ret_txt ? 1 : 0;
+    if (ret_txt) emit(g, "mov qword [rbp-%d], rcx", g->out_off);
+    for (int i = 0; i < fn->params.len; i++) {
+        int pos = i + shift;
         Home *h = home_of(g, fn->params.items[i].local);
-        if (h->isf) {
-            emit(g, "movsd xmm5, qword [rbp+%d]", 16 + 8 * i);
+        if (pos < 4) {
+            if (h->isf) emit(g, "movsd %s, xmm%d", home_op(g, h), pos);
+            else emit(g, "mov %s, %s", home_op(g, h), ARG_I[pos]);
+        } else if (h->isf) {
+            emit(g, "movsd xmm5, qword [rbp+%d]", 16 + 8 * pos);
             emit(g, "movsd %s, xmm5", home_op(g, h));
         } else {
-            emit(g, "mov rax, qword [rbp+%d]", 16 + 8 * i);
+            emit(g, "mov rax, qword [rbp+%d]", 16 + 8 * pos);
             emit(g, "mov %s, rax", home_op(g, h));
         }
     }
+    for (int i = 0; i < nh; i++) {
+        Home *h = &g->homes.items[i];
+        if (h->txt && !h->ptr)
+            for (int k = 0; k < 24; k += 8) emit(g, "mov qword [rbp-%d], 0", h->off - k);
+    }
+    int zero_at = (int)g->body.len; /* the temporaries are emptied here once their count is known */
     gen_block(g, &fn->body);
     if (g->why) return;
 
+    StrBuf zero = {0};
+    for (int k = 0; k < g->tt_max; k++) sb_printf(&zero, "    mov qword [rbp-(TT%d+%d)+16], 0\n", g->fn_id, 24 * (k + 1));
     int outgoing = 32 + 8 * (g->stack_args > 4 ? g->stack_args - 4 : 0);
-    int frame = (g->locals_top + 8 * g->tmp_max + outgoing + 15) & ~15;
+    int frame = (g->locals_top + 8 * g->tmp_max + 24 * g->tt_max + outgoing + 15) & ~15;
 
     StrBuf *o = &g->out;
     sb_printf(o, "\n; fn %s (line %d)\n%s:\n", fn->name, fn->line, sym);
@@ -1558,12 +2154,24 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     for (int p = 4096; p < frame; p += 4096) sb_printf(o, "    mov qword [rbp-%d], 0\n", p); /* touch each page in order */
     for (int i = 0; i < ni; i++) sb_printf(o, "    mov qword [rbp-%d], %s\n", isave[i], IREG[i]);
     for (int i = 0; i < nf; i++) sb_printf(o, "    movdqu [rbp-%d], xmm%d\n", fsave[i], 6 + i);
-    sb_puts(o, sb_cstr(&g->body));
+    sb_putn(o, g->body.data ? g->body.data : "", (size_t)zero_at);
+    sb_puts(o, sb_cstr(&zero));
+    sb_puts(o, sb_cstr(&g->body) + zero_at);
+    sb_free(&zero);
     sb_printf(o, "L%d:\n", g->ret_label);
+    if (has_txt) { /* txt locals die with the function (the result is kept) */
+        sb_printf(o, "    mov qword [rbp-%d], rax\n    movsd qword [rbp-%d], xmm0\n", g->save_off, g->save_off - 8);
+        for (int i = 0; i < nh; i++) {
+            Home *h = &g->homes.items[i];
+            if (h->txt && !h->ptr) sb_printf(o, "    lea rcx, [rbp-%d]\n    call msrn_txt_release\n", h->off);
+        }
+        sb_printf(o, "    mov rax, qword [rbp-%d]\n    movsd xmm0, qword [rbp-%d]\n", g->save_off, g->save_off - 8);
+    }
     for (int i = 0; i < ni; i++) sb_printf(o, "    mov %s, qword [rbp-%d]\n", IREG[i], isave[i]);
     for (int i = 0; i < nf; i++) sb_printf(o, "    movdqu xmm%d, [rbp-%d]\n", 6 + i, fsave[i]);
     sb_puts(o, "    leave\n    ret\n");
     sb_puts(o, sb_cstr(&g->cold));
+    sb_printf(o, "TT%d equ %d\n", g->fn_id, g->locals_top + 8 * g->tmp_max);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1573,7 +2181,11 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
 static const char *RUNTIME_FNS[] = {
     "msrn_start", "msrn_exit", "msrn_panic", "msrn_put_i64", "msrn_put_f64", "msrn_put_fixed", "msrn_put_bool",
     "msrn_put_str", "msrn_mark", "msrn_pad", "msrn_println", "msrn_pow_i64", "msrn_i64_from_f64",
-    "msrn_floordiv_f64", "msrn_mod_f64",
+    "msrn_floordiv_f64", "msrn_mod_f64", "msrn_txt_retain", "msrn_txt_release", "msrn_put_txt", "msrn_finish",
+    "msrn_txt_concat", "msrn_txt_append", "msrn_txt_eq", "msrn_txt_cmp", "msrn_txt_len", "msrn_txt_contains",
+    "msrn_txt_starts_with", "msrn_txt_ends_with", "msrn_txt_upper", "msrn_txt_lower", "msrn_txt_trim",
+    "msrn_txt_replace", "msrn_txt_repeat", "msrn_txt_char_at", "msrn_txt_slice", "msrn_input", "msrn_assert_fail",
+    "msrn_txt_next", "msrn_take",
 };
 
 char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **why) {
@@ -1622,6 +2234,10 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     sb_puts(&a, "\nsection .rdata rdata align=16\n");
     sb_puts(&a, "NEGMASK: dq 0x8000000000000000, 0\nABSMASK: dq 0x7fffffffffffffff, 0\n");
     for (int i = 0; i < g->floats.len; i++) sb_printf(&a, "F%d: dq 0x%016llx\n", i, (unsigned long long)g->floats.items[i]);
+    for (int i = 0; i < g->tslits.len; i++) { /* txt literals: {ptr, len, buf = NULL} */
+        int k = g->tslits.items[i];
+        sb_printf(&a, "TS%d: dq S%d, %d, 0\n", k, k, g->strs.items[k].n);
+    }
     for (int i = 0; i < g->strs.len; i++) {
         sb_printf(&a, "S%d: db ", i);
         for (int k = 0; k < g->strs.items[i].n; k++) sb_printf(&a, "%d,", (unsigned char)g->strs.items[i].s[k]);
@@ -1638,5 +2254,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     vec_free(&g->homes);
     vec_free(&g->brk);
     vec_free(&g->cont);
+    vec_free(&g->tlive);
+    vec_free(&g->tslits);
     return a.data;
 }

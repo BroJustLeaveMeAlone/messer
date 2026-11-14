@@ -1,0 +1,128 @@
+# Text, written to stress the native backend's reference counting (phase 6):
+# every line must print the same with and without --native, and nothing may
+# leak (messer test checks that every text buffer is freed).
+
+const GREETING = "héllo"
+
+fn shout(s: txt) -> txt:
+    return s.upper() + "!"
+
+fn pick(a: txt, b: txt, first: bool) -> txt:
+    if first:
+        return a
+    return b
+
+fn join5(a: txt, b: txt, n: int, c: txt, d: txt) -> txt:
+    # the fifth argument comes on the stack, after the hidden result address
+    return "{a}-{b}-{n}-{c}-{d}"
+
+fn countdown(n: int) -> txt:
+    if n == 0:
+        return "go"
+    return txt(n) + " " + countdown(n - 1)
+
+fn first_long(words: txt) -> txt:
+    var cur = ""
+    for c in words:
+        if c == " ":
+            if len(cur) > 3:
+                return cur
+            cur = ""
+        else:
+            cur += c
+    return cur
+
+fn label(x: int) -> txt:
+    return "even" if x % 2 == 0 else "odd"
+
+# ---- basics ----
+var s = "abc"
+print(s, len(s), len(GREETING), GREETING.upper(), shout("hey"))
+s = s + "def"
+s += "!"
+s += s
+print(s, len(s))
+s = s
+var t = s
+t += "x"
+print(s == t, s != t, s < t, "b" > "a", "abc" <= "abd", "z" >= "za")
+print("cd" in s, "zz" in s, s.contains("f!"), s.starts_with("abc"), s.ends_with("!x"), t.ends_with("!x"))
+
+# ---- methods ----
+messy = "  Mixed Case\t\n"
+print("[" + messy.trim() + "]", messy.trim().lower(), "a-b-c".replace("-", "+"), "ab".repeat(3), "x".repeat(0) == "")
+print("aaa".replace("a", ""), "".upper() == "", "no change".replace("q", "z"))
+
+# ---- indexing and slicing (characters, not bytes) ----
+w = "naïve café"
+print(w[0], w[2], w[-1], w[-4], w[0..5], w[6..], w[..3], w[-4..], w[3..2] == "")
+var letters = 0
+for c in w:
+    if c == " ":
+        break
+    letters += 1
+print(letters, len(w))
+
+# ---- building text in loops ----
+var csv = ""
+for i in 0..10:
+    if i > 0:
+        csv += ","
+    csv += txt(i * i)
+print(csv, len(csv))
+var acc = ""
+var i = 0
+while acc.upper() != "XXXXX":
+    acc += "x"
+    i += 1
+    if i > 100:
+        break
+print(acc, i)
+var found = ""
+for k in 0..len(csv):
+    if csv[k] == "4":
+        found = csv[k..k + 2]
+        break
+print(found)
+
+# ---- functions ----
+print(pick("left", "right", true), pick("left", "right", false), join5("a", "b", 7, "c", "d"))
+print(countdown(5))
+print(first_long("a bb ccc dddd eeeee"), first_long("hi yo"), label(3), label(4))
+print(txt(2.5), txt(true), txt(-7), txt("same"), txt(1e21))
+
+# ---- formatting ----
+name = "Dana"
+print("[{name:>8}] [{name:<8}] [{name:^9}] [{3.14159:.3}] [{len(name):03}]")
+print("nested: {"inner {name}"} and {shout(name)}")
+banner = "== {name.upper()} =="
+print(banner, len(banner))
+assert(len(banner) == 10, "banner is " + txt(len(banner)))
+var base = "ab"
+copy = base
+base += "{len(copy)}"
+base += txt(3.5)
+base += "<{base}>"
+print(base, copy)
+print("done")
+
+# expect: abc 3 5 HéLLO HEY!
+# expect: abcdef!abcdef! 14
+# expect: false true true true true false
+# expect: true false true true false true
+# expect: [Mixed Case] mixed case a+b+c ababab true
+# expect:  true no change
+# expect: n ï é c naïve café naï café true
+# expect: 5 10
+# expect: 0,1,4,9,16,25,36,49,64,81 25
+# expect: xxxxx 5
+# expect: 4,
+# expect: left right a-b-7-c-d
+# expect: 5 4 3 2 1 go
+# expect: dddd yo odd even
+# expect: 2.5 true -7 same 1e+21
+# expect: [    Dana] [Dana    ] [  Dana   ] [3.142] [004]
+# expect: nested: inner Dana and DANA!
+# expect: == DANA == 10
+# expect: ab23.5<ab23.5> ab
+# expect: done

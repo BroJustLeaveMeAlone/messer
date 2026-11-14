@@ -479,6 +479,32 @@ Another intermediate value waits in a scratch register (`r10-r11`,
 in a stack slot. Conditions compile to compare-and-jump (`cond_jump`), with
 `and`/`or` short-circuiting and nan comparisons false (`ucomisd` + parity).
 
+**Text (`txt`).** A txt is the runtime's 24-byte `{ptr, len, buf}` and never
+lives in a register: locals have 24-byte slots, literals are static
+`{ptr, len, NULL}` structs in `.rdata` (`TS<n>`), and expressions return a
+`TV` that says where the value is (a local, a borrowed parameter, a literal,
+or a temporary). Values travel by address to `msrn_txt_*` wrappers, which
+write owned results to an `out` address.
+- Every txt local owns one reference. `store_txt` makes the new value owned
+  (+1 if borrowed), releases the old one, then copies 24 bytes, so `s = s`
+  and `s = s + "x"` are safe. Locals start empty and are released in the
+  epilogue (keeping `rax`/`xmm0`).
+- Parameters are borrowed: the callee gets the caller's address. A function
+  returning txt receives the address of the caller's temporary as a hidden
+  first argument (the other arguments move one position).
+- Temporaries (`new_temp`) live in a per-function area at
+  `[rbp-(TT<n>+24k)]` (`TT<n>` is an `equ` written after the function, once
+  its size is known). `gen_stmt` releases a statement's temporaries when it
+  ends; a released or moved slot gets `buf = NULL`, so releasing it again
+  (or one a skipped branch never filled) does nothing. `if`/`while`
+  conditions that make temporaries are decided first and release them before
+  jumping (`cond_stmt`), and `return` releases every live one, so no jump
+  skips a release.
+- `s += "{...}"` / `s += txt(x)` that don't read `s` format straight into
+  `s`'s buffer (`msrn_take` + `msrn_finish`), like the C backend.
+- `messer test` runs every program with the leak check, which proves the
+  counting: a missed release fails the test with exit code 102.
+
 **Checks.** `jo` after `add`/`sub`/`imul`/`neg` (unless `--release` or
 `unsafe`), division and shift checks, and `range step can't be 0` jump to
 stubs at the end of the function (`panic_label`) that call `msrn_panic` with
@@ -489,8 +515,8 @@ the C backend's.
 
 **Testing.** `messer test tests/programs --native` (`make test-native`, part
 of `make test`) runs every test it can compile and skips the rest.
-`tests/programs/native_scalars.msr` exercises the slice's corners and gives
-the same output with both backends, in debug and release.
+`tests/programs/native_scalars.msr` and `native_text.msr` exercise the
+corners and give the same output with both backends, in debug and release.
 
 ---
 

@@ -419,7 +419,7 @@ Every phase produces a working language.
 | **3** ✅ | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` ✅ | `with arena` regions ✅ (inferred regions moved to phase 4) | C |
 | **4** ✅ | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` ✅ | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis), inferred regions for loops ✅ | C |
 | **5** ✅ | Loops checked once + SIMD through the C compiler ✅, field reordering ✅, automatic SoA layout ✅ | | C |
-| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print); text, lists, structs, ... next | | NASM x86-64 |
+| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print), text ✅; lists, structs, ... next | Text: compiler-inserted reference counting in the generated assembly | NASM x86-64 |
 | **7** | Self-hosting: rewrite the compiler in Messer | | |
 
 ### 9.1 Phase 1: what was built (2026-11-13)
@@ -549,8 +549,15 @@ the feature and the line.
   fib(35) takes 148 ms against the C backend's 106 ms at `-O3`; mandelbrot
   takes 2× (gcc reuses `zr*zr` between the loop test and the body; there is
   no common-subexpression pass here yet).
-- **Next slices:** text values (the runtime's `msr_txt` passed by
-  reference), lists and structs, then the rest of the language. After that:
+- **Second slice, text (2026-11-15):** `txt` locals, parameters and results,
+  `+`, `+=`, comparisons, `in`, `len`, `s[i]`, `s[a..b]`, the text methods,
+  f-strings and `txt(x)` as values, `for c in s`. Reference counting is
+  inserted by `native.c` itself (decision 81); the leak check in every test
+  run proves it balances. `tests/programs/native_text.msr` covers sharing,
+  self-assignment, appends to shared text, returns from inside loops and
+  temporaries in loop conditions. Appending a million numbers: 117 ms native
+  vs 110 ms with C (171 ms before formatting straight into the text).
+- **Next slices:** lists and structs, then the rest of the language. After that:
   an optimizer pass (common subexpressions, inlining small functions), a
   Linux (System V) variant, and linking without gcc.
 
@@ -655,3 +662,4 @@ the feature and the line.
 | 78 | Struct-of-arrays chosen by the compiler | A `list[S]` is stored as one array per field when S has at least two fields, all numbers or bools, no `ptr[S]` use, and its field uses are mostly in streaming loops (`ps[i].x` where `i` is the loop's own variable and the loop indexes the list no other way) rather than pairwise loops, whole-element access or one-off access. Whole elements are gathered/scattered; a method or `var` argument on `ps[i]` works on a copy that is stored back at the end of the statement (also on the error path) | Field loops touch only the fields they use and vectorize per field (particles: 132 → 91 ms, faster than C's array-of-structs). Value semantics make copy-out/write-back exact, so no program restrictions are needed. Pairwise loops like nbody (`bs[i].x - bs[j].x`) are faster with the ordinary layout (71 vs 93 ms), which is why the choice counts streaming uses. `MESSER_NO_SOA=1` / `MESSER_SOA_ALL=1` force either layout, so tests compare both |
 | 79 | Native backend reuses the C runtime | `--native` generates assembly for the program but links the existing runtime, compiled once into an object; generated code calls `msrn_*` helpers for printing and long operations | Rewriting the runtime in assembly first | Identical float printing, formatting and panic text for free, so the two backends can be compared line by line; the backend grows one language feature at a time, and the runtime can later be written in Messer itself (phase 7) |
 | 80 | Native backend: one slice at a time, refusing the rest | Unsupported features stop the build with the feature and the line; only functions reachable from `main` are compiled | Falling back to the C backend silently; compiling everything up front | A silent fallback would hide what native code covers. Compiling only reachable functions lets programs import the standard library before all of it is supported |
+| 81 | Native txt: owned locals, borrowed parameters, statement temporaries | A txt stays in memory and is passed by address; each local owns one reference (new value made owned, old released, then copied); parameters are borrowed; results come through a hidden out address; temporaries die at the end of their statement, and conditions that make them release them before jumping | Moves on last use and per-block lifetimes like the C backend | The simplest rule that is provably balanced, with the leak check as the proof. Locals living until the function ends costs some memory, not correctness; the C backend's finer lifetimes can come later with the optimizer |
