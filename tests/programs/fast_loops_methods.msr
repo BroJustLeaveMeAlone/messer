@@ -1,0 +1,26 @@
+# Regression: in a loop that checks bounds once, calling a method that changes
+# an element (or passing it as var) is a write: a list shared with another
+# variable must be copied first, as everywhere else.
+
+struct C:
+    n: int
+
+    fn bump():
+        n += 1
+
+fn bump_var(var c: C):
+    c.n += 10
+
+var xs = [C(1), C(2), C(3)]
+saved = xs                      # shares the buffer until one side changes
+for i in 0..len(xs):
+    xs[i].bump()                # changes xs only
+print(xs, saved)
+
+var ys = [C(1), C(2)]
+saved2 = ys
+for i in 0..len(ys):
+    bump_var(ys[i])
+print(ys, saved2)
+# expect: [C(n=2), C(n=3), C(n=4)] [C(n=1), C(n=2), C(n=3)]
+# expect: [C(n=11), C(n=12)] [C(n=1), C(n=2)]

@@ -1989,6 +1989,7 @@ typedef struct {
 } ListUses;
 
 static void lu_block(ListUses *u, Block *b);
+static bool lu_writes(Expr *t, Local *x);
 
 static void lu_expr(ListUses *u, Expr *e) {
     if (!e) return;
@@ -2011,6 +2012,11 @@ static void lu_expr(ListUses *u, Expr *e) {
         lu_expr(u, callee);
         if (recv && !(callee && callee->kind == EX_FIELD && callee->as.field.object == recv)) lu_expr(u, recv);
         for (int i = 0; i < e->as.call.args.len; i++) lu_expr(u, e->as.call.args.items[i].value);
+        if (e->as.call.has_var_arg) { /* xs[i].change() and f(var xs[i]) write into xs too */
+            if (recv && lu_writes(recv, u->x)) u->writes++;
+            for (int i = 0; i < e->as.call.args.len; i++)
+                if (lu_writes(e->as.call.args.items[i].value, u->x)) u->writes++;
+        }
         break;
     }
     case EX_FIELD: case EX_SAFE_FIELD: lu_expr(u, e->as.field.object); break;

@@ -5,6 +5,10 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 5 (in progress)
 
+- Fixed: in a loop whose bounds are checked once, `xs[i].method()` (a method
+  that changes the element) or `f(var xs[i])` could change a list that was still
+  shared with another variable; they now count as writes like `xs[i] = v`
+
 - Loops checked once: `for i in a..b` over lists indexed by `i`, `i + k`,
   `i - k` test all bounds before the loop and run without per-element checks
   (or as the ordinary loop when the test fails); the C compiler can vectorize
