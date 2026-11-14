@@ -50,6 +50,8 @@ typedef struct {
     Vec(int) scopes;   /* locals.len at the start of each open block */
     Vec(int) loops;    /* index into scopes of each enclosing loop body */
     Vec(struct DeferEntry { Block *body; int scope; }) defers; /* pending defer blocks and their scope */
+    Vec(Local *) captures; /* inside a lambda: outside variables, read from env->cN */
+    StrBuf *lambdas;       /* generated lambda functions (placed before the program's functions) */
 } Gen;
 
 static CVal gen_expr(Gen *g, Expr *e);
@@ -129,6 +131,7 @@ static const char *ctype(Gen *g, Type *t) {
     case TY_RESULT: return type_tag(g, t);
     case TY_DICT:
     case TY_TUPLE:
+    case TY_FN:
     case TY_INTERFACE: return type_tag(g, t);
     case TY_ERRVAL: return "msr_txt";
     case TY_VOID: return "void";
@@ -164,6 +167,15 @@ static const char *type_tag(Gen *g, Type *t) {
     case TY_ERRVAL: return "err";
     case TY_DICT: return F("D_%s__%s", type_tag(g, t->key), type_tag(g, t->elem));
     case TY_INTERFACE: return mangle(g, "I_", qual(g, t->iface->mod, t->iface->name));
+    case TY_FN: { /* fn(int) -> bool -> F1_i64__bool */
+        StrBuf sb = {0};
+        sb_printf(&sb, "F%d", t->nelems);
+        for (int i = 0; i < t->nelems; i++) sb_printf(&sb, "_%s", type_tag(g, t->elems[i]));
+        sb_printf(&sb, "__%s", t->elem->kind == TY_VOID ? "v" : type_tag(g, t->elem));
+        const char *r = arena_strndup(g->arena, sb_cstr(&sb), sb.len);
+        sb_free(&sb);
+        return r;
+    }
     case TY_TUPLE: { /* (int, txt) -> T2_i64_txt */
         StrBuf sb = {0};
         sb_printf(&sb, "T%d", t->nelems);
@@ -242,6 +254,7 @@ static const char *c_string(Gen *g, const char *s, int n) {
 
 static void emit_retain(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT || t->kind == TY_ERRVAL) emit(g, "msr_txt_retain(%s);", lv);
+    else if (t->kind == TY_FN) emit(g, "msr_env_retain((%s).env);", lv);
     else if (t->kind == TY_RESULT || t->kind == TY_DICT || t->kind == TY_INTERFACE || (t->kind == TY_TUPLE && type_is_managed(t)))
         emit(g, "%s__retain(&%s);", ctype(g, t), lv);
     else if (t->kind == TY_LIST) emit(g, "%s__retain(&%s);", list_name(g, t), lv);
@@ -252,6 +265,7 @@ static void emit_retain(Gen *g, Type *t, const char *lv) {
 
 static void emit_release(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT || t->kind == TY_ERRVAL) emit(g, "msr_txt_release(%s);", lv);
+    else if (t->kind == TY_FN) emit(g, "msr_env_release((%s).env);", lv);
     else if (t->kind == TY_RESULT || t->kind == TY_DICT || t->kind == TY_INTERFACE || (t->kind == TY_TUPLE && type_is_managed(t)))
         emit(g, "%s__release(&%s);", ctype(g, t), lv);
     else if (t->kind == TY_LIST) emit(g, "%s__release(&%s);", list_name(g, t), lv);
@@ -438,6 +452,13 @@ static bool is_trivial(Expr *e) {
     }
 }
 
+/* How to reach a variable here: env->cN inside a lambda that captured it. */
+static const char *local_ref(Gen *g, Local *l) {
+    for (int i = 0; i < g->captures.len; i++)
+        if (g->captures.items[i] == l) return F("env->c%d", i);
+    return l->by_ref ? F("(*%s)", local_name(g, l)) : local_name(g, l);
+}
+
 /* An assignable C expression for a name/field/index chain. Indexing goes
    through at_mut, which makes a shared list buffer unique first (copy on write). */
 static const char *gen_lvalue(Gen *g, Expr *e) {
@@ -454,10 +475,8 @@ static const char *gen_lvalue(Gen *g, Expr *e) {
         return F("(*%s__at_mut(&%s, %s, %d))", list_name(g, obj->type), base, cast(g, i.code, ix->type, &type_i64), e->line);
     }
     switch (e->as.name.ref) {
-    case REF_LOCAL: {
-        Local *l = e->as.name.local;
-        return l->by_ref ? F("(*%s)", local_name(g, l)) : local_name(g, l);
-    }
+    case REF_LOCAL:
+        return local_ref(g, e->as.name.local);
     case REF_SELF: return "(*self)";
     case REF_FIELD: return F("self->%s", field_name(g, g->fn->owner->fields.items[e->as.name.field].name));
     case REF_CONST: return const_name(g, e->as.name.cnst);
@@ -533,6 +552,7 @@ static void gen_append(Gen *g, const char *sbp, const char *code, Type *t, const
     case TY_DICT:
     case TY_TUPLE:
     case TY_INTERFACE: emit(g, "%s__repr(%s, &%s);", ctype(g, t), sbp, code); break;
+    case TY_FN: emit(g, "msr_sb_cstr(%s, \"<fn>\");", sbp); break;
     case TY_OPTIONAL:
         emit(g, "if ((%s).has) {", code);
         g->indent++;
@@ -745,6 +765,47 @@ static CVal gen_builtin(Gen *g, Expr *e) {
         CVal v = gen_expr(g, a0);
         return hoist(g, e->type, F("%s__sum(%s, %d)", list_name(g, a0->type), v.code, line), false);
     }
+    case BI_MAP:
+    case BI_FILTER:
+    case BI_ANY:
+    case BI_ALL: {
+        Builtin b = e->as.call.builtin;
+        Type *lt = recv->type, *et = lt->elem;
+        Expr *f = a0;
+        Type *ft = f->type;
+        CVal xs = materialize(g, gen_expr(g, recv), lt);
+        if (!xs.stable) xs = hoist(g, lt, xs.code, false);
+        CVal fv = gen_expr(g, f);
+        if (!fv.stable) fv = hoist(g, ft, fv.code, false);
+        const char *i = new_tmp(g), *r = new_tmp(g);
+        const char *arg = F(et->kind == TY_STRUCT ? "&%s.b->data[%s]" : "%s.b->data[%s]", xs.code, i);
+        const char *call = F("(%s).fn((%s).env, %s)", fv.code, fv.code, arg);
+        Type *rt = e->type;
+        if (b == BI_ANY || b == BI_ALL) emit(g, "bool %s = %s;", r, b == BI_ALL ? "true" : "false");
+        else emit(g, "%s %s = {NULL};", ctype(g, rt), r);
+        emit(g, "for (int64_t %s = 0; %s < %s__len(%s); %s++) {", i, i, ctype(g, lt), xs.code, i);
+        g->indent++;
+        if (b == BI_MAP) {
+            emit(g, "%s__push(&%s, %s);", ctype(g, rt), r, call); /* the result is already +1 */
+        } else if (b == BI_FILTER) {
+            emit(g, "if (%s) {", call);
+            emit(g, "    %s x = %s.b->data[%s];", ctype(g, et), xs.code, i);
+            g->indent++;
+            emit_retain(g, et, "x");
+            g->indent--;
+            emit(g, "    %s__push(&%s, x);", ctype(g, rt), r);
+            emit(g, "}");
+        } else {
+            emit(g, b == BI_ANY ? "if (%s) { %s = true; break; }" : "if (!%s) { %s = false; break; }", call, r);
+        }
+        g->indent--;
+        emit(g, "}");
+        if (b == BI_ANY || b == BI_ALL) return val(r, true);
+        Owned o = {r, rt};
+        vec_push(&g->temps, o);
+        CVal res = {r, true, true};
+        return res;
+    }
     case BI_ENUMERATE:
     case BI_ZIP:
     case BI_ITEMS: { /* build a list of tuples */
@@ -915,6 +976,37 @@ static CVal gen_call(Gen *g, Expr *e) {
     case CALL_BUILTIN: return gen_builtin(g, e);
     case CALL_CONVERT: return gen_convert(g, e);
     case CALL_VARIANT: return gen_variant(g, e);
+    case CALL_VALUE: { /* f(x): (f).fn((f).env, x) */
+        Type *ft = e->as.call.callee->type;
+        int n = e->as.call.args.len;
+        bool later_calls = false;
+        for (int i = 0; i < n; i++) later_calls |= has_call(e->as.call.args.items[i].value);
+        CVal f = gen_expr(g, e->as.call.callee);
+        if (later_calls) f = materialize(g, f, ft);
+        else if (!f.stable) f = hoist(g, ft, f.code, false);
+        Expr **exprs = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
+        CVal *vals = arena_alloc(g->arena, sizeof(CVal) * (size_t)(n + 1));
+        for (int i = 0; i < n; i++) exprs[i] = e->as.call.args.items[i].value;
+        gen_args(g, exprs, n, vals, false);
+        StrBuf args = {0};
+        sb_printf(&args, "(%s).env", f.code);
+        for (int i = 0; i < n; i++) {
+            Type *pt = ft->elems[i];
+            if (pt->kind == TY_STRUCT) {
+                const char *code = vals[i].stable || is_lvalue(exprs[i]) ? vals[i].code : hoist(g, pt, vals[i].code, false).code;
+                sb_printf(&args, ", &%s", code);
+            } else {
+                sb_printf(&args, ", %s", cast(g, vals[i].code, exprs[i]->type, pt));
+            }
+        }
+        const char *call = F("(%s).fn(%s)", f.code, sb_cstr(&args));
+        sb_free(&args);
+        if (ft->elem->kind == TY_VOID) {
+            emit(g, "%s;", call);
+            return val("", true);
+        }
+        return hoist(g, ft->elem, call, true);
+    }
     }
     return val("0", true);
 }
@@ -999,6 +1091,79 @@ static CVal gen_coalesce(Gen *g, Expr *e) {
     return res;
 }
 
+static const char *fn_signature(Gen *g, FnDecl *fn);
+static void gen_block_body(Gen *g, Block *b);
+
+/* "void *envp, int64_t v_x, S_P *v_p": a lambda's or wrapper's parameters */
+static const char *closure_params(Gen *g, ParamList *ps, bool names) {
+    StrBuf sb = {0};
+    sb_puts(&sb, names ? "void *envp" : "void *");
+    for (int i = 0; i < ps->len; i++) {
+        Local *l = ps->items[i].local;
+        sb_printf(&sb, ", %s%s", ctype(g, l->type), l->by_ref ? " *" : "");
+        if (names) sb_printf(&sb, "%s%s", l->by_ref ? "" : " ", local_name(g, l));
+    }
+    const char *r = arena_strndup(g->arena, sb_cstr(&sb), sb.len);
+    sb_free(&sb);
+    return r;
+}
+
+/* Generate a lambda as a C function of its own (into g->lambdas), with its
+   environment type: Lam<N>_env holds copies of the captured variables. */
+static void gen_lambda_fn(Gen *g, Expr *e) {
+    FnDecl *fn = e->as.lambda.fn;
+    int id = e->as.lambda.id;
+    Gen saved = *g;
+    StrBuf buf = {0};
+    g->out = &buf;
+    g->indent = 0;
+    g->fn = fn;
+    g->tmp = 0;
+    memset(&g->temps, 0, sizeof g->temps);
+    memset(&g->locals, 0, sizeof g->locals);
+    memset(&g->scopes, 0, sizeof g->scopes);
+    memset(&g->loops, 0, sizeof g->loops);
+    memset(&g->defers, 0, sizeof g->defers);
+    memset(&g->captures, 0, sizeof g->captures);
+    for (int i = 0; i < e->as.lambda.captures.len; i++) vec_push(&g->captures, e->as.lambda.captures.items[i]);
+
+    int nc = g->captures.len;
+    if (nc) {
+        emit(g, "typedef struct {");
+        emit(g, "    msr_env hdr;");
+        for (int i = 0; i < nc; i++) emit(g, "    %s c%d;", ctype(g, g->captures.items[i]->type), i);
+        emit(g, "} Lam%d_env;", id);
+        emit(g, "static void Lam%d_drop(msr_env *e) {", id);
+        g->indent++;
+        emit(g, "Lam%d_env *env = (Lam%d_env *)e;", id, id);
+        for (int i = 0; i < nc; i++) emit_release(g, g->captures.items[i]->type, F("env->c%d", i));
+        emit(g, "free(env);");
+        emit(g, "msr_live_bufs--;");
+        g->indent--;
+        emit(g, "}");
+    }
+    emit(g, "static %s lam%d(%s) {", ctype(g, fn->ret), id, closure_params(g, &fn->params, true));
+    g->indent++;
+    if (nc) emit(g, "Lam%d_env *env = (Lam%d_env *)envp;", id, id);
+    else emit(g, "(void)envp;");
+    gen_block_body(g, &fn->body);
+    g->indent--;
+    emit(g, "}");
+    emit(g, "");
+
+    vec_free(&g->temps);
+    vec_free(&g->locals);
+    vec_free(&g->scopes);
+    vec_free(&g->loops);
+    vec_free(&g->defers);
+    vec_free(&g->captures);
+    sb_putn(saved.lambdas, sb_cstr(&buf), buf.len);
+    sb_free(&buf);
+    int tmp = saved.tmp;
+    *g = saved;
+    g->tmp = tmp;
+}
+
 static CVal gen_cond_expr(Gen *g, Expr *e) {
     Type *t = e->type;
     CVal c = gen_expr(g, e->as.cond.cond);
@@ -1066,6 +1231,25 @@ static CVal gen_expr(Gen *g, Expr *e) {
         if (e->type->kind == TY_VOID) return val("", true);
         return val(F("(%s).val", r.code), true); /* borrowed from the result temporary */
     }
+    case EX_LAMBDA: { /* a closure: { lam<N>, an environment with copies of the captured variables } */
+        gen_lambda_fn(g, e);
+        int id = e->as.lambda.id;
+        const char *ft = ctype(g, e->type);
+        int nc = e->as.lambda.captures.len;
+        if (!nc) return val(F("((%s){ lam%d, NULL })", ft, id), true);
+        const char *ev = new_tmp(g);
+        emit(g, "Lam%d_env *%s = msr_alloc(sizeof(Lam%d_env));", id, ev, id);
+        emit(g, "%s->hdr.rc = 1;", ev);
+        emit(g, "%s->hdr.drop = Lam%d_drop;", ev, id);
+        emit(g, "msr_live_bufs++;");
+        for (int k = 0; k < nc; k++) {
+            Local *l = e->as.lambda.captures.items[k];
+            const char *field = F("%s->c%d", ev, k);
+            emit(g, "%s = %s;", field, local_ref(g, l));
+            emit_retain(g, l->type, field);
+        }
+        return hoist(g, e->type, F("(%s){ lam%d, &%s->hdr }", ft, id, ev), true);
+    }
     case EX_TUPLE: { /* (a, b) -> (T2_..){ a, b }, elements moved in */
         Type *t = e->type;
         int n = e->as.list.items.len;
@@ -1121,6 +1305,8 @@ static CVal gen_expr(Gen *g, Expr *e) {
     case EX_INTERP:
         return gen_interp(g, e);
     case EX_NAME:
+        if (e->as.name.ref == REF_FN) /* a named function as a value: through its wrapper */
+            return val(F("((%s){ thunk__%s, NULL })", ctype(g, e->type), fn_name(g, e->as.name.fn)), true);
         return val(gen_lvalue(g, e), e->as.name.ref == REF_CONST);
 
     case EX_UNARY: {
@@ -2717,6 +2903,15 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     int ntup = tuple_type_count();
     for (int i = 0; i < ntup; i++) emit(g, "typedef struct %s %s;", ctype(g, tuple_type_at(i)), ctype(g, tuple_type_at(i)));
     int ndicts = dict_type_count();
+    for (int i = 0; i < fn_type_count(); i++) emit(g, "typedef struct %s %s;", ctype(g, fn_type_at(i)), ctype(g, fn_type_at(i)));
+    for (int i = 0; i < fn_type_count(); i++) { /* { fn, env }: parameter types may still be incomplete here */
+        Type *ft = fn_type_at(i);
+        StrBuf ps = {0};
+        sb_puts(&ps, "void *");
+        for (int k = 0; k < ft->nelems; k++) sb_printf(&ps, ", %s%s", ctype(g, ft->elems[k]), ft->elems[k]->kind == TY_STRUCT ? " *" : "");
+        emit(g, "struct %s { %s (*fn)(%s); msr_env *env; };", ctype(g, ft), ctype(g, ft->elem), sb_cstr(&ps));
+        sb_free(&ps);
+    }
     for (int i = 0; i < m->ifaces.len; i++) {
         const char *I = ctype(g, m->ifaces.items[i]->type);
         emit(g, "typedef struct %s_vt %s_vt;", I, I);
@@ -2815,13 +3010,31 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     vec_free(&boxed);
     emit(g, "");
 
-    /* functions */
+    /* wrappers so named functions can be used as values */
+    for (int i = 0; i < fn_value_count(); i++) {
+        FnDecl *fn = fn_value_at(i);
+        StrBuf args = {0};
+        for (int k = 0; k < fn->params.len; k++) sb_printf(&args, "%s%s", k ? ", " : "", local_name(g, fn->params.items[k].local));
+        emit(g, "static %s thunk__%s(%s) { (void)envp; %s%s(%s); }", ctype(g, fn->ret), fn_name(g, fn),
+             closure_params(g, &fn->params, true), fn->ret->kind == TY_VOID ? "" : "return ", fn_name(g, fn), sb_cstr(&args));
+        sb_free(&args);
+    }
+
+    /* functions (lambdas found along the way go first, so they're defined before use) */
+    StrBuf fns = {0}, lambdas = {0};
+    g->lambdas = &lambdas;
+    g->out = &fns;
     for (int i = 0; i < m->structs.len; i++)
         for (int k = 0; k < m->structs.items[i]->methods.len; k++) gen_fn(g, m->structs.items[i]->methods.items[k]);
     for (int i = 0; i < m->fns.len; i++)
         if (!m->fns.items[i]->is_generic && !m->fns.items[i]->is_extern) gen_fn(g, m->fns.items[i]);
     for (int i = 0; i < m->instances.len; i++) gen_fn(g, m->instances.items[i]);
     if (m->main && m->main->is_script) gen_fn(g, m->main);
+    g->out = &out;
+    sb_putn(&out, sb_cstr(&lambdas), lambdas.len);
+    sb_putn(&out, sb_cstr(&fns), fns.len);
+    sb_free(&lambdas);
+    sb_free(&fns);
 
     /* constants */
     g->fn = NULL;

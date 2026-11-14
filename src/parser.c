@@ -236,6 +236,18 @@ static TypeExpr *parse_type(Parser *p) {
         te->inner = parse_type(p);
         return te;
     }
+    if (accept(p, TOK_FN)) { /* fn(int, txt) -> bool */
+        te->kind = TE_FN;
+        if (!expect(p, TOK_LPAREN, "'(' after fn")) return te;
+        if (!check(p, TOK_RPAREN)) {
+            do {
+                vec_push(&te->args, parse_type(p));
+            } while (accept(p, TOK_COMMA));
+        }
+        expect(p, TOK_RPAREN, "')'");
+        if (accept(p, TOK_ARROW)) te->inner = parse_type(p);
+        goto suffixes;
+    }
     if (accept(p, TOK_LPAREN)) { /* (int, txt) */
         te->kind = TE_TUPLE;
         do {
@@ -530,9 +542,27 @@ static Expr *parse_primary(Parser *p) {
         expect(p, TOK_RBRACE, "'}' to close the dict");
         return e;
     }
-    case TOK_FN:
-        unsupported(p, t, "lambdas (fn(x) => ...)", 3);
-        return new_expr(p, EX_NONE, t->line, t->col);
+    case TOK_FN: { /* fn(x, y: int) => x + y */
+        advance(p);
+        e = new_expr(p, EX_LAMBDA, t->line, t->col);
+        if (!expect(p, TOK_LPAREN, "'(' after fn")) return e;
+        if (!check(p, TOK_RPAREN)) {
+            do {
+                Token *n = expect(p, TOK_IDENT, "a parameter name");
+                if (!n) return e;
+                Param prm = {0};
+                prm.name = tok_name(n);
+                prm.line = n->line;
+                prm.col = n->col;
+                if (accept(p, TOK_COLON)) prm.type_expr = parse_type(p);
+                vec_push(&e->as.lambda.params, prm);
+            } while (accept(p, TOK_COMMA));
+        }
+        expect(p, TOK_RPAREN, "')' after the parameters");
+        if (!expect(p, TOK_FAT_ARROW, "'=>' and an expression (a lambda is fn(x) => expression)")) return e;
+        e->as.lambda.body = parse_expr(p);
+        return e;
+    }
     default:
         return error_expr(p, t);
     }

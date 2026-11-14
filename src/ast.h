@@ -50,6 +50,7 @@ typedef enum {
     TY_DICT,     /* dict[key, elem] */
     TY_INTERFACE,
     TY_TUPLE, /* (int, txt): elems */
+    TY_FN,    /* fn(int, txt) -> bool: parameter types in elems, result in elem */
 } TypeKind;
 
 struct Type {
@@ -76,6 +77,7 @@ typedef enum {
     TE_RESULT,   /* T!  (inner is NULL for a bare `!`) */
     TE_REF,      /* &T */
     TE_TUPLE,    /* (T1, T2): the types are in args */
+    TE_FN,       /* fn(T1, T2) -> R: parameters in args, result in inner (NULL: none) */
 } TypeExprKind;
 
 struct TypeExpr {
@@ -128,6 +130,7 @@ typedef enum {
     EX_BOX, /* added by the checker: a struct value used as an interface */
     EX_COMP, /* [x * 2 for x in xs if x > 0]  /  {k: v for ...} */
     EX_TUPLE, /* (a, b): the items are in as.list */
+    EX_LAMBDA, /* fn(x) => x * 2 */
 } ExprKind;
 
 typedef struct {
@@ -137,6 +140,16 @@ typedef struct {
     const char *spec; /* format spec after ':' (raw), or NULL */
     int line, col;
 } InterpPart;
+
+typedef struct {
+    const char *name;
+    int line, col;
+    TypeExpr *type_expr;
+    bool is_var;
+    Local *local; /* set by the checker */
+} Param;
+
+typedef Vec(Param) ParamList;
 
 /* one `for x in iter` or `if cond` clause of a comprehension */
 typedef struct {
@@ -176,6 +189,7 @@ typedef enum {
     CALL_CONVERT,
     CALL_VARIANT, /* Shape.Circle(2.0) */
     CALL_IFACE,   /* shape.area() where shape is an interface value */
+    CALL_VALUE,   /* f(x) where f holds a function */
 } CallKind;
 
 typedef enum {
@@ -212,6 +226,10 @@ typedef enum {
     BI_ITEMS,
     BI_ENUMERATE,
     BI_ZIP,
+    BI_MAP,
+    BI_FILTER,
+    BI_ANY,
+    BI_ALL,
 } Builtin;
 
 struct Expr {
@@ -298,6 +316,14 @@ struct Expr {
         struct {
             Expr *operand; /* the struct value */
         } box;
+        struct {
+            ParamList params;
+            Expr *body;
+            /* set by the checker */
+            FnDecl *fn;            /* the lambda as a function: its parameters, result and body */
+            Vec(Local *) captures; /* outer variables it uses (copied in when it's made) */
+            int id;
+        } lambda;
         struct {
             bool is_dict;
             Expr *key;  /* dict comprehensions */
@@ -453,24 +479,18 @@ struct Stmt {
 /* Declarations                                                        */
 /* ------------------------------------------------------------------ */
 
-typedef struct {
-    const char *name;
-    int line, col;
-    TypeExpr *type_expr;
-    bool is_var;
-    Local *local; /* set by the checker */
-} Param;
 
 struct FnDecl {
     const char *name;
     int line, col;
     ModuleInfo *mod;
-    Vec(Param) params;
+    ParamList params;
     TypeExpr *ret_expr; /* NULL: returns nothing */
     Block body;
     StructDecl *owner;  /* methods: the struct they belong to */
     bool is_script;     /* the implicit main made of top-level statements */
     bool is_extern;     /* extern fn: implemented in C (no body) */
+    bool is_lambda;     /* made by the checker for fn(x) => ... */
     const char *c_name; /* extern: the C function's name */
     NameList decorators;
 

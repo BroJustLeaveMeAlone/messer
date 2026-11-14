@@ -46,7 +46,7 @@ bool type_is_managed(const Type *t) {
     return t->kind == TY_TXT || t->kind == TY_LIST || (t->kind == TY_STRUCT && t->decl->is_managed) ||
            (t->kind == TY_ENUM && t->enum_decl->is_managed) || (t->kind == TY_OPTIONAL && type_is_managed(t->elem)) ||
            t->kind == TY_RESULT || t->kind == TY_ERRVAL || t->kind == TY_DICT || t->kind == TY_INTERFACE ||
-           (t->kind == TY_TUPLE && tuple_managed(t));
+           (t->kind == TY_TUPLE && tuple_managed(t)) || t->kind == TY_FN;
 }
 
 static bool tuple_managed(const Type *t) {
@@ -152,6 +152,40 @@ static void record_impl(StructDecl *s, IfaceDecl *f) {
     IfaceImpl im = {s, f};
     vec_push(&iface_impls, im);
 }
+
+static Vec(Type *) fn_types;
+static Vec(FnDecl *) fn_values;
+
+Type *fn_type_of(Type **params, int n, Type *ret) {
+    for (int i = 0; i < fn_types.len; i++) {
+        Type *t = fn_types.items[i];
+        if (t->nelems != n || t->elem != ret) continue;
+        bool same = true;
+        for (int k = 0; k < n && same; k++) same = t->elems[k] == params[k];
+        if (same) return t;
+    }
+    Type *t = xmalloc(sizeof(Type));
+    memset(t, 0, sizeof *t);
+    t->kind = TY_FN;
+    t->nelems = n;
+    t->elems = xmalloc(sizeof(Type *) * (size_t)(n ? n : 1));
+    if (n) memcpy(t->elems, params, sizeof(Type *) * (size_t)n);
+    t->elem = ret;
+    StrBuf sb = {0};
+    sb_puts(&sb, "fn(");
+    for (int k = 0; k < n; k++) sb_printf(&sb, "%s%s", k ? ", " : "", params[k]->name);
+    sb_putc(&sb, ')');
+    if (ret->kind != TY_VOID) sb_printf(&sb, " -> %s", ret->name);
+    t->name = xstrdup(sb_cstr(&sb));
+    sb_free(&sb);
+    vec_push(&fn_types, t);
+    return t;
+}
+
+int fn_type_count(void) { return fn_types.len; }
+Type *fn_type_at(int i) { return fn_types.items[i]; }
+int fn_value_count(void) { return fn_values.len; }
+FnDecl *fn_value_at(int i) { return fn_values.items[i]; }
 
 static Vec(Type *) tuple_types;
 
@@ -266,6 +300,8 @@ static const struct {
     {"append", BI_APPEND, true},   {"pop", BI_POP, true},         {"insert", BI_INSERT, true},
     {"clear", BI_CLEAR, true},     {"reverse", BI_REVERSE, true}, {"sort", BI_SORT, true},
     {"contains", BI_CONTAINS, false},
+    {"map", BI_MAP, false},       {"filter", BI_FILTER, false}, {"any", BI_ANY, false},
+    {"all", BI_ALL, false},
 };
 
 static const struct {
@@ -331,6 +367,7 @@ typedef enum {
     MUT_CONST,
     MUT_RVALUE,    /* a temporary value (call result, literal...) */
     MUT_NARROWED,  /* p inside `if p:` */
+    MUT_CAPTURED,  /* an outside variable, inside a lambda */
 } Mutability;
 
 typedef struct {
@@ -349,6 +386,14 @@ typedef struct {
 } ConvSite;
 
 typedef Vec(Local *) LocalList;
+
+/* While checking a lambda: locals below `base` belong to the code around it. */
+typedef struct LambdaCtx {
+    int base;
+    Expr *e;
+    FnDecl *outer_fn;
+    struct LambdaCtx *outer;
+} LambdaCtx;
 typedef Vec(int) IntList;
 
 typedef struct {
@@ -366,6 +411,7 @@ typedef struct {
     Vec(ConvSite) conversions;
     ModuleInfo *cur_mod; /* the file whose code is being checked */
     int in_defer;        /* inside a defer block: no jumps out */
+    struct LambdaCtx *lambda; /* the lambda being checked (innermost) */
     const char *n_self, *n_step, *n_main;
 } Checker;
 
@@ -379,6 +425,7 @@ static void enter_module(Checker *c, ModuleInfo *m) {
 }
 
 static Type *check_expr(Checker *c, Expr *e, Type *expected);
+static Type *check_lambda(Checker *c, Expr *e, Type **want_params, int want_n, Type *want_ret);
 static void check_block(Checker *c, Block *b);
 static void check_const(Checker *c, ConstDecl *cd);
 
@@ -498,11 +545,32 @@ static Resolved resolve_global(Checker *c, const char *name) {
     return r;
 }
 
+/* A lambda that uses an outside variable keeps a copy of it (so does every
+   lambda between it and where the variable lives). */
+static void note_capture(Checker *c, Local *l) {
+    int idx = -1;
+    for (int i = c->locals.len - 1; i >= 0 && idx < 0; i--)
+        if (c->locals.items[i] == l) idx = i;
+    for (LambdaCtx *lc = c->lambda; lc && idx < lc->base; lc = lc->outer) {
+        bool have = false;
+        for (int k = 0; k < lc->e->as.lambda.captures.len; k++) have |= lc->e->as.lambda.captures.items[k] == l;
+        if (!have) vec_push(&lc->e->as.lambda.captures, l);
+    }
+}
+
+static bool is_captured(Checker *c, Local *l) {
+    if (!c->lambda) return false;
+    for (int i = c->lambda->base; i < c->locals.len; i++)
+        if (c->locals.items[i] == l) return false;
+    return true;
+}
+
 static Resolved resolve(Checker *c, const char *name) {
     Resolved r = {0};
     if (!c->in_const) {
         Local *l = find_local(c, name);
         if (l) {
+            if (c->lambda) note_capture(c, l);
             r.ref = REF_LOCAL;
             r.local = l;
             return r;
@@ -659,6 +727,17 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
     case TE_REF:
         err(c, te->line, te->col, "borrow types (&T) arrive in phase 4");
         return &type_error;
+    case TE_FN: {
+        Type *ps[64];
+        int n = te->args.len < 64 ? te->args.len : 64;
+        for (int i = 0; i < n; i++) {
+            ps[i] = resolve_value_type(c, te->args.items[i]);
+            if (ps[i]->kind == TY_ERROR) return &type_error;
+        }
+        Type *r = te->inner ? resolve_type(c, te->inner) : &type_void;
+        if (r->kind == TY_ERROR) return r;
+        return fn_type_of(ps, n, r);
+    }
     case TE_TUPLE: {
         Type *elems[64];
         int n = te->args.len < 64 ? te->args.len : 64;
@@ -927,6 +1006,7 @@ static Mutability mutability(Checker *c, Expr *e, Local **root, bool *self_roote
     case REF_LOCAL: {
         Local *l = e->as.name.local;
         *root = l;
+        if (is_captured(c, l)) return MUT_CAPTURED;
         if (l->narrowed_from) return MUT_NARROWED;
         if (l->is_var) return MUT_YES;
         if (l->is_param) return MUT_PARAM;
@@ -960,6 +1040,9 @@ static void explain_immutable(Checker *c, Mutability m, const char *name, int li
         break;
     case MUT_CONST:
         err(c, line, col, "can't %s constant '%s'", action, name);
+        break;
+    case MUT_CAPTURED:
+        err(c, line, col, "can't %s '%s' inside a lambda: a lambda has its own copy of outside variables", action, name);
         break;
     case MUT_NARROWED:
         err(c, line, col, "can't %s '%s' inside 'if %s:', where it's unwrapped", action, name, name);
@@ -1021,7 +1104,7 @@ static bool is_printable(const Type *t) {
     return t->kind == TY_BOOL || t->kind == TY_INT || t->kind == TY_FLOAT || t->kind == TY_TXT ||
            t->kind == TY_STRUCT || t->kind == TY_ERROR || t->kind == TY_LIST || t->kind == TY_ENUM ||
            t->kind == TY_OPTIONAL || t->kind == TY_ERRVAL || t->kind == TY_DICT || t->kind == TY_INTERFACE ||
-           t->kind == TY_TUPLE;
+           t->kind == TY_TUPLE || t->kind == TY_FN;
 }
 
 static int find_variant(EnumDecl *ed, const char *name) {
@@ -1373,6 +1456,35 @@ static Type *check_builtin(Checker *c, Expr *e, Builtin b, Expr *recv) {
         if (n >= 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, dt->key), dt->key), "key");
         return b == BI_GET ? option_of(dt->elem) : &type_bool;
     }
+    case BI_MAP:
+    case BI_FILTER:
+    case BI_ANY:
+    case BI_ALL: {
+        const char *what = b == BI_MAP ? "map()" : b == BI_FILTER ? "filter()" : b == BI_ANY ? "any()" : "all()";
+        check_args_count(c, e, 1, 1, what);
+        if (n != 1) return &type_error;
+        Type *et = recv->type->elem;
+        Expr *f = e->as.call.args.items[0].value;
+        Type *want_ret = b == BI_MAP ? NULL : &type_bool;
+        Type *ft = f->kind == EX_LAMBDA ? set(f, check_lambda(c, f, &et, 1, want_ret)) : check_expr(c, f, NULL);
+        if (is_error(ft)) return &type_error;
+        if (ft->kind != TY_FN || ft->nelems != 1 || ft->elems[0] != et) {
+            err(c, f->line, f->col, "%s needs a function that takes a %s, got %s", what, et->name, ft->name);
+            return &type_error;
+        }
+        if (b != BI_MAP && ft->elem != &type_bool) {
+            err(c, f->line, f->col, "%s needs a function that returns bool, got %s", what, ft->name);
+            return &type_error;
+        }
+        if (b == BI_MAP) {
+            if (ft->elem->kind == TY_VOID) {
+                err(c, f->line, f->col, "map() needs a function that returns a value");
+                return &type_error;
+            }
+            return list_of(ft->elem);
+        }
+        return b == BI_FILTER ? recv->type : &type_bool;
+    }
     case BI_ITEMS:
         check_args_count(c, e, 0, 0, "items()");
         return list_of(tuple2(recv->type->key, recv->type->elem));
@@ -1632,6 +1744,106 @@ static void record_method_call(Checker *c, Expr *e, FnDecl *m, Expr *recv) {
 
 static void check_fn_body(Checker *c, FnDecl *fn);
 
+/* fn(x) => body. Parameter types come from the lambda or from where it's
+   used (want_params); the result from the body (or want_ret). */
+static Type *check_lambda(Checker *c, Expr *e, Type **want_params, int want_n, Type *want_ret) {
+    static int counter;
+    if (c->in_const) {
+        err(c, e->line, e->col, "lambdas aren't allowed in constants");
+        return &type_error;
+    }
+    ParamList *ps = &e->as.lambda.params;
+    int n = ps->len < 64 ? ps->len : 64;
+    if (want_params && want_n != n) {
+        err(c, e->line, e->col, "this lambda takes %d parameter%s, but %d %s expected", n, n == 1 ? "" : "s", want_n,
+            want_n == 1 ? "is" : "are");
+        return &type_error;
+    }
+    FnDecl *fn = arena_new(c->arena, FnDecl);
+    fn->name = intern_cstr("lambda");
+    fn->line = e->line;
+    fn->col = e->col;
+    fn->mod = c->cur_mod;
+    fn->is_lambda = true;
+    fn->params = *ps;
+    Type *ptypes[64];
+    for (int i = 0; i < n; i++) {
+        Param *p = &ps->items[i];
+        Type *t = p->type_expr ? resolve_value_type(c, p->type_expr) : want_params ? want_params[i] : NULL;
+        if (!t) {
+            err(c, p->line, p->col, "can't tell the type of '%s' here; write it: fn(%s: int) => ...", p->name, p->name);
+            t = &type_error;
+        } else if (p->type_expr && want_params && t != want_params[i] && !is_error(t)) {
+            err(c, p->line, p->col, "'%s' is %s here, but %s is expected", p->name, t->name, want_params[i]->name);
+        }
+        Local *l = arena_new(c->arena, Local);
+        l->name = p->name;
+        l->line = p->line;
+        l->col = p->col;
+        l->type = t;
+        l->is_param = true;
+        l->by_ref = t->kind == TY_STRUCT;
+        l->id = fn->local_count++;
+        p->local = l;
+        ptypes[i] = t;
+    }
+    fn->ret = want_ret;
+
+    FnDecl *saved_fn = c->fn;
+    int saved_loops = c->loop_depth;
+    Expr *saved_allow = c->allow_result_for;
+    LambdaCtx lc = {c->locals.len, e, saved_fn, c->lambda};
+    c->lambda = &lc;
+    c->fn = fn;
+    c->loop_depth = 0;
+    c->allow_result_for = NULL;
+    push_scope(c);
+    for (int i = 0; i < n; i++) vec_push(&c->locals, ps->items[i].local);
+    Expr *body = e->as.lambda.body;
+    Type *bt = check_expr(c, body, want_ret && want_ret->kind != TY_VOID ? want_ret : NULL);
+    if (want_ret && want_ret->kind != TY_VOID) expect_type(c, body, want_ret, "lambda result");
+    pop_scope(c);
+    c->lambda = lc.outer;
+    c->fn = saved_fn;
+    c->loop_depth = saved_loops;
+    c->allow_result_for = saved_allow;
+
+    if (!fn->ret) fn->ret = is_error(bt) ? &type_error : bt;
+    Stmt *s = arena_new(c->arena, Stmt);
+    s->line = body->line;
+    s->col = body->col;
+    if (fn->ret->kind == TY_VOID) {
+        s->kind = ST_EXPR;
+        s->as.expr.expr = body;
+    } else {
+        s->kind = ST_RETURN;
+        s->as.ret.value = body;
+    }
+    vec_push(&fn->body, s);
+    e->as.lambda.fn = fn;
+    e->as.lambda.id = ++counter;
+    for (int i = 0; i < n; i++)
+        if (is_error(ptypes[i])) return &type_error;
+    if (is_error(fn->ret)) return &type_error;
+    return fn_type_of(ptypes, n, fn->ret);
+}
+
+/* f(x) where f holds a function value */
+static Type *check_value_call(Checker *c, Expr *e, Type *ft) {
+    e->as.call.kind = CALL_VALUE;
+    int n = e->as.call.args.len;
+    if (n != ft->nelems) {
+        err(c, e->line, e->col, "this function takes %d argument%s, got %d", ft->nelems, ft->nelems == 1 ? "" : "s", n);
+        return ft->elem;
+    }
+    for (int i = 0; i < n; i++) {
+        Arg *a = &e->as.call.args.items[i];
+        if (a->name) err(c, a->line, a->col, "function values don't take keyword arguments");
+        check_expr(c, a->value, ft->elems[i]);
+        expect_type(c, a->value, ft->elems[i], "argument");
+    }
+    return ft->elem;
+}
 /* Check a specialized copy of a generic function as a function of its own,
    in the middle of checking another one: save and restore that one's state. */
 static void check_instance_body(Checker *c, FnDecl *inst) {
@@ -1810,6 +2022,10 @@ static Type *check_call(Checker *c, Expr *e) {
                 callee->as.name.name, callee->as.name.name);
             return &type_error;
         case REF_LOCAL:
+            if (r.local->type->kind == TY_FN) {
+                check_expr(c, callee, NULL);
+                return check_value_call(c, e, r.local->type);
+            }
             err(c, callee->line, callee->col, "'%s' is a variable, not a function", callee->as.name.name);
             return &type_error;
         case REF_FIELD:
@@ -1855,8 +2071,13 @@ static Type *check_call(Checker *c, Expr *e) {
         }
         if (ot->kind == TY_STRUCT) {
             FnDecl *m = find_method(ot->decl, name);
+            int fi = find_field(ot->decl, name);
+            if (!m && fi >= 0 && ot->decl->fields.items[fi].type->kind == TY_FN) { /* a field holding a function */
+                check_expr(c, callee, NULL);
+                return check_value_call(c, e, ot->decl->fields.items[fi].type);
+            }
             if (!m) {
-                if (find_field(ot->decl, name) >= 0)
+                if (fi >= 0)
                     err(c, callee->line, callee->col, "'%s' is a field of %s, not a method", name, ot->name);
                 else
                     err(c, callee->line, callee->col, "%s has no method '%s'", ot->name, name);
@@ -1918,7 +2139,9 @@ static Type *check_call(Checker *c, Expr *e) {
         return &type_error;
     }
 
-    err(c, e->line, e->col, "this can't be called");
+    Type *ct = check_expr(c, callee, NULL); /* make_adder(2)(3) */
+    if (ct->kind == TY_FN) return check_value_call(c, e, ct);
+    if (!is_error(ct)) err(c, e->line, e->col, "this can't be called");
     return &type_error;
 }
 
@@ -1935,10 +2158,30 @@ static Type *check_name(Checker *c, Expr *e) {
     case REF_CONST:
         check_const(c, r.cnst);
         return r.cnst->type ? r.cnst->type : &type_error;
-    case REF_FN:
+    case REF_FN: { /* a named function used as a value */
+        FnDecl *fn = r.fn;
+        if (fn->is_generic) {
+            err(c, e->line, e->col, "'%s' is generic, so it has no single type; wrap it: fn(x: int) => %s(x)", fn->name, fn->name);
+            return &type_error;
+        }
+        Type *ps[64];
+        int n = fn->params.len < 64 ? fn->params.len : 64;
+        for (int i = 0; i < n; i++) {
+            if (fn->params.items[i].is_var) {
+                err(c, e->line, e->col, "'%s' takes a var parameter, so it can't be used as a value", fn->name);
+                return &type_error;
+            }
+            ps[i] = fn->params.items[i].local ? fn->params.items[i].local->type : &type_error;
+            if (is_error(ps[i])) return &type_error;
+        }
+        bool have = false;
+        for (int i = 0; i < fn_values.len; i++) have |= fn_values.items[i] == fn;
+        if (!have) vec_push(&fn_values, fn);
+        return fn_type_of(ps, n, fn->ret ? fn->ret : &type_void);
+    }
     case REF_METHOD:
     case REF_BUILTIN:
-        err(c, e->line, e->col, "'%s' is a function; call it with %s(...) (functions as values arrive in phase 3)",
+        err(c, e->line, e->col, "'%s' is a function; call it with %s(...), or wrap it in a lambda to pass it around",
             e->as.name.name, e->as.name.name);
         return &type_error;
     case REF_STRUCT:
@@ -1956,7 +2199,9 @@ static Type *check_name(Checker *c, Expr *e) {
         err(c, e->line, e->col, "module %s has no '%s'", e->as.name.module->name, e->as.name.name);
         return &type_error;
     }
-    if (c->in_const && find_local(c, e->as.name.name))
+    if (c->lambda && c->lambda->outer_fn && c->lambda->outer_fn->owner && find_field(c->lambda->outer_fn->owner, e->as.name.name) >= 0)
+        err(c, e->line, e->col, "lambdas can't use the fields of self yet; copy '%s' into a variable first", e->as.name.name);
+    else if (c->in_const && find_local(c, e->as.name.name))
         err(c, e->line, e->col, "constants can't use variables");
     else if (e->as.name.name == c->n_self)
         err(c, e->line, e->col, "'self' only exists inside methods");
@@ -2344,6 +2589,10 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
     }
     case EX_BOX:
         return e->type;
+    case EX_LAMBDA:
+        if (expected && expected->kind == TY_FN)
+            return set(e, check_lambda(c, e, expected->elems, expected->nelems, expected->elem));
+        return set(e, check_lambda(c, e, NULL, 0, NULL));
     case EX_TUPLE: {
         ExprList *items = &e->as.list.items;
         int n = items->len < 64 ? items->len : 64;
@@ -3395,6 +3644,8 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     dict_types.len = 0;
     iface_impls.len = 0;
     tuple_types.len = 0;
+    fn_types.len = 0;
+    fn_values.len = 0;
     c->arena = arena;
     c->diags = diags;
     c->mod = m;

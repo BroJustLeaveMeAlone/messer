@@ -91,6 +91,7 @@ print("hello {name}")
 | `dict[K, V]` | Ordered hash map (K: integer, txt or bool) | `{"a": 1}` |
 | `T?` | Optional: a `T` or `none` | `none` |
 | `(T1, T2, ...)` | Tuple: a fixed group of values | `(3, "three")` |
+| `fn(T1, T2) -> R` | A function value (`fn(int)` returns nothing) | `fn(x) => x * 2` |
 | `T!` | Result of a function that can fail (return types only) | |
 | `Error` | An error value with a `.message` | `Error("bad input")` |
 | struct / enum / interface names | Your own types (§11–§14) | |
@@ -283,6 +284,37 @@ fn fact(n) -> int:       # recursive generics need a return type
 
 ---
 
+## 8b. Lambdas and function values
+
+```msr
+double = fn(x: int) => x * 2               # a lambda: fn(params) => expression
+print(double(21))                          # 42
+
+fn apply(f: fn(int) -> int, x: int) -> int:
+    return f(x)
+
+apply(fn(x) => x + 1, 5)                   # the type of x comes from apply
+apply(square, 5)                           # a named function works too
+
+fn make_adder(n: int) -> fn(int) -> int:
+    return fn(x) => x + n                  # captures n
+
+nums.map(fn(x) => x * x)                   # list methods taking functions
+nums.filter(fn(x) => x % 2 == 0)
+nums.any(fn(x) => x > 5)    nums.all(fn(x) => x > 0)
+```
+
+- A lambda's body is one expression. Its parameter types come from where it's
+  used, or write them: `fn(x: int) => ...`. The result type comes from the body.
+- A lambda **copies** the outside variables it uses when it's made (later changes
+  don't affect it) and can't change them.
+- Function values can be stored in variables, fields, lists and dicts, passed and
+  returned. They print as `<fn>` and can't be compared.
+- Generic functions can't be used as values directly; wrap them: `fn(x: int) => add(x, 1)`.
+- Inside a method, a lambda can't use `self`'s fields yet: copy them into a variable first.
+
+---
+
 ## 9. Lists — `list[T]`
 
 ```msr
@@ -310,6 +342,9 @@ ys = xs            # a copy (cheap: shared until one side changes)
 | `xs.reverse()` | reverse in place |
 | `xs.sort()` | sort in place (numbers or txt) |
 | `xs.contains(v)` | bool |
+| `xs.map(f)` | new list with `f(x)` for each element |
+| `xs.filter(f)` | new list with the elements where `f(x)` is true |
+| `xs.any(f)` / `xs.all(f)` | is `f(x)` true for some / every element |
 
 **Comprehensions** build a list from a loop:
 
@@ -752,7 +787,6 @@ var while with`
 
 | Feature | Phase |
 |---|---|
-| Lambdas (`fn(x) => x * 2`) | 3 |
 | `with arena` (regions) | 3 |
 | `unsafe`, `&T` borrows, `--explain` | 4 |
 | Automatic struct-of-arrays, SIMD | 5 |

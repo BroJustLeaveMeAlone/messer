@@ -3,7 +3,7 @@
 
 extern "msr_arg_count" fn _arg_count() -> int
 extern "msr_arg" fn _arg(i: int) -> txt
-extern "msr_env" fn _env(name: txt) -> txt
+extern "msr_getenv" fn _env(name: txt) -> txt
 extern "msr_native_ok" fn _ok() -> bool
 extern "msr_native_error" fn _error() -> txt
 extern "msr_exit" fn exit(code: int)        # stop now with this exit code

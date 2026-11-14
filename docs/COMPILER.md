@@ -142,6 +142,7 @@ Runs in passes over the whole program:
   named `fn_add__1`, `fn_add__2`... in C. If no return type is written, the first
   `return` sets it (`infer_ret`).
 - **Tuples** are `TY_TUPLE` types from `tuple_of` (C structs `T2_i64_txt` with fields`f0`,`f1`...). `a, b = v` is `ST_UNPACK`: the value is evaluated (and copied if it could change) before any name is assigned, which makes swaps work. `for a, b in xs` is rewritten to loop over a hidden tuple variable with an `ST_UNPACK` at the top of the body.
+- **Lambdas** (`EX_LAMBDA`): `check_lambda` builds a `FnDecl` for the lambda (parameter types from the lambda or the expected `fn(...)` type, result from the body) and checks the body with a `LambdaCtx` marking which locals are outside; `note_capture` records every outside variable used (for each enclosing lambda). In C, a function value is `{ fn, env }`: each lambda becomes `lam<N>(void *envp, ...)` plus a `Lam<N>_env` struct holding copies of the captures (reference counted through `msr_env`); inside the lambda, captured names read `env->cK` (`local_ref`). Lambdas are generated into a separate buffer that's placed before the program's functions. Named functions used as values get a `thunk__` wrapper with the closure signature.
 - **Comprehensions** (`EX_COMP`) are rewritten by the checker into an ordinary loop
   (`ST_FOR` / `ST_IF` nested in clause order) around an `ST_COMP_PUSH` statement
   that adds to a hidden `__compN` variable. The result's type comes from the first

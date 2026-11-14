@@ -95,6 +95,16 @@ static Expr *clone_expr(Arena *a, const Expr *e) {
         break;
     case EX_TUPLE:
     case EX_LIST: clone_list(a, &c->as.list.items); break;
+    case EX_LAMBDA:
+        CLONE_VEC(a, c->as.lambda.params);
+        for (int i = 0; i < c->as.lambda.params.len; i++) {
+            c->as.lambda.params.items[i].type_expr = clone_type(a, c->as.lambda.params.items[i].type_expr);
+            c->as.lambda.params.items[i].local = NULL;
+        }
+        c->as.lambda.body = clone_expr(a, e->as.lambda.body);
+        c->as.lambda.fn = NULL;
+        memset(&c->as.lambda.captures, 0, sizeof c->as.lambda.captures);
+        break;
     case EX_DICT:
         clone_list(a, &c->as.dict.keys);
         clone_list(a, &c->as.dict.values);
@@ -229,6 +239,18 @@ static void dump_type(const TypeExpr *t, FILE *out) {
     case TE_OPTIONAL: dump_type(t->inner, out); fputc('?', out); break;
     case TE_RESULT: if (t->inner) dump_type(t->inner, out); fputc('!', out); break;
     case TE_REF: fputc('&', out); dump_type(t->inner, out); break;
+    case TE_FN:
+        fputs("fn(", out);
+        for (int i = 0; i < t->args.len; i++) {
+            if (i) fputs(", ", out);
+            dump_type(t->args.items[i], out);
+        }
+        fputc(')', out);
+        if (t->inner) {
+            fputs(" -> ", out);
+            dump_type(t->inner, out);
+        }
+        break;
     case TE_TUPLE:
         fputc('(', out);
         for (int i = 0; i < t->args.len; i++) {
@@ -354,6 +376,13 @@ static void dump_expr(const Expr *e, FILE *out) {
             else fprintf(out, " for %s in ", cl->var);
             dump_expr(cl->expr, out);
         }
+        fputc(')', out);
+        break;
+    case EX_LAMBDA:
+        fputs("(lambda (", out);
+        for (int i = 0; i < e->as.lambda.params.len; i++) fprintf(out, "%s%s", i ? " " : "", e->as.lambda.params.items[i].name);
+        fputs(") ", out);
+        dump_expr(e->as.lambda.body, out);
         fputc(')', out);
         break;
     case EX_BOX:

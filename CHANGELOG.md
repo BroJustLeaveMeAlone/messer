@@ -12,6 +12,7 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 - `extern fn` for C functions
 - Standard library in `lib/`: `math`, `text`, `fs`, `time`, `random`, `sys`
 - `defer`
+- Lambdas `fn(x) => ...`, function types, closures, `map`/`filter`/`any`/`all`
 - Docs: cheat sheet and compiler guide
 
 ## Phase 2

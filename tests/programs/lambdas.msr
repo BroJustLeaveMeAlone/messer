@@ -1,0 +1,70 @@
+# Lambdas, function types, closures, functions as values.
+
+double = fn(x: int) => x * 2
+print(double(21))
+
+fn apply(f: fn(int) -> int, x: int) -> int:
+    return f(x)
+
+print(apply(double, 5), apply(fn(x) => x + 100, 5))
+
+fn make_adder(n: int) -> fn(int) -> int:
+    return fn(x) => x + n            # captures n (a copy)
+
+add3 = make_adder(3)
+print(add3(10), make_adder(7)(1))
+
+fn square(x: int) -> int:
+    return x * x
+
+print(apply(square, 9))             # a named function as a value
+
+nums = [1, 2, 3, 4, 5, 6]
+print(nums.map(fn(x) => x * x))
+print(nums.filter(fn(x) => x % 2 == 0))
+print(nums.any(fn(x) => x > 5), nums.all(fn(x) => x > 0), nums.any(fn(x) => x > 10))
+print(nums.map(square).filter(fn(x) => x > 10))
+
+words = ["kiwi", "apple", "fig"]
+prefix = "fruit: "
+print(words.map(fn(w) => prefix + w.upper()))
+print(words.map(fn(w) => len(w)))
+
+var greeting = "hello"
+say = fn(name: txt) => "{greeting}, {name}"
+greeting = "changed"                # the lambda kept its own copy
+print(say("dana"), greeting)
+
+struct Button:
+    label: txt
+    on_click: fn(txt) -> txt
+
+b = Button("ok", fn(s) => "clicked " + s)
+print(b.on_click(b.label))
+
+fn compose(f: fn(int) -> int, g: fn(int) -> int) -> fn(int) -> int:
+    return fn(x) => g(f(x))
+
+inc_then_double = compose(fn(x) => x + 1, double)
+print(inc_then_double(4))
+
+log = fn(msg: txt) => print("[log] {msg}")
+log("works")
+handlers: list[fn(int) -> int] = [double, square, fn(x) => -x]
+print([h(3) for h in handlers])
+
+# expect: 42
+# expect: 10 105
+# expect: 13 8
+# expect: 81
+# expect: [1, 4, 9, 16, 25, 36]
+# expect: [2, 4, 6]
+# expect: true true false
+# expect: [16, 25, 36]
+# expect: ["fruit: KIWI", "fruit: APPLE", "fruit: FIG"]
+# expect: [4, 5, 3]
+# expect: hello, dana changed
+# expect: clicked ok
+# expect: 10
+# expect: [log] works
+# expect: [6, 9, -3]

@@ -42,6 +42,15 @@ Type *tuple_of(Type **elems, int n);
 int tuple_type_count(void);
 Type *tuple_type_at(int i);
 
+/* fn(T1, T2) -> R types are unique too (R may be the void type). */
+Type *fn_type_of(Type **params, int n, Type *ret);
+int fn_type_count(void);
+Type *fn_type_at(int i);
+
+/* Named functions used as values (they need a small wrapper in C). */
+int fn_value_count(void);
+FnDecl *fn_value_at(int i);
+
 /* T! types (T may be the void type, for functions declared `-> !`). */
 Type *result_of(Type *inner);
 int result_type_count(void);

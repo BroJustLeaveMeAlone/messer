@@ -1,0 +1,12 @@
+f = fn(x) => x + 1
+g = fn(a: int, b: int) => a + b
+print(g(1))
+xs = [1, 2]
+ys = xs.map(fn(a, b) => a)
+fn add(a, b):
+    return a + b
+h = add
+# expect-error: can't tell the type of 'x' here
+# expect-error: this function takes 2 arguments, got 1
+# expect-error: this lambda takes 2 parameters, but 1 is expected
+# expect-error: 'add' is generic, so it has no single type

@@ -212,6 +212,19 @@ MSR_FN msr_txt msr_txt_repeat(msr_txt s, int64_t n, int line) {
     return t;
 }
 
+/* A lambda's captured variables live in a reference-counted environment;
+   function values are { fn, env } (env is NULL when nothing is captured). */
+typedef struct msr_env {
+    int64_t rc;
+    void (*drop)(struct msr_env *);
+} msr_env;
+MSR_FN void msr_env_retain(msr_env *e) {
+    if (e) e->rc++;
+}
+MSR_FN void msr_env_release(msr_env *e) {
+    if (e && --e->rc == 0) e->drop(e);
+}
+
 /* Hashing for dict keys. */
 MSR_FN uint64_t msr_hash_u64(uint64_t x) { /* splitmix64 finalizer */
     x ^= x >> 30;
@@ -753,7 +766,7 @@ MSR_FN msr_txt msr_arg(int64_t i) {
     return msr_txt_from(msr_argv[i], (int64_t)strlen(msr_argv[i]));
 }
 
-MSR_FN msr_txt msr_env(msr_txt name) {
+MSR_FN msr_txt msr_getenv(msr_txt name) {
     msr_native_failed = false;
     char *n = msr_cstr(name);
     const char *v = getenv(n);
