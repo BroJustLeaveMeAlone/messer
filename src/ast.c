@@ -1,6 +1,177 @@
-/* ast_dump: print the syntax tree as indented S-expressions. */
+/* ast_dump: print the syntax tree as indented S-expressions.
+   clone_*: deep copies of unchecked trees (generic functions are copied once
+   per specialization, and each copy is checked on its own). */
 
 #include "ast.h"
+
+#include <string.h>
+
+/* ------------------------------------------------------------------ */
+/* Deep copies                                                         */
+/* ------------------------------------------------------------------ */
+
+/* Give a copied Vec its own array. */
+#define CLONE_VEC(a, v)                                                              \
+    do {                                                                             \
+        if ((v).len) {                                                               \
+            size_t bytes_ = sizeof *(v).items * (size_t)(v).len;                     \
+            void *copy_ = arena_alloc((a), bytes_);                                  \
+            memcpy(copy_, (v).items, bytes_);                                        \
+            *(void **)&(v).items = copy_;                                            \
+            (v).cap = (v).len;                                                       \
+        } else {                                                                     \
+            (v).items = NULL;                                                        \
+            (v).cap = 0;                                                             \
+        }                                                                            \
+    } while (0)
+
+/* Arena memory can't be realloc'd: give vecs that the checker grows a heap array. */
+#define HEAP_VEC(v)                                                                  \
+    do {                                                                             \
+        if ((v).len) {                                                               \
+            void *copy_ = xmalloc(sizeof *(v).items * (size_t)(v).len);              \
+            memcpy(copy_, (v).items, sizeof *(v).items * (size_t)(v).len);           \
+            *(void **)&(v).items = copy_;                                            \
+            (v).cap = (v).len;                                                       \
+        } else {                                                                     \
+            (v).items = NULL;                                                        \
+            (v).cap = 0;                                                             \
+        }                                                                            \
+    } while (0)
+
+TypeExpr *clone_type(Arena *a, const TypeExpr *t) {
+    if (!t) return NULL;
+    TypeExpr *c = arena_new(a, TypeExpr);
+    *c = *t;
+    CLONE_VEC(a, c->args);
+    for (int i = 0; i < c->args.len; i++) c->args.items[i] = clone_type(a, c->args.items[i]);
+    c->inner = clone_type(a, t->inner);
+    return c;
+}
+
+static Expr *clone_expr(Arena *a, const Expr *e);
+
+static void clone_list(Arena *a, ExprList *l) {
+    CLONE_VEC(a, *l);
+    for (int i = 0; i < l->len; i++) l->items[i] = clone_expr(a, l->items[i]);
+}
+
+static Expr *clone_expr(Arena *a, const Expr *e) {
+    if (!e) return NULL;
+    Expr *c = arena_new(a, Expr);
+    *c = *e;
+    c->type = NULL;
+    switch (e->kind) {
+    case EX_INTERP:
+        CLONE_VEC(a, c->as.interp.parts);
+        for (int i = 0; i < c->as.interp.parts.len; i++)
+            c->as.interp.parts.items[i].expr = clone_expr(a, c->as.interp.parts.items[i].expr);
+        break;
+    case EX_UNARY: c->as.unary.operand = clone_expr(a, e->as.unary.operand); break;
+    case EX_BINARY:
+        c->as.binary.left = clone_expr(a, e->as.binary.left);
+        c->as.binary.right = clone_expr(a, e->as.binary.right);
+        break;
+    case EX_COND:
+        c->as.cond.cond = clone_expr(a, e->as.cond.cond);
+        c->as.cond.then = clone_expr(a, e->as.cond.then);
+        c->as.cond.els = clone_expr(a, e->as.cond.els);
+        break;
+    case EX_CALL:
+        c->as.call.callee = clone_expr(a, e->as.call.callee);
+        CLONE_VEC(a, c->as.call.args);
+        for (int i = 0; i < c->as.call.args.len; i++)
+            c->as.call.args.items[i].value = clone_expr(a, c->as.call.args.items[i].value);
+        break;
+    case EX_FIELD:
+    case EX_SAFE_FIELD: c->as.field.object = clone_expr(a, e->as.field.object); break;
+    case EX_INDEX:
+        c->as.index.object = clone_expr(a, e->as.index.object);
+        c->as.index.index = clone_expr(a, e->as.index.index);
+        break;
+    case EX_RANGE:
+        c->as.range.lo = clone_expr(a, e->as.range.lo);
+        c->as.range.hi = clone_expr(a, e->as.range.hi);
+        break;
+    case EX_LIST: clone_list(a, &c->as.list.items); break;
+    case EX_DICT:
+        clone_list(a, &c->as.dict.keys);
+        clone_list(a, &c->as.dict.values);
+        break;
+    case EX_TRY: c->as.try_.operand = clone_expr(a, e->as.try_.operand); break;
+    case EX_BOX: c->as.box.operand = clone_expr(a, e->as.box.operand); break;
+    default: break;
+    }
+    return c;
+}
+
+static Stmt *clone_stmt(Arena *a, const Stmt *s) {
+    Stmt *c = arena_new(a, Stmt);
+    *c = *s;
+    if (s->except) {
+        c->except = arena_new(a, ExceptClause);
+        *c->except = *s->except;
+        c->except->local = NULL;
+        c->except->value = NULL;
+        c->except->body = clone_block(a, &s->except->body);
+    }
+    switch (s->kind) {
+    case ST_EXPR: c->as.expr.expr = clone_expr(a, s->as.expr.expr); break;
+    case ST_LET:
+        c->as.let.ann = clone_type(a, s->as.let.ann);
+        c->as.let.init = clone_expr(a, s->as.let.init);
+        c->as.let.local = NULL;
+        break;
+    case ST_ASSIGN:
+        c->as.assign.target = clone_expr(a, s->as.assign.target);
+        c->as.assign.value = clone_expr(a, s->as.assign.value);
+        c->as.assign.declares = NULL;
+        break;
+    case ST_IF:
+        clone_list(a, &c->as.if_.conds);
+        CLONE_VEC(a, c->as.if_.blocks);
+        for (int i = 0; i < c->as.if_.blocks.len; i++)
+            c->as.if_.blocks.items[i] = clone_block(a, &s->as.if_.blocks.items[i]);
+        c->as.if_.else_block = clone_block(a, &s->as.if_.else_block);
+        c->as.if_.narrowed.items = NULL;
+        c->as.if_.narrowed.len = c->as.if_.narrowed.cap = 0;
+        break;
+    case ST_WHILE:
+        c->as.while_.cond = clone_expr(a, s->as.while_.cond);
+        c->as.while_.body = clone_block(a, &s->as.while_.body);
+        break;
+    case ST_FOR:
+        c->as.for_.iter = clone_expr(a, s->as.for_.iter);
+        c->as.for_.body = clone_block(a, &s->as.for_.body);
+        break;
+    case ST_RETURN: c->as.ret.value = clone_expr(a, s->as.ret.value); break;
+    case ST_RAISE: c->as.raise.value = clone_expr(a, s->as.raise.value); break;
+    case ST_MATCH:
+        c->as.match.subject = clone_expr(a, s->as.match.subject);
+        CLONE_VEC(a, c->as.match.arms);
+        for (int i = 0; i < c->as.match.arms.len; i++) {
+            MatchArm *arm = &c->as.match.arms.items[i];
+            CLONE_VEC(a, arm->patterns);
+            for (int k = 0; k < arm->patterns.len; k++) {
+                Pattern *p = &arm->patterns.items[k];
+                p->literal = clone_expr(a, p->literal);
+                p->bind_locals.items = NULL;
+                p->bind_locals.len = p->bind_locals.cap = 0;
+            }
+            arm->body = clone_block(a, &s->as.match.arms.items[i].body);
+        }
+        break;
+    default: break;
+    }
+    return c;
+}
+
+Block clone_block(Arena *a, const Block *b) {
+    Block c = *b;
+    HEAP_VEC(c);
+    for (int i = 0; i < c.len; i++) c.items[i] = clone_stmt(a, b->items[i]);
+    return c;
+}
 
 static void indent(FILE *out, int depth) {
     for (int i = 0; i < depth; i++) fputs("  ", out);

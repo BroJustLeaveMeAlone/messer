@@ -3,7 +3,7 @@
 Everything you can write and run today, on one page. Kept in sync with the
 compiler: when a feature lands, it lands here too.
 
-> Version 0.1 (phases 1–2). Sections marked **(soon)** describe what's planned next.
+> Version 0.2 (phases 1–2, phase 3 in progress).
 
 ---
 
@@ -229,8 +229,37 @@ var hero = Player("Amos")
 reset(hero)                       # the caller must pass a var variable
 ```
 
-- Every parameter needs a type (generic functions are coming: §21).
 - Parameters are read-only unless marked `var`.
+
+**Generic functions:** leave a parameter's type out and the function works for
+any type that fits its body. Each combination of argument types gets its own
+compiled copy, as fast as a hand-written one.
+
+```msr
+fn add(a, b):            # no types: generic
+    return a + b         # return type inferred from the returns
+
+add(1, 2)                # 3        (int)
+add(1.5, 2)              # 3.5      (float)
+add("a", "b")            # "ab"     (txt)
+
+fn largest(xs):
+    var best = xs[0]
+    for x in xs:
+        if x > best:
+            best = x
+    return best
+
+fn fact(n) -> int:       # recursive generics need a return type
+    ...
+```
+
+- A function with untyped parameters infers its return type from its `return`
+  statements (no `return value` → returns nothing). Mixing typed and untyped
+  parameters is fine: `fn describe(v, label: txt)`.
+- A generic function's body is checked for each use; errors point at the body and
+  add `while using add(int, txt) here` at the call.
+- Methods and interface methods still need parameter types.
 - A `var` argument can't appear twice in the same call (`f(x, x)` is an error).
 - A function with a return type must return on every path.
 
@@ -563,7 +592,6 @@ var while with`
 
 | Feature | Phase |
 |---|---|
-| Generic functions (`fn add(a, b)`) | 3 |
 | Comprehensions (`[x * x for x in xs if x > 0]`) | 3 |
 | Tuples (`(a, b) = f()`) | 3 |
 | Lambdas (`fn(x) => x * 2`) | 3 |

@@ -132,6 +132,14 @@ Runs in passes over the whole program:
   operand of `try` or the value of an `except` statement (`allow_result_for`).
 - **Narrowing:** `if p:` on an optional rewrites to `p != none` and introduces a
   shadow local with the inner type for the block.
+- **Generic functions** (`fn add(a, b)`): a function with an untyped parameter is
+  marked `is_generic` and never checked on its own. At each call,
+  `check_generic_call` checks the arguments, and `instantiate` finds or makes the
+  copy for those types: it deep-copies the body (`clone_block` in `ast.c`), binds
+  the parameter types, and checks the copy as a function of its own (saving and
+  restoring the caller's checker state). Copies go to `Module.instances` and are
+  named `fn_add__1`, `fn_add__2`... in C. If no return type is written, the first
+  `return` sets it (`infer_ret`).
 
 ---
 

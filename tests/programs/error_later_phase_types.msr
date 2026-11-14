@@ -1,5 +1,2 @@
 x: int! = 5
-fn f(x) -> int:
-    return 1
 # expect-error: int! is only for return types
-# expect-error: generic functions arrive in phase 3

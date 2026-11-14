@@ -423,6 +423,11 @@ struct FnDecl {
     NameList decorators;
 
     /* set by the checker */
+    bool is_generic;           /* some parameter has no type: checked per use (see instances) */
+    FnDecl *generic_of;        /* an instance: the generic function it was made from */
+    Vec(FnDecl *) instances;   /* a generic: its specialized copies */
+    bool infer_ret;            /* no return type written: take it from the return statements */
+    int instance_id;
     Type *ret;
     bool writes_self;            /* assigns to a field of self directly */
     bool is_mutating;            /* writes_self, or calls a mutating method on self */
@@ -513,10 +518,15 @@ typedef struct {
     EnumList enums;
     IfaceList ifaces;
     Vec(ModuleInfo *) modules; /* every file in the program; [0] is the main file */
+    Vec(FnDecl *) instances;   /* specialized copies of generic functions (set by the checker) */
     FnDecl *main;   /* `fn main` or the implicit script main; may be NULL */
     Block script;   /* top-level statements */
     int script_line;
 } Module;
+
+/* Deep copies (for specializing generic functions). */
+Block clone_block(Arena *a, const Block *b);
+TypeExpr *clone_type(Arena *a, const TypeExpr *t);
 
 /* Print the tree as indented S-expressions (for `messer parse`). */
 void ast_dump(const Module *m, FILE *out);

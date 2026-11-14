@@ -299,15 +299,18 @@ typedef struct {
     ModuleInfo *mod;
 } ConvSite;
 
+typedef Vec(Local *) LocalList;
+typedef Vec(int) IntList;
+
 typedef struct {
     Arena *arena;
     Diags *diags;
     Module *mod;
     FnDecl *fn;           /* function being checked; NULL for constants and field defaults */
     bool in_const;        /* checking a constant's value: compile-time only */
-    Vec(Local *) locals;  /* visible locals, innermost last */
-    Vec(int) scopes;      /* index into locals where each open block starts */
-    Vec(Local *) loopvars;
+    LocalList locals;     /* visible locals, innermost last */
+    IntList scopes;       /* index into locals where each open block starts */
+    LocalList loopvars;
     int loop_depth;
     Vec(Deferred) deferred;
     Expr *allow_result_for; /* the call whose T! result is being handled (try / except) */
@@ -1386,7 +1389,7 @@ static Type *check_convert(Checker *c, Expr *e, Type *to) {
     return to;
 }
 
-static void check_fn_args(Checker *c, Expr *e, FnDecl *fn, const char *what) {
+static void check_fn_args(Checker *c, Expr *e, FnDecl *fn, const char *what, bool args_checked) {
     int n = e->as.call.args.len;
     if (n != fn->params.len)
         err(c, e->line, e->col, "%s takes %d argument%s, got %d", what, fn->params.len,
@@ -1402,7 +1405,7 @@ static void check_fn_args(Checker *c, Expr *e, FnDecl *fn, const char *what) {
         }
         Param *p = i < fn->params.len ? &fn->params.items[i] : NULL;
         Type *pt = p && p->local ? p->local->type : NULL;
-        check_expr(c, a->value, pt);
+        if (!args_checked) check_expr(c, a->value, pt);
         if (!p || !pt) continue;
         if (p->is_var) {
             Local *root;
@@ -1537,6 +1540,138 @@ static void record_method_call(Checker *c, Expr *e, FnDecl *m, Expr *recv) {
     vec_push(&c->deferred, d);
 }
 
+static void check_fn_body(Checker *c, FnDecl *fn);
+
+/* Check a specialized copy of a generic function as a function of its own,
+   in the middle of checking another one: save and restore that one's state. */
+static void check_instance_body(Checker *c, FnDecl *inst) {
+    FnDecl *fn = c->fn;
+    ModuleInfo *mod = c->cur_mod;
+    bool in_const = c->in_const;
+    int loop_depth = c->loop_depth;
+    Expr *allow = c->allow_result_for;
+    LocalList locals = c->locals;
+    IntList scopes = c->scopes;
+    LocalList loopvars = c->loopvars;
+    memset(&c->locals, 0, sizeof c->locals);
+    memset(&c->scopes, 0, sizeof c->scopes);
+    memset(&c->loopvars, 0, sizeof c->loopvars);
+    c->in_const = false;
+    c->allow_result_for = NULL;
+
+    check_fn_body(c, inst);
+
+    vec_free(&c->locals);
+    vec_free(&c->scopes);
+    vec_free(&c->loopvars);
+    c->locals = locals;
+    c->scopes = scopes;
+    c->loopvars = loopvars;
+    c->fn = fn;
+    c->in_const = in_const;
+    c->loop_depth = loop_depth;
+    c->allow_result_for = allow;
+    enter_module(c, mod);
+}
+
+/* Make (or reuse) the copy of generic function g for these parameter types. */
+static FnDecl *instantiate(Checker *c, FnDecl *g, Type **types, Expr *site) {
+    for (int i = 0; i < g->instances.len; i++) {
+        FnDecl *in = g->instances.items[i];
+        bool same = true;
+        for (int k = 0; k < g->params.len && same; k++) same = in->params.items[k].local->type == types[k];
+        if (same) return in;
+    }
+    FnDecl *inst = arena_new(c->arena, FnDecl);
+    *inst = *g;
+    inst->is_generic = false;
+    inst->generic_of = g;
+    memset(&inst->instances, 0, sizeof inst->instances);
+    memset(&inst->self_calls, 0, sizeof inst->self_calls);
+    inst->local_count = 0;
+    inst->instance_id = g->instances.len + 1;
+    inst->body = clone_block(c->arena, &g->body);
+    Param *params = arena_alloc(c->arena, sizeof(Param) * (size_t)(g->params.len + 1));
+    memcpy(params, g->params.items, sizeof(Param) * (size_t)g->params.len);
+    inst->params.items = params;
+    inst->params.cap = inst->params.len = g->params.len;
+    for (int k = 0; k < g->params.len; k++) {
+        Param *p = &inst->params.items[k];
+        Local *l = arena_new(c->arena, Local);
+        l->name = p->name;
+        l->line = p->line;
+        l->col = p->col;
+        l->type = types[k];
+        l->is_var = p->is_var;
+        l->is_param = true;
+        l->by_ref = p->is_var || types[k]->kind == TY_STRUCT;
+        l->id = inst->local_count++;
+        p->local = l;
+    }
+    inst->infer_ret = g->ret_expr == NULL;
+    inst->ret = NULL;
+    if (g->ret_expr) {
+        ModuleInfo *mod = c->cur_mod;
+        enter_module(c, g->mod);
+        inst->ret = resolve_value_type(c, g->ret_expr);
+        if (g->ret_expr->kind == TE_RESULT) inst->ret = resolve_type(c, g->ret_expr);
+        enter_module(c, mod);
+    }
+    vec_push(&g->instances, inst);
+    vec_push(&c->mod->instances, inst);
+
+    int errors = c->diags->errors;
+    check_instance_body(c, inst);
+    if (!inst->ret) inst->ret = &type_void; /* no eturn value anywhere */
+    if (c->diags->errors > errors) {
+        StrBuf sb = {0};
+        for (int k = 0; k < g->params.len; k++) sb_printf(&sb, "%s%s", k ? ", " : "", types[k]->name);
+        diag_note(c->diags, site->line, site->col, "while using %s(%s) here", g->name, sb_cstr(&sb));
+        sb_free(&sb);
+    }
+    return inst;
+}
+
+/* fn add(a, b): the argument types decide which copy of add is used. */
+static Type *check_generic_call(Checker *c, Expr *e, FnDecl *g) {
+    int n = e->as.call.args.len;
+    if (n != g->params.len) {
+        err(c, e->line, e->col, "%s() takes %d argument%s, got %d", g->name, g->params.len, g->params.len == 1 ? "" : "s", n);
+        for (int i = 0; i < n; i++) check_expr(c, e->as.call.args.items[i].value, NULL);
+        return &type_error;
+    }
+    Type **types = arena_alloc(c->arena, sizeof(Type *) * (size_t)(n + 1));
+    for (int i = 0; i < n; i++) {
+        Arg *a = &e->as.call.args.items[i];
+        Param *p = &g->params.items[i];
+        if (a->name) err(c, a->line, a->col, "keyword arguments are only for struct constructors (for now)");
+        Type *want = NULL;
+        if (p->type_expr) {
+            ModuleInfo *mod = c->cur_mod;
+            enter_module(c, g->mod);
+            want = resolve_value_type(c, p->type_expr);
+            enter_module(c, mod);
+        }
+        Type *t = check_expr(c, a->value, want);
+        if (is_error(t)) return &type_error;
+        if (t->kind == TY_VOID) {
+            err(c, a->value->line, a->value->col, "this doesn't produce a value to pass to %s()", g->name);
+            return &type_error;
+        }
+        types[i] = want ? want : t;
+    }
+    FnDecl *inst = instantiate(c, g, types, e);
+    e->as.call.kind = CALL_FN;
+    e->as.call.fn = inst;
+    check_fn_args(c, e, inst, arena_printf(c->arena, "%s()", g->name), true);
+    if (!inst->ret) {
+        err(c, e->line, e->col, "can't tell what %s() returns while it's still being checked (it calls itself); write its return type: -> T",
+            g->name);
+        return &type_error;
+    }
+    return inst->ret;
+}
+
 static Type *check_call(Checker *c, Expr *e) {
     Expr *callee = e->as.call.callee;
     qualify(c, callee); /* geometry.area(...) */
@@ -1551,15 +1686,16 @@ static Type *check_call(Checker *c, Expr *e) {
                 err(c, e->line, e->col, "constants must be computable at compile time: no function calls");
                 return &type_error;
             }
+            if (r.fn->is_generic) return check_generic_call(c, e, r.fn);
             e->as.call.kind = CALL_FN;
             e->as.call.fn = r.fn;
-            check_fn_args(c, e, r.fn, arena_printf(c->arena, "%s()", r.fn->name));
+            check_fn_args(c, e, r.fn, arena_printf(c->arena, "%s()", r.fn->name), false);
             return r.fn->ret ? r.fn->ret : &type_error;
         case REF_METHOD:
             e->as.call.kind = CALL_METHOD;
             e->as.call.fn = r.fn;
             e->as.call.receiver = NULL;
-            check_fn_args(c, e, r.fn, arena_printf(c->arena, "%s()", r.fn->name));
+            check_fn_args(c, e, r.fn, arena_printf(c->arena, "%s()", r.fn->name), false);
             record_method_call(c, e, r.fn, NULL);
             return r.fn->ret ? r.fn->ret : &type_error;
         case REF_STRUCT:
@@ -1639,7 +1775,7 @@ static Type *check_call(Checker *c, Expr *e) {
             e->as.call.kind = CALL_METHOD;
             e->as.call.fn = m;
             e->as.call.receiver = obj;
-            check_fn_args(c, e, m, arena_printf(c->arena, "%s.%s()", ot->name, name));
+            check_fn_args(c, e, m, arena_printf(c->arena, "%s.%s()", ot->name, name), false);
             record_method_call(c, e, m, obj);
             return m->ret ? m->ret : &type_error;
         }
@@ -1655,7 +1791,7 @@ static Type *check_call(Checker *c, Expr *e) {
             e->as.call.kind = CALL_IFACE;
             e->as.call.fn = m;
             e->as.call.receiver = obj;
-            check_fn_args(c, e, m, arena_printf(c->arena, "%s.%s()", id->name, name));
+            check_fn_args(c, e, m, arena_printf(c->arena, "%s.%s()", id->name, name), false);
             return m->ret ? m->ret : &type_error;
         }
         if (ot->kind == TY_LIST || ot->kind == TY_DICT) {
@@ -2634,8 +2770,21 @@ static void check_stmt(Checker *c, Stmt *s) {
         break;
     case ST_RETURN: {
         FnDecl *fn = c->fn;
-        Type *ret = fn && fn->ret ? fn->ret : &type_void;
         Expr *v = s->as.ret.value;
+        if (fn && fn->infer_ret && !fn->ret) { /* the first return decides the return type */
+            if (!v) {
+                fn->ret = &type_void;
+                break;
+            }
+            Type *t = check_expr(c, v, NULL);
+            if (t->kind == TY_VOID) {
+                err(c, v->line, v->col, "this doesn't produce a value to return");
+                t = &type_error;
+            }
+            fn->ret = t;
+            break;
+        }
+        Type *ret = fn && fn->ret ? fn->ret : &type_void;
         if (!v) {
             if (ret->kind != TY_VOID && !is_error(ret))
                 err(c, s->line, s->col, "'%s' must return a %s value", fn->name, ret->name);
@@ -2764,13 +2913,23 @@ static void check_enum_layout(Checker *c, EnumDecl *ed) {
 
 static void check_signature(Checker *c, FnDecl *fn) {
     enter_module(c, fn->mod);
+    bool untyped = false;
+    for (int i = 0; i < fn->params.len; i++) untyped |= fn->params.items[i].type_expr == NULL;
+    if (untyped && !fn->owner) { /* generic: each use gets its own checked copy */
+        fn->is_generic = true;
+        for (int i = 0; i < fn->params.len; i++)
+            for (int j = 0; j < i; j++)
+                if (fn->params.items[j].name == fn->params.items[i].name)
+                    err(c, fn->params.items[i].line, fn->params.items[i].col, "parameter '%s' is listed twice", fn->params.items[i].name);
+        return;
+    }
     for (int i = 0; i < fn->params.len; i++) {
         Param *p = &fn->params.items[i];
         for (int j = 0; j < i; j++)
             if (fn->params.items[j].name == p->name) err(c, p->line, p->col, "parameter '%s' is listed twice", p->name);
         Type *t;
         if (!p->type_expr) {
-            err(c, p->line, p->col, "parameter '%s' needs a type, e.g. %s: int (generic functions arrive in phase 3)",
+            err(c, p->line, p->col, "method parameter '%s' needs a type, e.g. %s: int (only functions can be generic)",
                 p->name, p->name);
             t = &type_error;
         } else {
@@ -2972,6 +3131,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
             for (int j = 0; j < k; j++)
                 if (id->methods.items[j]->name == md->name) err(c, md->line, md->col, "method '%s' is listed twice", md->name);
             check_signature(c, md);
+            if (md->is_generic) err(c, md->line, md->col, "interface methods need parameter types");
             for (int p = 0; p < md->params.len; p++)
                 if (md->params.items[p].is_var)
                     err(c, md->params.items[p].line, md->params.items[p].col, "interface methods can't take var parameters");
@@ -3010,7 +3170,8 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     /* 5. bodies */
     for (int i = 0; i < m->structs.len; i++)
         for (int k = 0; k < m->structs.items[i]->methods.len; k++) check_fn_body(c, m->structs.items[i]->methods.items[k]);
-    for (int i = 0; i < m->fns.len; i++) check_fn_body(c, m->fns.items[i]);
+    for (int i = 0; i < m->fns.len; i++)
+        if (!m->fns.items[i]->is_generic) check_fn_body(c, m->fns.items[i]); /* generics: checked per use */
     if (m->main && m->main->is_script) check_fn_body(c, m->main);
 
     /* 6. which methods mutate self, then calls that need a mutable receiver */

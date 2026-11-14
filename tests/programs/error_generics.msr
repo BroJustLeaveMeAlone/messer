@@ -1,0 +1,26 @@
+fn add(a, b):
+    return a + b
+
+print(add(1, "x"))
+
+fn loop_forever(n):
+    return loop_forever(n - 1)
+
+print(loop_forever(3))
+
+fn mixed(flag):
+    if flag:
+        return 1
+    return "one"
+
+print(mixed(true))
+
+struct S:
+    v: int
+    fn m(x):
+        pass
+# expect-error: can't add int and txt
+# expect-error: while using add(int, txt) here
+# expect-error: can't tell what loop_forever() returns
+# expect-error: return value: expected int, got txt
+# expect-error: method parameter 'x' needs a type

@@ -1,0 +1,73 @@
+# Generic functions: parameters without a type work for any type that fits
+# the body. Each combination of argument types gets its own compiled copy.
+
+fn add(a, b):
+    return a + b
+
+print(add(1, 2), add(1.5, 2), add("a", "b"), add([1], [2, 3]))
+
+fn largest(xs):
+    var best = xs[0]
+    for x in xs:
+        if x > best:
+            best = x
+    return best
+
+print(largest([3, 9, 2]), largest([1.5, -2.0]), largest(["pear", "apple", "zoo"]))
+
+fn count_if(xs, target) -> int:
+    var n = 0
+    for x in xs:
+        if x == target:
+            n += 1
+    return n
+
+print(count_if([1, 2, 1, 1], 1), count_if(["a", "b"], "b"))
+
+fn swap_pair(var a, var b):
+    t = a
+    a = b
+    b = t
+
+var x = "left"
+var y = "right"
+swap_pair(x, y)
+print(x, y)
+
+fn describe(v, label: txt) -> txt:
+    return "{label}: {v}"
+
+struct Point:
+    x: int
+    y: int
+
+print(describe(42, "answer"), describe(Point(1, 2), "point"), describe([true], "flags"))
+
+fn fact(n) -> int:
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+print(fact(10))
+
+fn first_or(xs, fallback):
+    if len(xs) == 0:
+        return fallback
+    return xs[0]
+
+empty: list[int] = []
+print(first_or(empty, -1), first_or(["x"], "none"))
+
+fn nothing_returned(v):
+    print("got {v}")
+
+nothing_returned(3.5)
+
+# expect: 3 3.5 ab [1, 2, 3]
+# expect: 9 1.5 zoo
+# expect: 3 1
+# expect: right left
+# expect: answer: 42 point: Point(x=1, y=2) flags: [true]
+# expect: 3628800
+# expect: -1 x
+# expect: got 3.5
