@@ -49,6 +49,7 @@ typedef struct {
     Vec(Owned) locals; /* managed variables in scope, innermost last */
     Vec(int) scopes;   /* locals.len at the start of each open block */
     Vec(int) loops;    /* index into scopes of each enclosing loop body */
+    Vec(struct DeferEntry { Block *body; int scope; }) defers; /* pending defer blocks and their scope */
 } Gen;
 
 static CVal gen_expr(Gen *g, Expr *e);
@@ -332,14 +333,31 @@ static const char *gen_owned(Gen *g, Expr *e) {
 
 static void scope_push(Gen *g) { vec_push(&g->scopes, g->locals.len); }
 
-/* Release managed locals declared after `mark` (innermost first). */
-static void release_locals_from(Gen *g, int mark) {
-    for (int i = g->locals.len - 1; i >= mark; i--) emit_release(g, g->locals.items[i].type, g->locals.items[i].name);
+/* Leave the scopes from the innermost down to 	arget: for each, run its
+   deferred blocks (newest first), then release its variables. Only emits
+   code; the scopes stay open (for return / break / continue / errors). */
+static void unwind_to(Gen *g, int target) {
+    for (int s = g->scopes.len - 1; s >= target; s--) {
+        for (int i = g->defers.len - 1; i >= 0; i--) {
+            if (g->defers.items[i].scope != s) continue;
+            emit(g, "{ /* defer */");
+            gen_block(g, g->defers.items[i].body);
+            emit(g, "}");
+        }
+        int from = g->scopes.items[s];
+        int to = s + 1 < g->scopes.len ? g->scopes.items[s + 1] : g->locals.len;
+        for (int i = to - 1; i >= from; i--) emit_release(g, g->locals.items[i].type, g->locals.items[i].name);
+    }
 }
 
 static void scope_pop(Gen *g, bool emit_releases) {
+    int s = g->scopes.len - 1;
+    if (emit_releases) unwind_to(g, s);
+    int kept = 0; /* forget this scope's defers */
+    for (int i = 0; i < g->defers.len; i++)
+        if (g->defers.items[i].scope != s) g->defers.items[kept++] = g->defers.items[i];
+    g->defers.len = kept;
     int mark = g->scopes.items[--g->scopes.len];
-    if (emit_releases) release_locals_from(g, mark);
     g->locals.len = mark;
 }
 
@@ -347,7 +365,7 @@ static void scope_pop(Gen *g, bool emit_releases) {
    variable, then return the failure (or, in main, print it and exit). */
 static void gen_fail(Gen *g, const char *err, int line) {
     for (int i = g->temps.len - 1; i >= 0; i--) emit_release(g, g->temps.items[i].type, g->temps.items[i].name);
-    release_locals_from(g, 0);
+    unwind_to(g, 0);
     Type *rt = g->fn ? g->fn->ret : NULL;
     if (rt && rt->kind == TY_RESULT) emit(g, "return (%s){ .ok = false, .err = %s };", ctype(g, rt), err);
     else emit(g, "msr_fail_exit(%s, %d);", err, line);
@@ -1600,6 +1618,11 @@ static void gen_stmt(Gen *g, Stmt *s) {
         return;
     }
     switch (s->kind) {
+    case ST_DEFER: { /* nothing now: unwind_to emits it wherever the block is left */
+        struct DeferEntry d = {&s->as.defer.body, g->scopes.len - 1};
+        vec_push(&g->defers, d);
+        break;
+    }
     case ST_UNPACK: { /* evaluate the whole right side first, then assign: a, b = b, a works */
         int m = stmt_begin(g);
         Expr *v = s->as.unpack.value;
@@ -1698,13 +1721,13 @@ static void gen_stmt(Gen *g, Stmt *s) {
         break;
     case ST_BREAK:
     case ST_CONTINUE:
-        release_locals_from(g, g->scopes.items[vec_last(&g->loops)]);
+        unwind_to(g, vec_last(&g->loops));
         emit(g, s->kind == ST_BREAK ? "break;" : "continue;");
         break;
     case ST_RETURN: {
         Expr *v = s->as.ret.value;
         if (!v) {
-            release_locals_from(g, 0);
+            unwind_to(g, 0);
             if (g->fn->ret->kind == TY_RESULT) emit(g, "return (%s){ .ok = true };", ctype(g, g->fn->ret));
             else emit(g, "return;");
             break;
@@ -1715,7 +1738,7 @@ static void gen_stmt(Gen *g, Stmt *s) {
         const char *r = new_tmp(g);
         emit(g, "%s %s = %s;", ctype(g, rt), r, code);
         stmt_end(g, m);
-        release_locals_from(g, 0);
+        unwind_to(g, 0); /* deferred blocks run after the value is computed */
         emit(g, "return %s;", r);
         break;
     }
@@ -1756,6 +1779,7 @@ static void gen_fn(Gen *g, FnDecl *fn) {
     g->locals.len = 0;
     g->scopes.len = 0;
     g->loops.len = 0;
+    g->defers.len = 0;
     emit(g, "static %s {", fn_signature(g, fn));
     g->indent++;
     gen_block_body(g, &fn->body);

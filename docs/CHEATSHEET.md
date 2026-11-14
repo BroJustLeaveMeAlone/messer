@@ -212,6 +212,23 @@ label = "big" if x > 3 else "small"
 - Loop variables are read-only.
 - `for x in xs` loops over a snapshot: changing `xs` inside the loop doesn't affect it.
 
+**`defer`** runs code when the current block is left — at its end, or by
+`return`, `break`, `continue` or an error passed up with `try`:
+
+```msr
+fn work():
+    print("start")
+    defer print("cleanup")        # one line
+    defer:                        # or a block
+        print("runs before cleanup")
+    ...                           # any return from here still runs both
+```
+
+- Deferred code runs newest first, before the block's variables are freed,
+  and sees variables' values at the moment it runs.
+- Inside a loop it runs at the end of every iteration.
+- It can't `return`, `raise`, `try`, `break` or `continue` out of itself.
+
 ---
 
 ## 8. Functions
@@ -727,7 +744,7 @@ A test also fails if the program leaks memory.
 import in interface match none not or pass raise return struct true try unsafe
 var while with`
 
-(`defer`, `unsafe`, `with` are reserved for upcoming features.)
+(`unsafe` and `with` are reserved for upcoming features.)
 
 ---
 
@@ -736,7 +753,7 @@ var while with`
 | Feature | Phase |
 |---|---|
 | Lambdas (`fn(x) => x * 2`) | 3 |
-| `defer`, `with arena` | 3 |
+| `with arena` (regions) | 3 |
 | `unsafe`, `&T` borrows, `--explain` | 4 |
 | Automatic struct-of-arrays, SIMD | 5 |
 | Native x86-64 backend | 6 |

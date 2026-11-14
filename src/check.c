@@ -365,6 +365,7 @@ typedef struct {
     Expr *allow_result_for; /* the call whose T! result is being handled (try / except) */
     Vec(ConvSite) conversions;
     ModuleInfo *cur_mod; /* the file whose code is being checked */
+    int in_defer;        /* inside a defer block: no jumps out */
     const char *n_self, *n_step, *n_main;
 } Checker;
 
@@ -2418,6 +2419,7 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
     }
     case EX_TRY: {
         Expr *x = e->as.try_.operand;
+        if (c->in_defer) err(c, e->line, e->col, "'try' can't pass errors out of a deferred block; use except");
         FnDecl *fn = c->fn;
         bool can_propagate = fn_can_fail(c);
         if (!can_propagate)
@@ -2975,6 +2977,10 @@ static void check_stmt(Checker *c, Stmt *s) {
     case ST_RETURN: {
         FnDecl *fn = c->fn;
         Expr *v = s->as.ret.value;
+        if (c->in_defer) {
+            err(c, s->line, s->col, "a deferred block can't return; it runs while the block is being left");
+            break;
+        }
         if (fn && fn->infer_ret && !fn->ret) { /* the first return decides the return type */
             if (!v) {
                 fn->ret = &type_void;
@@ -3012,6 +3018,19 @@ static void check_stmt(Checker *c, Stmt *s) {
     case ST_MATCH:
         check_match(c, s);
         break;
+    case ST_DEFER: {
+        if (c->in_defer) {
+            err(c, s->line, s->col, "defer can't be used inside another defer");
+            break;
+        }
+        int loops = c->loop_depth;
+        c->in_defer++;
+        c->loop_depth = 0; /* break/continue can't leave a deferred block */
+        check_block(c, &s->as.defer.body);
+        c->loop_depth = loops;
+        c->in_defer--;
+        break;
+    }
     case ST_UNPACK: {
         Expr *v = s->as.unpack.value;
         NameList *names = &s->as.unpack.names;
@@ -3088,6 +3107,7 @@ static void check_stmt(Checker *c, Stmt *s) {
     }
     case ST_RAISE: {
         Expr *v = s->as.raise.value;
+        if (c->in_defer) err(c, s->line, s->col, "a deferred block can't raise; handle the error inside it with except");
         Type *t = check_expr(c, v, &type_errval);
         if (!is_error(t) && t->kind != TY_ERRVAL && t->kind != TY_TXT)
             err(c, v->line, v->col, "raise needs an Error or a message (txt), got %s", t->name);

@@ -1,0 +1,10 @@
+fn f() -> int!:
+    defer:
+        return
+    defer raise "x"
+    for i in 0..3:
+        defer break
+    return 1
+# expect-error: a deferred block can't return
+# expect-error: a deferred block can't raise
+# expect-error: 'break' outside of a loop

@@ -1,0 +1,62 @@
+# defer: code that runs when the block is left, however it's left.
+
+fn work(n: int):
+    print("start {n}")
+    defer print("cleanup {n}")
+    defer:
+        print("second defer runs first")
+    if n > 1:
+        print("returning early")
+        return
+    print("end {n}")
+
+work(1)
+work(2)
+
+for i in 0..3:
+    defer print("  after iteration {i}")
+    if i == 1:
+        continue
+    if i == 2:
+        break
+    print("  body {i}")
+
+fn risky(fail: bool) -> int!:
+    label = "resource"
+    defer print("release {label}")
+    if fail:
+        raise "it broke"
+    return 7
+
+a = risky(false) except e: -1
+b = risky(true) except e:
+    print("caught: {e}")
+    -1
+print(a, b)
+
+fn total() -> int:
+    var log = "x"
+    defer print("log was {log}")
+    log = log + "yz"
+    return len(log)
+
+print(total())
+
+# expect: start 1
+# expect: end 1
+# expect: second defer runs first
+# expect: cleanup 1
+# expect: start 2
+# expect: returning early
+# expect: second defer runs first
+# expect: cleanup 2
+# expect:   body 0
+# expect:   after iteration 0
+# expect:   after iteration 1
+# expect:   after iteration 2
+# expect: release resource
+# expect: release resource
+# expect: caught: it broke
+# expect: 7 -1
+# expect: log was xyz
+# expect: 3

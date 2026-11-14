@@ -184,8 +184,11 @@ value first if a later argument contains a call.
   `gen_owned` moves a fresh temporary or retains a borrowed one.
 - Temporaries are released at the end of their statement (`stmt_begin` /
   `stmt_end`); variables when their block ends (`scope_push` / `scope_pop`).
-- `break` / `continue` release the loop's variables; `return` and `try`/`raise`
-  (`gen_fail`) release everything pending.
+- Leaving scopes goes through `unwind_to`: for each scope left (innermost first)
+  it emits that scope's `defer` blocks (newest first), then releases its
+  variables. Block ends, `break` / `continue` (down to the loop body), `return`
+  and `try`/`raise` (`gen_fail`, after releasing pending temporaries) all use it,
+  so deferred code is emitted at every exit of its block.
 - `for` and `match` hold their own reference to what they iterate/match, so the
   body can change the original safely.
 - Lists and dicts are **copy-on-write**: writes go through `__unique`, which

@@ -331,6 +331,7 @@ typedef enum {
     ST_RAISE,
     ST_COMP_PUSH, /* made by the checker: add one element to a comprehension's result */
     ST_UNPACK,    /* a, b = value   /   var a, b = value */
+    ST_DEFER,     /* defer stmt  /  defer: block — runs when the enclosing block is left */
 } StmtKind;
 
 /* match patterns:  _   Circle(r)   Shape.Circle(_)   Empty   42   -1   "quit"   true */
@@ -442,6 +443,9 @@ struct Stmt {
             Local **locals;
             bool *declares;
         } unpack;
+        struct {
+            Block body;
+        } defer;
     } as;
 };
 

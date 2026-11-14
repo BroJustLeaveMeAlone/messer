@@ -979,7 +979,19 @@ static void parse_statement(Parser *p, Block *out) {
     case TOK_MATCH: s = parse_match(p); compound = true; break;
     case TOK_WITH: unsupported(p, t, "'with' blocks", 3); break;
     case TOK_UNSAFE: unsupported(p, t, "'unsafe' blocks", 4); break;
-    case TOK_DEFER: unsupported(p, t, "'defer'", 3); break;
+    case TOK_DEFER: { /* defer stmt   /   defer: block */
+        advance(p);
+        s = new_stmt(p, ST_DEFER, t->line, t->col);
+        if (accept(p, TOK_COLON)) {
+            parse_block(p, &s->as.defer.body);
+        } else {
+            Stmt *inner = parse_simple(p);
+            if (inner) vec_push(&s->as.defer.body, inner);
+            if (!p->panicking) expect(p, TOK_NEWLINE, "end of line");
+        }
+        compound = true;
+        break;
+    }
     case TOK_FN: unsupported(p, t, "nested functions", 3); break;
     case TOK_STRUCT: case TOK_CONST: case TOK_IMPORT: case TOK_FROM: case TOK_ENUM:
     case TOK_INTERFACE: case TOK_AT:

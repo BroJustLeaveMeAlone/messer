@@ -133,6 +133,7 @@ examples/             programs to try
 DESIGN.md             the language design and roadmap
 docs/CHEATSHEET.md    every command, type, operator, built-in and method
 docs/COMPILER.md      how the compiler works inside
+CHANGELOG.md          what each phase added
 ```
 
 ## Testing

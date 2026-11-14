@@ -416,7 +416,7 @@ Every phase produces a working language.
 |---|---|---|---|
 | **1** ✅ | Lexer, parser, type inference, functions, structs, control flow, `int/float/bool/txt` | Stack + compiler-inserted refcounting for text | C |
 | **2** ✅ | `list`, `dict`, enums + `match`, `T?`, `T!`, interfaces, modules | Copy-on-write for lists and dicts ✅; + ownership and moves (fewer refcount operations) | C |
-| **3** 🟡 | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), lambdas, `defer` | + Inferred regions, `with arena` | C |
+| **3** 🟡 | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas | + Inferred regions, `with arena` | C |
 | **4** | `--explain`, compile-time execution, `unsafe` | + Reuse analysis | C |
 | **5** | Automatic SoA layout, field reordering, SIMD | | C |
 | **6** | Native backend | | NASM x86-64 |
@@ -553,3 +553,4 @@ inside a larger expression, flow-sensitive unwrapping (`if not p: return`).
 | 55 | C interop | `extern fn` with numbers, bool and txt; optional C name | Reuse the C world (libm) with zero overhead; enough to build the library |
 | 56 | Standard library | Written in Messer in `lib/`, on top of a few runtime natives; found after the importing file's folder | Readable, extensible, and the same language users write |
 | 57 | Library errors | Natives set an error flag that the Messer wrapper turns into `T!` | Keeps the C boundary to plain types while users get normal error handling |
+| 58 | `defer` | Runs when the enclosing block is left by any path, newest first, before variables are freed; can't jump out | Cleanup that can't be forgotten, compiled inline at each exit (no runtime cost) |
