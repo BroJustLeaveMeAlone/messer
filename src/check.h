@@ -37,6 +37,11 @@ bool type_is_hashable(const Type *t);
 int iface_impl_count(void);
 void iface_impl_at(int i, StructDecl **s, IfaceDecl **f);
 
+/* (T1, T2, ...) types are unique too. */
+Type *tuple_of(Type **elems, int n);
+int tuple_type_count(void);
+Type *tuple_type_at(int i);
+
 /* T! types (T may be the void type, for functions declared `-> !`). */
 Type *result_of(Type *inner);
 int result_type_count(void);

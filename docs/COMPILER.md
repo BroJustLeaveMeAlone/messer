@@ -140,6 +140,7 @@ Runs in passes over the whole program:
   restoring the caller's checker state). Copies go to `Module.instances` and are
   named `fn_add__1`, `fn_add__2`... in C. If no return type is written, the first
   `return` sets it (`infer_ret`).
+- **Tuples** are `TY_TUPLE` types from `tuple_of` (C structs `T2_i64_txt` with fields`f0`,`f1`...). `a, b = v` is `ST_UNPACK`: the value is evaluated (and copied if it could change) before any name is assigned, which makes swaps work. `for a, b in xs` is rewritten to loop over a hidden tuple variable with an `ST_UNPACK` at the top of the body.
 - **Comprehensions** (`EX_COMP`) are rewritten by the checker into an ordinary loop
   (`ST_FOR` / `ST_IF` nested in clause order) around an `ST_COMP_PUSH` statement
   that adds to a hidden `__compN` variable. The result's type comes from the first

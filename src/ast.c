@@ -93,6 +93,7 @@ static Expr *clone_expr(Arena *a, const Expr *e) {
         c->as.range.lo = clone_expr(a, e->as.range.lo);
         c->as.range.hi = clone_expr(a, e->as.range.hi);
         break;
+    case EX_TUPLE:
     case EX_LIST: clone_list(a, &c->as.list.items); break;
     case EX_DICT:
         clone_list(a, &c->as.dict.keys);
@@ -150,11 +151,18 @@ static Stmt *clone_stmt(Arena *a, const Stmt *s) {
         c->as.while_.body = clone_block(a, &s->as.while_.body);
         break;
     case ST_FOR:
+        CLONE_VEC(a, c->as.for_.vars);
         c->as.for_.iter = clone_expr(a, s->as.for_.iter);
         c->as.for_.body = clone_block(a, &s->as.for_.body);
         break;
     case ST_RETURN: c->as.ret.value = clone_expr(a, s->as.ret.value); break;
     case ST_RAISE: c->as.raise.value = clone_expr(a, s->as.raise.value); break;
+    case ST_UNPACK:
+        c->as.unpack.value = clone_expr(a, s->as.unpack.value);
+        HEAP_VEC(c->as.unpack.cols);
+        c->as.unpack.locals = NULL;
+        c->as.unpack.declares = NULL;
+        break;
     case ST_MATCH:
         c->as.match.subject = clone_expr(a, s->as.match.subject);
         CLONE_VEC(a, c->as.match.arms);
@@ -220,6 +228,14 @@ static void dump_type(const TypeExpr *t, FILE *out) {
     case TE_OPTIONAL: dump_type(t->inner, out); fputc('?', out); break;
     case TE_RESULT: if (t->inner) dump_type(t->inner, out); fputc('!', out); break;
     case TE_REF: fputc('&', out); dump_type(t->inner, out); break;
+    case TE_TUPLE:
+        fputc('(', out);
+        for (int i = 0; i < t->args.len; i++) {
+            if (i) fputs(", ", out);
+            dump_type(t->args.items[i], out);
+        }
+        fputc(')', out);
+        break;
     }
 }
 
@@ -305,8 +321,9 @@ static void dump_expr(const Expr *e, FILE *out) {
         dump_expr(e->as.range.hi, out);
         fputc(')', out);
         break;
+    case EX_TUPLE:
     case EX_LIST:
-        fputs("(list", out);
+        fputs(e->kind == EX_LIST ? "(list" : "(tuple", out);
         for (int i = 0; i < e->as.list.items.len; i++) {
             fputc(' ', out);
             dump_expr(e->as.list.items.items[i], out);
@@ -416,6 +433,13 @@ static void dump_stmt(const Stmt *s, FILE *out, int depth) {
         break;
     case ST_COMP_PUSH:
         fputs("(push)\n", out);
+        break;
+    case ST_UNPACK:
+        fputs(s->as.unpack.is_var ? "(unpack var" : "(unpack", out);
+        for (int i = 0; i < s->as.unpack.names.len; i++) fprintf(out, " %s", s->as.unpack.names.items[i]);
+        fputc(' ', out);
+        dump_expr(s->as.unpack.value, out);
+        fputs(")\n", out);
         break;
     case ST_RAISE:
         fputs("(raise ", out);

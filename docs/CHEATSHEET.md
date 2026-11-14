@@ -90,6 +90,7 @@ print("hello {name}")
 | `list[T]` | Growable list | `[1, 2, 3]` |
 | `dict[K, V]` | Ordered hash map (K: integer, txt or bool) | `{"a": 1}` |
 | `T?` | Optional: a `T` or `none` | `none` |
+| `(T1, T2, ...)` | Tuple: a fixed group of values | `(3, "three")` |
 | `T!` | Result of a function that can fail (return types only) | |
 | `Error` | An error value with a `.message` | `Error("bad input")` |
 | struct / enum / interface names | Your own types (§11–§14) | |
@@ -335,6 +336,7 @@ for name in ages:
 |---|---|
 | `d.get(k)` | `V?` (`none` if missing) |
 | `d.keys()` / `d.values()` | `list[K]` / `list[V]`, insertion order |
+| `d.items()` | `list[(K, V)]`, insertion order |
 | `d.remove(k)` | `bool`: was it there |
 | `d.clear()` | — |
 | `d.contains(k)` | bool |
@@ -342,6 +344,33 @@ for name in ages:
 Keys: integer types, txt or bool. Order: insertion order (like Python 3.7+).
 
 **Dict comprehensions:** `{w: len(w) for w in words if len(w) > 3}`.
+
+---
+
+## 10b. Tuples — `(T1, T2, ...)`
+
+```msr
+fn divmod(a: int, b: int) -> (int, int):
+    return a // b, a % b              # parentheses optional when returning
+
+q, r = divmod(17, 5)                  # unpack into new variables
+a, b = b, a                           # swap (vars): the right side is evaluated first
+(x, y) = (1, 2)                       # parentheses allowed
+for i, name in enumerate(names):      # unpack in loops (and comprehensions)
+for k, v in ages.items():
+for x, y in zip(xs, ys):
+_, age = pair                         # _ skips an element
+```
+
+| Operation | Result |
+|---|---|
+| `t[0]`, `t[1]` | element (the position must be a literal number) |
+| `t == u` | element-by-element equality |
+| `print(t)` | `(3, "three")` |
+
+- Tuples can't be changed after they're made (build a new one).
+- `a, b = ...` declares new immutable variables, or assigns existing `var`s;
+  `var a, b = ...` declares mutable ones.
 
 ---
 
@@ -534,6 +563,8 @@ x: geometry.Circle = c
 | `abs(x)` | absolute value | `abs(-3) == 3` |
 | `min(a, b)` / `max(a, b)` | smaller / larger of two numbers | `max(1.5, 2) == 2.0` |
 | `sum(xs)` | total of a list of numbers | `sum([1, 2]) == 3` |
+| `enumerate(xs)` | `list[(int, T)]`: each element with its position | `for i, x in enumerate(xs):` |
+| `zip(xs, ys)` | `list[(A, B)]`: pairs, as long as the shorter list | `for a, b in zip(xs, ys):` |
 | `assert(cond)` / `assert(cond, msg)` | panic if `cond` is false | `assert(n > 0, "n must be positive")` |
 | `txt(x)` | any printable value as text | `txt(3.5) == "3.5"` |
 | `int(x)` `float(x)` `i8(x)`...`u64(x)` `f32(x)` `f64(x)` | numeric conversion (integers panic if out of range) | `int(-3.9) == -3` |
@@ -608,7 +639,6 @@ var while with`
 
 | Feature | Phase |
 |---|---|
-| Tuples (`(a, b) = f()`) | 3 |
 | Lambdas (`fn(x) => x * 2`) | 3 |
 | Standard library (math, files, text parsing, random, time) | 3 |
 | `defer`, `with arena` | 3 |

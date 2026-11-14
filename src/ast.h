@@ -49,6 +49,7 @@ typedef enum {
     TY_ERRVAL,   /* the built-in Error type (holds a message) */
     TY_DICT,     /* dict[key, elem] */
     TY_INTERFACE,
+    TY_TUPLE, /* (int, txt): elems */
 } TypeKind;
 
 struct Type {
@@ -61,6 +62,8 @@ struct Type {
     EnumDecl *enum_decl; /* TY_ENUM */
     Type *key;           /* TY_DICT: key type (elem is the value type) */
     IfaceDecl *iface;    /* TY_INTERFACE */
+    Type **elems;        /* TY_TUPLE */
+    int nelems;
 };
 
 /* ------------------------------------------------------------------ */
@@ -72,6 +75,7 @@ typedef enum {
     TE_OPTIONAL, /* T? */
     TE_RESULT,   /* T!  (inner is NULL for a bare `!`) */
     TE_REF,      /* &T */
+    TE_TUPLE,    /* (T1, T2): the types are in args */
 } TypeExprKind;
 
 struct TypeExpr {
@@ -123,6 +127,7 @@ typedef enum {
     EX_TRY,
     EX_BOX, /* added by the checker: a struct value used as an interface */
     EX_COMP, /* [x * 2 for x in xs if x > 0]  /  {k: v for ...} */
+    EX_TUPLE, /* (a, b): the items are in as.list */
 } ExprKind;
 
 typedef struct {
@@ -137,6 +142,7 @@ typedef struct {
 typedef struct {
     bool is_if;
     const char *var; /* for: the loop variable */
+    NameList vars;   /* for k, v in ...: all the names */
     int line, col;
     Expr *expr;      /* for: what it loops over; if: the condition */
 } CompClause;
@@ -203,6 +209,9 @@ typedef enum {
     BI_KEYS,
     BI_VALUES,
     BI_REMOVE,
+    BI_ITEMS,
+    BI_ENUMERATE,
+    BI_ZIP,
 } Builtin;
 
 struct Expr {
@@ -321,6 +330,7 @@ typedef enum {
     ST_MATCH,
     ST_RAISE,
     ST_COMP_PUSH, /* made by the checker: add one element to a comprehension's result */
+    ST_UNPACK,    /* a, b = value   /   var a, b = value */
 } StmtKind;
 
 /* match patterns:  _   Circle(r)   Shape.Circle(_)   Empty   42   -1   "quit"   true */
@@ -396,6 +406,7 @@ struct Stmt {
         struct {
             const char *var;
             int var_line, var_col;
+            NameList vars; /* for a, b in ...: every name (var is then a hidden tuple) */
             Expr *iter;
             Block body;
             bool synthetic; /* made for a comprehension: its variable may reuse an outer name */
@@ -421,6 +432,16 @@ struct Stmt {
             Expr *key; /* dict comprehensions */
             Expr *value;
         } push;
+        struct {
+            NameList names; /* `_` skips an element */
+            Vec(int) cols;
+            bool is_var;
+            bool synthetic; /* made for `for a, b in`: the names may reuse outer names */
+            Expr *value;
+            /* set by the checker: per name, the local it declares or assigns (NULL for _) */
+            Local **locals;
+            bool *declares;
+        } unpack;
     } as;
 };
 

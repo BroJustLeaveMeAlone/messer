@@ -1,0 +1,16 @@
+t = (1, "a")
+t[0] = 5
+x = t[2]
+i = 1
+y = t[i]
+a, b, c = t
+n = 5
+p, q = n
+k, m = t
+k = 2
+# expect-error: tuples can't be changed
+# expect-error: (int, txt) has 2 elements, so t[2] doesn't exist
+# expect-error: a tuple position must be a literal number
+# expect-error: (int, txt) has 2 elements, but there are 3 names
+# expect-error: can't unpack int into 2 names
+# expect-error: can't change 'k': it's immutable

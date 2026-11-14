@@ -1,0 +1,77 @@
+# Tuples: grouping values, multiple returns, unpacking, enumerate/zip/items.
+
+fn divmod(a: int, b: int) -> (int, int):
+    return a // b, a % b
+
+q, r = divmod(17, 5)
+print(q, r)
+pair = (3, "three")
+print(pair, pair[0], pair[1])
+
+var a = "left"
+var b = "right"
+a, b = b, a                  # swap: the right side is evaluated first
+print(a, b)
+
+fn min_max(xs: list[int]) -> (int, int)?:
+    if len(xs) == 0:
+        return none
+    var lo = xs[0]
+    var hi = xs[0]
+    for x in xs:
+        lo = min(lo, x)
+        hi = max(hi, x)
+    return (lo, hi)
+
+mm = min_max([4, -2, 9])
+if mm:
+    lo, hi = mm
+    print("min {lo}, max {hi}")
+print(min_max([]) == none)
+
+for i, name in enumerate(["amos", "dana"]):
+    print(i, name)
+
+ages = {"amos": 30, "dana": 28}
+for name, age in ages.items():
+    print("{name} is {age}")
+print(ages.items())
+
+for x, y in zip([1, 2, 3], ["a", "b"]):
+    print(x, y)
+
+points: list[(int, int)] = [(1, 2), (3, 4)]
+print([x + y for x, y in points], (1, "a") == (1, "a"), (1, 2) != (2, 1))
+
+var total = 0
+var count = 0
+for _, age in ages.items():
+    total, count = total + age, count + 1
+print(total, count)
+
+nested = ((1, 2), ("x", [3]))
+(n1, n2) = (nested[0][0], nested[1][1])
+print(n1, n2)
+
+fn stats(xs) -> (float, int):
+    return float(sum(xs)) / float(len(xs)), len(xs)
+
+avg, n = stats([1, 2, 3, 4])
+print("{avg:.2} over {n}")
+
+# expect: 3 2
+# expect: (3, "three") 3 three
+# expect: right left
+# expect: min -2, max 9
+# expect: true
+# expect: 0 amos
+# expect: 1 dana
+# expect: amos is 30
+# expect: dana is 28
+# expect: [("amos", 30), ("dana", 28)]
+# expect: 1 a
+# expect: 2 b
+# expect: [3, 7] true true
+# expect: 58 2
+# expect: 1 [3]
+# expect: 2.50 over 4

@@ -21,29 +21,38 @@
 /* Built-in types                                                      */
 /* ------------------------------------------------------------------ */
 
-Type type_error = {TY_ERROR, "<error>", 0, false, NULL, NULL, NULL, NULL, NULL};
-Type type_void = {TY_VOID, "none", 0, false, NULL, NULL, NULL, NULL, NULL};
-Type type_bool = {TY_BOOL, "bool", 0, false, NULL, NULL, NULL, NULL, NULL};
-Type type_txt = {TY_TXT, "txt", 0, false, NULL, NULL, NULL, NULL, NULL};
-Type type_i8 = {TY_INT, "i8", 8, true, NULL, NULL, NULL, NULL, NULL};
-Type type_i16 = {TY_INT, "i16", 16, true, NULL, NULL, NULL, NULL, NULL};
-Type type_i32 = {TY_INT, "i32", 32, true, NULL, NULL, NULL, NULL, NULL};
-Type type_i64 = {TY_INT, "int", 64, true, NULL, NULL, NULL, NULL, NULL};
-Type type_u8 = {TY_INT, "u8", 8, false, NULL, NULL, NULL, NULL, NULL};
-Type type_u16 = {TY_INT, "u16", 16, false, NULL, NULL, NULL, NULL, NULL};
-Type type_u32 = {TY_INT, "u32", 32, false, NULL, NULL, NULL, NULL, NULL};
-Type type_u64 = {TY_INT, "u64", 64, false, NULL, NULL, NULL, NULL, NULL};
-Type type_f32 = {TY_FLOAT, "f32", 32, true, NULL, NULL, NULL, NULL, NULL};
-Type type_f64 = {TY_FLOAT, "float", 64, true, NULL, NULL, NULL, NULL, NULL};
-Type type_errval = {TY_ERRVAL, "Error", 0, false, NULL, NULL, NULL, NULL, NULL};
+Type type_error = {TY_ERROR, "<error>", 0, false, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+Type type_void = {TY_VOID, "none", 0, false, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+Type type_bool = {TY_BOOL, "bool", 0, false, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+Type type_txt = {TY_TXT, "txt", 0, false, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+Type type_i8 = {TY_INT, "i8", 8, true, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+Type type_i16 = {TY_INT, "i16", 16, true, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+Type type_i32 = {TY_INT, "i32", 32, true, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+Type type_i64 = {TY_INT, "int", 64, true, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+Type type_u8 = {TY_INT, "u8", 8, false, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+Type type_u16 = {TY_INT, "u16", 16, false, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+Type type_u32 = {TY_INT, "u32", 32, false, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+Type type_u64 = {TY_INT, "u64", 64, false, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+Type type_f32 = {TY_FLOAT, "f32", 32, true, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+Type type_f64 = {TY_FLOAT, "float", 64, true, NULL, NULL, NULL, NULL, NULL, NULL, 0};
+Type type_errval = {TY_ERRVAL, "Error", 0, false, NULL, NULL, NULL, NULL, NULL, NULL, 0};
 
 bool type_is_int(const Type *t) { return t->kind == TY_INT; }
 bool type_is_float(const Type *t) { return t->kind == TY_FLOAT; }
 bool type_is_numeric(const Type *t) { return t->kind == TY_INT || t->kind == TY_FLOAT; }
+static bool tuple_managed(const Type *t);
+
 bool type_is_managed(const Type *t) {
     return t->kind == TY_TXT || t->kind == TY_LIST || (t->kind == TY_STRUCT && t->decl->is_managed) ||
            (t->kind == TY_ENUM && t->enum_decl->is_managed) || (t->kind == TY_OPTIONAL && type_is_managed(t->elem)) ||
-           t->kind == TY_RESULT || t->kind == TY_ERRVAL || t->kind == TY_DICT || t->kind == TY_INTERFACE;
+           t->kind == TY_RESULT || t->kind == TY_ERRVAL || t->kind == TY_DICT || t->kind == TY_INTERFACE ||
+           (t->kind == TY_TUPLE && tuple_managed(t));
+}
+
+static bool tuple_managed(const Type *t) {
+    for (int i = 0; i < t->nelems; i++)
+        if (type_is_managed(t->elems[i])) return true;
+    return false;
 }
 
 static bool fields_comparable(FieldList *fields, int *visit) {
@@ -64,6 +73,10 @@ bool type_is_comparable(const Type *t) {
     case TY_OPTIONAL:
     case TY_DICT:
         return type_is_comparable(t->elem);
+    case TY_TUPLE:
+        for (int i = 0; i < t->nelems; i++)
+            if (!type_is_comparable(t->elems[i])) return false;
+        return true;
     case TY_STRUCT:
         return fields_comparable(&t->decl->fields, &t->decl->visit);
     case TY_ENUM: {
@@ -140,6 +153,40 @@ static void record_impl(StructDecl *s, IfaceDecl *f) {
     vec_push(&iface_impls, im);
 }
 
+static Vec(Type *) tuple_types;
+
+Type *tuple_of(Type **elems, int n) {
+    for (int i = 0; i < tuple_types.len; i++) {
+        Type *t = tuple_types.items[i];
+        if (t->nelems != n) continue;
+        bool same = true;
+        for (int k = 0; k < n && same; k++) same = t->elems[k] == elems[k];
+        if (same) return t;
+    }
+    Type *t = xmalloc(sizeof(Type));
+    memset(t, 0, sizeof *t);
+    t->kind = TY_TUPLE;
+    t->nelems = n;
+    t->elems = xmalloc(sizeof(Type *) * (size_t)n);
+    memcpy(t->elems, elems, sizeof(Type *) * (size_t)n);
+    StrBuf sb = {0};
+    sb_putc(&sb, '(');
+    for (int k = 0; k < n; k++) sb_printf(&sb, "%s%s", k ? ", " : "", elems[k]->name);
+    sb_putc(&sb, ')');
+    t->name = xstrdup(sb_cstr(&sb));
+    sb_free(&sb);
+    vec_push(&tuple_types, t);
+    return t;
+}
+
+int tuple_type_count(void) { return tuple_types.len; }
+Type *tuple_type_at(int i) { return tuple_types.items[i]; }
+
+static Type *tuple2(Type *a, Type *b) {
+    Type *e[2] = {a, b};
+    return tuple_of(e, 2);
+}
+
 static Vec(Type *) dict_types;
 
 bool type_is_hashable(const Type *t) {
@@ -208,6 +255,7 @@ static const struct {
 } builtin_fns[] = {
     {"print", BI_PRINT}, {"len", BI_LEN},       {"abs", BI_ABS},     {"min", BI_MIN},
     {"max", BI_MAX},     {"assert", BI_ASSERT}, {"input", BI_INPUT}, {"sum", BI_SUM},
+    {"enumerate", BI_ENUMERATE}, {"zip", BI_ZIP},
 };
 
 static const struct {
@@ -227,6 +275,7 @@ static const struct {
 } dict_methods[] = {
     {"get", BI_GET, false},       {"keys", BI_KEYS, false},   {"values", BI_VALUES, false},
     {"remove", BI_REMOVE, true},  {"clear", BI_CLEAR, true},  {"contains", BI_CONTAINS, false},
+    {"items", BI_ITEMS, false},
 };
 
 static const struct {
@@ -609,6 +658,15 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
     case TE_REF:
         err(c, te->line, te->col, "borrow types (&T) arrive in phase 4");
         return &type_error;
+    case TE_TUPLE: {
+        Type *elems[64];
+        int n = te->args.len < 64 ? te->args.len : 64;
+        for (int i = 0; i < n; i++) {
+            elems[i] = resolve_value_type(c, te->args.items[i]);
+            if (elems[i]->kind == TY_ERROR) return &type_error;
+        }
+        return tuple_of(elems, n);
+    }
     case TE_NAME:
         break;
     }
@@ -934,6 +992,7 @@ static bool mentions(Expr *e, Local *l, bool want_self) {
             if (mentions(e->as.comp.clauses.items[i].expr, l, want_self)) return true;
         return false;
     case EX_RANGE: return mentions(e->as.range.lo, l, want_self) || mentions(e->as.range.hi, l, want_self);
+    case EX_TUPLE:
     case EX_LIST:
         for (int i = 0; i < e->as.list.items.len; i++)
             if (mentions(e->as.list.items.items[i], l, want_self)) return true;
@@ -960,7 +1019,8 @@ static bool mentions(Expr *e, Local *l, bool want_self) {
 static bool is_printable(const Type *t) {
     return t->kind == TY_BOOL || t->kind == TY_INT || t->kind == TY_FLOAT || t->kind == TY_TXT ||
            t->kind == TY_STRUCT || t->kind == TY_ERROR || t->kind == TY_LIST || t->kind == TY_ENUM ||
-           t->kind == TY_OPTIONAL || t->kind == TY_ERRVAL || t->kind == TY_DICT || t->kind == TY_INTERFACE;
+           t->kind == TY_OPTIONAL || t->kind == TY_ERRVAL || t->kind == TY_DICT || t->kind == TY_INTERFACE ||
+           t->kind == TY_TUPLE;
 }
 
 static int find_variant(EnumDecl *ed, const char *name) {
@@ -1311,6 +1371,30 @@ static Type *check_builtin(Checker *c, Expr *e, Builtin b, Expr *recv) {
         check_args_count(c, e, 1, 1, b == BI_GET ? "get()" : "remove()");
         if (n >= 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, dt->key), dt->key), "key");
         return b == BI_GET ? option_of(dt->elem) : &type_bool;
+    }
+    case BI_ITEMS:
+        check_args_count(c, e, 0, 0, "items()");
+        return list_of(tuple2(recv->type->key, recv->type->elem));
+    case BI_ENUMERATE: {
+        check_args_count(c, e, 1, 1, "enumerate");
+        Type *t = arg_type(c, e, 0, NULL);
+        if (n != 1 || is_error(t)) return &type_error;
+        if (t->kind != TY_LIST) {
+            err(c, e->line, e->col, "enumerate() takes a list, got %s", t->name);
+            return &type_error;
+        }
+        return list_of(tuple2(&type_i64, t->elem));
+    }
+    case BI_ZIP: {
+        check_args_count(c, e, 2, 2, "zip");
+        if (n != 2) return &type_error;
+        Type *a = arg_type(c, e, 0, NULL), *b = arg_type(c, e, 1, NULL);
+        if (is_error(a) || is_error(b)) return &type_error;
+        if (a->kind != TY_LIST || b->kind != TY_LIST) {
+            err(c, e->line, e->col, "zip() takes two lists, got %s and %s", a->name, b->name);
+            return &type_error;
+        }
+        return list_of(tuple2(a->elem, b->elem));
     }
     case BI_KEYS:
     case BI_VALUES:
@@ -2129,6 +2213,19 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
             if (ix->kind != EX_RANGE) check_expr(c, ix, NULL);
             return set(e, &type_error);
         }
+        if (ot->kind == TY_TUPLE) { /* t[0]: the position must be a number written in the code */
+            if (ix->kind != EX_INT) {
+                err(c, ix->line, ix->col, "a tuple position must be a literal number like t[0]");
+                return set(e, &type_error);
+            }
+            ix->type = &type_i64;
+            if (ix->as.int_lit.value >= (uint64_t)ot->nelems) {
+                err(c, ix->line, ix->col, "%s has %d elements, so t[%llu] doesn't exist", ot->name, ot->nelems,
+                    (unsigned long long)ix->as.int_lit.value);
+                return set(e, &type_error);
+            }
+            return set(e, ot->elems[ix->as.int_lit.value]);
+        }
         if (ot->kind == TY_DICT) {
             if (ix->kind == EX_RANGE) {
                 err(c, ix->line, ix->col, "dicts can't be sliced");
@@ -2246,6 +2343,27 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
     }
     case EX_BOX:
         return e->type;
+    case EX_TUPLE: {
+        ExprList *items = &e->as.list.items;
+        int n = items->len < 64 ? items->len : 64;
+        Type *elems[64];
+        Type *want = expected && expected->kind == TY_TUPLE && expected->nelems == n ? expected : NULL;
+        for (int i = 0; i < n; i++) {
+            Expr *it = items->items[i];
+            Type *t = check_expr(c, it, want ? want->elems[i] : NULL);
+            if (want) {
+                expect_type(c, it, want->elems[i], "tuple element");
+                t = want->elems[i];
+            }
+            if (is_error(t)) return set(e, &type_error);
+            if (t->kind == TY_VOID) {
+                err(c, it->line, it->col, "this doesn't produce a value to put in a tuple");
+                return set(e, &type_error);
+            }
+            elems[i] = t;
+        }
+        return set(e, tuple_of(elems, n));
+    }
     case EX_COMP: {
         /* [elem for x in xs if c] is checked (and later compiled) as a loop that
            adds each element to a hidden result variable */
@@ -2279,6 +2397,7 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
             } else {
                 s->kind = ST_FOR;
                 s->as.for_.var = cl->var;
+                s->as.for_.vars = cl->vars;
                 s->as.for_.var_line = cl->line;
                 s->as.for_.var_col = cl->col;
                 s->as.for_.iter = cl->expr;
@@ -2646,6 +2765,11 @@ static void check_assign(Checker *c, Stmt *s) {
 
     Type *tt = check_expr(c, target, NULL);
     if (target->kind == EX_INDEX && !is_error(tt)) {
+        if (target->as.index.object->type->kind == TY_TUPLE) {
+            err(c, target->line, target->col, "tuples can't be changed; build a new one");
+            check_expr(c, value, NULL);
+            return;
+        }
         if (target->as.index.object->type->kind == TY_TXT) {
             err(c, target->line, target->col, "txt can't be changed in place; build a new one, e.g. s = s[0..i] + \"x\"");
             check_expr(c, value, NULL);
@@ -2710,6 +2834,30 @@ static void check_assign(Checker *c, Stmt *s) {
 }
 
 static void check_for(Checker *c, Stmt *s) {
+    if (s->as.for_.vars.len > 1) {
+        static int counter;
+        Stmt *un = arena_new(c->arena, Stmt);
+        un->kind = ST_UNPACK;
+        un->line = s->as.for_.var_line;
+        un->col = s->as.for_.var_col;
+        un->as.unpack.names = s->as.for_.vars;
+        un->as.unpack.synthetic = s->as.for_.synthetic;
+        for (int i = 0; i < s->as.for_.vars.len; i++) vec_push(&un->as.unpack.cols, s->as.for_.var_col);
+        const char *hidden = intern_cstr(arena_printf(c->arena, "__for%d", ++counter));
+        Expr *ref = arena_new(c->arena, Expr);
+        ref->kind = EX_NAME;
+        ref->line = un->line;
+        ref->col = un->col;
+        ref->as.name.name = hidden;
+        un->as.unpack.value = ref;
+        Block body = {0};
+        vec_push(&body, un);
+        for (int i = 0; i < s->as.for_.body.len; i++) vec_push(&body, s->as.for_.body.items[i]);
+        s->as.for_.body = body;
+        s->as.for_.var = hidden;
+        s->as.for_.vars.len = 0;
+        s->as.for_.synthetic = true;
+    }
     Expr *it = s->as.for_.iter;
     Expr *range = NULL, *step = NULL;
     if (it->kind == EX_RANGE) {
@@ -2864,6 +3012,46 @@ static void check_stmt(Checker *c, Stmt *s) {
     case ST_MATCH:
         check_match(c, s);
         break;
+    case ST_UNPACK: {
+        Expr *v = s->as.unpack.value;
+        NameList *names = &s->as.unpack.names;
+        int n = names->len;
+        Type *t = check_expr(c, v, NULL);
+        s->as.unpack.locals = arena_alloc(c->arena, sizeof(Local *) * (size_t)(n + 1));
+        s->as.unpack.declares = arena_alloc(c->arena, sizeof(bool) * (size_t)(n + 1));
+        if (is_error(t)) break;
+        if (t->kind != TY_TUPLE) {
+            err(c, v->line, v->col, "can't unpack %s into %d names; only tuples unpack", t->name, n);
+            break;
+        }
+        if (t->nelems != n) {
+            err(c, v->line, v->col, "%s has %d elements, but there are %d names", t->name, t->nelems, n);
+            break;
+        }
+        for (int i = 0; i < n; i++) {
+            const char *name = names->items[i];
+            int col = s->as.unpack.cols.items[i];
+            if (name == intern_cstr("_")) continue;
+            Resolved r = resolve(c, name);
+            if (r.ref == REF_LOCAL && !s->as.unpack.is_var && !s->as.unpack.synthetic) { /* assign an existing variable */
+                Local *l = r.local;
+                if (l->narrowed_from) explain_immutable(c, MUT_NARROWED, name, s->line, col, "change");
+                else if (!l->is_var) explain_immutable(c, l->is_param ? MUT_PARAM : MUT_IMMUTABLE, name, s->line, col, "change");
+                else if (l->type != t->elems[i] && !widens(t->elems[i], l->type))
+                    err(c, s->line, col, "'%s' is %s, but this element is %s", name, l->type->name, t->elems[i]->name);
+                s->as.unpack.locals[i] = l;
+                continue;
+            }
+            if (r.ref == REF_FIELD || r.ref == REF_SELF) {
+                err(c, s->line, col, "unpack into a local variable, then assign the field");
+                continue;
+            }
+            if (!s->as.unpack.synthetic && !can_declare(c, name, s->line, col)) continue;
+            s->as.unpack.locals[i] = new_local(c, name, t->elems[i], s->as.unpack.is_var, s->line, col);
+            s->as.unpack.declares[i] = true;
+        }
+        break;
+    }
     case ST_COMP_PUSH: {
         Local *res = s->as.push.target;
         Type *want = res->type;
@@ -3164,6 +3352,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     result_types.len = 0;
     dict_types.len = 0;
     iface_impls.len = 0;
+    tuple_types.len = 0;
     c->arena = arena;
     c->diags = diags;
     c->mod = m;

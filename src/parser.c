@@ -236,11 +236,15 @@ static TypeExpr *parse_type(Parser *p) {
         te->inner = parse_type(p);
         return te;
     }
-    if (check(p, TOK_LPAREN)) {
-        unsupported(p, t, "tuple types", 3);
-        te->kind = TE_NAME;
-        te->name = intern_cstr("?");
-        return te;
+    if (accept(p, TOK_LPAREN)) { /* (int, txt) */
+        te->kind = TE_TUPLE;
+        do {
+            if (check(p, TOK_RPAREN)) break;
+            vec_push(&te->args, parse_type(p));
+        } while (accept(p, TOK_COMMA));
+        expect(p, TOK_RPAREN, "')' to close the tuple type");
+        if (te->args.len < 2) error_tok(p, t, "a tuple type needs at least two types, e.g. (int, txt)");
+        goto suffixes;
     }
     Token *name = expect(p, TOK_IDENT, "a type");
     te->kind = TE_NAME;
@@ -259,6 +263,7 @@ static TypeExpr *parse_type(Parser *p) {
         } while (accept(p, TOK_COMMA));
         expect(p, TOK_RBRACKET, "']'");
     }
+suffixes:
     for (;;) {
         Token *q = cur(p);
         TypeExprKind k;
@@ -398,6 +403,14 @@ static void parse_comp_clauses(Parser *p, Expr *e) {
             cl.var = tok_name(name);
             cl.line = name->line;
             cl.col = name->col;
+            if (check(p, TOK_COMMA)) { /* for k, v in ... */
+                vec_push(&cl.vars, cl.var);
+                while (accept(p, TOK_COMMA)) {
+                    Token *n2 = expect(p, TOK_IDENT, "a loop variable name");
+                    if (!n2) return;
+                    vec_push(&cl.vars, tok_name(n2));
+                }
+            }
             if (!expect(p, TOK_IN, "'in'")) return;
             cl.expr = parse_binary(p, PREC_OR); /* not parse_expr: a following if is a filter */
         }
@@ -452,7 +465,15 @@ static Expr *parse_primary(Parser *p) {
     case TOK_LPAREN: {
         advance(p);
         e = parse_expr(p);
-        if (check(p, TOK_COMMA)) unsupported(p, cur(p), "tuples", 3);
+        if (check(p, TOK_COMMA)) { /* (a, b) */
+            Expr *tup = new_expr(p, EX_TUPLE, t->line, t->col);
+            vec_push(&tup->as.list.items, e);
+            while (accept(p, TOK_COMMA)) {
+                if (check(p, TOK_RPAREN)) break;
+                vec_push(&tup->as.list.items, parse_expr(p));
+            }
+            e = tup;
+        }
         expect(p, TOK_RPAREN, "')'");
         return e;
     }
@@ -636,6 +657,18 @@ static Expr *parse_binary(Parser *p, int min_prec) {
     }
 }
 
+static Expr *parse_expr(Parser *p);
+
+/* An expression, or several separated by commas (a tuple without parentheses). */
+static Expr *parse_value(Parser *p) {
+    Expr *e = parse_expr(p);
+    if (!check(p, TOK_COMMA)) return e;
+    Expr *tup = new_expr(p, EX_TUPLE, e->line, e->col);
+    vec_push(&tup->as.list.items, e);
+    while (accept(p, TOK_COMMA)) vec_push(&tup->as.list.items, parse_expr(p));
+    return tup;
+}
+
 static Expr *parse_expr(Parser *p) {
     Expr *e = parse_binary(p, PREC_OR);
     if (check(p, TOK_IF)) { /* a if cond else b */
@@ -700,8 +733,28 @@ static void parse_except(Parser *p, Stmt *s) {
     parse_block(p, &ex->body);
 }
 
+/* a, b = value   /   var a, b = value  (the names are already known to be there) */
+static Stmt *parse_unpack(Parser *p, bool is_var) {
+    Token *start = cur(p);
+    if (is_var) advance(p);
+    bool parens = accept(p, TOK_LPAREN);
+    Stmt *s = new_stmt(p, ST_UNPACK, start->line, start->col);
+    s->as.unpack.is_var = is_var;
+    do {
+        Token *n = expect(p, TOK_IDENT, "a name to unpack into");
+        if (!n) return NULL;
+        vec_push(&s->as.unpack.names, tok_name(n));
+        vec_push(&s->as.unpack.cols, n->col);
+    } while (accept(p, TOK_COMMA));
+    if (parens && !expect(p, TOK_RPAREN, "')' after the names")) return NULL;
+    if (!expect(p, TOK_EQ, "'=' after the names")) return NULL;
+    s->as.unpack.value = parse_value(p);
+    return s;
+}
+
 static Stmt *parse_let(Parser *p, bool is_var) {
     Token *start = cur(p);
+    if (is_var && peek_n(p, 1)->kind == TOK_IDENT && peek_n(p, 2)->kind == TOK_COMMA) return parse_unpack(p, true);
     if (is_var) advance(p);
     Token *name = expect(p, TOK_IDENT, "a variable name");
     if (!name) return NULL;
@@ -716,7 +769,7 @@ static Stmt *parse_let(Parser *p, bool is_var) {
                   s->as.let.name);
         return NULL;
     }
-    s->as.let.init = parse_expr(p);
+    s->as.let.init = parse_value(p);
     parse_except(p, s);
     return s;
 }
@@ -737,7 +790,7 @@ static Stmt *parse_simple(Parser *p) {
     case TOK_RETURN: {
         advance(p);
         Stmt *s = new_stmt(p, ST_RETURN, t->line, t->col);
-        if (!check(p, TOK_NEWLINE)) s->as.ret.value = parse_expr(p);
+        if (!check(p, TOK_NEWLINE)) s->as.ret.value = parse_value(p);
         return s;
     }
     case TOK_VAR:
@@ -748,8 +801,17 @@ static Stmt *parse_simple(Parser *p) {
         s->as.raise.value = parse_expr(p);
         return s;
     }
+    case TOK_LPAREN: /* (a, b) = ... */
+        if (peek_n(p, 1)->kind == TOK_IDENT && peek_n(p, 2)->kind == TOK_COMMA) {
+            int k = 1;
+            while (peek_n(p, k)->kind == TOK_IDENT && peek_n(p, k + 1)->kind == TOK_COMMA) k += 2;
+            if (peek_n(p, k)->kind == TOK_IDENT && peek_n(p, k + 1)->kind == TOK_RPAREN && peek_n(p, k + 2)->kind == TOK_EQ)
+                return parse_unpack(p, false);
+        }
+        break;
     case TOK_IDENT:
         if (peek_n(p, 1)->kind == TOK_COLON) return parse_let(p, false); /* x: int = 5 */
+        if (peek_n(p, 1)->kind == TOK_COMMA) return parse_unpack(p, false); /* a, b = ... */
         break;
     default:
         break;
@@ -764,7 +826,7 @@ static Stmt *parse_simple(Parser *p) {
         Stmt *s = new_stmt(p, ST_ASSIGN, e->line, e->col);
         s->as.assign.target = e;
         s->as.assign.op = op->kind;
-        s->as.assign.value = parse_expr(p);
+        s->as.assign.value = parse_value(p);
         parse_except(p, s);
         return s;
     }
@@ -806,12 +868,16 @@ static Stmt *parse_for(Parser *p) {
     Token *t = advance(p);
     Token *name = expect(p, TOK_IDENT, "a loop variable name");
     if (!name) return NULL;
-    if (check(p, TOK_COMMA)) {
-        unsupported(p, cur(p), "multiple loop variables", 2);
-        return NULL;
-    }
     Stmt *s = new_stmt(p, ST_FOR, t->line, t->col);
     s->as.for_.var = tok_name(name);
+    if (check(p, TOK_COMMA)) { /* for i, x in ... */
+        vec_push(&s->as.for_.vars, tok_name(name));
+        while (accept(p, TOK_COMMA)) {
+            Token *n2 = expect(p, TOK_IDENT, "a loop variable name");
+            if (!n2) return NULL;
+            vec_push(&s->as.for_.vars, tok_name(n2));
+        }
+    }
     s->as.for_.var_line = name->line;
     s->as.for_.var_col = name->col;
     if (!expect(p, TOK_IN, "'in'")) return NULL;

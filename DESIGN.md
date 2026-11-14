@@ -416,7 +416,7 @@ Every phase produces a working language.
 |---|---|---|---|
 | **1** ✅ | Lexer, parser, type inference, functions, structs, control flow, `int/float/bool/txt` | Stack + compiler-inserted refcounting for text | C |
 | **2** ✅ | `list`, `dict`, enums + `match`, `T?`, `T!`, interfaces, modules | Copy-on-write for lists and dicts ✅; + ownership and moves (fewer refcount operations) | C |
-| **3** 🟡 | Generics by default ✅, comprehensions ✅, lambdas, standard library basics | + Inferred regions, `with arena` | C |
+| **3** 🟡 | Generics by default ✅, comprehensions ✅, tuples ✅, lambdas, standard library basics | + Inferred regions, `with arena` | C |
 | **4** | `--explain`, compile-time execution, `unsafe` | + Reuse analysis | C |
 | **5** | Automatic SoA layout, field reordering, SIMD | | C |
 | **6** | Native backend | | NASM x86-64 |
@@ -548,3 +548,5 @@ inside a larger expression, flow-sensitive unwrapping (`if not p: return`).
 | 50 | Built-in names | Local variables may shadow built-in functions (`sum`, `max`, `input`) | Python allows it; these are common variable names |
 | 51 | Generic functions | Untyped parameters make a function generic; one compiled copy per type combination; the body is checked per use; without `->` the return type comes from the returns | The design's `fn add(a, b)` with C speed; inference keeps it Python-light |
 | 52 | Comprehensions | `[e for x in xs if c]` and `{k: v for ...}` with any number of `for`/`if` clauses; the loop variable is local to the comprehension | Python's syntax; compiled as a plain loop, so no overhead |
+| 53 | Tuples | `(int, txt)`; `return a, b`; `a, b = ...` unpacks (new names are immutable unless `var a, b = ...`); constant positions `t[0]`; immutable | Multiple returns and swaps the Python way; fixed positions keep them as cheap as a struct |
+| 54 | Pair helpers | `enumerate(xs)`, `zip(xs, ys)` and `d.items()` return lists of tuples | Familiar; compose with `for a, b in` |

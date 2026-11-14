@@ -126,6 +126,7 @@ static const char *ctype(Gen *g, Type *t) {
     case TY_OPTIONAL: return opt_name(g, t);
     case TY_RESULT: return type_tag(g, t);
     case TY_DICT:
+    case TY_TUPLE:
     case TY_INTERFACE: return type_tag(g, t);
     case TY_ERRVAL: return "msr_txt";
     case TY_VOID: return "void";
@@ -161,6 +162,14 @@ static const char *type_tag(Gen *g, Type *t) {
     case TY_ERRVAL: return "err";
     case TY_DICT: return F("D_%s__%s", type_tag(g, t->key), type_tag(g, t->elem));
     case TY_INTERFACE: return mangle(g, "I_", qual(g, t->iface->mod, t->iface->name));
+    case TY_TUPLE: { /* (int, txt) -> T2_i64_txt */
+        StrBuf sb = {0};
+        sb_printf(&sb, "T%d", t->nelems);
+        for (int i = 0; i < t->nelems; i++) sb_printf(&sb, "_%s", type_tag(g, t->elems[i]));
+        const char *r = arena_strndup(g->arena, sb_cstr(&sb), sb.len);
+        sb_free(&sb);
+        return r;
+    }
     default: return "unknown";
     }
 }
@@ -231,7 +240,8 @@ static const char *c_string(Gen *g, const char *s, int n) {
 
 static void emit_retain(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT || t->kind == TY_ERRVAL) emit(g, "msr_txt_retain(%s);", lv);
-    else if (t->kind == TY_RESULT || t->kind == TY_DICT || t->kind == TY_INTERFACE) emit(g, "%s__retain(&%s);", ctype(g, t), lv);
+    else if (t->kind == TY_RESULT || t->kind == TY_DICT || t->kind == TY_INTERFACE || (t->kind == TY_TUPLE && type_is_managed(t)))
+        emit(g, "%s__retain(&%s);", ctype(g, t), lv);
     else if (t->kind == TY_LIST) emit(g, "%s__retain(&%s);", list_name(g, t), lv);
     else if (t->kind == TY_OPTIONAL && type_is_managed(t)) emit(g, "%s__retain(&%s);", opt_name(g, t), lv);
     else if (t->kind == TY_STRUCT && t->decl->is_managed) emit(g, "%s__retain(&%s);", struct_name(g, t->decl), lv);
@@ -240,7 +250,8 @@ static void emit_retain(Gen *g, Type *t, const char *lv) {
 
 static void emit_release(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT || t->kind == TY_ERRVAL) emit(g, "msr_txt_release(%s);", lv);
-    else if (t->kind == TY_RESULT || t->kind == TY_DICT || t->kind == TY_INTERFACE) emit(g, "%s__release(&%s);", ctype(g, t), lv);
+    else if (t->kind == TY_RESULT || t->kind == TY_DICT || t->kind == TY_INTERFACE || (t->kind == TY_TUPLE && type_is_managed(t)))
+        emit(g, "%s__release(&%s);", ctype(g, t), lv);
     else if (t->kind == TY_LIST) emit(g, "%s__release(&%s);", list_name(g, t), lv);
     else if (t->kind == TY_OPTIONAL && type_is_managed(t)) emit(g, "%s__release(&%s);", opt_name(g, t), lv);
     else if (t->kind == TY_STRUCT && t->decl->is_managed) emit(g, "%s__release(&%s);", struct_name(g, t->decl), lv);
@@ -256,7 +267,8 @@ static const char *eq_code(Gen *g, Type *t, const char *a, const char *b) {
     case TY_LIST: return F("%s__eq(&%s, &%s)", list_name(g, t), a, b);
     case TY_ENUM: return F("%s__eq(&%s, &%s)", enum_name(g, t->enum_decl), a, b);
     case TY_OPTIONAL: return F("%s__eq(&%s, &%s)", opt_name(g, t), a, b);
-    case TY_DICT: return F("%s__eq(&%s, &%s)", ctype(g, t), a, b);
+    case TY_DICT:
+    case TY_TUPLE: return F("%s__eq(&%s, &%s)", ctype(g, t), a, b);
     default: return F("(%s == %s)", a, b);
     }
 }
@@ -366,6 +378,10 @@ static bool has_call(Expr *e) {
     case EX_COND: return has_call(e->as.cond.cond) || has_call(e->as.cond.then) || has_call(e->as.cond.els);
     case EX_FIELD: return has_call(e->as.field.object);
     case EX_BOX: return has_call(e->as.box.operand);
+    case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++)
+            if (has_call(e->as.list.items.items[i])) return true;
+        return false;
     case EX_COMP: return true; /* runs a loop */
     case EX_INDEX: return has_call(e->as.index.object) || has_call(e->as.index.index);
     case EX_RANGE: return has_call(e->as.range.lo) || has_call(e->as.range.hi);
@@ -496,6 +512,7 @@ static void gen_append(Gen *g, const char *sbp, const char *code, Type *t, const
     case TY_LIST: emit(g, "%s__repr(%s, &%s);", list_name(g, t), sbp, code); break;
     case TY_ENUM: emit(g, "%s__repr(%s, &%s);", enum_name(g, t->enum_decl), sbp, code); break;
     case TY_DICT:
+    case TY_TUPLE:
     case TY_INTERFACE: emit(g, "%s__repr(%s, &%s);", ctype(g, t), sbp, code); break;
     case TY_OPTIONAL:
         emit(g, "if ((%s).has) {", code);
@@ -708,6 +725,48 @@ static CVal gen_builtin(Gen *g, Expr *e) {
     case BI_SUM: {
         CVal v = gen_expr(g, a0);
         return hoist(g, e->type, F("%s__sum(%s, %d)", list_name(g, a0->type), v.code, line), false);
+    }
+    case BI_ENUMERATE:
+    case BI_ZIP:
+    case BI_ITEMS: { /* build a list of tuples */
+        Type *lt = e->type, *tt = lt->elem;
+        const char *L = ctype(g, lt), *T = ctype(g, tt);
+        Builtin b = e->as.call.builtin;
+        Expr *x = b == BI_ITEMS ? recv : a0;
+        CVal xs = materialize(g, gen_expr(g, x), x->type);
+        if (!xs.stable) xs = hoist(g, x->type, xs.code, false);
+        CVal ys = {NULL, false, true};
+        if (b == BI_ZIP) {
+            Expr *y = e->as.call.args.items[1].value;
+            ys = materialize(g, gen_expr(g, y), y->type);
+            if (!ys.stable) ys = hoist(g, y->type, ys.code, false);
+        }
+        const char *r = new_tmp(g), *i = new_tmp(g), *t = new_tmp(g);
+        emit(g, "%s %s = {NULL};", L, r);
+        if (b == BI_ITEMS) {
+            emit(g, "for (int64_t %s = 0; %s.b && %s < %s.b->n; %s++) {", i, xs.code, i, xs.code, i);
+            g->indent++;
+            emit(g, "if (!%s.b->e[%s].alive) continue;", xs.code, i);
+            emit(g, "%s %s = { %s.b->e[%s].key, %s.b->e[%s].val };", T, t, xs.code, i, xs.code, i);
+        } else if (b == BI_ENUMERATE) {
+            emit(g, "for (int64_t %s = 0; %s < %s__len(%s); %s++) {", i, i, ctype(g, x->type), xs.code, i);
+            g->indent++;
+            emit(g, "%s %s = { %s, %s.b->data[%s] };", T, t, i, xs.code, i);
+        } else {
+            Expr *y = e->as.call.args.items[1].value;
+            emit(g, "for (int64_t %s = 0; %s < %s__len(%s) && %s < %s__len(%s); %s++) {", i, i, ctype(g, x->type), xs.code, i,
+                 ctype(g, y->type), ys.code, i);
+            g->indent++;
+            emit(g, "%s %s = { %s.b->data[%s], %s.b->data[%s] };", T, t, xs.code, i, ys.code, i);
+        }
+        emit_retain(g, tt, t);
+        emit(g, "%s__push(&%s, %s);", L, r, t);
+        g->indent--;
+        emit(g, "}");
+        Owned o = {r, lt};
+        vec_push(&g->temps, o);
+        CVal res = {r, true, true};
+        return res;
     }
     case BI_GET:
     case BI_KEYS:
@@ -988,6 +1047,31 @@ static CVal gen_expr(Gen *g, Expr *e) {
         if (e->type->kind == TY_VOID) return val("", true);
         return val(F("(%s).val", r.code), true); /* borrowed from the result temporary */
     }
+    case EX_TUPLE: { /* (a, b) -> (T2_..){ a, b }, elements moved in */
+        Type *t = e->type;
+        int n = e->as.list.items.len;
+        StrBuf init = {0};
+        sb_printf(&init, "(%s){ ", ctype(g, t));
+        for (int i = 0; i < n; i++) {
+            Expr *it = e->as.list.items.items[i];
+            bool later = false;
+            for (int k = i + 1; k < n; k++) later |= has_call(e->as.list.items.items[k]);
+            const char *code;
+            if (type_is_managed(t->elems[i])) {
+                code = cast(g, gen_owned(g, it), it->type, t->elems[i]);
+                code = hoist(g, t->elems[i], code, false).code; /* owned, not registered */
+            } else {
+                CVal v = gen_expr(g, it);
+                if (later) v = materialize(g, v, it->type);
+                code = cast(g, v.code, it->type, t->elems[i]);
+            }
+            sb_printf(&init, "%s%s", i ? ", " : "", code);
+        }
+        sb_puts(&init, " }");
+        CVal r = hoist(g, t, F("%s", sb_cstr(&init)), true);
+        sb_free(&init);
+        return r;
+    }
     case EX_COMP: { /* the checker made the loop; run it into the hidden result */
         Local *res = e->as.comp.result;
         const char *r = local_name(g, res);
@@ -1066,7 +1150,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
         }
         if (ot->kind == TY_LIST && op == TOK_PLUS)
             return hoist(g, ot, F("%s__concat(%s, %s)", list_name(g, ot), lv.code, rv.code), true);
-        if ((ot->kind == TY_LIST || ot->kind == TY_STRUCT || ot->kind == TY_ENUM || ot->kind == TY_DICT) &&
+        if ((ot->kind == TY_LIST || ot->kind == TY_STRUCT || ot->kind == TY_ENUM || ot->kind == TY_DICT || ot->kind == TY_TUPLE) &&
             (op == TOK_EQEQ || op == TOK_BANGEQ)) {
             const char *eq = eq_code(g, ot, lv.code, rv.code);
             return val(op == TOK_EQEQ ? eq : F("(!%s)", eq), false);
@@ -1091,6 +1175,8 @@ static CVal gen_expr(Gen *g, Expr *e) {
     case EX_INDEX: {
         Expr *obj = e->as.index.object, *ix = e->as.index.index;
         CVal o = gen_expr(g, obj);
+        if (obj->type->kind == TY_TUPLE)
+            return val(F("(%s).f%llu", o.code, (unsigned long long)ix->as.int_lit.value), false);
         if (obj->type->kind == TY_DICT) {
             if (has_call(ix)) o = materialize(g, o, obj->type);
             CVal k = gen_expr(g, ix);
@@ -1513,6 +1599,30 @@ static void gen_stmt(Gen *g, Stmt *s) {
         return;
     }
     switch (s->kind) {
+    case ST_UNPACK: { /* evaluate the whole right side first, then assign: a, b = b, a works */
+        int m = stmt_begin(g);
+        Expr *v = s->as.unpack.value;
+        Type *t = v->type;
+        CVal src = materialize(g, gen_expr(g, v), t);
+        if (!src.stable) src = hoist(g, t, src.code, false);
+        for (int i = 0; i < s->as.unpack.names.len; i++) {
+            Local *l = s->as.unpack.locals ? s->as.unpack.locals[i] : NULL;
+            if (!l) continue;
+            const char *field = F("(%s).f%d", src.code, i);
+            const char *name = local_name(g, l);
+            if (s->as.unpack.declares[i]) {
+                emit(g, "%s %s = %s;", ctype(g, l->type), name, field);
+                emit_retain(g, l->type, name);
+            } else {
+                store_into(g, l->by_ref ? F("(*%s)", name) : name, l->type, field, t->elems[i], false, false);
+            }
+        }
+        stmt_end(g, m);
+        for (int i = 0; i < s->as.unpack.names.len; i++)
+            if (s->as.unpack.locals && s->as.unpack.locals[i] && s->as.unpack.declares[i])
+                add_local(g, local_name(g, s->as.unpack.locals[i]), s->as.unpack.locals[i]->type);
+        break;
+    }
     case ST_COMP_PUSH: {
         int m = stmt_begin(g);
         Local *res = s->as.push.target;
@@ -1663,7 +1773,7 @@ static void emit_type_def(Gen *g, Type *t, TypeList *done);
 static void emit_field_deps(Gen *g, FieldList *fields, TypeList *done) {
     for (int i = 0; i < fields->len; i++) {
         Type *ft = fields->items[i].type;
-        if (ft->kind == TY_STRUCT || ft->kind == TY_ENUM || ft->kind == TY_OPTIONAL) emit_type_def(g, ft, done);
+        if (ft->kind == TY_STRUCT || ft->kind == TY_ENUM || ft->kind == TY_OPTIONAL || ft->kind == TY_TUPLE) emit_type_def(g, ft, done);
     }
 }
 
@@ -1678,16 +1788,27 @@ static void emit_type_def(Gen *g, Type *t, TypeList *done) {
     for (int i = 0; i < done->len; i++)
         if (done->items[i] == t) return;
     vec_push(done, t);
+    if (t->kind == TY_TUPLE) {
+        for (int i = 0; i < t->nelems; i++) {
+            Type *e = t->elems[i];
+            if (e->kind == TY_STRUCT || e->kind == TY_ENUM || e->kind == TY_OPTIONAL || e->kind == TY_TUPLE) emit_type_def(g, e, done);
+        }
+        StrBuf sb = {0};
+        for (int i = 0; i < t->nelems; i++) sb_printf(&sb, " %s f%d;", ctype(g, t->elems[i]), i);
+        emit(g, "struct %s {%s };", ctype(g, t), sb_cstr(&sb));
+        sb_free(&sb);
+        return;
+    }
     if (t->kind == TY_RESULT) { /* T! = { ok, val | err } */
         Type *e = t->elem;
-        if (e->kind == TY_STRUCT || e->kind == TY_ENUM || e->kind == TY_OPTIONAL) emit_type_def(g, e, done);
+        if (e->kind == TY_STRUCT || e->kind == TY_ENUM || e->kind == TY_OPTIONAL || e->kind == TY_TUPLE) emit_type_def(g, e, done);
         if (e->kind == TY_VOID) emit(g, "struct %s { bool ok; msr_txt err; };", ctype(g, t));
         else emit(g, "struct %s { bool ok; %s val; msr_txt err; };", ctype(g, t), ctype(g, e));
         return;
     }
     if (t->kind == TY_OPTIONAL) { /* T? = { has, val } */
         Type *e = t->elem;
-        if (e->kind == TY_STRUCT || e->kind == TY_ENUM) emit_type_def(g, e, done);
+        if (e->kind == TY_STRUCT || e->kind == TY_ENUM || e->kind == TY_TUPLE) emit_type_def(g, e, done);
         emit(g, "struct %s { bool has; %s val; };", opt_name(g, t), ctype(g, e));
         return;
     }
@@ -1754,6 +1875,51 @@ static void emit_result_helpers(Gen *g, Type *t, bool protos_only) {
         }
         g->indent--;
         emit(g, "}");
+    }
+}
+
+static void emit_tuple_helpers(Gen *g, Type *t, bool protos_only) {
+    const char *T = ctype(g, t);
+    if (type_is_managed(t)) {
+        const char *ops[2] = {"retain", "release"};
+        for (int k = 0; k < 2; k++) {
+            if (protos_only) {
+                emit(g, "static void %s__%s(%s *p);", T, ops[k], T);
+                continue;
+            }
+            emit(g, "static void %s__%s(%s *p) {", T, ops[k], T);
+            g->indent++;
+            for (int i = 0; i < t->nelems; i++) {
+                const char *f = F("p->f%d", i);
+                if (k == 0) emit_retain(g, t->elems[i], f);
+                else emit_release(g, t->elems[i], f);
+            }
+            g->indent--;
+            emit(g, "}");
+        }
+    }
+    if (protos_only) {
+        emit(g, "static void %s__repr(msr_sb *sb, const %s *p);", T, T);
+        if (type_is_comparable(t)) emit(g, "static bool %s__eq(const %s *a, const %s *b);", T, T, T);
+        return;
+    }
+    emit(g, "static void %s__repr(msr_sb *sb, const %s *p) {", T, T);
+    g->indent++;
+    emit(g, "msr_sb_putc(sb, '(');");
+    for (int i = 0; i < t->nelems; i++) {
+        if (i) emit(g, "msr_sb_cstr(sb, \", \");");
+        gen_append(g, "sb", F("p->f%d", i), t->elems[i], NULL, true);
+    }
+    emit(g, "msr_sb_putc(sb, ')');");
+    g->indent--;
+    emit(g, "}");
+    if (type_is_comparable(t)) {
+        StrBuf sb = {0};
+        sb_puts(&sb, "return true");
+        for (int i = 0; i < t->nelems; i++)
+            sb_printf(&sb, " && %s", eq_code(g, t->elems[i], F("a->f%d", i), F("b->f%d", i)));
+        emit(g, "static bool %s__eq(const %s *a, const %s *b) { %s; }", T, T, T, sb_cstr(&sb));
+        sb_free(&sb);
     }
 }
 
@@ -2523,6 +2689,8 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     int nlists = list_type_count();
     int nopts = option_type_count();
     int nres = result_type_count();
+    int ntup = tuple_type_count();
+    for (int i = 0; i < ntup; i++) emit(g, "typedef struct %s %s;", ctype(g, tuple_type_at(i)), ctype(g, tuple_type_at(i)));
     int ndicts = dict_type_count();
     for (int i = 0; i < m->ifaces.len; i++) {
         const char *I = ctype(g, m->ifaces.items[i]->type);
@@ -2547,6 +2715,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < m->enums.len; i++) emit_type_def(g, m->enums.items[i]->type, &done);
     for (int i = 0; i < nopts; i++) emit_type_def(g, option_type_at(i), &done);
     for (int i = 0; i < nres; i++) emit_type_def(g, result_type_at(i), &done);
+    for (int i = 0; i < ntup; i++) emit_type_def(g, tuple_type_at(i), &done);
     vec_free(&done);
     for (int i = 0; i < nlists; i++) {
         Type *lt = list_type_at(i);
@@ -2587,6 +2756,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < m->enums.len; i++) emit_enum_protos(g, m->enums.items[i]);
     for (int i = 0; i < nopts; i++) emit_option_protos(g, option_type_at(i));
     for (int i = 0; i < nres; i++) emit_result_helpers(g, result_type_at(i), true);
+    for (int i = 0; i < ntup; i++) emit_tuple_helpers(g, tuple_type_at(i), true);
     for (int i = 0; i < nlists; i++) emit_list_protos(g, list_type_at(i));
     for (int i = 0; i < ndicts; i++) emit_dict_protos(g, dict_type_at(i));
     for (int i = 0; i < m->ifaces.len; i++) {
@@ -2606,6 +2776,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < m->enums.len; i++) emit_enum_helpers(g, m->enums.items[i]);
     for (int i = 0; i < nopts; i++) emit_option_helpers(g, option_type_at(i));
     for (int i = 0; i < nres; i++) emit_result_helpers(g, result_type_at(i), false);
+    for (int i = 0; i < ntup; i++) emit_tuple_helpers(g, tuple_type_at(i), false);
     for (int i = 0; i < nlists; i++) emit_list_helpers(g, list_type_at(i));
     for (int i = 0; i < ndicts; i++) emit_dict_helpers(g, dict_type_at(i));
     for (int i = 0; i < m->ifaces.len; i++) emit_iface_helpers(g, m->ifaces.items[i]);
