@@ -108,13 +108,15 @@ Naive recursive `fib(35)` on the development machine:
   in one go, and the compiler proves nothing escapes)
 - **Standard library** written in Messer: `math`, `text`, `fs`, `time`,
   `random`, `sys`; `extern fn` calls C directly
+- **`unsafe:`** when you want C: `alloc[u8](4096)`, `free`, raw `p[i]`, buffers
+  for C functions, no bounds or overflow checks; pointers can't escape the block
 - **`--explain`:** `messer explain app.msr` shows, line by line, what was moved,
   shared, boxed or computed at compile time, and why
 - **Helpful errors:** every error points at the code (in the right file) and many
   suggest the fix
 
-Coming next (see [DESIGN.md](DESIGN.md) §9): `unsafe` and borrows, inferred
-regions, then struct-of-arrays layout and SIMD (phase 5) and a native backend.
+Coming next (see [DESIGN.md](DESIGN.md) §9): regions the compiler picks by
+itself, then struct-of-arrays layout and SIMD (phase 5) and a native backend.
 
 ## How memory works
 

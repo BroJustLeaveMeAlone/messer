@@ -1,0 +1,31 @@
+# Raw pointers stay inside unsafe blocks.
+
+fn f():
+    p = alloc[int](4)
+    free(p)
+
+struct Holder:
+    p: ptr[int]
+
+fn take(p: ptr[int]) -> int:
+    return 0
+
+fn borrow(x: &int) -> int:
+    return x
+
+unsafe:
+    q = alloc[txt](3)
+    r = alloc[int](3)
+    keep = [r]
+    g = fn() => r[0]
+    free(5)
+
+# expect-error: alloc[T](n) is only available inside an unsafe: block
+# expect-error: free() is only available inside an unsafe: block
+# expect-error: struct fields can't be raw pointers
+# expect-error: only extern functions can take raw pointers
+# expect-error: there are no &T types: parameters are already borrowed
+# expect-error: alloc[txt] isn't allowed
+# expect-error: raw pointers can't be stored in lists
+# expect-error: raw pointers (ptr[int]) can only be used inside an unsafe: block
+# expect-error: free() takes memory from alloc (a ptr), not int

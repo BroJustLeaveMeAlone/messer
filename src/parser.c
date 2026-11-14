@@ -1021,7 +1021,13 @@ static void parse_statement(Parser *p, Block *out) {
         compound = true;
         break;
     }
-    case TOK_UNSAFE: unsupported(p, t, "'unsafe' blocks", 4); break;
+    case TOK_UNSAFE: /* unsafe: block */
+        advance(p);
+        if (!expect(p, TOK_COLON, "':' after 'unsafe'")) break;
+        s = new_stmt(p, ST_UNSAFE, t->line, t->col);
+        parse_block(p, &s->as.unsafe.body);
+        compound = true;
+        break;
     case TOK_DEFER: { /* defer stmt   /   defer: block */
         advance(p);
         s = new_stmt(p, ST_DEFER, t->line, t->col);

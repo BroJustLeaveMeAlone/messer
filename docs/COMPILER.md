@@ -235,6 +235,32 @@ with a step use an overflow-safe loop.
 
 ---
 
+## 7a. `unsafe`
+
+- Parser: `unsafe:` → `ST_UNSAFE` with a block. Types: `ptr[T]` is `TY_PTR`
+  (interned by `ptr_of`), C type `T *`. `alloc[T](n)` is parsed as a call whose
+  callee is the index expression `alloc[T]`; `check_call` spots it
+  (`check_alloc`) and turns it into `BI_ALLOC` with the element type in
+  `call.conv`. `free` is an ordinary built-in name (`BI_FREE`).
+- Checker: `unsafe_depth` counts open blocks and is reset to 0 for every
+  function body, generic instance and lambda (unsafe is lexical). One wrapper
+  around `check_expr` enforces the containment rules for every expression: a
+  `ptr` value outside unsafe, or a type with a pointer inside it
+  (`ptr_nested`: lists, dicts, optionals, results, tuples, function types), is
+  an error. Signatures (only `extern fn` may take or return pointers), struct
+  and enum fields, and generic arguments are checked where they're declared.
+  `mutability` treats `p[i] = v` as a write through the pointer (allowed even
+  if `p` itself is immutable). `stmt_returns` / `has_break` look inside
+  `unsafe` and `with arena` blocks.
+- Codegen: `Gen.unsafe` is on while generating the block (and for its
+  `defer`s, which remember it in `DeferEntry`). Then `binop` emits
+  `(T)((uint64_t)a OP (uint64_t)b)` for `+ - *` (wrapping, no UB), unary minus
+  likewise, list reads use `L__at_raw` and writes `L__at_mut_raw` (copy on
+  write kept, bounds check dropped). `p[i]` is plain C indexing. `alloc` calls
+  `msr_raw_alloc` (calloc, panics on a negative count or out of memory) and
+  `free` calls `msr_raw_free`: raw memory is outside regions, reference
+  counting and the leak counter.
+
 ## 7b. Compile-time constants (`consteval.c`)
 
 After a successful check, `eval_consts` runs each constant's expression with a

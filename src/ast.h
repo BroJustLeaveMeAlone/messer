@@ -51,6 +51,7 @@ typedef enum {
     TY_INTERFACE,
     TY_TUPLE, /* (int, txt): elems */
     TY_FN,    /* fn(int, txt) -> bool: parameter types in elems, result in elem */
+    TY_PTR,   /* ptr[T]: a raw pointer to T (inside unsafe only); T in elem */
 } TypeKind;
 
 struct Type {
@@ -238,6 +239,8 @@ typedef enum {
     BI_FILTER,
     BI_ANY,
     BI_ALL,
+    BI_ALLOC, /* alloc[T](n), inside unsafe */
+    BI_FREE,  /* free(p), inside unsafe */
 } Builtin;
 
 struct Expr {
@@ -368,6 +371,7 @@ typedef enum {
     ST_UNPACK,    /* a, b = value   /   var a, b = value */
     ST_DEFER,     /* defer stmt  /  defer: block — runs when the enclosing block is left */
     ST_ARENA,     /* with arena: block — its allocations are freed together at the end */
+    ST_UNSAFE,    /* unsafe: block — raw pointers, no bounds or overflow checks */
 } StmtKind;
 
 /* match patterns:  _   Circle(r)   Shape.Circle(_)   Empty   42   -1   "quit"   true */
@@ -485,6 +489,9 @@ struct Stmt {
         struct {
             Block body;
         } arena;
+        struct {
+            Block body;
+        } unsafe;
     } as;
 };
 

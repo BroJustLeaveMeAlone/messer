@@ -68,7 +68,7 @@ static bool fields_comparable(FieldList *fields, int *visit) {
 
 bool type_is_comparable(const Type *t) {
     switch (t->kind) {
-    case TY_BOOL: case TY_INT: case TY_FLOAT: case TY_TXT: case TY_ERROR: case TY_ERRVAL:
+    case TY_BOOL: case TY_INT: case TY_FLOAT: case TY_TXT: case TY_ERROR: case TY_ERRVAL: case TY_PTR:
         return true;
     case TY_LIST:
     case TY_OPTIONAL:
@@ -265,6 +265,41 @@ Type *result_of(Type *inner) {
     return t;
 }
 
+static Vec(Type *) ptr_types;
+
+Type *ptr_of(Type *elem) {
+    for (int i = 0; i < ptr_types.len; i++)
+        if (ptr_types.items[i]->elem == elem) return ptr_types.items[i];
+    Type *t = xmalloc(sizeof(Type));
+    memset(t, 0, sizeof *t);
+    t->kind = TY_PTR;
+    t->elem = elem;
+    size_t n = strlen(elem->name) + 6;
+    char *name = xmalloc(n);
+    snprintf(name, n, "ptr[%s]", elem->name);
+    t->name = name;
+    vec_push(&ptr_types, t);
+    return t;
+}
+
+/* A raw pointer inside a list, dict, optional, result, tuple or function
+   type: never allowed (pointers stay in plain variables inside unsafe). */
+static bool ptr_nested(const Type *t) {
+    switch (t->kind) {
+    case TY_LIST: case TY_OPTIONAL: case TY_RESULT:
+        return t->elem->kind == TY_PTR || ptr_nested(t->elem);
+    case TY_DICT:
+        return t->key->kind == TY_PTR || t->elem->kind == TY_PTR || ptr_nested(t->key) || ptr_nested(t->elem);
+    case TY_TUPLE:
+    case TY_FN:
+        for (int i = 0; i < t->nelems; i++)
+            if (t->elems[i]->kind == TY_PTR || ptr_nested(t->elems[i])) return true;
+        return t->kind == TY_FN && t->elem && (t->elem->kind == TY_PTR || ptr_nested(t->elem));
+    default:
+        return false;
+    }
+}
+
 int result_type_count(void) { return result_types.len; }
 Type *result_type_at(int i) { return result_types.items[i]; }
 
@@ -290,7 +325,7 @@ static const struct {
 } builtin_fns[] = {
     {"print", BI_PRINT}, {"len", BI_LEN},       {"abs", BI_ABS},     {"min", BI_MIN},
     {"max", BI_MAX},     {"assert", BI_ASSERT}, {"input", BI_INPUT}, {"sum", BI_SUM},
-    {"enumerate", BI_ENUMERATE}, {"zip", BI_ZIP},
+    {"enumerate", BI_ENUMERATE}, {"zip", BI_ZIP}, {"free", BI_FREE},
 };
 
 static const struct {
@@ -415,6 +450,7 @@ typedef struct {
     int in_defer;        /* inside a defer block: no jumps out */
     struct LambdaCtx *lambda; /* the lambda being checked (innermost) */
     IntList arenas;           /* locals.len where each open `with arena` block starts */
+    int unsafe_depth;         /* inside unsafe: blocks */
     const char *n_self, *n_step, *n_main;
 } Checker;
 
@@ -728,7 +764,7 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
         return result_of(inner);
     }
     case TE_REF:
-        err(c, te->line, te->col, "borrow types (&T) arrive in phase 4");
+        err(c, te->line, te->col, "there are no &T types: parameters are already borrowed (no copy), so write the plain type");
         return &type_error;
     case TE_FN: {
         Type *ps[64];
@@ -761,6 +797,20 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
         Type *elem = resolve_value_type(c, te->args.items[0]);
         if (elem->kind == TY_ERROR) return &type_error;
         return list_of(elem);
+    }
+    if (te->name == intern_cstr("ptr")) {
+        if (te->args.len != 1) {
+            err(c, te->line, te->col, "ptr needs one element type, e.g. ptr[u8]");
+            return &type_error;
+        }
+        Type *elem = resolve_value_type(c, te->args.items[0]);
+        if (elem->kind == TY_ERROR) return &type_error;
+        if (type_is_managed(elem) || elem->kind == TY_PTR) {
+            err(c, te->args.items[0]->line, te->args.items[0]->col,
+                "ptr[%s] isn't allowed: raw memory holds numbers, bools and structs of them (not reference-counted values)", elem->name);
+            return &type_error;
+        }
+        return ptr_of(elem);
     }
     if (te->name == intern_cstr("dict")) {
         if (te->args.len != 2) {
@@ -1001,8 +1051,11 @@ static Mutability mutability(Checker *c, Expr *e, Local **root, bool *self_roote
     *root = NULL;
     *self_rooted = false;
     *name = NULL;
-    while (e->kind == EX_FIELD || e->kind == EX_INDEX)
+    while (e->kind == EX_FIELD || e->kind == EX_INDEX) {
+        if (e->kind == EX_INDEX && e->as.index.object->type && e->as.index.object->type->kind == TY_PTR)
+            return MUT_YES; /* p[i] = v writes the memory p points at, not p */
         e = e->kind == EX_FIELD ? e->as.field.object : e->as.index.object;
+    }
     if (e->kind != EX_NAME) return MUT_RVALUE;
     *name = e->as.name.name;
     switch (e->as.name.ref) {
@@ -1387,6 +1440,16 @@ static Type *check_builtin(Checker *c, Expr *e, Builtin b, Expr *recv) {
             }
         }
         return &type_void;
+    case BI_FREE: {
+        check_args_count(c, e, 1, 1, "free");
+        if (!c->unsafe_depth) err(c, e->line, e->col, "free() is only available inside an unsafe: block");
+        Type *t = arg_type(c, e, 0, NULL);
+        if (n == 1 && !is_error(t) && t->kind != TY_PTR) {
+            Expr *a = e->as.call.args.items[0].value;
+            err(c, a->line, a->col, "free() takes memory from alloc (a ptr), not %s; other values free themselves", t->name);
+        }
+        return &type_void;
+    }
     case BI_LEN: {
         check_args_count(c, e, 1, 1, "len");
         Type *t = arg_type(c, e, 0, NULL);
@@ -1814,6 +1877,8 @@ static Type *check_lambda(Checker *c, Expr *e, Type **want_params, int want_n, T
 
     FnDecl *saved_fn = c->fn;
     int saved_loops = c->loop_depth;
+    int saved_unsafe = c->unsafe_depth;
+    c->unsafe_depth = 0; /* the lambda may run outside the unsafe block */
     Expr *saved_allow = c->allow_result_for;
     LambdaCtx lc = {c->locals.len, e, saved_fn, c->lambda};
     c->lambda = &lc;
@@ -1829,6 +1894,7 @@ static Type *check_lambda(Checker *c, Expr *e, Type **want_params, int want_n, T
     c->lambda = lc.outer;
     c->fn = saved_fn;
     c->loop_depth = saved_loops;
+    c->unsafe_depth = saved_unsafe;
     c->allow_result_for = saved_allow;
 
     if (!fn->ret) fn->ret = is_error(bt) ? &type_error : bt;
@@ -1874,6 +1940,7 @@ static void check_instance_body(Checker *c, FnDecl *inst) {
     ModuleInfo *mod = c->cur_mod;
     bool in_const = c->in_const;
     int loop_depth = c->loop_depth;
+    int unsafe_depth = c->unsafe_depth;
     Expr *allow = c->allow_result_for;
     LocalList locals = c->locals;
     IntList scopes = c->scopes;
@@ -1897,6 +1964,7 @@ static void check_instance_body(Checker *c, FnDecl *inst) {
     c->scopes = scopes;
     c->loopvars = loopvars;
     c->fn = fn;
+    c->unsafe_depth = unsafe_depth;
     c->in_const = in_const;
     c->loop_depth = loop_depth;
     c->allow_result_for = allow;
@@ -1982,6 +2050,10 @@ static Type *check_generic_call(Checker *c, Expr *e, FnDecl *g) {
             enter_module(c, mod);
         }
         Type *t = check_expr(c, a->value, want);
+        if (t->kind == TY_PTR) {
+            err(c, a->value->line, a->value->col, "raw pointers can only be passed to extern functions");
+            t = &type_error;
+        }
         if (is_error(t)) return &type_error;
         if (t->kind == TY_VOID) {
             err(c, a->value->line, a->value->col, "this doesn't produce a value to pass to %s()", g->name);
@@ -1999,6 +2071,41 @@ static Type *check_generic_call(Checker *c, Expr *e, FnDecl *g) {
         return &type_error;
     }
     return inst->ret;
+}
+
+/* alloc[T](n): n zeroed T values of raw memory (unsafe only). */
+static Type *check_alloc(Checker *c, Expr *e) {
+    Expr *te_expr = e->as.call.callee->as.index.index;
+    e->as.call.kind = CALL_BUILTIN;
+    e->as.call.builtin = BI_ALLOC;
+    if (!c->unsafe_depth) err(c, e->line, e->col, "alloc[T](n) is only available inside an unsafe: block");
+    if (te_expr->kind != EX_NAME) {
+        err(c, te_expr->line, te_expr->col, "alloc needs a type name, e.g. alloc[u8](1024)");
+        return &type_error;
+    }
+    TypeExpr te = {0};
+    te.kind = TE_NAME;
+    te.line = te_expr->line;
+    te.col = te_expr->col;
+    te.name = te_expr->as.name.name;
+    te.qualifier = te_expr->as.name.module ? te_expr->as.name.module->name : NULL;
+    Type *elem = resolve_value_type(c, &te);
+    if (is_error(elem)) return &type_error;
+    if (type_is_managed(elem)) {
+        err(c, te_expr->line, te_expr->col,
+            "alloc[%s] isn't allowed: raw memory holds numbers, bools and structs of them (not reference-counted values)", elem->name);
+        return &type_error;
+    }
+    e->as.call.conv = elem;
+    if (e->as.call.args.len != 1) {
+        err(c, e->line, e->col, "alloc[%s]() takes one argument: how many values", elem->name);
+        for (int i = 0; i < e->as.call.args.len; i++) check_expr(c, e->as.call.args.items[i].value, NULL);
+        return &type_error;
+    }
+    Expr *n = e->as.call.args.items[0].value;
+    Type *nt = check_expr(c, n, &type_i64);
+    if (!is_error(nt) && nt->kind != TY_INT) err(c, n->line, n->col, "alloc's count must be an integer, not %s", nt->name);
+    return ptr_of(elem);
 }
 
 static Type *check_call(Checker *c, Expr *e) {
@@ -2159,6 +2266,10 @@ static Type *check_call(Checker *c, Expr *e) {
         return &type_error;
     }
 
+    if (callee->kind == EX_INDEX && callee->as.index.object->kind == EX_NAME &&
+        callee->as.index.object->as.name.name == intern_cstr("alloc") && !find_local(c, intern_cstr("alloc")))
+        return check_alloc(c, e);
+
     Type *ct = check_expr(c, callee, NULL); /* make_adder(2)(3) */
     if (ct->kind == TY_FN) return check_value_call(c, e, ct);
     if (!is_error(ct)) err(c, e->line, e->col, "this can't be called");
@@ -2237,7 +2348,24 @@ static bool fn_can_fail(Checker *c) {
     return fn && ((fn->ret && fn->ret->kind == TY_RESULT) || fn->is_script || fn == c->mod->main);
 }
 
+static Type *check_expr_inner(Checker *c, Expr *e, Type *expected);
+
+/* Every expression: raw pointers only inside unsafe, and never inside other values. */
 static Type *check_expr(Checker *c, Expr *e, Type *expected) {
+    Type *t = check_expr_inner(c, e, expected);
+    if (!t) return t;
+    if (t->kind == TY_PTR && !c->unsafe_depth) {
+        err(c, e->line, e->col, "raw pointers (%s) can only be used inside an unsafe: block", t->name);
+        return set(e, &type_error);
+    }
+    if (ptr_nested(t)) {
+        err(c, e->line, e->col, "raw pointers can't be stored in lists, dicts, tuples, optionals or functions (%s)", t->name);
+        return set(e, &type_error);
+    }
+    return t;
+}
+
+static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
     if (expected && expected->kind == TY_OPTIONAL && e->kind != EX_NONE && e->kind != EX_COND)
         expected = expected->elem; /* x: u8? = 200 */
     switch (e->kind) {
@@ -2473,6 +2601,15 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
         if (is_error(ot)) {
             if (ix->kind != EX_RANGE) check_expr(c, ix, NULL);
             return set(e, &type_error);
+        }
+        if (ot->kind == TY_PTR) { /* p[i]: raw, unchecked */
+            if (ix->kind == EX_RANGE) {
+                err(c, ix->line, ix->col, "raw pointers can't be sliced");
+                return set(e, &type_error);
+            }
+            Type *it = check_expr(c, ix, &type_i64);
+            if (!is_error(it) && it->kind != TY_INT) err(c, ix->line, ix->col, "a pointer index must be an integer, not %s", it->name);
+            return set(e, ot->elem);
         }
         if (ot->kind == TY_TUPLE) { /* t[0]: the position must be a number written in the code */
             if (ix->kind != EX_INT) {
@@ -2774,6 +2911,8 @@ static bool has_break(const Block *b) {
         if (s->kind == ST_MATCH)
             for (int j = 0; j < s->as.match.arms.len; j++)
                 if (has_break(&s->as.match.arms.items[j].body)) return true;
+        if (s->kind == ST_UNSAFE && has_break(&s->as.unsafe.body)) return true;
+        if (s->kind == ST_ARENA && has_break(&s->as.arena.body)) return true;
     }
     return false;
 }
@@ -2796,6 +2935,8 @@ static bool stmt_returns(const Stmt *s) {
         for (int i = 0; i < s->as.match.arms.len; i++)
             if (!block_returns(&s->as.match.arms.items[i].body)) return false;
         return true;
+    case ST_UNSAFE: return block_returns(&s->as.unsafe.body);
+    case ST_ARENA: return block_returns(&s->as.arena.body);
     default:
         return false;
     }
@@ -3289,6 +3430,11 @@ static void check_stmt(Checker *c, Stmt *s) {
         check_block(c, &s->as.arena.body);
         c->arenas.len--;
         break;
+    case ST_UNSAFE:
+        c->unsafe_depth++;
+        check_block(c, &s->as.unsafe.body);
+        c->unsafe_depth--;
+        break;
     case ST_DEFER: {
         if (c->in_defer) {
             err(c, s->line, s->col, "defer can't be used inside another defer");
@@ -3563,18 +3709,28 @@ static void check_signature(Checker *c, FnDecl *fn) {
     if (fn->is_extern) {
         for (int i = 0; i < fn->params.len; i++) {
             Type *t = fn->params.items[i].local->type;
-            if (!is_error(t) && !type_is_numeric(t) && t->kind != TY_BOOL && t->kind != TY_TXT)
+            if (!is_error(t) && !type_is_numeric(t) && t->kind != TY_BOOL && t->kind != TY_TXT && t->kind != TY_PTR)
                 err(c, fn->params.items[i].line, fn->params.items[i].col,
-                    "extern functions take numbers, bool or txt, not %s", t->name);
+                    "extern functions take numbers, bool, txt or ptr[T], not %s", t->name);
         }
         Type *r = fn->ret;
-        if (!is_error(r) && r->kind != TY_VOID && !type_is_numeric(r) && r->kind != TY_BOOL && r->kind != TY_TXT)
-            err(c, fn->line, fn->col, "extern functions return numbers, bool, txt or nothing, not %s", r->name);
+        if (!is_error(r) && r->kind != TY_VOID && !type_is_numeric(r) && r->kind != TY_BOOL && r->kind != TY_TXT && r->kind != TY_PTR)
+            err(c, fn->line, fn->col, "extern functions return numbers, bool, txt, ptr[T] or nothing, not %s", r->name);
+    } else {
+        for (int i = 0; i < fn->params.len; i++) {
+            Type *t = fn->params.items[i].local->type;
+            if (t->kind == TY_PTR || ptr_nested(t))
+                err(c, fn->params.items[i].line, fn->params.items[i].col,
+                    "only extern functions can take raw pointers; keep ptr values inside the unsafe: block that made them");
+        }
+        if (fn->ret->kind == TY_PTR || ptr_nested(fn->ret))
+            err(c, fn->line, fn->col, "only extern functions can return raw pointers");
     }
 }
 
 static void check_fn_body(Checker *c, FnDecl *fn) {
     c->fn = fn;
+    c->unsafe_depth = 0; /* unsafe never reaches into another function */
     enter_module(c, fn->mod);
     c->locals.len = 0;
     c->scopes.len = 0;
@@ -3696,6 +3852,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     list_types.len = 0; /* list types belong to one compilation (they can point at its structs) */
     option_types.len = 0;
     result_types.len = 0;
+    ptr_types.len = 0;
     dict_types.len = 0;
     iface_impls.len = 0;
     tuple_types.len = 0;
@@ -3740,7 +3897,14 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     for (int i = 0; i < m->structs.len; i++) {
         StructDecl *sd = m->structs.items[i];
         enter_module(c, sd->mod);
-        for (int f = 0; f < sd->fields.len; f++) sd->fields.items[f].type = resolve_value_type(c, sd->fields.items[f].type_expr);
+        for (int f = 0; f < sd->fields.len; f++) {
+            Field *fd = &sd->fields.items[f];
+            fd->type = resolve_value_type(c, fd->type_expr);
+            if (fd->type->kind == TY_PTR || ptr_nested(fd->type)) {
+                err(c, fd->line, fd->col, "struct fields can't be raw pointers (they only live inside unsafe: blocks)");
+                fd->type = &type_error;
+            }
+        }
         for (int k = 0; k < sd->methods.len; k++) check_signature(c, sd->methods.items[k]);
     }
     for (int i = 0; i < m->enums.len; i++) {
@@ -3748,7 +3912,13 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
         enter_module(c, ed->mod);
         for (int v = 0; v < ed->variants.len; v++) {
             FieldList *fl = &ed->variants.items[v].fields;
-            for (int f = 0; f < fl->len; f++) fl->items[f].type = resolve_value_type(c, fl->items[f].type_expr);
+            for (int f = 0; f < fl->len; f++) {
+                fl->items[f].type = resolve_value_type(c, fl->items[f].type_expr);
+                if (fl->items[f].type->kind == TY_PTR || ptr_nested(fl->items[f].type)) {
+                    err(c, fl->items[f].line, fl->items[f].col, "enum data can't be raw pointers");
+                    fl->items[f].type = &type_error;
+                }
+            }
         }
     }
     for (int i = 0; i < m->ifaces.len; i++) {

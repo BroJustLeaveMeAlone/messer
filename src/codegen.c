@@ -49,10 +49,11 @@ typedef struct {
     Vec(Owned) locals; /* managed variables in scope, innermost last */
     Vec(int) scopes;   /* locals.len at the start of each open block */
     Vec(int) loops;    /* index into scopes of each enclosing loop body */
-    Vec(struct DeferEntry { Block *body; int scope; }) defers; /* pending defer blocks and their scope */
+    Vec(struct DeferEntry { Block *body; int scope; int unsafe; }) defers; /* pending defer blocks, their scope, unsafe or not */
     Vec(Local *) captures; /* inside a lambda: outside variables, read from env->cN */
     Vec(int) arena_scopes; /* scopes that are with-arena blocks */
     StrBuf *lambdas;       /* generated lambda functions (placed before the program's functions) */
+    int unsafe;            /* inside unsafe: no bounds or overflow checks */
     struct NoteList *notes; /* --explain: what the compiler decided, or NULL */
 } Gen;
 
@@ -175,6 +176,7 @@ static const char *ctype(Gen *g, Type *t) {
     case TY_TUPLE:
     case TY_FN:
     case TY_INTERFACE: return type_tag(g, t);
+    case TY_PTR: return F("%s *", ctype(g, t->elem));
     case TY_ERRVAL: return "msr_txt";
     case TY_VOID: return "void";
     case TY_BOOL: return "bool";
@@ -207,6 +209,7 @@ static const char *type_tag(Gen *g, Type *t) {
     case TY_OPTIONAL: return F("O_%s", type_tag(g, t->elem));
     case TY_RESULT: return t->elem->kind == TY_VOID ? "R_void" : F("R_%s", type_tag(g, t->elem));
     case TY_ERRVAL: return "err";
+    case TY_PTR: return F("P_%s", type_tag(g, t->elem));
     case TY_DICT: return F("D_%s__%s", type_tag(g, t->key), type_tag(g, t->elem));
     case TY_INTERFACE: return mangle(g, "I_", qual(g, t->iface->mod, t->iface->name));
     case TY_FN: { /* fn(int) -> bool -> F1_i64__bool */
@@ -549,6 +552,7 @@ static void scan_stmt(Scan *s, Stmt *st) {
         s->in_defer--;
         break;
     case ST_ARENA: scan_block(s, &st->as.arena.body); break;
+    case ST_UNSAFE: scan_block(s, &st->as.unsafe.body); break;
     default: break;
     }
     if (st->except) scan_block(s, &st->except->body);
@@ -647,7 +651,10 @@ static void unwind_to(Gen *g, int target) {
         for (int i = g->defers.len - 1; i >= 0; i--) {
             if (g->defers.items[i].scope != s) continue;
             emit(g, "{ /* defer */");
+            int was_unsafe = g->unsafe;
+            g->unsafe = g->defers.items[i].unsafe;
             gen_block(g, g->defers.items[i].body);
+            g->unsafe = was_unsafe;
             emit(g, "}");
         }
         int from = g->scopes.items[s];
@@ -758,6 +765,11 @@ static const char *local_ref(Gen *g, Local *l) {
    through at_mut, which makes a shared list buffer unique first (copy on write). */
 static const char *gen_lvalue(Gen *g, Expr *e) {
     if (e->kind == EX_FIELD) return F("(%s).%s", gen_lvalue(g, e->as.field.object), field_name(g, e->as.field.name));
+    if (e->kind == EX_INDEX && e->as.index.object->type->kind == TY_PTR) { /* p[i] = v */
+        CVal p = gen_expr(g, e->as.index.object);
+        CVal i = gen_expr(g, e->as.index.index);
+        return F("(%s)[%s]", p.code, cast(g, i.code, e->as.index.index->type, &type_i64));
+    }
     if (e->kind == EX_INDEX) {
         Expr *obj = e->as.index.object, *ix = e->as.index.index;
         const char *base = gen_lvalue(g, obj);
@@ -767,6 +779,7 @@ static const char *gen_lvalue(Gen *g, Expr *e) {
         }
         CVal i = gen_expr(g, ix);
         if (!i.stable) i = hoist(g, &type_i64, cast(g, i.code, ix->type, &type_i64), false);
+        if (g->unsafe) return F("(*%s__at_mut_raw(&%s, %s))", list_name(g, obj->type), base, cast(g, i.code, ix->type, &type_i64));
         return F("(*%s__at_mut(&%s, %s, %d))", list_name(g, obj->type), base, cast(g, i.code, ix->type, &type_i64), e->line);
     }
     switch (e->as.name.ref) {
@@ -792,6 +805,8 @@ static const char *binop(Gen *g, TokenKind op, Type *ot, const char *a, const ch
     bool istxt = ot->kind == TY_TXT;
     const char *s = (isint || ot->kind == TY_FLOAT) ? tsuffix(g, ot) : "";
     bool f32 = ot->kind == TY_FLOAT && ot->bits == 32;
+    if (g->unsafe && isint && (op == TOK_PLUS || op == TOK_MINUS || op == TOK_STAR)) /* unchecked: wraps around */
+        return F("((%s)((uint64_t)(%s) %s (uint64_t)(%s)))", ctype(g, ot), a, op == TOK_PLUS ? "+" : op == TOK_MINUS ? "-" : "*", b);
     switch (op) {
     case TOK_PLUS:
         if (istxt) return F("msr_txt_concat(%s, %s)", a, b);
@@ -1053,6 +1068,17 @@ static CVal gen_builtin(Gen *g, Expr *e) {
             gen_append(g, F("&%s", sb), vals[i].code, exprs[i]->type, NULL, false);
         }
         emit(g, "msr_sb_println(&%s);", sb);
+        return val("", true);
+    }
+    case BI_ALLOC: {
+        Type *et = e->as.call.conv;
+        CVal nv = gen_expr(g, a0);
+        note(g, line, "alloc[%s]: raw memory (zeroed, not reference counted): free it yourself", et->name);
+        return hoist(g, e->type, F("((%s *)msr_raw_alloc((int64_t)(%s), sizeof(%s), %d))", ctype(g, et), nv.code, ctype(g, et), line), false);
+    }
+    case BI_FREE: {
+        CVal p = gen_expr(g, a0);
+        emit(g, "msr_raw_free(%s);", p.code);
         return val("", true);
     }
     case BI_LEN: {
@@ -1420,6 +1446,7 @@ static void gen_lambda_fn(Gen *g, Expr *e) {
     g->indent = 0;
     g->fn = fn;
     g->tmp = 0;
+    g->unsafe = 0; /* a lambda may run outside the unsafe block it was made in */
     memset(&g->temps, 0, sizeof g->temps);
     memset(&g->locals, 0, sizeof g->locals);
     memset(&g->scopes, 0, sizeof g->scopes);
@@ -1637,6 +1664,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
         const char *c = cast(g, v.code, x->type, e->type);
         switch (e->as.unary.op) {
         case TOK_MINUS:
+            if (e->type->kind == TY_INT && g->unsafe) return val(F("((%s)(0 - (uint64_t)(%s)))", ctype(g, e->type), c), false);
             if (e->type->kind == TY_INT) return val(F("msr_neg_%s(%s, %d)", tsuffix(g, e->type), c, e->line), false);
             return val(F("(-%s)", c), false);
         case TOK_PLUS: return val(c, v.stable);
@@ -1705,6 +1733,11 @@ static CVal gen_expr(Gen *g, Expr *e) {
             CVal k = gen_expr(g, ix);
             return val(F("(*%s__at(%s, %s, %d))", ctype(g, obj->type), o.code, cast(g, k.code, ix->type, obj->type->key), e->line), false);
         }
+        if (obj->type->kind == TY_PTR) { /* p[i]: raw memory, no checks */
+            if (has_call(ix) && !o.stable) o = hoist(g, obj->type, o.code, false);
+            CVal i = gen_expr(g, ix);
+            return val(F("(%s)[%s]", o.code, cast(g, i.code, ix->type, &type_i64)), false);
+        }
         bool is_list = obj->type->kind == TY_LIST;
         if (ix->kind == EX_RANGE) {
             Expr *bounds[2] = {ix->as.range.lo, ix->as.range.hi};
@@ -1719,6 +1752,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
         if (has_call(ix)) o = materialize(g, o, obj->type);
         CVal i = gen_expr(g, ix);
         const char *ic = cast(g, i.code, ix->type, &type_i64);
+        if (is_list && g->unsafe) return val(F("(*%s__at_raw(%s, %s))", list_name(g, obj->type), o.code, ic), false);
         if (is_list) return val(F("(*%s__at(%s, %s, %d))", list_name(g, obj->type), o.code, ic, e->line), false);
         return val(F("msr_txt_char_at(%s, %s, %d)", o.code, ic, e->line), false);
     }
@@ -2120,6 +2154,18 @@ static void gen_stmt(Gen *g, Stmt *s) {
         return;
     }
     switch (s->kind) {
+    case ST_UNSAFE:
+        note(g, s->line, "unsafe: no bounds or overflow checks in this block; memory from alloc is yours to free");
+        g->unsafe++;
+        emit(g, "{ /* unsafe */");
+        g->indent++;
+        scope_push(g);
+        for (int i = 0; i < s->as.unsafe.body.len; i++) gen_stmt(g, s->as.unsafe.body.items[i]);
+        scope_pop(g, !ends_with_jump(&s->as.unsafe.body));
+        g->indent--;
+        emit(g, "}");
+        g->unsafe--;
+        break;
     case ST_ARENA: /* a region for everything allocated inside, released when the block is left */
         note(g, s->line, "with arena: allocations inside are bump-allocated and freed together when the block ends");
         emit(g, "msr_region_begin();");
@@ -2133,7 +2179,7 @@ static void gen_stmt(Gen *g, Stmt *s) {
         emit(g, "}");
         break;
     case ST_DEFER: { /* nothing now: unwind_to emits it wherever the block is left */
-        struct DeferEntry d = {&s->as.defer.body, g->scopes.len - 1};
+        struct DeferEntry d = {&s->as.defer.body, g->scopes.len - 1, g->unsafe};
         vec_push(&g->defers, d);
         break;
     }
@@ -2738,6 +2784,8 @@ static void emit_list_helpers(Gen *g, Type *lt) {
     emit(g, "    %s__reserve(l, 1);", L);
     emit(g, "    l->b->data[l->b->len++] = v;");
     emit(g, "}");
+    emit(g, "static %s *%s__at_raw(%s l, int64_t i) { return &l.b->data[i < 0 ? i + l.b->len : i]; }", E, L, L);
+    emit(g, "static %s *%s__at_mut_raw(%s *l, int64_t i) { %s__unique(l); return &l->b->data[i < 0 ? i + l->b->len : i]; }", E, L, L, L);
     emit(g, "static %s *%s__at(%s l, int64_t i, int line) {", E, L, L);
     emit(g, "    return &l.b->data[msr_index(i, %s__len(l), line)];", L);
     emit(g, "}");

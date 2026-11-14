@@ -3,7 +3,7 @@
 Everything you can write and run today, on one page. Kept in sync with the
 compiler: when a feature lands, it lands here too.
 
-> Version 0.4 (phases 1–3, phase 4 in progress).
+> Version 0.5 (phases 1–4; inferred regions still to come).
 
 ---
 
@@ -118,6 +118,7 @@ const NAME = "build " + txt(LIMIT)
 | `fn(T1, T2) -> R` | A function value (`fn(int)` returns nothing) | `fn(x) => x * 2` |
 | `T!` | Result of a function that can fail (return types only) | |
 | `Error` | An error value with a `.message` | `Error("bad input")` |
+| `ptr[T]` | Raw pointer to `T` values, only inside `unsafe:` (§20a) | `alloc[u8](64)` |
 | struct / enum / interface names | Your own types (§11–§14) | |
 
 **Conversions**
@@ -128,6 +129,8 @@ const NAME = "build " + txt(LIMIT)
 - Number literals take the type the context needs: `x: u8 = 255`, `y: float = 1`.
   A literal that doesn't fit is a compile error (`u8 = 256`).
 - No truthiness: conditions must be `bool` (`if n != 0`, `if s != ""`).
+- There is no `&T`: every parameter is already passed without copying and is
+  read-only; write `var x: T` for a parameter the function may change.
 
 ---
 
@@ -827,6 +830,46 @@ The compiler stops anything from outliving the block:
 
 ---
 
+## 20a. `unsafe`: raw memory and no safety checks
+
+Inside an `unsafe:` block you take over from the compiler:
+
+```msr
+extern "memset" fn c_memset(p: ptr[u8], value: i32, n: u64) -> ptr[u8]
+
+unsafe:
+    buf = alloc[u8](4096)        # zeroed raw memory: a ptr[u8]
+    defer free(buf)              # nobody frees it for you
+    c_memset(buf, 7, 4096)       # pass buffers to C
+    buf[0] = 255                 # read and write with p[i], no bounds check
+    pts = alloc[Point](10)       # structs of numbers work too
+    pts[3].x = 5
+    free(pts)
+```
+
+| Inside `unsafe:` | |
+|---|---|
+| `alloc[T](n)` | `n` zeroed values of `T` (numbers, bools, structs of them) → `ptr[T]` |
+| `free(p)` | Give the memory back. Freeing twice or using it after is your bug. |
+| `p[i]`, `p[i] = v`, `p[i].field` | Raw access: no bounds check. |
+| `xs[i]` on lists | No bounds check (negative indexes still count from the end). |
+| `+ - *` on integers, unary `-` | No overflow check: wraps around (`i8`: `100 * 2 == -56`). |
+
+The rules that keep it contained:
+
+- `ptr[T]` values exist only inside `unsafe:` blocks: they can't be returned,
+  stored in struct fields, lists, dicts, tuples or optionals, passed to Messer
+  functions, or captured by lambdas. Only `extern fn` can take or return them.
+- `unsafe` covers only the code written inside the block: functions it calls
+  and lambdas it makes are checked as usual.
+- Lists are still copied on write; text and lists are still freed for you.
+- Speed: removing overflow checks matters in normal builds (an indexing loop:
+  1.78 s → 1.39 s); in `--release` builds overflow checks are already off, and
+  gcc makes bounds checks nearly free (1.10 s either way). Use `unsafe` for raw
+  memory and C interop first, speed second.
+
+---
+
 ## 20b. `--explain`: what did the compiler decide?
 
 `messer explain file.msr` (or `messer build file.msr --explain`) lists the
@@ -858,7 +901,7 @@ standard library is left out.
 import in interface match none not or pass raise return struct true try unsafe
 var while with`
 
-(`unsafe` is reserved for an upcoming feature; `with` is used by `with arena`.)
+(`with` is used by `with arena`; `unsafe:` opens an unsafe block, §20a.)
 
 ---
 
@@ -866,6 +909,6 @@ var while with`
 
 | Feature | Phase |
 |---|---|
-| `unsafe`, `&T` borrows | 4 |
+| Regions chosen by the compiler (without `with arena`) | 4 |
 | Automatic struct-of-arrays, SIMD | 5 |
 | Native x86-64 backend | 6 |

@@ -13,6 +13,10 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 - Moves on last use: no reference counting when a variable's last use stores it
 - `s += x` on text grows in place (building text in a loop is linear)
 - The compiler runs with a 64 MB stack on Windows (deep compile-time recursion)
+- `unsafe:` blocks: `ptr[T]`, `alloc[T](n)`, `free(p)`, raw `p[i]`, pointers
+  for `extern fn`, no bounds or overflow checks inside; pointers can't leave
+- `&T` is gone from the plan: parameters are already borrowed (error explains)
+- `return` inside `unsafe` / `with arena` counts for "returns on every path"
 
 ## Phase 3
 

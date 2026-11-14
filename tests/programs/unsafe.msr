@@ -1,0 +1,63 @@
+# unsafe: raw memory, C calls with buffers, and blocks without checks.
+
+extern "memset" fn c_memset(p: ptr[u8], value: i32, n: u64) -> ptr[u8]
+
+struct Point:
+    x: int
+    y: int
+
+fn sum_unchecked(xs: list[int]) -> int:
+    var total = 0
+    unsafe:
+        for i in 0..len(xs):
+            total += xs[i]           # no bounds check, no overflow check
+    return total
+
+print(sum_unchecked([1, 2, 3, 4]))
+
+unsafe:
+    buf = alloc[u8](8)
+    defer free(buf)
+    c_memset(buf, 7, 8)
+    buf[2] = 200
+    buf[3] += 1
+    var s = 0
+    for i in 0..8:
+        s += int(buf[i])
+    print(s)
+
+unsafe:
+    pts = alloc[Point](3)
+    for i in 0..3:
+        pts[i] = Point(i, i * i)
+    pts[1].x = 10
+    print(pts[1], pts[2].y)
+    free(pts)
+
+var big = 9_223_372_036_854_775_807
+unsafe:
+    big += 1                         # wraps around instead of panicking
+print(big)
+
+unsafe:
+    xs = [10, 20, 30]
+    print(xs[-1])
+    var ys = xs
+    ys[0] = 99                       # lists are still copied on write
+    print(xs, ys)
+
+fn double_wrapping(n: i8) -> i8:
+    unsafe:
+        return n * 2
+
+print(double_wrapping(100))
+
+# expect: 10
+# expect: 250
+# expect: Point(x=10, y=1) 4
+# expect: -9223372036854775808
+# expect: 30
+# expect: [10, 20, 30] [99, 20, 30]
+# expect: -56
+# expect-explain: unsafe.msr:11: unsafe: no bounds or overflow checks
+# expect-explain: unsafe.msr:19: alloc[u8]: raw memory

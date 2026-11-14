@@ -1,6 +1,6 @@
 extern fn takes_list(xs: list[int]) -> int
 extern fn gives_list() -> list[int]
 extern fn untyped(x) -> int
-# expect-error: extern functions take numbers, bool or txt, not list[int]
-# expect-error: extern functions return numbers, bool, txt or nothing, not list[int]
+# expect-error: extern functions take numbers, bool, txt or ptr[T], not list[int]
+# expect-error: extern functions return numbers, bool, txt, ptr[T] or nothing, not list[int]
 # expect-error: extern function parameters need types

@@ -143,6 +143,17 @@ MSR_FN void msr_region_end(void) {
     free(r);
 }
 
+/* Raw memory for unsafe blocks: alloc[T](n) / free(p). Plain zeroed C
+   memory, outside regions and reference counting: the program frees it. */
+MSR_FN void *msr_raw_alloc(int64_t n, size_t size, int line) {
+    if (n < 0) msr_panicf(line, "alloc of %lld items: the count can't be negative", (long long)n);
+    void *p = calloc(n ? (size_t)n : 1, size);
+    if (!p) msr_panic("out of memory", line);
+    return p;
+}
+
+MSR_FN void msr_raw_free(void *p) { free(p); }
+
 /* ------------------------------------------------------------------ */
 /* txt: immutable UTF-8 text, shared through reference counting        */
 /* ------------------------------------------------------------------ */

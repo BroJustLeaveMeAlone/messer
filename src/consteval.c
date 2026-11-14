@@ -869,6 +869,7 @@ static Exit exec(Eval *ev, Stmt *s) {
     case ST_RAISE: return fail(ev, s->line, "raise");
     case ST_UNPACK: return fail(ev, s->line, "unpacking");
     case ST_DEFER: return fail(ev, s->line, "defer");
+    case ST_UNSAFE: return fail(ev, s->line, "unsafe blocks");
     }
     return fail(ev, s->line, "this statement");
 }

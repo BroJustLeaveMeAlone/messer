@@ -326,7 +326,7 @@ with arena:                     # everything allocated here is freed in one shot
 with layout(soa):               # override the compiler's layout choice
     var particles = [...]
 
-fn dot(a: &list[f32], b: &list[f32]) -> f32:    # explicit borrow (no copy, read-only)
+fn dot(a: list[f32], b: list[f32]) -> f32:      # parameters are borrowed already (no copy, read-only)
     ...
 
 unsafe:                         # full C: raw pointers, manual alloc/free
@@ -417,7 +417,7 @@ Every phase produces a working language.
 | **1** ✅ | Lexer, parser, type inference, functions, structs, control flow, `int/float/bool/txt` | Stack + compiler-inserted refcounting for text | C |
 | **2** ✅ | `list`, `dict`, enums + `match`, `T?`, `T!`, interfaces, modules | Copy-on-write for lists and dicts ✅; + ownership and moves (fewer refcount operations) | C |
 | **3** ✅ | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` ✅ | `with arena` regions ✅ (inferred regions moved to phase 4) | C |
-| **4** 🟡 | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis); + inferred regions | C |
+| **4** 🟡 | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` ✅ | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis); + inferred regions | C |
 | **5** | Automatic SoA layout, field reordering, SIMD | | C |
 | **6** | Native backend | | NASM x86-64 |
 | **7** | Self-hosting: rewrite the compiler in Messer | | |
@@ -500,11 +500,15 @@ Every phase produces a working language.
 - **Compile-time constants:** `const` runs real code (functions, loops, lists,
   comprehensions) in an interpreter inside the compiler; the program contains
   only the result.
-- 67 test programs, all leak-checked.
+- **`unsafe:`** blocks: `ptr[T]`, `alloc[T](n)`, `free(p)`, raw `p[i]`,
+  pointers to and from `extern fn`, and no bounds or overflow checks inside.
+  Pointers can't leave the block (checked on every expression).
+- No `&T` (decision 67).
+- 69 test programs, all leak-checked.
 
 ### 9.5 Not built yet
 
-`unsafe`, borrows (`&T`), inferred regions, methods on enums, calling
+Inferred regions (the compiler choosing `with arena` by itself), methods on enums, calling
 `Type.method()`, `except` inside a larger expression, flow-sensitive
 unwrapping (`if not p: return`); at compile time: structs, dicts, optionals,
 errors, `match` and float-to-text.
@@ -595,3 +599,5 @@ errors, `match` and float-to-text.
 | 63 | Constants run at compile time | `const` may call any of the program's functions; an interpreter in the compiler runs them, and a constant that can't be computed is a compile error with the reason | §7.3's promise with no new syntax: `const` already means "fixed before the program runs", so making it really computed then (instead of at startup) is the natural meaning. Errors instead of a silent run-time fallback keep `const` predictable |
 | 64 | Moves on last use | Decided per use from a source-order scan: last use at the declaration's loop depth, or a use followed by reassignment; never for parameters, loop/pattern variables, captures or variables used by `defer` | Simple, local and safe rules catch the common cases (`return out`, building a struct, the append-then-reset flush) without a full data-flow analysis; anything uncertain falls back to sharing, which is always correct |
 | 65 | In-place `txt +=` | Grow the buffer when its reference count is 1, otherwise copy | Same idea as copy-on-write lists and Perceus-style reuse: value semantics stay exact, and the common accumulation loop becomes linear |
+| 66 | `unsafe` | A lexical block where `ptr[T]` values, `alloc`/`free`, unchecked indexing and wrapping arithmetic are allowed; pointers can never leave the block (not returned, stored, captured or passed to Messer functions; only to `extern fn`) | Gives C-level control and C interop where someone asks for it, while the rest of the program keeps every guarantee: unsafety can't spread through values, and functions called from the block stay checked |
+| 67 | No `&T` borrows | Dropped from the plan | Every parameter is already a read-only borrow (no copy, no reference count) and `var` parameters cover mutation, so `&T` would add syntax with no new meaning. `&T` in a type now gets an error that says so |
