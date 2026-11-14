@@ -1,0 +1,231 @@
+# How the Messer compiler works
+
+A guide to the compiler's insides: where things are, how a program flows
+through it, and how to add to it. For the language itself see
+[CHEATSHEET.md](CHEATSHEET.md); for the design and roadmap see
+[../DESIGN.md](../DESIGN.md).
+
+---
+
+## 1. The big picture
+
+```
+main.msr ──► loader ──► lexer ──► parser ──► checker ──► codegen ──► gcc ──► executable
+             (imports)   tokens    syntax     types,      one C file
+                                   tree       names,      (runtime +
+                                              ownership   program)
+```
+
+The compiler is plain C11 with no dependencies. It writes **one C file** per
+program: the runtime (`runtime/messer_rt.h`) followed by the translated
+program. That file is compiled with `gcc` (or `$MESSER_CC`) into a native
+executable that depends only on the C standard library.
+
+| File | Job |
+|---|---|
+| `src/main.c` | The `messer` command: run, build, check, test, lex, parse. |
+| `src/loader.c` | Loads the main file and every module it imports (once each), detects cycles. |
+| `src/lexer.c` | Text → tokens. Python-style INDENT/DEDENT/NEWLINE, interpolated strings, bracket tracking. |
+| `src/parser.c` | Tokens → syntax tree (AST). Recursive descent + precedence climbing, error recovery. |
+| `src/ast.h`, `src/ast.c` | The tree's types; `ast_dump` for `messer parse`. |
+| `src/check.c` | Names, types, inference, mutability, exhaustiveness. Annotates the tree. |
+| `src/codegen.c` | Checked tree → C, including every memory retain/release. |
+| `src/process.c` | Running gcc and programs (Windows and POSIX), temp files. |
+| `src/common.c` | Arena allocator, growable arrays, string builder, interning, diagnostics. |
+| `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics. |
+| `tools/embed.c` | Bakes the runtime into the compiler as a byte array at build time. |
+
+---
+
+## 2. Shared building blocks (`common.h`)
+
+- **Arena:** the whole AST, types and generated names live in one arena that's
+  freed at once. No individual frees in the compiler.
+- **`Vec(T)`:** growable arrays (`vec_push`, `.items`, `.len`). Use a `typedef`
+  when a `Vec` is passed to a function (anonymous structs don't match).
+- **`StrBuf`:** a growing string with `sb_printf`.
+- **Interning:** `intern()` returns one pointer per distinct string, so names
+  compare with `==`. All identifiers in the AST are interned.
+- **Diagnostics:** `diag_error` / `diag_note` record errors with a line, column
+  and source file; `diags_print` sorts them by file and position and shows the
+  source line with a `^`.
+
+---
+
+## 3. Lexer (`lexer.c`)
+
+- Produces tokens on demand; tokens point into the source (no copies).
+- **Indentation:** a stack of indent widths. Emits `INDENT` / `DEDENT` when a
+  line's indentation changes, `NEWLINE` at the end of a logical line. Blank and
+  comment-only lines are skipped; newlines inside `()`, `[]`, `{}` are ignored.
+- **Interpolated strings:** `"a {x} b"` lexes as `INTERP_START("a ") x INTERP_MID(" b ")...
+  INTERP_END`, with a `FORMAT_SPEC` token for `{x:.2}`. A stack of frames
+  handles strings nested inside `{...}`.
+- **Bracket tracking:** remembers where each `(` `[` `{` opened, so it can report
+  `'(' was never closed` at the right place, and recovers when a new statement
+  starts at column 1.
+- Errors are collected, never fatal.
+
+---
+
+## 4. Parser (`parser.c`)
+
+- Lexes the whole file into an array first (easy lookahead), then parses.
+- Statements by recursive descent; expressions by precedence climbing
+  (`infix_prec` has the table; `**` and `??` are right-associative).
+- **Error recovery:** the first error in a statement is reported, later ones in
+  that statement are suppressed ("panic mode"), then parsing resumes at the next
+  line (skipping a block the bad line opened). Syntax planned for later phases
+  gives a clear `... is not supported yet (planned for phase N)`.
+- Every declaration is stamped with its `ModuleInfo` (which file it came from).
+- Top-level statements of the main file become an implicit `main`.
+
+---
+
+## 5. Loader (`loader.c`)
+
+- `load_program(path)` parses the main file, then for each `import x` loads
+  `x.msr` from the importer's folder, recursively.
+- Each file is loaded once (shared by all importers); a stack of in-progress
+  modules detects cycles (`import cycle: a -> b -> a`).
+- All declarations from all files go into one `Module`; each knows its
+  `ModuleInfo` (name, C prefix like `geometry__`, source, imports).
+
+---
+
+## 6. Checker (`check.c`)
+
+Runs in passes over the whole program:
+
+1. **Register names:** a `Type` for every struct, enum and interface; report duplicates
+   (per module) and validate imports (exist, public, no clashes).
+2. **Signatures:** field types, parameter and return types (`check_signature`
+   also creates a `Local` for each parameter; struct and `var` parameters are
+   passed by pointer: `by_ref`).
+3. **Layouts:** a struct/enum can't contain itself by value; work out which types
+   are *managed* (need retain/release).
+4. **Constants** (lazily, in dependency order) and **field defaults**.
+5. **Bodies:** every function and method.
+6. **Mutation:** methods that assign to `self` are mutating; a fixpoint spreads this
+   through method calls; then calls on immutable values and interface conversions
+   of mutating structs are reported.
+
+**Key ideas**
+
+- **Name resolution** (`resolve`): locals (innermost first) → fields and methods
+  of `self` → the current module's declarations → `from` imports → module aliases
+  → built-in functions → built-in type names. `qualify()` rewrites `geometry.area`
+  into the name `area` looked up in `geometry`.
+- **Types are unique objects.** Built-ins are globals (`type_i64`...); `list[T]`,
+  `T?`, `T!` and `dict[K, V]` come from registries (`list_of`, `option_of`,
+  `result_of`, `dict_of`) so the same type is always the same pointer. The
+  registries reset for each compilation and also tell codegen which helpers to emit.
+- **Literals adapt:** `check_expr(e, expected)` passes the expected type down, and
+  `coerce()` retypes untyped literal expressions (`200 + 50` in a `u8` context).
+- **`expect_type`** is the single place where a value meets a target type: it
+  allows lossless widening (`widens`) and rewrites a struct used as an interface
+  into an `EX_BOX` node.
+- **Mutability** (`mutability()`): finds what an lvalue is rooted at (a `var`, a
+  parameter, `self`, a loop variable, an unwrapped optional...) to explain why it
+  can't change.
+- **Must-handle errors:** a call returning `T!` is an error unless it is the
+  operand of `try` or the value of an `except` statement (`allow_result_for`).
+- **Narrowing:** `if p:` on an optional rewrites to `p != none` and introduces a
+  shadow local with the inner type for the block.
+
+---
+
+## 7. Code generation (`codegen.c`)
+
+Writes the runtime, then: type declarations, type definitions (in dependency
+order), prototypes, per-type helpers, functions, constant setup, and `main`.
+
+**Names in C**
+
+| Messer | C |
+|---|---|
+| local `x` | `v_x` (non-ASCII bytes become `_xNN`) |
+| function `area` / in module geo | `fn_area` / `fn_geo__area` |
+| struct `Player`, method `heal` | `S_Player`, `S_Player__heal` |
+| field `hp` | `m_hp` |
+| enum `Shape` | `E_Shape` (`tag` + union) |
+| `list[int]`, `dict[txt, int]` | `L_i64`, `D_txt__i64` |
+| `int?`, `int!` | `O_i64`, `R_i64` |
+| interface `Shape` | `I_Shape` (`box` + `vt`) |
+| temporaries | `_t1`, `_t2`... |
+
+**Expressions** return a `CVal`: the C code, whether it's an *owned* temporary
+(+1 reference, registered for release), and whether it's *stable* (can't change
+under later code). Anything with an effect (a call) is evaluated into a
+temporary in source order; pure arithmetic stays inline. `gen_args` copies a
+value first if a later argument contains a call.
+
+**Memory: who frees what**
+
+- Managed values: `txt`, lists, dicts, `Error`, `T!`, interfaces, and anything
+  holding them.
+- Storing (variable, field, element, return) needs an **owned** value:
+  `gen_owned` moves a fresh temporary or retains a borrowed one.
+- Temporaries are released at the end of their statement (`stmt_begin` /
+  `stmt_end`); variables when their block ends (`scope_push` / `scope_pop`).
+- `break` / `continue` release the loop's variables; `return` and `try`/`raise`
+  (`gen_fail`) release everything pending.
+- `for` and `match` hold their own reference to what they iterate/match, so the
+  body can change the original safely.
+- Lists and dicts are **copy-on-write**: writes go through `__unique`, which
+  copies a shared buffer first.
+
+**Per-type helpers** (generated only for types the program uses): lists get
+`alloc/len/retain/release/unique/push/at/at_mut/pop/insert/slice/concat/sort/repr/eq`;
+dicts get an ordered hash table; enums, optionals, results and interfaces get
+retain/release/repr/eq as needed.
+
+**Control flow:** `match` becomes an `if`/`else if` chain (so `break` still exits
+the loop). Conditions with temporaries are computed into a bool first. Ranges
+with a step use an overflow-safe loop.
+
+---
+
+## 8. Runtime (`runtime/messer_rt.h`)
+
+- `msr_txt`: a view `{ptr, len, buf}` into a reference-counted buffer (or a
+  literal, `buf == NULL`); views can share a buffer (`trim`, slices).
+- `msr_sb`: the text builder behind `print`, interpolation and `txt(x)`.
+- Checked arithmetic per integer type (`msr_add_i64`...), Python-style `//` and `%`.
+- Shortest round-trip float printing, format-spec padding.
+- `msr_panicf` (exit 101), `msr_fail_exit` (unhandled error, exit 1),
+  `msr_live_bufs` (leak counter, checked at exit when `MESSER_CHECK_LEAKS` is set).
+
+---
+
+## 9. Tests
+
+```bash
+mingw32-make test        # or: make test
+```
+
+- `tests/test_lexer.c`: unit tests for tokens (`expect_tokens`, `expect_error`).
+- `tests/programs/*.msr`: whole programs checked by `messer test` against their
+  `# expect...` comments (see the cheat sheet §19). Every program is leak-checked.
+  Helper modules for import tests are named `mod_*.msr`.
+
+---
+
+## 10. Recipes
+
+**Add a built-in function** (e.g. `round`)
+1. `ast.h`: add `BI_ROUND` to `Builtin`.
+2. `check.c`: add it to `builtin_fns[]` and type it in `check_builtin`.
+3. `codegen.c`: emit it in `gen_builtin` (add a runtime helper if needed).
+4. Add a test program, and a row in the cheat sheet §17.
+
+**Add a method on txt / list / dict:** same, using `txt_methods[]`,
+`list_methods[]` or `dict_methods[]` (mark list/dict methods that change the
+value as mutating).
+
+**Add a new kind of type:** add a `TY_` kind, a registry if it has parameters,
+`type_is_managed` / `type_is_comparable` / `is_printable` rules, `type_tag` and
+`ctype` in codegen, retain/release/repr/eq helpers, and type emission order.
+
+**Debug generated code:** `messer build file.msr --emit-c` keeps `file.c`;
+compile it with `gcc -Wall` to see warnings in context.

@@ -19,6 +19,8 @@ p.heal(20)
 print("{p.name} has {p.hp} hp")   # Amos has 120 hp
 ```
 
+**Quick reference: [docs/CHEATSHEET.md](docs/CHEATSHEET.md).** How the compiler works: [docs/COMPILER.md](docs/COMPILER.md).
+
 No type annotations needed for variables, no `free`, no garbage collector:
 the compiler infers types, and inserts every memory release itself.
 
@@ -128,6 +130,8 @@ tools/embed.c         bakes the runtime into the compiler
 tests/                lexer unit tests + Messer test programs
 examples/             programs to try
 DESIGN.md             the language design and roadmap
+docs/CHEATSHEET.md    every command, type, operator, built-in and method
+docs/COMPILER.md      how the compiler works inside
 ```
 
 ## Testing

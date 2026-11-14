@@ -1,0 +1,574 @@
+# Messer Cheat Sheet
+
+Everything you can write and run today, on one page. Kept in sync with the
+compiler: when a feature lands, it lands here too.
+
+> Version 0.1 (phases 1–2). Sections marked **(soon)** describe what's planned next.
+
+---
+
+## 1. The `messer` command
+
+| Command | What it does |
+|---|---|
+| `messer run file.msr [args...]` | Compile and run. Overflow checks on. |
+| `messer run file.msr --release` | Compile optimized (no overflow checks) and run. |
+| `messer build file.msr` | Build an executable next to the source (`file.exe` / `file`). |
+| `messer build file.msr -o out` | Choose the output path. |
+| `messer build file.msr --release` | Optimize (`-O2`) and turn off integer-overflow checks. |
+| `messer build file.msr --emit-c` | Also keep the generated C (`file.c`), to read or debug. |
+| `messer check file.msr` | Report errors only; don't compile. Fast. |
+| `messer test dir [filter]` | Run every `.msr` in `dir` against its `# expect` comments (see §19). |
+| `messer lex file.msr` | Show the tokens (debugging the lexer). |
+| `messer parse file.msr` | Show the syntax tree (debugging the parser). |
+| `messer version` / `messer help` | Version / usage. |
+
+**Environment variables**
+
+| Variable | Effect |
+|---|---|
+| `MESSER_CC` | C compiler to use (default `gcc`; e.g. `clang`). |
+| `MESSER_CHECK_LEAKS` | If set, a program that ends with live text/list/dict memory exits with code 102. `messer test` sets it. |
+
+**Exit codes of a compiled program**
+
+| Code | Meaning |
+|---|---|
+| `0` | Finished normally (or the value returned by `fn main() -> int`). |
+| `1` | An error (`T!`) reached the top of the program unhandled. Prints `error: ...`. |
+| `101` | A panic: a bug like an out-of-range index or overflow. Prints `panic: ...` and the source line. |
+| `102` | Leak check failed (only with `MESSER_CHECK_LEAKS`). |
+
+---
+
+## 2. Files and program structure
+
+- A program is a `.msr` file. Code at the top level runs from top to bottom
+  (like a Python script), **or** write `fn main():` (not both).
+- `fn main() -> int:` returns the exit code; `fn main() -> !:` may fail.
+- Indentation makes blocks (spaces or tabs, not mixed). A `:` ends the line
+  that opens a block. A one-line block is allowed: `if x > 0: print(x)`.
+- Lines inside `()`, `[]`, `{}` can continue freely; elsewhere end a line with `\`.
+- `#` starts a comment.
+
+```msr
+# hello.msr
+name = "Amos"
+print("hello {name}")
+```
+
+---
+
+## 3. Variables and constants
+
+| Write | Meaning |
+|---|---|
+| `x = 5` | New **immutable** variable (type inferred). |
+| `var x = 5` | New **mutable** variable. |
+| `x: u8 = 200` | Immutable with an explicit type. |
+| `var xs: list[int] = []` | Mutable, explicit type (needed for empty collections). |
+| `x = 6` | Reassign — only if `x` was declared with `var`. |
+| `const MAX = 100` | Compile-time constant (numbers, bools, txt; no function calls). |
+
+- Variables live until the end of their **block** (not the whole function).
+  Use `x = a if cond else b` to choose a value.
+- A local may shadow a built-in function name (`sum`, `max`, `input`...).
+
+---
+
+## 4. Types
+
+| Type | Meaning | Literal examples |
+|---|---|---|
+| `int` | 64-bit signed integer (same as `i64`) | `42`, `-7`, `1_000_000`, `0xFF`, `0b1010`, `0o17` |
+| `float` | 64-bit float (same as `f64`) | `3.14`, `1e10`, `2.5e-3` |
+| `bool` | `true` / `false` | `true` |
+| `txt` | UTF-8 text, immutable | `"hi"`, `"""multi-line"""` |
+| `i8 i16 i32 i64` | Signed integers | |
+| `u8 u16 u32 u64` | Unsigned integers | |
+| `f32 f64` | Floats | |
+| `list[T]` | Growable list | `[1, 2, 3]` |
+| `dict[K, V]` | Ordered hash map (K: integer, txt or bool) | `{"a": 1}` |
+| `T?` | Optional: a `T` or `none` | `none` |
+| `T!` | Result of a function that can fail (return types only) | |
+| `Error` | An error value with a `.message` | `Error("bad input")` |
+| struct / enum / interface names | Your own types (§11–§14) | |
+
+**Conversions**
+- Automatic only when nothing can be lost: `i32 → int`, `u8 → u16`, `int → float`,
+  `f32 → f64`, `T → T?`, a struct → an interface it satisfies.
+- Explicit otherwise: `int(3.9)` → `3`, `float(n)`, `u8(n)`, `i32(x)`, `txt(x)`.
+  Explicit integer conversions **panic** if the value doesn't fit.
+- Number literals take the type the context needs: `x: u8 = 255`, `y: float = 1`.
+  A literal that doesn't fit is a compile error (`u8 = 256`).
+- No truthiness: conditions must be `bool` (`if n != 0`, `if s != ""`).
+
+---
+
+## 5. Operators (highest precedence first)
+
+| Precedence | Operators | Notes |
+|---|---|---|
+| 1 | `x(...)` `x.f` `x[i]` `x?.f` | call, field, index/slice, optional field |
+| 2 | `**` | power, right-associative: `2 ** 3 ** 2 == 512`; `-2 ** 2 == -4` |
+| 3 | `-x` `+x` `~x` | negate, plus, bitwise not |
+| 4 | `*` `/` `//` `%` | `/` always gives a float; `//` and `%` round toward −∞ |
+| 5 | `+` `-` | `+` also joins txt and lists |
+| 6 | `<<` `>>` | shifts (panic if the amount is negative or too big) |
+| 7 | `&` | bitwise and |
+| 8 | `^` | bitwise xor |
+| 9 | `\|` | bitwise or |
+| 10 | `??` | default for an optional: `p ?? 0` |
+| 11 | `..` `..=` | ranges (in `for` and slices) |
+| 12 | `==` `!=` `<` `<=` `>` `>=` `in` `not in` | no chaining (`a < b < c` is an error) |
+| 13 | `not` | |
+| 14 | `and` | short-circuit |
+| 15 | `or` | short-circuit |
+| 16 | `a if cond else b` | conditional expression |
+
+**Math like Python:** `7 / 2 == 3.5`, `7 // 2 == 3`, `-7 // 2 == -4`, `-7 % 3 == 2`.
+
+**Assignment operators:** `=` `+=` `-=` `*=` `/=` `//=` `%=` `&=` `|=` `^=` `<<=` `>>=`.
+The result must keep the variable's type (`n /= 2` on an `int` is an error: use `//=`).
+
+**Comparisons work on:** numbers, bools (`==`, `!=`), txt (all, by Unicode order),
+lists, dicts, structs, enums, optionals and `Error` (`==`, `!=`, when their contents
+can be compared).
+
+---
+
+## 6. Text (`txt`)
+
+```msr
+name = "Dana"
+s = "hi {name}, {2 + 3} new"        # interpolation: any expression in {}
+t = "literal {{braces}}"            # {{ and }} for braces
+m = """several
+lines"""
+```
+
+**Escapes:** `\n` `\t` `\r` `\0` `\\` `\"` `\'` `\u{1F600}`, and `\` at a line end continues it.
+
+**Format specs** `{value:spec}` with spec = `[align][0][width][.precision]`:
+
+| Example | Result |
+|---|---|
+| `"{3.14159:.2}"` | `3.14` |
+| `"[{7:>4}]"` | `[   7]` (numbers align right by default) |
+| `"[{name:<6}]"` | `[Dana  ]` (text aligns left by default) |
+| `"[{name:^8}]"` | `[  Dana  ]` |
+| `"[{42:05}]"` / `"[{-42:06}]"` | `[00042]` / `[-00042]` |
+
+**Operations**
+
+| Write | Result |
+|---|---|
+| `a + b` | joined text |
+| `len(s)` | number of **characters** (`len("שלום") == 4`) |
+| `s[0]`, `s[-1]` | one character (as txt) |
+| `s[1..4]` | characters 1 to 3 (slices clamp like Python) |
+| `"ell" in s` / `not in` | contains |
+| `for ch in s:` | each character |
+| `s == t`, `s < t` | compare |
+
+**Methods**
+
+| Method | Returns |
+|---|---|
+| `s.upper()` / `s.lower()` | txt (ASCII letters) |
+| `s.trim()` | txt without surrounding whitespace (shares memory, no copy) |
+| `s.contains(x)` | bool |
+| `s.starts_with(x)` / `s.ends_with(x)` | bool |
+| `s.replace(old, new)` | txt with every `old` replaced |
+| `s.repeat(n)` | txt repeated `n` times |
+
+---
+
+## 7. Control flow
+
+```msr
+if x > 10:
+    print("big")
+elif x > 0:
+    print("small")
+else:
+    print("not positive")
+
+while running:
+    ...
+
+for i in 0..10:           # 0 to 9
+for i in 1..=10:          # 1 to 10
+for i in (10..0).step(-2):  # 10, 8, 6, 4, 2
+for x in [1, 2, 3]:       # list elements
+for ch in "שלום":         # characters
+for k in ages:            # dict keys, in insertion order
+
+break       continue       pass
+label = "big" if x > 3 else "small"
+```
+
+- Loop variables are read-only.
+- `for x in xs` loops over a snapshot: changing `xs` inside the loop doesn't affect it.
+
+---
+
+## 8. Functions
+
+```msr
+fn area(w: float, h: float) -> float:
+    return w * h
+
+fn greet(name: txt):              # no return type: returns nothing
+    print("hi {name}")
+
+fn reset(var p: Player):          # var parameter: changes the caller's variable
+    p.hp = 100
+
+var hero = Player("Amos")
+reset(hero)                       # the caller must pass a var variable
+```
+
+- Every parameter needs a type (generic functions are coming: §21).
+- Parameters are read-only unless marked `var`.
+- A `var` argument can't appear twice in the same call (`f(x, x)` is an error).
+- A function with a return type must return on every path.
+
+---
+
+## 9. Lists — `list[T]`
+
+```msr
+var xs = [3, 1, 2]
+xs.append(5)
+print(xs[0], xs[-1], xs[1..3], len(xs))
+ys = xs            # a copy (cheap: shared until one side changes)
+```
+
+| Operation | Result |
+|---|---|
+| `xs[i]` / `xs[i] = v` | element (negative counts from the end; panics if out of range) |
+| `xs[a..b]` | new list with elements a..b-1 (clamps, never panics) |
+| `xs + ys` | joined list |
+| `x in xs` / `not in` | membership |
+| `xs == ys` | element-by-element equality |
+| `len(xs)` / `sum(xs)` | length / total (numbers) |
+
+| Method | Does |
+|---|---|
+| `xs.append(v)` | add at the end |
+| `xs.insert(i, v)` | add at position `i` (clamped) |
+| `xs.pop()` / `xs.pop(i)` | remove and return the last / i-th element (panics if empty) |
+| `xs.clear()` | remove everything |
+| `xs.reverse()` | reverse in place |
+| `xs.sort()` | sort in place (numbers or txt) |
+| `xs.contains(v)` | bool |
+
+Changing methods need a `var` list. Lists can nest (`list[list[int]]`) and a
+struct may hold a list of itself (trees).
+
+---
+
+## 10. Dicts — `dict[K, V]`
+
+```msr
+var ages = {"amos": 30, "dana": 28}
+ages["noa"] = 5            # insert or replace
+ages["amos"] += 1          # update (key must exist)
+print(ages.get("bob") ?? -1)
+for name in ages:
+    print("{name}: {ages[name]}")
+```
+
+| Operation | Result |
+|---|---|
+| `d[k]` | value (panics with the key if missing) |
+| `d[k] = v` | insert or replace |
+| `k in d` / `not in` | key present? |
+| `len(d)`, `d == e` | size, equality |
+| `for k in d:` | keys in insertion order |
+
+| Method | Returns |
+|---|---|
+| `d.get(k)` | `V?` (`none` if missing) |
+| `d.keys()` / `d.values()` | `list[K]` / `list[V]`, insertion order |
+| `d.remove(k)` | `bool`: was it there |
+| `d.clear()` | — |
+| `d.contains(k)` | bool |
+
+Keys: integer types, txt or bool. Order: insertion order (like Python 3.7+).
+
+---
+
+## 11. Structs
+
+```msr
+struct Player:
+    name: txt
+    hp: int = 100                 # default value
+
+    fn heal(amount: int):         # self is implicit
+        hp += amount              # changes self -> heal() is "mutating"
+
+    fn is_alive() -> bool:
+        return hp > 0
+
+    fn rename(name: txt):
+        self.name = name          # self.x when a parameter has the same name
+
+var p = Player("Amos")            # positional
+q = Player(name="Dana", hp=50)    # keyword
+p.heal(20)                        # needs a var: heal changes the Player
+print(p)                          # Player(name="Amos", hp=120)
+```
+
+- Structs are values: `b = a` copies; changing `b` never changes `a`.
+- The compiler works out which methods change the struct; those can only be
+  called on `var` values.
+- `==` / `!=` compare field by field.
+- A struct can't contain itself directly (use a list: `children: list[Node]`).
+
+---
+
+## 12. Enums and `match`
+
+```msr
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Empty
+
+s = Shape.Circle(2.0)             # or Shape.Rect(w=1.0, h=2.0)
+e = Shape.Empty
+
+fn area(s: Shape) -> float:
+    match s:
+        Circle(r): return 3.14 * r * r
+        Rect(w, h): return w * h
+        Empty: return 0.0
+```
+
+**Patterns**
+
+| Pattern | Matches |
+|---|---|
+| `Circle(r)` / `Shape.Circle(r)` | that variant, naming its data (`_` to skip a value) |
+| `Rect:` | that variant, ignoring its data |
+| `42`, `-1`, `"quit"`, `true` | that literal (ints, txt, bool — not floats) |
+| `1 \| 2 \| 3` | any of them (no names bound) |
+| `_` | anything |
+
+- A `match` must handle every variant (or have `_`); duplicates and unreachable
+  cases are errors. A match on numbers or txt needs `_`.
+- `break` / `continue` / `return` inside a case work as expected.
+- Enums print as `Shape.Circle(r=2.0)` and compare with `==`.
+
+---
+
+## 13. Optionals — `T?`
+
+```msr
+fn find(name: txt) -> Player?:
+    ...
+    return none
+
+p = find("Dana")
+if p:                      # or: if p != none:
+    print(p.hp)            # p is a Player here (and can't be reassigned here)
+hp = p?.hp ?? 0            # field if present, else a default
+```
+
+| Write | Meaning |
+|---|---|
+| `x: int? = none` | no value |
+| `x = 5` (for an `int?`) | a value (wrapped automatically) |
+| `if x:` / `if x != none:` | unwrap inside the block (works on variables) |
+| `x == none` / `x != none` | check |
+| `x?.field` | the field as an optional |
+| `x ?? default` | the value, or the default (evaluated only if needed) |
+
+---
+
+## 14. Errors — `T!`, `raise`, `try`, `except`
+
+```msr
+fn parse_digit(s: txt) -> int!:           # can fail
+    if len(s) != 1:
+        raise "expected one character"   # or: raise Error("...")
+    ...
+    return 7                              # success
+
+fn total(s: txt) -> int!:
+    d = try parse_digit(s)                # on failure: return it to my caller
+    return d * 2
+
+n = parse_digit("x") except e:            # handle here
+    print("failed: {e}")                  # e.message is the text
+    0                                     # the fallback value (last line)
+
+save() except e: print("couldn't save: {e}")   # value not needed
+
+fn check(age: int) -> !:                  # can fail, returns nothing
+    if age < 0:
+        raise "negative age"
+```
+
+- A call that can fail **must** be handled: `try` or `except`. Ignoring it is a compile error.
+- `try` works in functions declared to fail (`-> T!`, `-> !`) and in top-level code /
+  `main`, where an unhandled error prints `error: ...` and exits with code 1.
+- An `except` block ends with a fallback value, or leaves (`return`, `raise`, `break`, `continue`).
+- `T!` is only allowed as a return type.
+
+---
+
+## 15. Interfaces
+
+```msr
+interface Shape:
+    fn area() -> float
+    fn name() -> txt
+
+struct Circle:
+    r: float
+    fn area() -> float:
+        return 3.14 * r * r
+    fn name() -> txt:
+        return "circle"
+
+shapes: list[Shape] = [Circle(1.0), Circle(2.0)]   # converted automatically
+for s in shapes:
+    print(s.name(), s.area())
+c = Shape(Circle(3.0))                              # or explicitly
+```
+
+- A struct fits when it has every method with the same parameter and return types.
+- Methods that change the struct can't be used through an interface.
+- An interface value holds its own copy of the struct.
+- Interfaces have methods only (no fields); they print like the struct inside.
+
+---
+
+## 16. Modules
+
+```msr
+# geometry.msr
+const PI = 3.14159
+struct Circle:
+    r: float
+fn area(c: Circle) -> float:
+    return PI * c.r * c.r
+fn _helper():                 # _name: private to this module
+    pass
+```
+
+```msr
+# main.msr (same folder)
+import geometry
+import geometry as geo
+from geometry import Circle, area
+
+c = Circle(2.0)
+print(area(c), geometry.PI, geo.area(c))
+x: geometry.Circle = c
+```
+
+- `import name` loads `name.msr` from the importing file's folder.
+- Imported modules may only declare things (no top-level code).
+- Each module has its own names: two modules can both define `area`.
+- Import cycles and missing modules are reported clearly.
+
+---
+
+## 17. Built-in functions
+
+| Function | Does | Example |
+|---|---|---|
+| `print(a, b, ...)` | print values separated by spaces, then a newline | `print("x =", x)` |
+| `input()` / `input(prompt)` | read a line from the keyboard (txt) | `name = input("name? ")` |
+| `len(x)` | length of txt (characters), list or dict | `len("abc") == 3` |
+| `abs(x)` | absolute value | `abs(-3) == 3` |
+| `min(a, b)` / `max(a, b)` | smaller / larger of two numbers | `max(1.5, 2) == 2.0` |
+| `sum(xs)` | total of a list of numbers | `sum([1, 2]) == 3` |
+| `assert(cond)` / `assert(cond, msg)` | panic if `cond` is false | `assert(n > 0, "n must be positive")` |
+| `txt(x)` | any printable value as text | `txt(3.5) == "3.5"` |
+| `int(x)` `float(x)` `i8(x)`...`u64(x)` `f32(x)` `f64(x)` | numeric conversion (integers panic if out of range) | `int(-3.9) == -3` |
+| `Error(msg)` | an error value | `raise Error("bad")` |
+
+**How values print:** floats print the shortest form that reads back exactly
+(`0.1`, `3.0`, `1e+20`); structs print as `Player(name="Amos", hp=100)`; lists as
+`[1, 2]`; dicts as `{"a": 1}`; enums as `Shape.Empty`; optionals as the value or
+`none`; errors as their message.
+
+---
+
+## 18. Panics (bugs that stop the program, exit code 101)
+
+| Message | Cause |
+|---|---|
+| `integer overflow in +` (`-`, `*`, `//`) | result doesn't fit the type (only without `--release`) |
+| `division by zero` / `modulo by zero` | integer `/`, `//` or `%` by 0 |
+| `index N is out of range (length L)` | list or txt index |
+| `key not found: "k"` | `d[k]` with a missing key |
+| `pop() from an empty list` | |
+| `N doesn't fit in u8` (etc.) | explicit conversion out of range |
+| `negative exponent in ** on integers; use floats` | |
+| `shift amount out of range` | |
+| `range step can't be 0` | `(a..b).step(0)` |
+| `assertion failed: msg` | `assert` |
+
+Every panic also prints the file and line: `at program.msr:12`.
+
+---
+
+## 19. Testing your programs (`messer test`)
+
+Put expectations in comments; `messer test dir` checks every `.msr` file in `dir`:
+
+| Comment | Meaning |
+|---|---|
+| `# expect: text` | next line of expected output (in order) |
+| `# expect-error: text` | compiling must fail with an error containing `text` |
+| `# expect-panic: text` | must panic (exit 101) with `text` on stderr |
+| `# expect-exit: N` | must exit with code `N` |
+| `# expect-stderr: text` | stderr must contain `text` |
+
+A test also fails if the program leaks memory.
+
+---
+
+## 20. Memory (what the compiler does for you)
+
+- Numbers, bools, optionals and structs of them live on the stack.
+- txt, lists and dicts are reference counted; **the compiler** inserts every
+  retain/release. Temporaries are freed at the end of their statement, variables
+  at the end of their block, and `return` / `break` / `continue` / `try` free
+  everything they leave.
+- Copies are cheap: lists and dicts share memory until one side changes
+  (copy on write), so values never change behind your back.
+- You never write `free`, and there is no garbage collector.
+
+---
+
+## 21. Keywords
+
+`and as break const continue defer elif else enum except false fn for from if
+import in interface match none not or pass raise return struct true try unsafe
+var while with`
+
+(`defer`, `unsafe`, `with` are reserved for upcoming features.)
+
+---
+
+## 22. Not yet (planned)
+
+| Feature | Phase |
+|---|---|
+| Generic functions (`fn add(a, b)`) | 3 |
+| Comprehensions (`[x * x for x in xs if x > 0]`) | 3 |
+| Tuples (`(a, b) = f()`) | 3 |
+| Lambdas (`fn(x) => x * 2`) | 3 |
+| Standard library (math, files, text parsing, random, time) | 3 |
+| `defer`, `with arena` | 3 |
+| `unsafe`, `&T` borrows, `--explain` | 4 |
+| Automatic struct-of-arrays, SIMD | 5 |
+| Native x86-64 backend | 6 |
