@@ -168,6 +168,7 @@ static Stmt *clone_stmt(Arena *a, const Stmt *s) {
     case ST_RETURN: c->as.ret.value = clone_expr(a, s->as.ret.value); break;
     case ST_RAISE: c->as.raise.value = clone_expr(a, s->as.raise.value); break;
     case ST_DEFER: c->as.defer.body = clone_block(a, &s->as.defer.body); break;
+    case ST_ARENA: c->as.arena.body = clone_block(a, &s->as.arena.body); break;
     case ST_UNPACK:
         c->as.unpack.value = clone_expr(a, s->as.unpack.value);
         HEAP_VEC(c->as.unpack.cols);
@@ -463,6 +464,12 @@ static void dump_stmt(const Stmt *s, FILE *out, int depth) {
         break;
     case ST_COMP_PUSH:
         fputs("(push)\n", out);
+        break;
+    case ST_ARENA:
+        fputs("(arena\n", out);
+        dump_block(&s->as.arena.body, out, depth + 1);
+        indent(out, depth);
+        fputs(")\n", out);
         break;
     case ST_DEFER:
         fputs("(defer\n", out);

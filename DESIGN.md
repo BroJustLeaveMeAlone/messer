@@ -416,7 +416,7 @@ Every phase produces a working language.
 |---|---|---|---|
 | **1** ✅ | Lexer, parser, type inference, functions, structs, control flow, `int/float/bool/txt` | Stack + compiler-inserted refcounting for text | C |
 | **2** ✅ | `list`, `dict`, enums + `match`, `T?`, `T!`, interfaces, modules | Copy-on-write for lists and dicts ✅; + ownership and moves (fewer refcount operations) | C |
-| **3** 🟡 | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` | + Inferred regions, `with arena` | C |
+| **3** ✅ | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` ✅ | `with arena` regions ✅ (inferred regions moved to phase 4) | C |
 | **4** | `--explain`, compile-time execution, `unsafe` | + Reuse analysis | C |
 | **5** | Automatic SoA layout, field reordering, SIMD | | C |
 | **6** | Native backend | | NASM x86-64 |
@@ -468,12 +468,28 @@ Every phase produces a working language.
   names, shared loading, cycle detection, errors reported in the right file.
 - 50 test programs, all leak-checked; `examples/calculator.msr` uses most of it.
 
-### 9.3 Not built yet (clear "planned for phase N" errors today)
+### 9.3 Phase 3: what was built
 
-Generic functions (every parameter needs a type),
-lambdas, comprehensions, tuples, methods on enums, `with`, `defer`, `unsafe`,
-borrows (`&T`), calling `Type.method()`, parsing text into numbers, `except`
-inside a larger expression, flow-sensitive unwrapping (`if not p: return`).
+- **Generic functions:** untyped parameters make a function generic; each call
+  with new argument types makes a specialized copy (monomorphization), and the
+  return type is inferred from the `return`s.
+- **Comprehensions** for lists and dicts, **tuples** (multiple returns,
+  unpacking, swaps, `enumerate`, `zip`, `items`).
+- **`extern fn`** and a **standard library** written in Messer over a small set
+  of C natives: `math`, `text`, `fs`, `time`, `random`, `sys`.
+- **`defer`**, emitted on every exit path.
+- **Lambdas and closures** (`fn(x) => ...`), function types, named functions as
+  values, `map`/`filter`/`any`/`all`.
+- **`with arena`:** all allocations go through one allocator with a small
+  header, so a block can switch to bump allocation and free everything at its
+  end; the checker proves nothing managed escapes.
+- 63 test programs, all leak-checked.
+
+### 9.4 Not built yet
+
+Methods on enums, `unsafe`, borrows (`&T`), calling `Type.method()`, `except`
+inside a larger expression, flow-sensitive unwrapping (`if not p: return`),
+inferred regions.
 
 ---
 
@@ -556,3 +572,4 @@ inside a larger expression, flow-sensitive unwrapping (`if not p: return`).
 | 58 | `defer` | Runs when the enclosing block is left by any path, newest first, before variables are freed; can't jump out | Cleanup that can't be forgotten, compiled inline at each exit (no runtime cost) |
 | 59 | Lambdas | `fn(x) => expr` (one expression); function types `fn(T) -> R`; parameter types inferred from use | Short and Python-like (but `fn` instead of `lambda`, matching function declarations) |
 | 60 | Closures | Captured variables are copied when the lambda is made and can't be changed by it | Value semantics: no shared mutable state, no surprises, safe to store and pass anywhere |
+| 61 | `with arena` | A dynamic region: every allocation while the block runs (also in called functions) comes from bump-allocated chunks freed at block end; the checker forbids managed values escaping (stores to outer variables, returns, raise/try) | Gives C-arena speed for throwaway work without any unsafety; dynamic scope means library code benefits without changes; refcounting stays on, so values freed early inside the block still behave correctly |

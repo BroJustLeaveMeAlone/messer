@@ -771,6 +771,28 @@ A test also fails if the program leaks memory.
   (copy on write), so values never change behind your back.
 - You never write `free`, and there is no garbage collector.
 
+**`with arena`** (opt in): everything allocated inside the block, including by
+the functions it calls, comes from one memory region that's freed in one go
+when the block ends. Allocation is a pointer bump and freeing is nearly free,
+which helps loops that build and throw away lots of text or lists.
+
+```
+for path in files:
+    with arena:
+        content = fs.read(path) except ""
+        words = text.words(content)
+        total += len(words)          # an int can leave the block
+```
+
+The compiler stops anything from outliving the block:
+
+- You can't store a managed value (txt, list, dict...) in a variable from
+  outside the block, append it to an outside list, or `return` it from inside.
+- `raise` and `try` aren't allowed inside (the error would be freed); use `except`.
+- Numbers, bools and plain structs of them can leave freely, and outside values
+  can be read. Arenas can be nested; `break`, `continue`, `return` and `defer`
+  work as usual.
+
 ---
 
 ## 21. Keywords
@@ -779,7 +801,7 @@ A test also fails if the program leaks memory.
 import in interface match none not or pass raise return struct true try unsafe
 var while with`
 
-(`unsafe` and `with` are reserved for upcoming features.)
+(`unsafe` is reserved for an upcoming feature; `with` is used by `with arena`.)
 
 ---
 
@@ -787,7 +809,6 @@ var while with`
 
 | Feature | Phase |
 |---|---|
-| `with arena` (regions) | 3 |
 | `unsafe`, `&T` borrows, `--explain` | 4 |
 | Automatic struct-of-arrays, SIMD | 5 |
 | Native x86-64 backend | 6 |

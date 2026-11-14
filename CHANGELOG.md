@@ -3,7 +3,7 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
-## Phase 3 (in progress)
+## Phase 3
 
 - Generic functions: `fn add(a, b)` (one compiled copy per type combination;
   return type inferred from the returns)
@@ -13,6 +13,7 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 - Standard library in `lib/`: `math`, `text`, `fs`, `time`, `random`, `sys`
 - `defer`
 - Lambdas `fn(x) => ...`, function types, closures, `map`/`filter`/`any`/`all`
+- `with arena`: region memory freed in one go, escapes checked at compile time
 - Docs: cheat sheet and compiler guide
 
 ## Phase 2

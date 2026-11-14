@@ -376,6 +376,7 @@ typedef struct {
     Mutability recv;
     const char *recv_name;
     ModuleInfo *mod;
+    bool arena_outer; /* the receiver holds memory from outside a with-arena block */
 } Deferred;
 
 typedef struct {
@@ -412,6 +413,7 @@ typedef struct {
     ModuleInfo *cur_mod; /* the file whose code is being checked */
     int in_defer;        /* inside a defer block: no jumps out */
     struct LambdaCtx *lambda; /* the lambda being checked (innermost) */
+    IntList arenas;           /* locals.len where each open `with arena` block starts */
     const char *n_self, *n_step, *n_main;
 } Checker;
 
@@ -1025,6 +1027,24 @@ static Mutability mutability(Checker *c, Expr *e, Local **root, bool *self_roote
     }
 }
 
+/* Inside with arena, could writing to this (rooted at root / self) store
+   region memory somewhere that outlives the block? */
+static bool arena_outer(Checker *c, Local *root, bool self_rooted) {
+    if (!c->arenas.len) return false;
+    int base = vec_last(&c->arenas);
+    if (self_rooted) return c->fn && c->fn->owner && c->fn->owner->is_managed;
+    if (!root || !type_is_managed(root->type)) return false;
+    for (int i = c->locals.len - 1; i >= base; i--)
+        if (c->locals.items[i] == root) return false;
+    return true;
+}
+
+static void arena_error(Checker *c, const char *name, int line, int col, const char *action) {
+    err(c, line, col, "can't %s '%s' inside 'with arena': it's from outside the block and holds memory the block frees",
+        action, name ? name : "this");
+    diag_note(c->diags, line, col, "compute plain values (numbers, bools) inside the block, or change it after the block");
+}
+
 static void explain_immutable(Checker *c, Mutability m, const char *name, int line, int col, const char *action) {
     switch (m) {
     case MUT_IMMUTABLE:
@@ -1624,6 +1644,7 @@ static void check_fn_args(Checker *c, Expr *e, FnDecl *fn, const char *what, boo
                 continue;
             }
             e->as.call.has_var_arg = true;
+            if (arena_outer(c, root, self_rooted)) arena_error(c, name, a->value->line, a->value->col, "pass as var");
             if (self_rooted) {
                 var_self = true;
                 if (c->fn) c->fn->writes_self = true;
@@ -1738,6 +1759,7 @@ static void record_method_call(Checker *c, Expr *e, FnDecl *m, Expr *recv) {
     Local *root;
     bool self_rooted;
     d.recv = mutability(c, recv, &root, &self_rooted, &d.recv_name);
+    d.arena_outer = arena_outer(c, root, self_rooted);
     if (self_rooted && c->fn) vec_push(&c->fn->self_calls, m);
     vec_push(&c->deferred, d);
 }
@@ -1854,6 +1876,8 @@ static void check_instance_body(Checker *c, FnDecl *inst) {
     Expr *allow = c->allow_result_for;
     LocalList locals = c->locals;
     IntList scopes = c->scopes;
+    IntList arenas = c->arenas;
+    memset(&c->arenas, 0, sizeof c->arenas);
     LocalList loopvars = c->loopvars;
     memset(&c->locals, 0, sizeof c->locals);
     memset(&c->scopes, 0, sizeof c->scopes);
@@ -1866,6 +1890,8 @@ static void check_instance_body(Checker *c, FnDecl *inst) {
     vec_free(&c->locals);
     vec_free(&c->scopes);
     vec_free(&c->loopvars);
+    vec_free(&c->arenas);
+    c->arenas = arenas;
     c->locals = locals;
     c->scopes = scopes;
     c->loopvars = loopvars;
@@ -2122,6 +2148,7 @@ static Type *check_call(Checker *c, Expr *e) {
                         explain_immutable(c, m, rname ? rname : "", obj->line, obj->col,
                                           arena_printf(c->arena, "call '%s()' on", name));
                     if (self_rooted && c->fn) c->fn->writes_self = true;
+                    if (arena_outer(c, root, self_rooted)) arena_error(c, rname, obj->line, obj->col, arena_printf(c->arena, "call '%s()' on", name));
                     e->as.call.has_var_arg = true;
                 }
                 return check_builtin(c, e, mb, obj);
@@ -2669,6 +2696,7 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
     case EX_TRY: {
         Expr *x = e->as.try_.operand;
         if (c->in_defer) err(c, e->line, e->col, "'try' can't pass errors out of a deferred block; use except");
+        if (c->arenas.len) err(c, e->line, e->col, "'try' can't pass errors out of 'with arena' (their memory is freed with the block); use except");
         FnDecl *fn = c->fn;
         bool can_propagate = fn_can_fail(c);
         if (!can_propagate)
@@ -3042,6 +3070,7 @@ static void check_assign(Checker *c, Stmt *s) {
         return;
     }
     if (self_rooted && c->fn) c->fn->writes_self = true;
+    if (arena_outer(c, root, self_rooted)) arena_error(c, name, target->line, target->col, "change");
 
     if (op == TOK_EQ) {
         if (s->except) {
@@ -3244,6 +3273,9 @@ static void check_stmt(Checker *c, Stmt *s) {
             break;
         }
         Type *ret = fn && fn->ret ? fn->ret : &type_void;
+        Type *core = ret->kind == TY_RESULT ? ret->elem : ret;
+        if (c->arenas.len && v && type_is_managed(core))
+            err(c, s->line, s->col, "can't return %s from inside 'with arena': its memory is freed when the block ends", core->name);
         if (!v) {
             if (ret->kind != TY_VOID && !is_error(ret))
                 err(c, s->line, s->col, "'%s' must return a %s value", fn->name, ret->name);
@@ -3266,6 +3298,11 @@ static void check_stmt(Checker *c, Stmt *s) {
         break;
     case ST_MATCH:
         check_match(c, s);
+        break;
+    case ST_ARENA:
+        vec_push(&c->arenas, c->locals.len);
+        check_block(c, &s->as.arena.body);
+        c->arenas.len--;
         break;
     case ST_DEFER: {
         if (c->in_defer) {
@@ -3305,6 +3342,8 @@ static void check_stmt(Checker *c, Stmt *s) {
                 Local *l = r.local;
                 if (l->narrowed_from) explain_immutable(c, MUT_NARROWED, name, s->line, col, "change");
                 else if (!l->is_var) explain_immutable(c, l->is_param ? MUT_PARAM : MUT_IMMUTABLE, name, s->line, col, "change");
+                else if (arena_outer(c, l, false))
+                    arena_error(c, name, s->line, col, "change");
                 else if (l->type != t->elems[i] && !widens(t->elems[i], l->type))
                     err(c, s->line, col, "'%s' is %s, but this element is %s", name, l->type->name, t->elems[i]->name);
                 s->as.unpack.locals[i] = l;
@@ -3357,6 +3396,7 @@ static void check_stmt(Checker *c, Stmt *s) {
     case ST_RAISE: {
         Expr *v = s->as.raise.value;
         if (c->in_defer) err(c, s->line, s->col, "a deferred block can't raise; handle the error inside it with except");
+        if (c->arenas.len) err(c, s->line, s->col, "can't raise inside 'with arena' (the error's memory is freed with the block); handle it with except");
         Type *t = check_expr(c, v, &type_errval);
         if (!is_error(t) && t->kind != TY_ERRVAL && t->kind != TY_TXT)
             err(c, v->line, v->col, "raise needs an Error or a message (txt), got %s", t->name);
@@ -3786,6 +3826,11 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
         Deferred *d = &c->deferred.items[i];
         if (!d->method->is_mutating) continue;
         d->call->as.call.has_var_arg = true;
+        if (d->arena_outer) {
+            enter_module(c, d->mod);
+            Expr *at = d->call->as.call.receiver ? d->call->as.call.receiver : d->call;
+            arena_error(c, d->recv_name ? d->recv_name : "self", at->line, at->col, arena_printf(c->arena, "call '%s()' on", d->method->name));
+        }
         if (d->recv == MUT_YES) continue;
         enter_module(c, d->mod);
         Expr *at = d->call->as.call.receiver ? d->call->as.call.receiver : d->call;

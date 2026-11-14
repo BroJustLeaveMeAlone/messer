@@ -55,10 +55,92 @@ static void msr_panicf(int line, const char *fmt, ...) {
 static void msr_panic(const char *msg, int line) MSR_NORETURN __attribute__((unused));
 static void msr_panic(const char *msg, int line) { msr_panicf(line, "%s", msg); }
 
+/* ---- memory ----
+   Every allocation has a 16-byte header. Inside with arena: blocks,
+   allocations come from a region (a bump allocator): msr_free does nothing
+   for them, and msr_region_end releases the whole region at once. */
+
+typedef struct {
+    uint64_t size;
+    uint64_t in_region;
+} msr_hdr;
+
+typedef struct msr_chunk {
+    struct msr_chunk *next;
+    size_t used, cap;
+    _Alignas(16) char data[];
+} msr_chunk;
+
+typedef struct msr_region {
+    msr_chunk *chunks;
+    struct msr_region *outer;
+} msr_region;
+
+static msr_region *msr_region_top;
+
 static void *msr_alloc(size_t n) {
-    void *p = malloc(n ? n : 1);
-    if (!p) msr_panic("out of memory", 0);
-    return p;
+    if (msr_region_top) {
+        size_t need = (sizeof(msr_hdr) + n + 15) & ~(size_t)15;
+        msr_chunk *c = msr_region_top->chunks;
+        if (!c || c->used + need > c->cap) {
+            size_t cap = need > 65536 ? need : 65536;
+            c = malloc(sizeof(msr_chunk) + cap);
+            if (!c) msr_panic("out of memory", 0);
+            c->next = msr_region_top->chunks;
+            c->used = 0;
+            c->cap = cap;
+            msr_region_top->chunks = c;
+        }
+        msr_hdr *h = (msr_hdr *)(c->data + c->used);
+        c->used += need;
+        h->size = n;
+        h->in_region = 1;
+        return h + 1;
+    }
+    msr_hdr *h = malloc(sizeof(msr_hdr) + (n ? n : 1));
+    if (!h) msr_panic("out of memory", 0);
+    h->size = n;
+    h->in_region = 0;
+    return h + 1;
+}
+
+MSR_FN void msr_free(void *p) {
+    if (!p) return;
+    msr_hdr *h = (msr_hdr *)p - 1;
+    if (!h->in_region) free(h);
+}
+
+MSR_FN void *msr_realloc(void *p, size_t n) {
+    if (!p) return msr_alloc(n);
+    msr_hdr *h = (msr_hdr *)p - 1;
+    if (!h->in_region) { /* heap memory stays on the heap */
+        h = realloc(h, sizeof(msr_hdr) + n);
+        if (!h) msr_panic("out of memory", 0);
+        h->size = n;
+        return h + 1;
+    }
+    void *q = msr_alloc(n); /* region memory: move to a bigger piece */
+    memcpy(q, p, h->size < n ? h->size : n);
+    return q;
+}
+
+MSR_FN void msr_region_begin(void) {
+    msr_region *r = malloc(sizeof(msr_region));
+    if (!r) msr_panic("out of memory", 0);
+    r->chunks = NULL;
+    r->outer = msr_region_top;
+    msr_region_top = r;
+}
+
+MSR_FN void msr_region_end(void) {
+    msr_region *r = msr_region_top;
+    for (msr_chunk *c = r->chunks; c;) {
+        msr_chunk *next = c->next;
+        free(c); /* chunks come from malloc, not msr_alloc */
+        c = next;
+    }
+    msr_region_top = r->outer;
+    free(r);
 }
 
 /* ------------------------------------------------------------------ */
@@ -86,7 +168,7 @@ MSR_FN void msr_txt_retain(msr_txt s) {
 
 MSR_FN void msr_txt_release(msr_txt s) {
     if (s.buf && --s.buf->rc == 0) {
-        free(s.buf);
+        msr_free(s.buf);
         msr_live_bufs--;
     }
 }
@@ -311,7 +393,7 @@ static void msr_sb_reserve(msr_sb *sb, int64_t extra) {
     if (sb->len + extra + 1 <= sb->cap) return;
     int64_t cap = sb->cap ? sb->cap * 2 : 64;
     while (cap < sb->len + extra + 1) cap *= 2;
-    msr_strbuf *b = realloc(sb->b, sizeof(msr_strbuf) + (size_t)cap);
+    msr_strbuf *b = msr_realloc(sb->b, sizeof(msr_strbuf) + (size_t)cap);
     if (!b) msr_panic("out of memory", 0);
     sb->b = b;
     sb->cap = cap;
@@ -400,7 +482,7 @@ MSR_FN void msr_sb_pad(msr_sb *sb, int64_t start, int width, char align, bool ze
 
 MSR_FN msr_txt msr_sb_finish(msr_sb *sb) {
     if (sb->len == 0) {
-        free(sb->b);
+        msr_free(sb->b);
         return MSR_LIT("", 0);
     }
     sb->b->rc = 1;
@@ -413,7 +495,7 @@ MSR_FN msr_txt msr_sb_finish(msr_sb *sb) {
 MSR_FN void msr_sb_println(msr_sb *sb) {
     msr_sb_putc(sb, '\n');
     fwrite(sb->b->data, 1, (size_t)sb->len, stdout);
-    free(sb->b);
+    msr_free(sb->b);
 }
 
 /* ------------------------------------------------------------------ */
@@ -632,7 +714,7 @@ MSR_FN int64_t msr_parse_int(msr_txt s) {
     while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
     bool bad = end == c || *end != '\0' || errno == ERANGE;
     if (bad) msr_native_fail(errno == ERANGE ? "'%s' is too big for an int" : "'%s' is not a whole number", c);
-    free(c);
+    msr_free(c);
     return bad ? 0 : (int64_t)v;
 }
 
@@ -643,7 +725,7 @@ MSR_FN double msr_parse_float(msr_txt s) {
     while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
     bool bad = end == c || *end != '\0';
     if (bad) msr_native_fail("'%s' is not a number", c);
-    free(c);
+    msr_free(c);
     return bad ? 0.0 : v;
 }
 
@@ -655,7 +737,7 @@ MSR_FN msr_txt msr_fs_read(msr_txt path) {
     FILE *f = fopen(p, "rb");
     if (!f) {
         msr_native_fail("can't read '%s': %s", p, strerror(errno));
-        free(p);
+        msr_free(p);
         return MSR_LIT("", 0);
     }
     msr_sb sb = msr_sb_new();
@@ -663,7 +745,7 @@ MSR_FN msr_txt msr_fs_read(msr_txt path) {
     size_t n;
     while ((n = fread(buf, 1, sizeof buf, f)) > 0) msr_sb_putn(&sb, buf, (int64_t)n);
     fclose(f);
-    free(p);
+    msr_free(p);
     return msr_sb_finish(&sb);
 }
 
@@ -673,14 +755,14 @@ MSR_FN void msr_fs_write(msr_txt path, msr_txt data, bool append) {
     FILE *f = fopen(p, append ? "ab" : "wb");
     if (!f || fwrite(data.ptr, 1, (size_t)data.len, f) != (size_t)data.len) msr_native_fail("can't write '%s': %s", p, strerror(errno));
     if (f) fclose(f);
-    free(p);
+    msr_free(p);
 }
 
 MSR_FN bool msr_fs_exists(msr_txt path) {
     char *p = msr_cstr(path);
     FILE *f = fopen(p, "rb");
     if (f) fclose(f);
-    free(p);
+    msr_free(p);
     return f != NULL;
 }
 
@@ -688,7 +770,7 @@ MSR_FN void msr_fs_remove(msr_txt path) {
     msr_native_failed = false;
     char *p = msr_cstr(path);
     if (remove(p) != 0) msr_native_fail("can't remove '%s': %s", p, strerror(errno));
-    free(p);
+    msr_free(p);
 }
 
 /* ---- time ---- */
@@ -771,7 +853,7 @@ MSR_FN msr_txt msr_getenv(msr_txt name) {
     char *n = msr_cstr(name);
     const char *v = getenv(n);
     if (!v) msr_native_fail("no environment variable '%s'", n);
-    free(n);
+    msr_free(n);
     return v ? msr_txt_from(v, (int64_t)strlen(v)) : MSR_LIT("", 0);
 }
 

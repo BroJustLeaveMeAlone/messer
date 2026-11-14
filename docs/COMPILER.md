@@ -194,6 +194,12 @@ value first if a later argument contains a call.
   body can change the original safely.
 - Lists and dicts are **copy-on-write**: writes go through `__unique`, which
   copies a shared buffer first.
+- **`with arena`** becomes `msr_region_begin(); { ... }` with the block's scope
+  marked as an arena scope; `unwind_to` emits `msr_region_end()` after releasing
+  that scope's variables, so every exit path (end, `break`, `continue`,
+  `return`) closes the region. The checker (`arena_error`, `arenas` stack)
+  rejects stores of managed values into anything declared outside the block,
+  managed returns, `raise` and `try` inside it.
 
 **Per-type helpers** (generated only for types the program uses): lists get
 `alloc/len/retain/release/unique/push/at/at_mut/pop/insert/slice/concat/sort/repr/eq`;
@@ -215,6 +221,11 @@ with a step use an overflow-safe loop.
 - Shortest round-trip float printing, format-spec padding.
 - `msr_panicf` (exit 101), `msr_fail_exit` (unhandled error, exit 1),
   `msr_live_bufs` (leak counter, checked at exit when `MESSER_CHECK_LEAKS` is set).
+- **Allocator:** every allocation goes through `msr_alloc`/`msr_realloc`/`msr_free`
+  and carries a 16-byte header `{size, in_region}`. While a region is open
+  (`msr_region_begin`, nestable), `msr_alloc` bump-allocates from the region's
+  chunks and `msr_free` ignores region memory; `msr_region_end` frees all chunks
+  at once. Refcounting still runs inside a region, it just never calls `free`.
 
 ---
 

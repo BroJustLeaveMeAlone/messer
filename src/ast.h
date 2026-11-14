@@ -358,6 +358,7 @@ typedef enum {
     ST_COMP_PUSH, /* made by the checker: add one element to a comprehension's result */
     ST_UNPACK,    /* a, b = value   /   var a, b = value */
     ST_DEFER,     /* defer stmt  /  defer: block — runs when the enclosing block is left */
+    ST_ARENA,     /* with arena: block — its allocations are freed together at the end */
 } StmtKind;
 
 /* match patterns:  _   Circle(r)   Shape.Circle(_)   Empty   42   -1   "quit"   true */
@@ -472,6 +473,9 @@ struct Stmt {
         struct {
             Block body;
         } defer;
+        struct {
+            Block body;
+        } arena;
     } as;
 };
 

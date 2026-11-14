@@ -1,0 +1,60 @@
+# with arena: everything allocated inside the block (also by the functions it
+# calls) comes from one region that's freed in one go when the block ends.
+import text
+
+fn word_count(s: txt) -> int:
+    return len(text.words(s))
+
+var total = 0
+var longest = 0
+for round in 0..3:
+    with arena:
+        var lines: list[txt] = []
+        for i in 0..200:
+            lines.append("line {i}: " + "word ".repeat(i % 7))
+        joined = text.join(lines, "\n")
+        total += word_count(joined)
+        for l in lines:
+            longest = max(longest, len(l))
+print(total, longest)
+
+fn first_big(limit: int) -> int:
+    with arena:
+        squares = [x * x for x in 0..1000]
+        for s in squares:
+            if s > limit:
+                return s                 # a plain value can leave
+    return -1
+
+print(first_big(5000), first_big(10_000_000))
+
+var found = -1
+for n in 0..10:
+    with arena:
+        label = "number {n}"
+        defer print("  done with {label}")
+        if n == 2:
+            found = n
+            break
+print(found)
+
+with arena:
+    outer = ["a", "b"]
+    with arena:
+        inner = outer + ["c"]
+        print(inner, len(inner))
+    print(outer)
+
+name = "kept"                            # outside values can be read inside
+with arena:
+    print(name.upper())
+
+# expect: 2982 40
+# expect: 5041 -1
+# expect:   done with number 0
+# expect:   done with number 1
+# expect:   done with number 2
+# expect: 2
+# expect: ["a", "b", "c"] 3
+# expect: ["a", "b"]
+# expect: KEPT

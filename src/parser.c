@@ -1007,7 +1007,20 @@ static void parse_statement(Parser *p, Block *out) {
     case TOK_WHILE: s = parse_while(p); compound = true; break;
     case TOK_FOR: s = parse_for(p); compound = true; break;
     case TOK_MATCH: s = parse_match(p); compound = true; break;
-    case TOK_WITH: unsupported(p, t, "'with' blocks", 3); break;
+    case TOK_WITH: { /* with arena: */
+        advance(p);
+        Token *what = cur(p);
+        if (what->kind != TOK_IDENT || tok_name(what) != intern_cstr("arena")) {
+            error_tok(p, what, "only 'with arena:' is supported (other with-blocks come later)");
+            break;
+        }
+        advance(p);
+        if (!expect(p, TOK_COLON, "':' after 'with arena'")) break;
+        s = new_stmt(p, ST_ARENA, t->line, t->col);
+        parse_block(p, &s->as.arena.body);
+        compound = true;
+        break;
+    }
     case TOK_UNSAFE: unsupported(p, t, "'unsafe' blocks", 4); break;
     case TOK_DEFER: { /* defer stmt   /   defer: block */
         advance(p);

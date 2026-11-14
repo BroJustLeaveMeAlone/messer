@@ -1,0 +1,18 @@
+fn f() -> txt!:
+    var log = "start"
+    var xs: list[int] = []
+    var count = 0
+    with arena:
+        log = "changed"
+        xs.append(1)
+        count += 1
+        t = try g()
+        return "value"
+    return log
+
+fn g() -> int!:
+    return 1
+# expect-error: can't change 'log' inside 'with arena'
+# expect-error: can't call 'append()' on 'xs' inside 'with arena'
+# expect-error: 'try' can't pass errors out of 'with arena'
+# expect-error: can't return txt from inside 'with arena'

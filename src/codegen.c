@@ -51,6 +51,7 @@ typedef struct {
     Vec(int) loops;    /* index into scopes of each enclosing loop body */
     Vec(struct DeferEntry { Block *body; int scope; }) defers; /* pending defer blocks and their scope */
     Vec(Local *) captures; /* inside a lambda: outside variables, read from env->cN */
+    Vec(int) arena_scopes; /* scopes that are with-arena blocks */
     StrBuf *lambdas;       /* generated lambda functions (placed before the program's functions) */
 } Gen;
 
@@ -361,6 +362,8 @@ static void unwind_to(Gen *g, int target) {
         int from = g->scopes.items[s];
         int to = s + 1 < g->scopes.len ? g->scopes.items[s + 1] : g->locals.len;
         for (int i = to - 1; i >= from; i--) emit_release(g, g->locals.items[i].type, g->locals.items[i].name);
+        for (int i = 0; i < g->arena_scopes.len; i++)
+            if (g->arena_scopes.items[i] == s) emit(g, "msr_region_end();"); /* after the block's variables */
     }
 }
 
@@ -371,6 +374,7 @@ static void scope_pop(Gen *g, bool emit_releases) {
     for (int i = 0; i < g->defers.len; i++)
         if (g->defers.items[i].scope != s) g->defers.items[kept++] = g->defers.items[i];
     g->defers.len = kept;
+    if (g->arena_scopes.len && vec_last(&g->arena_scopes) == s) g->arena_scopes.len--;
     int mark = g->scopes.items[--g->scopes.len];
     g->locals.len = mark;
 }
@@ -1125,6 +1129,7 @@ static void gen_lambda_fn(Gen *g, Expr *e) {
     memset(&g->loops, 0, sizeof g->loops);
     memset(&g->defers, 0, sizeof g->defers);
     memset(&g->captures, 0, sizeof g->captures);
+    memset(&g->arena_scopes, 0, sizeof g->arena_scopes);
     for (int i = 0; i < e->as.lambda.captures.len; i++) vec_push(&g->captures, e->as.lambda.captures.items[i]);
 
     int nc = g->captures.len;
@@ -1137,7 +1142,7 @@ static void gen_lambda_fn(Gen *g, Expr *e) {
         g->indent++;
         emit(g, "Lam%d_env *env = (Lam%d_env *)e;", id, id);
         for (int i = 0; i < nc; i++) emit_release(g, g->captures.items[i]->type, F("env->c%d", i));
-        emit(g, "free(env);");
+        emit(g, "msr_free(env);");
         emit(g, "msr_live_bufs--;");
         g->indent--;
         emit(g, "}");
@@ -1157,6 +1162,7 @@ static void gen_lambda_fn(Gen *g, Expr *e) {
     vec_free(&g->loops);
     vec_free(&g->defers);
     vec_free(&g->captures);
+    vec_free(&g->arena_scopes);
     sb_putn(saved.lambdas, sb_cstr(&buf), buf.len);
     sb_free(&buf);
     int tmp = saved.tmp;
@@ -1804,6 +1810,17 @@ static void gen_stmt(Gen *g, Stmt *s) {
         return;
     }
     switch (s->kind) {
+    case ST_ARENA: /* a region for everything allocated inside, released when the block is left */
+        emit(g, "msr_region_begin();");
+        emit(g, "{");
+        g->indent++;
+        scope_push(g);
+        vec_push(&g->arena_scopes, g->scopes.len - 1);
+        for (int i = 0; i < s->as.arena.body.len; i++) gen_stmt(g, s->as.arena.body.items[i]);
+        scope_pop(g, !ends_with_jump(&s->as.arena.body));
+        g->indent--;
+        emit(g, "}");
+        break;
     case ST_DEFER: { /* nothing now: unwind_to emits it wherever the block is left */
         struct DeferEntry d = {&s->as.defer.body, g->scopes.len - 1};
         vec_push(&g->defers, d);
@@ -1966,6 +1983,7 @@ static void gen_fn(Gen *g, FnDecl *fn) {
     g->scopes.len = 0;
     g->loops.len = 0;
     g->defers.len = 0;
+    g->arena_scopes.len = 0;
     emit(g, "static %s {", fn_signature(g, fn));
     g->indent++;
     gen_block_body(g, &fn->body);
@@ -2356,7 +2374,7 @@ static void emit_list_helpers(Gen *g, Type *lt) {
         g->indent--;
         emit(g, "}");
     }
-    emit(g, "free(l->b);");
+    emit(g, "msr_free(l->b);");
     emit(g, "msr_live_bufs--;");
     g->indent--;
     emit(g, "}");
@@ -2392,7 +2410,7 @@ static void emit_list_helpers(Gen *g, Type *lt) {
     emit(g, "    if (l->b->len + extra <= l->b->cap) return;");
     emit(g, "    int64_t cap = l->b->cap * 2;");
     emit(g, "    if (cap < l->b->len + extra) cap = l->b->len + extra;");
-    emit(g, "    %s_buf *nb = realloc(l->b, sizeof(%s_buf) + (size_t)cap * sizeof(%s));", L, L, E);
+    emit(g, "    %s_buf *nb = msr_realloc(l->b, sizeof(%s_buf) + (size_t)cap * sizeof(%s));", L, L, E);
     emit(g, "    if (!nb) msr_panic(\"out of memory\", 0);");
     emit(g, "    nb->cap = cap;");
     emit(g, "    l->b = nb;");
@@ -2558,8 +2576,8 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
         g->indent--;
         emit(g, "}");
     }
-    emit(g, "free(d->b->index);");
-    emit(g, "free(d->b);");
+    emit(g, "msr_free(d->b->index);");
+    emit(g, "msr_free(d->b);");
     emit(g, "msr_live_bufs--;");
     g->indent--;
     emit(g, "}");
@@ -2587,7 +2605,7 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "    int64_t icap = 8;");
     emit(g, "    while (icap < b->cap * 2) icap *= 2;");
     emit(g, "    if (icap != b->icap) {");
-    emit(g, "        free(b->index);");
+    emit(g, "        msr_free(b->index);");
     emit(g, "        b->index = msr_alloc((size_t)icap * sizeof(int64_t));");
     emit(g, "        b->icap = icap;");
     emit(g, "    }");
@@ -2634,7 +2652,7 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "        %s__rebuild(d->b);", D);
     emit(g, "    } else {");
     emit(g, "        int64_t cap = d->b->cap * 2;");
-    emit(g, "        %s_buf *nb = realloc(d->b, sizeof(%s_buf) + (size_t)cap * sizeof(%s_ent));", D, D, D);
+    emit(g, "        %s_buf *nb = msr_realloc(d->b, sizeof(%s_buf) + (size_t)cap * sizeof(%s_ent));", D, D, D);
     emit(g, "        if (!nb) msr_panic(\"out of memory\", 0);");
     emit(g, "        nb->cap = cap;");
     emit(g, "        d->b = nb;");
@@ -2800,7 +2818,7 @@ static void emit_box_helpers(Gen *g, StructDecl *sd) {
     const char *B = box_name(g, sd), *S = struct_name(g, sd);
     emit(g, "static void %s__drop(void *b) {", B);
     if (sd->is_managed) emit(g, "    %s__release(&((%s *)b)->val);", S, B);
-    emit(g, "    free(b);");
+    emit(g, "    msr_free(b);");
     emit(g, "    msr_live_bufs--;");
     emit(g, "}");
     emit(g, "static void %s__repr(msr_sb *sb, const void *b) { %s__repr(sb, &((const %s *)b)->val); }", B, S, B);
