@@ -121,6 +121,7 @@ src/
   lexer.c     text -> tokens (INDENT/DEDENT, interpolated strings)
   parser.c    tokens -> syntax tree, with error recovery
   loader.c    the main file plus every module it imports
+lib/                  the standard library, written in Messer (math, text, fs, time, random, sys)
   check.c     names, type inference, mutability, errors
   codegen.c   syntax tree -> C, including all memory management
   process.c   running gcc and programs (Windows + POSIX)

@@ -1,0 +1,25 @@
+# sys: the running program — arguments, environment, exiting.
+#   import sys        then  for a in sys.args(): ...
+
+extern "msr_arg_count" fn _arg_count() -> int
+extern "msr_arg" fn _arg(i: int) -> txt
+extern "msr_env" fn _env(name: txt) -> txt
+extern "msr_native_ok" fn _ok() -> bool
+extern "msr_native_error" fn _error() -> txt
+extern "msr_exit" fn exit(code: int)        # stop now with this exit code
+
+# the command-line arguments (without the program's own name)
+fn args() -> list[txt]:
+    return [_arg(i) for i in 1.._arg_count()]
+
+# the program's own path, as it was started
+fn program() -> txt:
+    return _arg(0)
+
+# an environment variable, or none
+fn env(name: txt) -> txt?:
+    v = _env(name)
+    if not _ok():
+        _error()
+        return none
+    return v

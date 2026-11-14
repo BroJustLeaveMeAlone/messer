@@ -136,6 +136,7 @@ static const Keyword keywords[] = {
     KW("continue", TOK_CONTINUE), KW("defer", TOK_DEFER),
     KW("elif", TOK_ELIF),     KW("else", TOK_ELSE),
     KW("enum", TOK_ENUM),     KW("except", TOK_EXCEPT),
+    KW("extern", TOK_EXTERN),
     KW("false", TOK_FALSE),   KW("fn", TOK_FN),
     KW("for", TOK_FOR),       KW("from", TOK_FROM),
     KW("if", TOK_IF),         KW("import", TOK_IMPORT),

@@ -553,6 +553,19 @@ x: geometry.Circle = c
 
 ---
 
+## 16b. Calling C: `extern fn`
+
+```msr
+extern fn sqrt(x: float) -> float                 # a C function with the same name
+extern "isnan" fn is_nan(x: float) -> bool        # a different C name
+```
+
+- Parameters and results may be numbers, bool or txt (txt arrives as the
+  runtime's `msr_txt`); no `var` parameters. The function must be in the C
+  library or the runtime. This is how the standard library is built.
+
+---
+
 ## 17. Built-in functions
 
 | Function | Does | Example |
@@ -577,6 +590,88 @@ x: geometry.Circle = c
 
 ---
 
+## 17b. Standard library
+
+`import name` finds `name.msr` next to your file first, then in the standard
+library (`lib/` next to the compiler, or ``). The library is written
+in Messer itself; read `lib/*.msr` to see exactly what a function does.
+
+### `math`
+
+| Name | Meaning |
+|---|---|
+| `PI`, `TAU`, `E` | constants |
+| `INF`, `NAN` | infinity, not-a-number |
+| `sqrt(x)`, `cbrt(x)`, `pow(x, y)`, `exp(x)`, `hypot(x, y)` | powers |
+| `log(x)` (natural), `log2(x)`, `log10(x)` | logarithms |
+| `floor(x)`, `ceil(x)`, `round(x)`, `trunc(x)` | rounding (return floats; halves round away from zero) |
+| `sin cos tan asin acos atan(x)`, `atan2(y, x)` | trigonometry (radians) |
+| `radians(deg)`, `degrees(rad)` | conversion |
+| `is_nan(x)`, `is_inf(x)` | checks |
+| `clamp(x, lo, hi)` | keep x in range (any numbers) |
+| `gcd(a, b)`, `lcm(a, b)` | integers |
+| `is_close(a, b)` | floats equal up to rounding |
+
+### `text`
+
+| Name | Result |
+|---|---|
+| `find(s, sub)` | `int?`: first position (characters) |
+| `find_from(s, sub, start)` | `int`: position at or after `start`, `-1` if absent |
+| `count(s, sub)` | non-overlapping occurrences |
+| `split(s, sep)` | `list[txt]` (`sep == ""` splits into characters) |
+| `words(s)` | split on whitespace, no empty pieces |
+| `lines(s)` | lines without `\n` / `\r\n` |
+| `join(parts, sep)` | one txt |
+| `reverse(s)` | characters reversed |
+| `parse_int(s)` | `int!` (surrounding spaces allowed) |
+| `parse_float(s)` | `float!` |
+| `is_digit(ch)`, `is_letter(ch)`, `is_space(ch)` | ASCII character tests |
+
+### `fs` (files)
+
+| Name | Result |
+|---|---|
+| `read(path)` | `txt!`: the whole file |
+| `read_lines(path)` | `list[txt]!` |
+| `write(path, data)` | `!`: replace (creates the file) |
+| `append(path, data)` | `!`: add to the end (creates the file) |
+| `remove(path)` | `!` |
+| `exists(path)` | `bool` |
+
+Errors read like `can't read 'x.txt': No such file or directory`.
+
+### `time`
+
+| Name | Result |
+|---|---|
+| `now()` | seconds since 1970 (float, sub-second) |
+| `since(start)` | seconds since an earlier `now()` |
+| `sleep(seconds)` | pause |
+
+### `random` (not for security)
+
+| Name | Result |
+|---|---|
+| `seed(n)` | same seed → same sequence (otherwise seeded from the clock) |
+| `between(lo, hi)` | whole number, both ends included |
+| `float01()` | `0.0 <= x < 1.0` |
+| `uniform(lo, hi)` | float in `[lo, hi)` |
+| `chance(p)` | `true` with probability `p` |
+| `choice(xs)` | random element |
+| `shuffle(var xs)` | shuffle a list in place |
+
+### `sys`
+
+| Name | Result |
+|---|---|
+| `args()` | `list[txt]`: command-line arguments (`messer run file.msr a b` → `["a", "b"]`) |
+| `program()` | the program's own path |
+| `env(name)` | `txt?` |
+| `exit(code)` | stop now with an exit code |
+
+---
+
 ## 18. Panics (bugs that stop the program, exit code 101)
 
 | Message | Cause |
@@ -590,6 +685,7 @@ x: geometry.Circle = c
 | `negative exponent in ** on integers; use floats` | |
 | `shift amount out of range` | |
 | `range step can't be 0` | `(a..b).step(0)` |
+| `random range is empty` | `random.between(lo, hi)` with `hi < lo` |
 | `assertion failed: msg` | `assert` |
 
 Every panic also prints the file and line: `at program.msr:12`.
@@ -627,7 +723,7 @@ A test also fails if the program leaks memory.
 
 ## 21. Keywords
 
-`and as break const continue defer elif else enum except false fn for from if
+`and as break const continue defer elif else enum except extern false fn for from if
 import in interface match none not or pass raise return struct true try unsafe
 var while with`
 
@@ -640,7 +736,6 @@ var while with`
 | Feature | Phase |
 |---|---|
 | Lambdas (`fn(x) => x * 2`) | 3 |
-| Standard library (math, files, text parsing, random, time) | 3 |
 | `defer`, `with arena` | 3 |
 | `unsafe`, `&T` borrows, `--explain` | 4 |
 | Automatic struct-of-arrays, SIMD | 5 |

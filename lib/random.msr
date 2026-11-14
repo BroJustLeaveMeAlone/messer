@@ -1,0 +1,29 @@
+# random: random numbers (xoshiro256**; seeded from the clock unless you call seed).
+#   import random        then  random.between(1, 6), random.choice(names)
+# Not for passwords or security.
+
+extern "msr_random_seed" fn seed(n: int)             # same seed -> same sequence
+extern "msr_random_float" fn float01() -> float      # 0.0 <= x < 1.0
+extern "msr_random_between" fn between(lo: int, hi: int) -> int   # lo..hi, both included
+
+# a float in [lo, hi)
+fn uniform(lo: float, hi: float) -> float:
+    return lo + (hi - lo) * float01()
+
+# true with probability p
+fn chance(p: float) -> bool:
+    return float01() < p
+
+# a random element (the list must not be empty)
+fn choice(xs):
+    return xs[between(0, len(xs) - 1)]
+
+# shuffle a list in place (Fisher-Yates)
+fn shuffle(var xs):
+    var i = len(xs) - 1
+    while i > 0:
+        j = between(0, i)
+        t = xs[i]
+        xs[i] = xs[j]
+        xs[j] = t
+        i -= 1

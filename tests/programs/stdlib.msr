@@ -1,0 +1,68 @@
+# The standard library (lib/): math, text, fs, time, random, sys.
+import math
+import text
+import fs
+import time
+import random
+import sys
+from math import sqrt, PI
+
+print(sqrt(16.0), math.pow(2.0, 10.0), math.floor(-2.5), math.ceil(2.1), math.round(2.5))
+print("{PI:.5}", "{math.sin(math.radians(90.0)):.3}", math.gcd(12, 18), math.lcm(4, 6))
+print(math.clamp(15, 0, 10), math.clamp(-0.5, 0.0, 1.0), math.is_close(0.1 + 0.2, 0.3))
+print(math.is_inf(math.INF), math.is_nan(math.NAN), math.is_nan(1.0))
+
+print(text.split("a,b,,c", ","), text.split("ab", ""), text.join(["x", "y", "z"], "-"))
+print(text.find("hello", "ll"), text.find("hello", "z"), text.count("banana", "an"))
+print(text.words("  two   words\n"), text.lines("one\r\ntwo\n"), text.reverse("abc"))
+n = text.parse_int(" 42 ") except e: -1
+bad = text.parse_int("4x2") except e:
+    print("error: {e}")
+    -1
+f = text.parse_float("2.5e3") except e: 0.0
+print(n, bad, f, text.is_digit("7"), text.is_letter("?"))
+
+path = "messer_fs_test.tmp"
+fs.write(path, "line 1\n") except e: print("write failed: {e}")
+fs.append(path, "line 2\n") except e: print("append failed: {e}")
+content = fs.read(path) except e: "?"
+print(fs.exists(path), len(content))
+lines = fs.read_lines(path) except e: ["?"]
+print(lines)
+fs.remove(path) except e: print("remove failed: {e}")
+print(fs.exists(path))
+missing = fs.read("no/such/file.txt") except e:
+    print("caught: {e.message.starts_with("can't read 'no/such/file.txt'")}")
+    ""
+
+start = time.now()
+time.sleep(0.01)
+print(time.since(start) >= 0.005, start > 1700000000.0)
+
+random.seed(7)
+rolls = [random.between(1, 6) for _ in 0..200]
+print(min(rolls[0], 1) >= 1, len([r for r in rolls if r < 1 or r > 6]), 1 in rolls and 6 in rolls)
+var deck = [1, 2, 3, 4, 5]
+random.shuffle(deck)
+deck.sort()
+print(deck, random.choice(["only"]), random.uniform(2.0, 3.0) < 3.0)
+
+print(len(sys.args()), sys.env("MESSER_SURELY_NOT_SET") == none, sys.program() != "")
+
+# expect: 4.0 1024.0 -3.0 3.0 3.0
+# expect: 3.14159 1.000 6 12
+# expect: 10 0.0 true
+# expect: true true false
+# expect: ["a", "b", "", "c"] ["a", "b"] x-y-z
+# expect: 2 none 2
+# expect: ["two", "words"] ["one", "two"] cba
+# expect: error: '4x2' is not a whole number
+# expect: 42 -1 2500.0 true false
+# expect: true 14
+# expect: ["line 1", "line 2"]
+# expect: false
+# expect: caught: true
+# expect: true true
+# expect: true 0 true
+# expect: [1, 2, 3, 4, 5] only true
+# expect: 0 true true

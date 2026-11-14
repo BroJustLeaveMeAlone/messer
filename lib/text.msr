@@ -1,0 +1,99 @@
+# text: searching, splitting, joining and parsing txt.
+#   import text        then  text.split("a,b", ","), text.parse_int("42")
+
+extern "msr_txt_find" fn find_from(s: txt, sub: txt, start: int) -> int   # -1 if not found
+extern "msr_parse_int" fn _parse_int(s: txt) -> int
+extern "msr_parse_float" fn _parse_float(s: txt) -> float
+extern "msr_native_ok" fn _ok() -> bool
+extern "msr_native_error" fn _error() -> txt
+
+# where sub first appears in s (a character position), or none
+fn find(s: txt, sub: txt) -> int?:
+    i = find_from(s, sub, 0)
+    if i < 0:
+        return none
+    return i
+
+# how many times sub appears (without overlapping)
+fn count(s: txt, sub: txt) -> int:
+    if sub == "":
+        return 0
+    var n = 0
+    var i = find_from(s, sub, 0)
+    while i >= 0:
+        n += 1
+        i = find_from(s, sub, i + len(sub))
+    return n
+
+# split("a,b,,c", ",") == ["a", "b", "", "c"];  split("ab", "") == ["a", "b"]
+fn split(s: txt, sep: txt) -> list[txt]:
+    if sep == "":
+        return [ch for ch in s]
+    var parts: list[txt] = []
+    var start = 0
+    var i = find_from(s, sep, 0)
+    while i >= 0:
+        parts.append(s[start..i])
+        start = i + len(sep)
+        i = find_from(s, sep, start)
+    parts.append(s[start..len(s)])
+    return parts
+
+# split on runs of spaces, tabs and newlines; no empty pieces
+fn words(s: txt) -> list[txt]:
+    var out: list[txt] = []
+    var word = ""
+    for ch in s:
+        if is_space(ch):
+            if word != "":
+                out.append(word)
+                word = ""
+        else:
+            word += ch
+    if word != "":
+        out.append(word)
+    return out
+
+# the lines of s, without the line endings (\n or \r\n)
+fn lines(s: txt) -> list[txt]:
+    var out: list[txt] = []
+    for line in split(s, "\n"):
+        out.append(line[0..len(line) - 1] if line.ends_with("\r") else line)
+    if len(out) > 0 and out[len(out) - 1] == "":
+        out.pop()
+    return out
+
+fn join(parts: list[txt], sep: txt) -> txt:
+    var out = ""
+    for i, p in enumerate(parts):
+        if i > 0:
+            out += sep
+        out += p
+    return out
+
+fn reverse(s: txt) -> txt:
+    var out = ""
+    for ch in s:
+        out = ch + out
+    return out
+
+fn parse_int(s: txt) -> int!:
+    v = _parse_int(s)
+    if not _ok():
+        raise _error()
+    return v
+
+fn parse_float(s: txt) -> float!:
+    v = _parse_float(s)
+    if not _ok():
+        raise _error()
+    return v
+
+fn is_digit(ch: txt) -> bool:
+    return len(ch) == 1 and ch >= "0" and ch <= "9"
+
+fn is_letter(ch: txt) -> bool:
+    return len(ch) == 1 and (ch >= "a" and ch <= "z" or ch >= "A" and ch <= "Z")
+
+fn is_space(ch: txt) -> bool:
+    return ch == " " or ch == "\t" or ch == "\n" or ch == "\r"

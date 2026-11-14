@@ -46,6 +46,44 @@ static char *replace_ext(const char *path, const char *suffix) {
     return sb.data;
 }
 
+/* The standard library: , or lib/ next to the compiler (or one
+   level up, as in this repository: build/messer + lib/). */
+static void find_lib_dir(const char *argv0) {
+    const char *env = getenv("MESSER_LIB");
+    if (env && *env) {
+        loader_set_lib_dir(env);
+        return;
+    }
+    char exe[4096];
+#ifdef _WIN32
+    DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
+    if (n == 0 || n >= sizeof exe) snprintf(exe, sizeof exe, "%s", argv0);
+#else
+    snprintf(exe, sizeof exe, "%s", argv0);
+#endif
+    char *slash = NULL;
+    for (char *p = exe; *p; p++)
+        if (*p == '/' || *p == '\\') slash = p;
+    const char *dir = ".";
+    if (slash) {
+        *slash = '\0';
+        dir = exe;
+    }
+    const char *tries[2] = {"%s/lib", "%s/../lib"};
+    for (int i = 0; i < 2; i++) {
+        char path[4200];
+        snprintf(path, sizeof path, tries[i], dir);
+        char probe[4300];
+        snprintf(probe, sizeof probe, "%s/math.msr", path);
+        FILE *f = fopen(probe, "rb");
+        if (f) {
+            fclose(f);
+            loader_set_lib_dir(xstrdup(path));
+            return;
+        }
+    }
+}
+
 static const char *c_compiler(void) {
     const char *cc = getenv("MESSER_CC");
     return cc && *cc ? cc : "gcc";
@@ -478,6 +516,7 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
 #endif
+    find_lib_dir(argv[0]);
     if (argc < 2) {
         usage(stderr);
         return 1;

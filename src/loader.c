@@ -11,6 +11,16 @@
 
 #include "parser.h"
 
+static const char *std_lib_dir; /* the standard library: lib/ next to the compiler */
+
+void loader_set_lib_dir(const char *dir) { std_lib_dir = dir; }
+
+static bool file_exists(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (f) fclose(f);
+    return f != NULL;
+}
+
 typedef struct {
     Arena *arena;
     Diags *diags;
@@ -65,6 +75,10 @@ static ModuleInfo *load(Loader *L, const char *path, const char *name, bool is_r
     for (int i = 0; i < mi->imports.len; i++) {
         ImportDecl *im = &mi->imports.items[i];
         const char *child = arena_printf(L->arena, "%s%s.msr", dir, im->module);
+        if (!file_exists(child) && std_lib_dir) { /* not next to the importer: the standard library */
+            const char *std = arena_printf(L->arena, "%s/%s.msr", std_lib_dir, im->module);
+            if (file_exists(std)) child = std;
+        }
         int in_stack = -1;
         for (int k = 0; k < L->stack.len; k++)
             if (strcmp(L->stack.items[k]->src->path, child) == 0) in_stack = k;

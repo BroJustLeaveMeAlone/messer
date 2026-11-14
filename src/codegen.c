@@ -111,6 +111,7 @@ static const char *local_name(Gen *g, Local *l) {
 static const char *const_name(Gen *g, ConstDecl *c) { return mangle(g, "c_", qual(g, c->mod, c->name)); }
 
 static const char *fn_name(Gen *g, FnDecl *fn) {
+    if (fn->is_extern) return fn->c_name; /* the C function itself */
     if (fn->owner) return F("%s__%s", struct_name(g, fn->owner), mangle(g, "", fn->name));
     const char *base = mangle(g, "fn_", qual(g, fn->mod, fn->name));
     return fn->generic_of ? F("%s__%d", base, fn->instance_id) : base; /* add__1, add__2: one per type combination */
@@ -2766,7 +2767,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
         emit(g, "static void %s__repr(msr_sb *sb, const %s *p);", I, I);
     }
     for (int i = 0; i < m->fns.len; i++)
-        if (!m->fns.items[i]->is_generic) emit(g, "static %s;", fn_signature(g, m->fns.items[i]));
+        if (!m->fns.items[i]->is_generic && !m->fns.items[i]->is_extern) emit(g, "static %s;", fn_signature(g, m->fns.items[i]));
     for (int i = 0; i < m->instances.len; i++) emit(g, "static %s;", fn_signature(g, m->instances.items[i]));
     for (int i = 0; i < m->consts.len; i++)
         emit(g, "static %s %s;", ctype(g, m->consts.items[i]->type), const_name(g, m->consts.items[i]));
@@ -2794,7 +2795,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < m->structs.len; i++)
         for (int k = 0; k < m->structs.items[i]->methods.len; k++) gen_fn(g, m->structs.items[i]->methods.items[k]);
     for (int i = 0; i < m->fns.len; i++)
-        if (!m->fns.items[i]->is_generic) gen_fn(g, m->fns.items[i]);
+        if (!m->fns.items[i]->is_generic && !m->fns.items[i]->is_extern) gen_fn(g, m->fns.items[i]);
     for (int i = 0; i < m->instances.len; i++) gen_fn(g, m->instances.items[i]);
     if (m->main && m->main->is_script) gen_fn(g, m->main);
 

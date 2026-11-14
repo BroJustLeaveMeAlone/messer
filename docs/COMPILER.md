@@ -86,6 +86,7 @@ executable that depends only on the C standard library.
 
 - `load_program(path)` parses the main file, then for each `import x` loads
   `x.msr` from the importer's folder, recursively.
+- `import x` looks for `x.msr` next to the importer, then in the standard library`lib/` (set by `find_lib_dir` in `main.c`: ``, or `lib/` next to the compiler or one level up).
 - Each file is loaded once (shared by all importers); a stack of in-progress
   modules detects cycles (`import cycle: a -> b -> a`).
 - All declarations from all files go into one `Module`; each knows its
@@ -213,6 +214,22 @@ with a step use an overflow-safe loop.
 
 ---
 
+- **Natives for the standard library:** text search/parsing, files, time,
+  random numbers (xoshiro256**), arguments and environment. A native that can
+  fail sets `msr_native_failed`; the Messer wrapper in `lib/` checks
+  `msr_native_ok()` and raises `msr_native_error()`.
+
+## 8b. `extern fn` and the standard library
+
+`extern fn name(...) -> T` (or `extern "c_name" fn ...`) declares a function with
+no body: calls go straight to that C symbol (`fn_name` returns `c_name`) and
+no prototype is emitted, so it must be declared by a header the runtime includes
+or by the runtime itself. Only numbers, bool and txt cross the boundary.
+
+The library in `lib/` is ordinary Messer: `math.msr` maps straight onto the C
+math library; `text`, `fs`, `time`, `random` and `sys` wrap the runtime's
+`msr_*` natives and turn their failures into `T!` errors.
+
 ## 9. Tests
 
 ```bash
@@ -233,6 +250,12 @@ mingw32-make test        # or: make test
 2. `check.c`: add it to `builtin_fns[]` and type it in `check_builtin`.
 3. `codegen.c`: emit it in `gen_builtin` (add a runtime helper if needed).
 4. Add a test program, and a row in the cheat sheet §17.
+
+**Add a library function:** if it can be written in Messer, add it to the
+module in `lib/`. If it needs C, add a `MSR_FN` native to the runtime (take
+and return only numbers, bool and `msr_txt`; report failure with
+`msr_native_fail`), declare it with `extern "msr_name" fn` in the module, and
+wrap it in a Messer function. Add a test and a row in the cheat sheet §17b.
 
 **Add a method on txt / list / dict:** same, using `txt_methods[]`,
 `list_methods[]` or `dict_methods[]` (mark list/dict methods that change the

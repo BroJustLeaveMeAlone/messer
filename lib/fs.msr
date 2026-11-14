@@ -1,0 +1,39 @@
+# fs: reading and writing files.
+#   import fs        then  data = try fs.read("notes.txt")
+import text
+
+extern "msr_fs_read" fn _read(path: txt) -> txt
+extern "msr_fs_write" fn _write(path: txt, data: txt, append: bool)
+extern "msr_fs_remove" fn _remove(path: txt)
+extern "msr_fs_exists" fn exists(path: txt) -> bool
+extern "msr_native_ok" fn _ok() -> bool
+extern "msr_native_error" fn _error() -> txt
+
+# the whole file as text
+fn read(path: txt) -> txt!:
+    data = _read(path)
+    if not _ok():
+        raise _error()
+    return data
+
+# the file's lines, without line endings
+fn read_lines(path: txt) -> list[txt]!:
+    data = try read(path)
+    return text.lines(data)
+
+# replace the file's contents (creates the file if needed)
+fn write(path: txt, data: txt) -> !:
+    _write(path, data, false)
+    if not _ok():
+        raise _error()
+
+# add to the end of the file (creates the file if needed)
+fn append(path: txt, data: txt) -> !:
+    _write(path, data, true)
+    if not _ok():
+        raise _error()
+
+fn remove(path: txt) -> !:
+    _remove(path)
+    if not _ok():
+        raise _error()

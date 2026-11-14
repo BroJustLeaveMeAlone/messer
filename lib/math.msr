@@ -1,0 +1,71 @@
+# math: numbers, rounding, trigonometry.
+#   import math        then  math.sqrt(2.0), math.PI
+# Most functions come straight from the C math library (no overhead).
+
+const PI = 3.141592653589793
+const TAU = 6.283185307179586
+const E = 2.718281828459045
+const INF = 1e308 * 10.0        # infinity
+const NAN = INF - INF           # "not a number"
+
+# powers and logarithms
+extern fn sqrt(x: float) -> float
+extern fn cbrt(x: float) -> float
+extern fn pow(x: float, y: float) -> float
+extern fn exp(x: float) -> float
+extern fn log(x: float) -> float          # natural logarithm
+extern fn log2(x: float) -> float
+extern fn log10(x: float) -> float
+extern fn hypot(x: float, y: float) -> float
+
+# rounding (results are floats; use int(...) for a whole number)
+extern fn floor(x: float) -> float
+extern fn ceil(x: float) -> float
+extern fn round(x: float) -> float        # halves round away from zero
+extern fn trunc(x: float) -> float
+
+# trigonometry (radians)
+extern fn sin(x: float) -> float
+extern fn cos(x: float) -> float
+extern fn tan(x: float) -> float
+extern fn asin(x: float) -> float
+extern fn acos(x: float) -> float
+extern fn atan(x: float) -> float
+extern fn atan2(y: float, x: float) -> float
+
+extern "isnan" fn is_nan(x: float) -> bool
+extern "isinf" fn is_inf(x: float) -> bool
+
+fn radians(degrees: float) -> float:
+    return degrees * PI / 180.0
+
+fn degrees(radians: float) -> float:
+    return radians * 180.0 / PI
+
+# keep x between lo and hi (works for any numbers)
+fn clamp(x, lo, hi):
+    if x < lo:
+        return lo
+    if x > hi:
+        return hi
+    return x
+
+# greatest common divisor / least common multiple
+fn gcd(a: int, b: int) -> int:
+    var x = abs(a)
+    var y = abs(b)
+    while y != 0:
+        t = x % y
+        x = y
+        y = t
+    return x
+
+fn lcm(a: int, b: int) -> int:
+    if a == 0 or b == 0:
+        return 0
+    return abs(a // gcd(a, b) * b)
+
+# are two floats equal up to rounding errors?
+fn is_close(a: float, b: float) -> bool:
+    diff = abs(a - b)
+    return diff <= 1e-9 * max(abs(a), abs(b)) or diff < 1e-12

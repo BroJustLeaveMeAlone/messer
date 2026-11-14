@@ -102,10 +102,10 @@ int main(void) {
     expect_tokens("empty file", "", "EOF");
     expect_tokens("only comments and blanks", "\n\n# just a comment\n   \n", "EOF");
     expect_tokens("keywords",
-                  "and as break const continue defer elif else enum except false fn for from if "
+                  "and as break const continue defer elif else enum except extern false fn for from if "
                   "import in interface match none not or pass raise return struct true try unsafe "
                   "var while with\n",
-                  "AND AS BREAK CONST CONTINUE DEFER ELIF ELSE ENUM EXCEPT FALSE FN FOR FROM IF "
+                  "AND AS BREAK CONST CONTINUE DEFER ELIF ELSE ENUM EXCEPT EXTERN FALSE FN FOR FROM IF "
                   "IMPORT IN INTERFACE MATCH NONE NOT OR PASS RAISE RETURN STRUCT TRUE TRY UNSAFE "
                   "VAR WHILE WITH NEWLINE EOF");
     expect_tokens("near-keywords are identifiers", "fnx iff _ self Var interfaces\n",

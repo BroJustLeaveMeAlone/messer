@@ -540,12 +540,240 @@ MSR_FN float msr_min_f32(float a, float b) { return a < b ? a : b; }
 MSR_FN float msr_max_f32(float a, float b) { return a > b ? a : b; }
 
 /* ------------------------------------------------------------------ */
+/* Natives for the standard library (lib/*.msr, declared with extern)  */
+/*                                                                     */
+/* A native that can fail sets an error; the Messer wrapper checks     */
+/* msr_native_ok() and turns msr_native_error() into a raise.          */
+/* ------------------------------------------------------------------ */
+
+#include <errno.h>
+#include <time.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
+static int msr_argc;
+static char **msr_argv;
+static bool msr_native_failed;
+static msr_txt msr_native_err;
+
+MSR_FN void msr_native_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+MSR_FN void msr_native_fail(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    msr_txt_release(msr_native_err);
+    char *p;
+    int64_t n = (int64_t)strlen(buf);
+    msr_native_err = msr_txt_new(n, &p);
+    memcpy(p, buf, (size_t)n);
+    msr_native_failed = true;
+}
+
+MSR_FN bool msr_native_ok(void) { return !msr_native_failed; }
+
+/* Hands the error message to the caller (+1) and clears it. */
+MSR_FN msr_txt msr_native_error(void) {
+    msr_txt e = msr_native_err;
+    msr_native_err = MSR_LIT("", 0);
+    msr_native_failed = false;
+    return e;
+}
+
+/* A NUL-terminated copy of a txt (txt values are views, not C strings). */
+MSR_FN char *msr_cstr(msr_txt s) {
+    char *p = msr_alloc((size_t)s.len + 1);
+    memcpy(p, s.ptr, (size_t)s.len);
+    p[s.len] = '\0';
+    return p;
+}
+
+MSR_FN msr_txt msr_txt_from(const char *s, int64_t n) {
+    if (n <= 0) return MSR_LIT("", 0);
+    char *p;
+    msr_txt t = msr_txt_new(n, &p);
+    memcpy(p, s, (size_t)n);
+    return t;
+}
+
+/* ---- text ---- */
+
+/* Character position of sub in s, searching from character `from`; -1 if absent. */
+MSR_FN int64_t msr_txt_find(msr_txt s, msr_txt sub, int64_t from) {
+    if (from < 0) from = 0;
+    int64_t off = msr_char_offset(s, from);
+    int64_t at = msr_find(s, sub, off);
+    if (at < 0) return -1;
+    int64_t chars = from;
+    for (int64_t i = off; i < at; i++) chars += ((unsigned char)s.ptr[i] & 0xC0) != 0x80;
+    return chars;
+}
+
+MSR_FN int64_t msr_parse_int(msr_txt s) {
+    msr_native_failed = false;
+    char *c = msr_cstr(s), *end;
+    errno = 0;
+    long long v = strtoll(c, &end, 10);
+    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
+    bool bad = end == c || *end != '\0' || errno == ERANGE;
+    if (bad) msr_native_fail(errno == ERANGE ? "'%s' is too big for an int" : "'%s' is not a whole number", c);
+    free(c);
+    return bad ? 0 : (int64_t)v;
+}
+
+MSR_FN double msr_parse_float(msr_txt s) {
+    msr_native_failed = false;
+    char *c = msr_cstr(s), *end;
+    double v = strtod(c, &end);
+    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;
+    bool bad = end == c || *end != '\0';
+    if (bad) msr_native_fail("'%s' is not a number", c);
+    free(c);
+    return bad ? 0.0 : v;
+}
+
+/* ---- files ---- */
+
+MSR_FN msr_txt msr_fs_read(msr_txt path) {
+    msr_native_failed = false;
+    char *p = msr_cstr(path);
+    FILE *f = fopen(p, "rb");
+    if (!f) {
+        msr_native_fail("can't read '%s': %s", p, strerror(errno));
+        free(p);
+        return MSR_LIT("", 0);
+    }
+    msr_sb sb = msr_sb_new();
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) msr_sb_putn(&sb, buf, (int64_t)n);
+    fclose(f);
+    free(p);
+    return msr_sb_finish(&sb);
+}
+
+MSR_FN void msr_fs_write(msr_txt path, msr_txt data, bool append) {
+    msr_native_failed = false;
+    char *p = msr_cstr(path);
+    FILE *f = fopen(p, append ? "ab" : "wb");
+    if (!f || fwrite(data.ptr, 1, (size_t)data.len, f) != (size_t)data.len) msr_native_fail("can't write '%s': %s", p, strerror(errno));
+    if (f) fclose(f);
+    free(p);
+}
+
+MSR_FN bool msr_fs_exists(msr_txt path) {
+    char *p = msr_cstr(path);
+    FILE *f = fopen(p, "rb");
+    if (f) fclose(f);
+    free(p);
+    return f != NULL;
+}
+
+MSR_FN void msr_fs_remove(msr_txt path) {
+    msr_native_failed = false;
+    char *p = msr_cstr(path);
+    if (remove(p) != 0) msr_native_fail("can't remove '%s': %s", p, strerror(errno));
+    free(p);
+}
+
+/* ---- time ---- */
+
+#ifdef _WIN32
+__declspec(dllimport) void __stdcall Sleep(unsigned long);
+#endif
+
+MSR_FN double msr_time_now(void) { /* seconds since 1970 */
+    struct timespec ts;
+    timespec_get(&ts, TIME_UTC);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+MSR_FN void msr_time_sleep(double seconds) {
+    if (seconds <= 0) return;
+    fflush(stdout);
+#ifdef _WIN32
+    Sleep((unsigned long)(seconds * 1000.0));
+#else
+    struct timespec ts = {(time_t)seconds, (long)((seconds - (double)(time_t)seconds) * 1e9)};
+    nanosleep(&ts, NULL);
+#endif
+}
+
+/* ---- random (xoshiro256**, seeded from the clock unless seeded) ---- */
+
+static uint64_t msr_rng[4];
+static bool msr_rng_ready;
+
+MSR_FN void msr_random_seed(int64_t seed) {
+    uint64_t x = (uint64_t)seed;
+    for (int i = 0; i < 4; i++) {
+        x += 0x9e3779b97f4a7c15ull;
+        uint64_t z = x;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        msr_rng[i] = z ^ (z >> 31);
+    }
+    msr_rng_ready = true;
+}
+
+MSR_FN uint64_t msr_random_u64(void) {
+    if (!msr_rng_ready) msr_random_seed((int64_t)(msr_time_now() * 1e6));
+    uint64_t *s = msr_rng;
+    uint64_t r = s[1] * 5;
+    r = ((r << 7) | (r >> 57)) * 9;
+    uint64_t t = s[1] << 17;
+    s[2] ^= s[0];
+    s[3] ^= s[1];
+    s[1] ^= s[2];
+    s[0] ^= s[3];
+    s[2] ^= t;
+    s[3] = (s[3] << 45) | (s[3] >> 19);
+    return r;
+}
+
+MSR_FN double msr_random_float(void) { return (double)(msr_random_u64() >> 11) / 9007199254740992.0; }
+
+/* A whole number from lo to hi (both included). */
+MSR_FN int64_t msr_random_between(int64_t lo, int64_t hi) {
+    if (hi < lo) msr_panicf(0, "random range is empty (%" PRId64 " > %" PRId64 ")", lo, hi);
+    uint64_t span = (uint64_t)hi - (uint64_t)lo + 1;
+    if (span == 0) return (int64_t)msr_random_u64(); /* the full 64-bit range */
+    uint64_t limit = UINT64_MAX - UINT64_MAX % span, r; /* reject to avoid bias */
+    do r = msr_random_u64(); while (r >= limit);
+    return (int64_t)((uint64_t)lo + r % span);
+}
+
+/* ---- the process ---- */
+
+MSR_FN int64_t msr_arg_count(void) { return msr_argc; }
+MSR_FN msr_txt msr_arg(int64_t i) {
+    if (i < 0 || i >= msr_argc) return MSR_LIT("", 0);
+    return msr_txt_from(msr_argv[i], (int64_t)strlen(msr_argv[i]));
+}
+
+MSR_FN msr_txt msr_env(msr_txt name) {
+    msr_native_failed = false;
+    char *n = msr_cstr(name);
+    const char *v = getenv(n);
+    if (!v) msr_native_fail("no environment variable '%s'", n);
+    free(n);
+    return v ? msr_txt_from(v, (int64_t)strlen(v)) : MSR_LIT("", 0);
+}
+
+MSR_FN void msr_exit(int64_t code) {
+    fflush(stdout);
+    exit((int)code);
+}
+
+/* ------------------------------------------------------------------ */
 /* Program start and end                                               */
 /* ------------------------------------------------------------------ */
 
 MSR_FN void msr_rt_init(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
+    msr_argc = argc;
+    msr_argv = argv;
 #ifdef _WIN32
     SetConsoleOutputCP(65001); /* UTF-8 */
 #endif

@@ -466,6 +466,8 @@ struct FnDecl {
     Block body;
     StructDecl *owner;  /* methods: the struct they belong to */
     bool is_script;     /* the implicit main made of top-level statements */
+    bool is_extern;     /* extern fn: implemented in C (no body) */
+    const char *c_name; /* extern: the C function's name */
     NameList decorators;
 
     /* set by the checker */

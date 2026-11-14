@@ -3193,6 +3193,17 @@ static void check_signature(Checker *c, FnDecl *fn) {
     enter_module(c, fn->mod);
     bool untyped = false;
     for (int i = 0; i < fn->params.len; i++) untyped |= fn->params.items[i].type_expr == NULL;
+    if (fn->is_extern) { /* C functions: numbers, bools and txt cross the boundary */
+        for (int i = 0; i < fn->params.len; i++) {
+            Param *p = &fn->params.items[i];
+            if (!p->type_expr) {
+                err(c, p->line, p->col, "extern function parameters need types");
+                untyped = false;
+                continue;
+            }
+            if (p->is_var) err(c, p->line, p->col, "extern functions can't take var parameters");
+        }
+    }
     if (untyped && !fn->owner) { /* generic: each use gets its own checked copy */
         fn->is_generic = true;
         for (int i = 0; i < fn->params.len; i++)
@@ -3225,6 +3236,17 @@ static void check_signature(Checker *c, FnDecl *fn) {
         p->local = l;
     }
     fn->ret = fn->ret_expr ? resolve_type(c, fn->ret_expr) : &type_void;
+    if (fn->is_extern) {
+        for (int i = 0; i < fn->params.len; i++) {
+            Type *t = fn->params.items[i].local->type;
+            if (!is_error(t) && !type_is_numeric(t) && t->kind != TY_BOOL && t->kind != TY_TXT)
+                err(c, fn->params.items[i].line, fn->params.items[i].col,
+                    "extern functions take numbers, bool or txt, not %s", t->name);
+        }
+        Type *r = fn->ret;
+        if (!is_error(r) && r->kind != TY_VOID && !type_is_numeric(r) && r->kind != TY_BOOL && r->kind != TY_TXT)
+            err(c, fn->line, fn->col, "extern functions return numbers, bool, txt or nothing, not %s", r->name);
+    }
 }
 
 static void check_fn_body(Checker *c, FnDecl *fn) {
@@ -3450,7 +3472,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     for (int i = 0; i < m->structs.len; i++)
         for (int k = 0; k < m->structs.items[i]->methods.len; k++) check_fn_body(c, m->structs.items[i]->methods.items[k]);
     for (int i = 0; i < m->fns.len; i++)
-        if (!m->fns.items[i]->is_generic) check_fn_body(c, m->fns.items[i]); /* generics: checked per use */
+        if (!m->fns.items[i]->is_generic && !m->fns.items[i]->is_extern) check_fn_body(c, m->fns.items[i]); /* generics: checked per use */
     if (m->main && m->main->is_script) check_fn_body(c, m->main);
 
     /* 6. which methods mutate self, then calls that need a mutable receiver */

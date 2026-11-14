@@ -12,4 +12,7 @@ bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out, Mo
    Returns true when everything parsed without errors. */
 bool load_program(const char *path, Arena *arena, Diags *diags, Module *out);
 
+/* Where `import name` looks when name.msr isn't next to the importing file. */
+void loader_set_lib_dir(const char *dir);
+
 #endif

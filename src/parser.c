@@ -1310,6 +1310,24 @@ bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out, Mo
             if (fn->name == intern_cstr("main") && mi->is_root) explicit_main = fn;
             break;
         }
+        case TOK_EXTERN: { /* extern fn sqrt(x: float) -> float   /   extern "c_name" fn ... */
+            advance(p);
+            const char *c_name = NULL;
+            if (check(p, TOK_STRING)) {
+                Token *s = advance(p);
+                c_name = arena_strndup(arena, s->start, (size_t)s->length);
+            }
+            if (!check(p, TOK_FN)) {
+                error_tok(p, cur(p), "expected 'fn' after extern");
+                break;
+            }
+            FnDecl *fn = parse_fn(p, NULL, true);
+            if (!fn) break;
+            fn->is_extern = true;
+            fn->c_name = c_name ? c_name : fn->name;
+            vec_push(&out->fns, fn);
+            break;
+        }
         case TOK_STRUCT: {
             StructDecl *sd = parse_struct(p);
             if (sd) vec_push(&out->structs, sd);
