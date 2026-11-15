@@ -1,0 +1,153 @@
+# Interfaces, written to stress the native backend (phase 6): boxes that hold
+# text and lists (copies, independent of the struct they came from), methods
+# with every kind of result and argument (some on the stack), methods that
+# can fail, one struct as two interfaces, interface values in lists, dicts,
+# fields, optionals, tuples, closures and deferred blocks, and receivers
+# that are calls or elements. Every line must print the same with and
+# without --native, and nothing may leak.
+
+interface Animal:
+    fn name() -> txt
+    fn legs() -> int
+    fn sound(times: int) -> txt
+    fn tags() -> list[txt]
+
+interface Scored:
+    fn score(bonus: float) -> float
+    fn check(limit: int) -> int!
+    fn mix(a: int, b: txt, c: list[int], d: float, e: bool, f: txt) -> txt
+
+enum Size:
+    Small
+    Big(by: int)
+
+struct Dog:
+    nick: txt
+    tricks: list[txt]
+    fn name() -> txt:
+        return "dog " + nick
+    fn legs() -> int:
+        return 4
+    fn sound(times: int) -> txt:
+        return "woof".repeat(times)
+    fn tags() -> list[txt]:
+        return tricks + [nick]
+    fn score(bonus: float) -> float:
+        return float(len(tricks)) + bonus
+    fn check(limit: int) -> int!:
+        if len(tricks) > limit:
+            raise "{nick} knows too much"
+        return len(tricks)
+    fn mix(a: int, b: txt, c: list[int], d: float, e: bool, f: txt) -> txt:
+        return "{nick}:{a}{b}{c}{d}{e}{f}"
+
+struct Bird:
+    kind: txt
+    wings: int = 2
+    fn name() -> txt:
+        return kind
+    fn legs() -> int:
+        return wings
+    fn sound(times: int) -> txt:
+        return "tweet" if times < 2 else "tweet x{times}"
+    fn tags() -> list[txt]:
+        return ["flies"] if wings > 0 else []
+    fn size() -> Size:
+        return Size.Big(wings) if wings > 2 else Size.Small
+
+struct Zoo:
+    star: Animal
+    others: list[Animal]
+
+fn describe(a: Animal) -> txt:
+    return "{a.name()} ({a.legs()} legs) says {a.sound(2)}, tags {a.tags()}"
+
+fn loudest(xs: list[Animal]) -> Animal?:
+    var best: Animal? = none
+    var n = -1
+    for x in xs:
+        if len(x.sound(3)) > n:
+            n = len(x.sound(3))
+            best = x
+    return best
+
+fn pick(dog: bool) -> Animal:
+    if dog:
+        return Dog("rex", ["sit"])
+    return Bird("owl")
+
+fn total_checks(xs: list[Scored], limit: int) -> int!:
+    var t = 0
+    for x in xs:
+        t += try x.check(limit)
+    return t
+
+var d = Dog("fido", ["sit", "roll"])
+a: Animal = d
+s: Scored = d
+d.tricks.append("beg")
+d.nick = "changed"
+print(describe(a), d.tricks)
+print(s.score(0.5), s.mix(1, "b", [2, 3], 4.5, true, "f"))
+var zoo = Zoo(Bird("crow"), [Dog("a", []), Bird("emu", wings=0)])
+zoo.others.append(a)
+print(zoo, len(zoo.others))
+print([x.name() for x in zoo.others], zoo.star.sound(1), zoo.others[2].tags())
+zoo.star = pick(true)
+print(zoo.star.name(), pick(false).sound(5), pick(true).tags())
+print(loudest(zoo.others), loudest([]))
+best = loudest(zoo.others)
+if best:
+    print("loudest: {best.name()}")
+var by_name: dict[txt, Animal] = {}
+for x in zoo.others:
+    by_name[x.name()] = x
+print(by_name["emu"].legs(), by_name, "dog a" in by_name)
+pair = (Animal(Bird("kiwi", wings=0)), 7)
+print(pair, pair[0].tags())
+speak = fn(n: int) => a.sound(n) + "!"
+print(speak(1), [zoo.others[i].legs() for i in 0..3])
+sounds = zoo.others.map(fn(x) => x.sound(1))
+print(sounds, zoo.others.filter(fn(x) => x.legs() > 2), zoo.others.any(fn(x) => x.legs() == 0))
+scored: list[Scored] = [Dog("p", ["x"]), Dog("q", ["x", "y", "z"])]
+r1 = total_checks(scored, 5) except: -1
+r2 = total_checks(scored, 2) except e:
+    print("caught: {e}")
+    -2
+print(r1, r2)
+fn show_all(xs: list[Animal]):
+    defer print("shown {len(xs)}")
+    for x in xs:
+        defer print("  done {x.name()}")
+        if x.legs() == 0:
+            continue
+        print("  {x.name()}")
+show_all(zoo.others)
+b = Bird("albatross", wings=4)
+print(b.size(), Animal(b).sound(1), Bird("tit").size())
+var cur: Animal = Bird("one")
+for i in 0..3:
+    cur = Dog("d{i}", [cur.name()])
+print(cur.tags(), cur)
+
+# expect: dog fido (4 legs) says woofwoof, tags ["sit", "roll", "fido"] ["sit", "roll", "beg"]
+# expect: 2.5 fido:1b[2, 3]4.5truef
+# expect: Zoo(star=Bird(kind="crow", wings=2), others=[Dog(nick="a", tricks=[]), Bird(kind="emu", wings=0), Dog(nick="fido", tricks=["sit", "roll"])]) 3
+# expect: ["dog a", "emu", "dog fido"] tweet ["sit", "roll", "fido"]
+# expect: dog rex tweet x5 ["sit", "rex"]
+# expect: Dog(nick="a", tricks=[]) none
+# expect: loudest: dog a
+# expect: 0 {"dog a": Dog(nick="a", tricks=[]), "emu": Bird(kind="emu", wings=0), "dog fido": Dog(nick="fido", tricks=["sit", "roll"])} true
+# expect: (Bird(kind="kiwi", wings=0), 7) []
+# expect: woof! [4, 0, 4]
+# expect: ["woof", "tweet", "woof"] [Dog(nick="a", tricks=[]), Dog(nick="fido", tricks=["sit", "roll"])] true
+# expect: caught: q knows too much
+# expect: 4 -2
+# expect:   dog a
+# expect:   done dog a
+# expect:   done emu
+# expect:   dog fido
+# expect:   done dog fido
+# expect: shown 3
+# expect: Size.Big(by=4) tweet Size.Small
+# expect: ["dog d1", "d2"] Dog(nick="d2", tricks=["dog d1"])

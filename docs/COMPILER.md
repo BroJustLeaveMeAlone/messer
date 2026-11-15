@@ -31,7 +31,7 @@ executable that depends only on the C standard library.
 | `src/check.c` | Names, types, inference, mutability, exhaustiveness. Annotates the tree. |
 | `src/consteval.c` | Runs every `const` at compile time (a small interpreter) and stores the result. |
 | `src/codegen.c` | Checked tree → C, including every memory retain/release. |
-| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors, tuples, lambdas, defer so far). |
+| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors, tuples, lambdas, defer, interfaces so far). |
 | `src/process.c` | Running gcc and programs (Windows and POSIX), temp files. |
 | `src/common.c` | Arena allocator, growable arrays, string builder, interning, diagnostics. |
 | `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics. |
@@ -730,6 +730,23 @@ epilogue), so a deferred block always sees its variables' latest values.
 While a deferred block is generated, only older ones are pending, and an
 enclosing `except`'s state is put back afterwards.
 
+**Interface values** (`MK_BOX` / `EK_BOX`) are an 8-byte pointer to a
+counted box with a closure's header: `{rc, the struct's descriptor, the
+vtable, a copy of the struct}`, so retain and release are the closure's.
+- **Boxing** (`gen_box`, for the checker's `EX_BOX`) calls
+  `msrn_box_new(vtable, SD<struct>, &value)`, which copies the struct and
+  retains what it holds.
+- **The vtable** `VT<n>` (one per struct and interface, `vtable()`) lists
+  the struct's own method symbols in the interface's order. A native method
+  already takes `self` as an address, and `self` is the box + 24, so the
+  methods need no thunks.
+- **A call** `s.area()` (`gen_iface_call`) passes the struct inside the box
+  as `self` (`RECV_BOX`) and the arguments as for any method, then
+  `mov r10, [self-8]` / `call [r10+8k]`; a method that can fail is followed
+  by the usual `fail_check`.
+- **Printing** goes through the descriptor in the box, so it prints the
+  struct (`Circle(r=1.0)`), as in C.
+
 **Compound assignment to an element or field** (`xs[i] += v`) reads the
 target again for the old value; when `v` contains a call, it is computed
 first into a short-lived home (`g->extra`), so its output comes before a
@@ -747,7 +764,7 @@ the C backend's.
 of `make test`) runs every test it can compile and skips the rest.
 `tests/programs/native_scalars.msr`, `native_text.msr`, `native_lists.msr`,
 `native_structs.msr`, `native_dicts.msr`, `native_enums.msr`, `native_errors.msr`,
-`native_error_main.msr`, `native_tuples.msr`, `native_lambdas.msr`, `native_defer.msr` and `native_defer_exit.msr` exercise the corners and give the same output with
+`native_error_main.msr`, `native_tuples.msr`, `native_lambdas.msr`, `native_defer.msr`, `native_defer_exit.msr` and `native_interfaces.msr` exercise the corners and give the same output with
 both backends, in debug and release.
 
 ---

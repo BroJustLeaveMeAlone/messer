@@ -142,7 +142,7 @@ int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
    before the first change. Generated code passes the address of the list
    variable (NL **) and reads elements in place at data + i * size. */
 
-enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN };
+enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN, EK_BOX };
 
 /* A kind is one of the numbers above, or the address of a descriptor made by
    the compiler in read-only data: the value's size, its form, its fields,
@@ -177,7 +177,7 @@ typedef struct NL {
 } NL;
 
 static int64_t ek_size(int64_t k) { return IS_SD(k) ? SD_OF(k)->size : k == EK_BOOL ? 1 : k == EK_TXT ? 24 : 8; }
-static bool ek_rc(int64_t k) { return k == EK_TXT || k == EK_LIST || k == EK_DICT || k == EK_FN || (IS_SD(k) && SD_OF(k)->managed); }
+static bool ek_rc(int64_t k) { return k == EK_TXT || k == EK_LIST || k == EK_DICT || k == EK_FN || k == EK_BOX || (IS_SD(k) && SD_OF(k)->managed); }
 #define NL_AT(b, i) ((b)->data + (i) * ek_size((b)->kind))
 
 void msrn_list_release(NL **l);
@@ -197,6 +197,7 @@ typedef struct NF {
     _Alignas(8) char data[];
 } NF;
 static void ev_release(int64_t k, void *p);
+static void ev_retain(int64_t k, void *p);
 
 NF *msrn_fn_new(void *code, const SDesc *caps) {
     NF *f = msr_alloc(sizeof(NF) + (size_t)caps->size);
@@ -204,6 +205,20 @@ NF *msrn_fn_new(void *code, const SDesc *caps) {
     f->caps = caps;
     f->code = code;
     memset(f->data, 0, (size_t)caps->size);
+    msr_live_bufs++;
+    return f;
+}
+/* An interface value is a pointer to a box with the same header: the
+   struct's descriptor, its vtable (the struct's methods, in the
+   interface's order), then a copy of the struct. Retained and released by
+   the same two functions. */
+NF *msrn_box_new(void *vt, const SDesc *d, const void *src) {
+    NF *f = msr_alloc(sizeof(NF) + (size_t)d->size);
+    f->rc = 1;
+    f->caps = d;
+    f->code = vt;
+    memcpy(f->data, src, (size_t)d->size);
+    if (d->managed) ev_retain((int64_t)(intptr_t)d, f->data);
     msr_live_bufs++;
     return f;
 }
@@ -229,7 +244,7 @@ static void ev_retain(int64_t k, void *p) {
         if (*(NL **)p) (*(NL **)p)->rc++;
     } else if (k == EK_DICT) {
         nd_retain(*(ND **)p);
-    } else if (k == EK_FN) {
+    } else if (k == EK_FN || k == EK_BOX) {
         msrn_fn_retain((NF **)p);
     } else if (IS_SD(k) && SD_OF(k)->managed) {
         const SDesc *d = SD_OF(k);
@@ -247,7 +262,7 @@ static void ev_release(int64_t k, void *p) {
         msrn_list_release((NL **)p);
     } else if (k == EK_DICT) {
         msrn_dict_release((ND **)p);
-    } else if (k == EK_FN) {
+    } else if (k == EK_FN || k == EK_BOX) {
         msrn_fn_release((NF **)p);
     } else if (IS_SD(k) && SD_OF(k)->managed) {
         const SDesc *d = SD_OF(k);
@@ -458,7 +473,8 @@ static bool ev_eq(int64_t k, const void *a, const void *b) {
     case EK_BOOL: return *(const bool *)a == *(const bool *)b;
     case EK_TXT: return msr_txt_eq(*(const T *)a, *(const T *)b);
     case EK_DICT: return nd_eq(*(ND *const *)a, *(ND *const *)b);
-    case EK_FN: return *(NF *const *)a == *(NF *const *)b;
+    case EK_FN:
+    case EK_BOX: return *(NF *const *)a == *(NF *const *)b;
     default: return msrn_list_eq((NL **)a, (NL **)b);
     }
 }
@@ -524,6 +540,7 @@ static void ev_repr(msr_sb *sb, int64_t k, const void *p) {
     case EK_TXT: msr_sb_txt_repr(sb, *(const T *)p); break;
     case EK_DICT: nd_repr(sb, *(ND *const *)p); break;
     case EK_FN: msr_sb_cstr(sb, "<fn>"); break;
+    case EK_BOX: ev_repr(sb, (int64_t)(intptr_t)(*(NF *const *)p)->caps, (*(NF *const *)p)->data); break;
     default: nl_repr(sb, *(NL *const *)p); break;
     }
 }

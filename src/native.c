@@ -17,7 +17,9 @@
  * out like structs; unpacking, enumerate / zip / items); lambdas and
  * function values (a pointer to a counted closure, called with the closure
  * in r10; map / filter / any / all); defer (each way out of a block
- * generates the pending deferred blocks, newest first);
+ * generates the pending deferred blocks, newest first); interfaces (a
+ * pointer to a counted box holding the struct; vtables of the struct's own
+ * methods);
  * functions (recursion, extern C math, txt, list and struct parameters and results);
  * if / while / for, break / continue / return, constants, unsafe blocks, and
  * print with format specs. Anything else stops the build with a
@@ -67,7 +69,7 @@ typedef struct {
 
 /* Managed values: txt, lists and structs (MK_STRUCT + the struct's number).
    They live in memory and are passed by address. */
-enum { MK_NONE, MK_TXT, MK_LIST, MK_DICT, MK_FN, MK_STRUCT };
+enum { MK_NONE, MK_TXT, MK_LIST, MK_DICT, MK_FN, MK_BOX, MK_STRUCT };
 
 /* Where a managed value is. Owned temporaries are released at the end of the
    statement unless something takes them over (moved). */
@@ -139,6 +141,10 @@ typedef struct {
        last), and where each loop's body started in that list */
     Vec(struct NDefer { Block *body; bool unsafe; }) defers;
     Vec(int) loop_defers;
+
+    /* interfaces: vtables made so far (one per struct and interface) */
+    Vec(const void *) vt_keys; /* pairs: the struct's type, the interface */
+    StrBuf vts;
 } N;
 
 /* ------------------------------------------------------------------ */
@@ -193,6 +199,7 @@ static bool is_intlike(const Type *t) { return is_int(t) || is_bool(t); }
 static bool is_scalar(const Type *t) { return is_int(t) || is_flt(t) || is_bool(t); }
 static bool is_txt(const Type *t) { return t && (t->kind == TY_TXT || t->kind == TY_ERRVAL); } /* an Error is its message */
 static bool is_fnv(const Type *t) { return t && t->kind == TY_FN; } /* a function value: a pointer to a closure */
+static bool is_iface(const Type *t) { return t && t->kind == TY_INTERFACE; } /* a pointer to a box: a struct and its vtable */
 
 /* What a function gives back when it succeeds: T for T!, nothing for !. */
 static Type *ret_of(const FnDecl *fn) { return fn->ret && fn->ret->kind == TY_RESULT ? fn->ret->elem : fn->ret; }
@@ -201,7 +208,7 @@ static bool can_fail(const FnDecl *fn) { return fn->ret && fn->ret->kind == TY_R
 /* Value kinds, as the runtime numbers list elements (runtime/native_rt.c):
    EK_STRUCT + i is the struct with registry number i (the runtime gets the
    address of its descriptor SD<i> instead). -1: not handled yet. */
-enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN, EK_STRUCT };
+enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN, EK_BOX, EK_STRUCT };
 
 /* Structs, enums and optionals live in memory, laid out by the registry
    (per program). A struct: its fields in declaration order, each at a
@@ -318,6 +325,7 @@ static int elem_kind(const Type *t) {
     if (is_bool(t)) return EK_BOOL;
     if (is_txt(t)) return EK_TXT;
     if (is_fnv(t)) return EK_FN;
+    if (is_iface(t)) return EK_BOX;
     if (t && t->kind == TY_LIST && elem_kind(t->elem) >= 0) return EK_LIST;
     if (t && t->kind == TY_DICT && (is_int(t->key) || is_bool(t->key) || is_txt(t->key)) && elem_kind(t->elem) >= 0) return EK_DICT;
     if (t && (t->kind == TY_STRUCT || t->kind == TY_ENUM || t->kind == TY_OPTIONAL || t->kind == TY_TUPLE)) {
@@ -336,6 +344,7 @@ static int ek_mk(int ek) {
            : ek == EK_LIST ? MK_LIST
            : ek == EK_DICT ? MK_DICT
            : ek == EK_FN   ? MK_FN
+           : ek == EK_BOX  ? MK_BOX
            : ek >= EK_STRUCT ? MK_STRUCT + (ek - EK_STRUCT)
                              : MK_NONE;
 }
@@ -344,6 +353,7 @@ static int mkind(const Type *t) {
     if (is_list(t)) return MK_LIST;
     if (is_dict(t)) return MK_DICT;
     if (is_fnv(t)) return MK_FN;
+    if (is_iface(t)) return MK_BOX;
     if (is_agg(t)) return MK_STRUCT + struct_id((Type *)t);
     return MK_NONE;
 }
@@ -557,7 +567,7 @@ static TV txt_lit(N *g, const char *s, int n) {
 
 static const char *release_name(N *g, int mk) {
     if (mk >= MK_STRUCT) return F(g, "SX%d", mk - MK_STRUCT);
-    return mk == MK_LIST ? "msrn_list_release" : mk == MK_DICT ? "msrn_dict_release" : mk == MK_FN ? "msrn_fn_release" : "msrn_txt_release";
+    return mk == MK_LIST ? "msrn_list_release" : mk == MK_DICT ? "msrn_dict_release" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_release" : "msrn_txt_release";
 }
 
 /* Retaining and releasing a managed value whose address is in rcx. Structs
@@ -566,7 +576,7 @@ static const char *release_name(N *g, int mk) {
 static void call_retain(N *g, int mk) {
     if (!mk_rc(mk)) return;
     if (mk >= MK_STRUCT) emit(g, "call SR%d", mk - MK_STRUCT);
-    else emit(g, "call %s", mk == MK_LIST ? "msrn_list_retain" : mk == MK_DICT ? "msrn_dict_retain" : mk == MK_FN ? "msrn_fn_retain" : "msrn_txt_retain");
+    else emit(g, "call %s", mk == MK_LIST ? "msrn_list_retain" : mk == MK_DICT ? "msrn_dict_retain" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_retain" : "msrn_txt_retain");
 }
 static void call_release(N *g, int mk) {
     if (!mk_rc(mk)) return;
@@ -752,6 +762,7 @@ static void gen_block(N *g, Block *b);
 static void copy_val(N *g, int ek);
 static TV gen_value_call(N *g, Expr *e);
 static TV gen_map(N *g, Expr *e);
+static TV gen_iface_call(N *g, Expr *e);
 
 /* Two txt operands, then rcx = &a, rdx = &b. */
 static void txt_pair(N *g, Expr *a, Expr *b) {
@@ -1458,7 +1469,7 @@ static const char *int_src(N *g, Expr *e, int *pushed) {
    (out). Arguments that aren't literals or locals are computed first, so
    later arguments can't disturb them. */
 /* A method's receiver, passed as the hidden self argument (after out). */
-enum { RECV_SELF = 1, RECV_MUT, RECV_PLACE, RECV_TV };
+enum { RECV_SELF = 1, RECV_MUT, RECV_PLACE, RECV_TV, RECV_BOX };
 typedef struct {
     int mode; /* RECV_SELF: this method's own self; RECV_MUT: a variable or element to change;
                  RECV_PLACE: one only read; RECV_TV: a value computed before the arguments */
@@ -1507,6 +1518,10 @@ static void pass_args(N *g, Expr **args, Type **types, const bool *var, int n, c
                 place_read_addr(g, recv->e);
             } else {
                 tv_addr(g, recv->tv, "rax");
+                if (recv->mode == RECV_BOX) { /* an interface value: the struct inside its box */
+                    emit(g, "mov rax, qword [rax]");
+                    emit(g, "add rax, 24");
+                }
             }
             int t = push_tmp(g);
             pushed++;
@@ -1956,6 +1971,96 @@ static TV gen_map(N *g, Expr *e) {
     g->tmp -= 3;
     return out;
 }
+/* ---- interfaces ----
+   An interface value is a pointer to a counted box (runtime/native_rt.c):
+   the same header as a closure (rc, the struct's descriptor, then the
+   vtable), then a copy of the struct. The vtable is the struct's own
+   methods in the interface's order: a method already takes self as an
+   address, and self is the box + 24, so no thunks are needed; the vtable
+   is found again at [self - 8]. */
+
+/* The vtable of struct type st as interface id: its label. */
+static const char *vtable(N *g, Type *st, IfaceDecl *id, int line) {
+    for (int i = 0; i + 1 < g->vt_keys.len; i += 2)
+        if (g->vt_keys.items[i] == st && g->vt_keys.items[i + 1] == id) return F(g, "VT%d", i / 2);
+    int n = g->vt_keys.len / 2;
+    StructDecl *sd = st->decl;
+    sb_printf(&g->vts, "VT%d: dq ", n);
+    for (int k = 0; k < id->methods.len; k++) {
+        FnDecl *m = id->methods.items[k], *have = NULL;
+        for (int j = 0; j < sd->methods.len; j++)
+            if (sd->methods.items[j]->name == m->name) have = sd->methods.items[j];
+        if (!have) {
+            unsupported(g, line, "%s as %s", sd->name, id->name);
+            return "VT0";
+        }
+        sb_printf(&g->vts, "%s%s", k ? ", " : "", fn_symbol(g, have));
+    }
+    if (!id->methods.len) sb_puts(&g->vts, "0");
+    sb_putc(&g->vts, '\n');
+    vec_push(&g->vt_keys, st);
+    vec_push(&g->vt_keys, id);
+    return F(g, "VT%d", n);
+}
+
+/* Circle -> Shape: a new box holding a copy of the struct. */
+static TV gen_box(N *g, Expr *e) {
+    TV none = {TV_STATIC, 0, 0, false, MK_BOX, 0};
+    Expr *x = e->as.box.operand;
+    if (!is_struct(x->type)) {
+        unsupported(g, e->line, "%s as %s", x->type->name, e->type->name);
+        return none;
+    }
+    TV v = gen_struct(g, x);
+    const char *vt = vtable(g, x->type, e->type->iface, e->line);
+    if (g->why) return none;
+    TV t = new_temp(g, MK_BOX);
+    emit(g, "lea rcx, [rel %s]", vt);
+    emit(g, "lea rdx, [rel SD%d]", struct_id(x->type));
+    tv_addr(g, v, "r8");
+    emit(g, "call msrn_box_new");
+    emit(g, "mov qword %s, rax", temp_addr(g, t.k));
+    return t;
+}
+
+/* shape.area(): the receiver's struct as self, then a call through its vtable. */
+static TV gen_iface_call(N *g, Expr *e) {
+    FnDecl *m = e->as.call.fn;
+    Expr *r = e->as.call.receiver;
+    Type *rt = ret_of(m);
+    TV none = {TV_STATIC, 0, 0, false, mkind(rt) ? mkind(rt) : MK_TXT, 0};
+    IfaceDecl *id = r->type->iface;
+    int k = 0;
+    while (k < id->methods.len && id->methods.items[k] != m) k++;
+    int n = e->as.call.args.len;
+    Expr **args = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
+    Type **types = arena_alloc(g->arena, sizeof(Type *) * (size_t)(n + 1));
+    for (int i = 0; i < n; i++) {
+        args[i] = e->as.call.args.items[i].value;
+        types[i] = m->params.items[i].local ? m->params.items[i].local->type : args[i]->type;
+        if (!is_value(types[i])) {
+            unsupported(g, args[i]->line, "passing %s values", types[i]->name);
+            return none;
+        }
+    }
+    if (k == id->methods.len || (rt->kind != TY_VOID && !is_value(rt))) {
+        unsupported(g, e->line, "calling %s", call_name(e));
+        return none;
+    }
+    Recv rv = {RECV_BOX, NULL, gen_managed(g, r)};
+    for (int i = 0; i < n; i++) rv.tv = stable(g, rv.tv, args[i]);
+    TV res = none, *out = NULL;
+    if (mkind(rt)) {
+        res = new_temp(g, mkind(rt));
+        out = &res;
+    }
+    pass_args(g, args, types, NULL, n, out, &rv);
+    if (g->why) return none;
+    emit(g, "mov r10, qword [%s-8]", ARG_I[out ? 1 : 0]);
+    emit(g, "call qword [r10+%d]", 8 * k);
+    if (can_fail(m)) fail_check(g, e);
+    return res;
+}
 /* ---- print, interpolation, txt(x): a list of pieces written to the
    runtime's text buffer. Every value is computed before the first piece is
    written (a call inside could print or build text too). */
@@ -2048,8 +2153,8 @@ static void emit_pieces(N *g, Pieces *ps, int *pushed) {
         Type *t = p->e->type;
         if (p->kind == 2) {
             tv_addr(g, p->tv, "rcx");
-            if (p->tv.mk >= MK_STRUCT || p->tv.mk == MK_FN) {
-                kind_to(g, "rdx", p->tv.mk == MK_FN ? EK_FN : EK_STRUCT + (p->tv.mk - MK_STRUCT));
+            if (p->tv.mk >= MK_STRUCT || p->tv.mk == MK_FN || p->tv.mk == MK_BOX) {
+                kind_to(g, "rdx", p->tv.mk == MK_FN ? EK_FN : p->tv.mk == MK_BOX ? EK_BOX : EK_STRUCT + (p->tv.mk - MK_STRUCT));
                 emit(g, "call msrn_put_val");
             } else {
                 emit(g, "call %s", p->tv.mk == MK_LIST ? "msrn_put_list" : p->tv.mk == MK_DICT ? "msrn_put_dict" : "msrn_put_txt");
@@ -2237,7 +2342,7 @@ static void gen_call(N *g, Expr *e) {
     case CALL_METHOD: gen_fn_call(g, e); return;
     case CALL_CONSTRUCT: gen_construct(g, e); return;
     case CALL_VARIANT: unsupported(g, e->line, "enums"); return;
-    case CALL_IFACE: unsupported(g, e->line, "interfaces"); return;
+    case CALL_IFACE: gen_iface_call(g, e); return;
     case CALL_VALUE: gen_value_call(g, e); return;
     }
 }
@@ -2268,6 +2373,7 @@ static TV gen_managed_call(N *g, Expr *e) {
         return gen_built_txt(g, a0);
     }
     if (e->as.call.kind == CALL_VALUE) return gen_value_call(g, e);
+    if (e->as.call.kind == CALL_IFACE) return gen_iface_call(g, e);
     if (e->as.call.kind == CALL_BUILTIN && (e->as.call.builtin == BI_MAP || e->as.call.builtin == BI_FILTER)) return gen_map(g, e);
     if (e->as.call.kind != CALL_BUILTIN) {
         gen_call(g, e); /* reports what isn't supported */
@@ -2479,8 +2585,10 @@ static TV gen_txt(N *g, Expr *e) {
 static TV gen_dict(N *g, Expr *e);
 
 static TV gen_fnv(N *g, Expr *e);
+static TV gen_box(N *g, Expr *e);
 static TV gen_managed(N *g, Expr *e) {
     if (is_fnv(e->type)) return gen_fnv(g, e);
+    if (is_iface(e->type)) return e->kind == EX_BOX ? gen_box(g, e) : gen_struct(g, e);
     if (is_list(e->type)) return gen_list(g, e);
     if (is_dict(e->type)) return gen_dict(g, e);
     if (is_agg(e->type)) return gen_struct(g, e);
@@ -3454,7 +3562,7 @@ static void gen_coalesce_scalar(N *g, Expr *e) {
 static TV gen_struct(N *g, Expr *e) {
     TV none = {TV_STATIC, 0, 0, false, MK_TXT, 0};
     if (g->why) return none;
-    if (!is_agg(e->type) && !is_fnv(e->type)) {
+    if (!is_agg(e->type) && !is_fnv(e->type) && !is_iface(e->type)) {
         unsupported_expr(g, e);
         return none;
     }
@@ -4486,6 +4594,7 @@ static void scan_expr(N *g, Expr *e) {
         for (int i = 0; i < e->as.lambda.captures.len; i++) use(g, e->as.lambda.captures.items[i], 1);
         return;
     case EX_TRY: scan_expr(g, e->as.try_.operand); return;
+    case EX_BOX: scan_expr(g, e->as.box.operand); return;
     case EX_INTERP:
         for (int i = 0; i < e->as.interp.parts.len; i++) scan_expr(g, e->as.interp.parts.items[i].expr);
         return;
@@ -4828,7 +4937,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_dict_retain", "msrn_dict_release", "msrn_dict_put", "msrn_dict_at", "msrn_dict_at_mut", "msrn_dict_contains",
     "msrn_dict_remove", "msrn_dict_clear", "msrn_dict_list", "msrn_dict_next", "msrn_dict_eq", "msrn_put_dict",
     "msrn_dict_find", "msrn_err", "msrn_failing", "msrn_err_take", "msrn_err_clear", "msrn_fail_exit",
-    "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release", "msrn_err_stash", "msrn_err_unstash",
+    "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release", "msrn_err_stash", "msrn_err_unstash", "msrn_box_new",
 };
 
 static void sd_field(N *g, StrBuf *sd, int off, int ek, const char *name) {
@@ -4954,9 +5063,10 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         for (int k = 0; k < g->strs.items[i].n; k++) sb_printf(&a, "%d,", (unsigned char)g->strs.items[i].s[k]);
         sb_puts(&a, "0\n");
     }
-    if (sd.len || g->fvs.len) { /* last: the masks above must stay 16-byte aligned for SSE */
+    if (sd.len || g->fvs.len || g->vts.len) { /* last: the masks above must stay 16-byte aligned for SSE */
         sb_puts(&a, "align 8\n");
         sb_puts(&a, sb_cstr(&sd));
+        sb_puts(&a, sb_cstr(&g->vts)); /* vtables: method addresses */
         for (int i = 0; i < g->fvs.len; i++) /* static closures: never counted */
             sb_printf(&a, "FV%d: dq -1, 0, %s\n", g->fvs.items[i], fn_symbol(g, g->fns.items[g->fvs.items[i]]));
     }
@@ -4980,5 +5090,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     vec_free(&g->fvs);
     vec_free(&g->defers);
     vec_free(&g->loop_defers);
+    vec_free(&g->vt_keys);
+    sb_free(&g->vts);
     return a.data;
 }

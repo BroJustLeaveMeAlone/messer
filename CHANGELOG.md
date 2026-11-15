@@ -5,6 +5,14 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, eleventh slice: interfaces. Structs boxed as interface
+  values (implicitly or with `Shape(c)`), method calls through them with
+  any result and argument kind (also methods that can fail), and interface
+  values in lists, dicts, struct fields, optionals, tuples, closures and
+  deferred blocks. A call costs one indirect call through a vtable of the
+  struct's own methods. New test `native_interfaces.msr`; `interfaces.msr`,
+  `modules.msr` and `edge_memory.msr` now also run natively
+
 - Native backend, tenth slice: `defer`. Deferred blocks run when their
   block is left by falling off its end, `break`, `continue`, `return` (after
   the result is computed) or an error passing through (also at the top
