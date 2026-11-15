@@ -90,7 +90,7 @@ doesn't rehash), the lookup is always inlined, and text keys use a lighter hash
 finish. Checked against Python: 200,000 random dict operations give identical
 results (`tests/programs/dict_stress.msr`).
 
-## Native backend (phase 6, first slice)
+## Native backend (phase 6)
 
 `--native` compiles without the C compiler's optimizer, so it is slower than
 the default backend. Release builds, best of 7, process start included:
@@ -113,8 +113,21 @@ call into the runtime, which C inlines). With lists (third slice):
 
 Sorting is a call into the same `qsort`, so it matches. The array loops are
 where gcc's optimizer wins: it checks bounds once per loop and vectorizes,
-while native code checks every access. The other benchmarks use structs or
-dicts, which the native backend doesn't compile yet.
+while native code checks every access. With structs (fourth slice):
+
+| Benchmark | C backend (`-O3`) | `--native` |
+|---|---:|---:|
+| nbody | 80 ms | 333 ms |
+| particles | 95 ms | 619 ms |
+| binarytrees | 267 ms | 1003 ms |
+
+Same output in each case. Here the C backend's layout work shows: it stores
+`list[P]` as one array per field and gcc vectorizes the particles loop, while
+native code finds and bounds-checks the element again for every field it
+reads or writes (`ps[i].x += ps[i].vx * 0.01` checks `ps[i]` twice).
+binarytrees spends its time making and freeing small lists of structs
+through the generic runtime. wordfreq (dicts) and strbuild (the `text`
+module) don't compile natively yet.
 
 ## Speed round (what helped, measured A/B)
 

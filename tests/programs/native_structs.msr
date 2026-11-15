@@ -1,0 +1,156 @@
+# Structs, written to stress the native backend (phase 6): value semantics,
+# references held inside fields, methods (changing and not), structs in
+# lists and lists in structs, evaluation order. Every line must print the
+# same with and without --native, and nothing may leak.
+
+struct Vec2:
+    x: float
+    y: float
+
+    fn len2() -> float:
+        return x * x + y * y
+
+    fn scaled(k: float) -> Vec2:
+        return Vec2(x * k, y * k)
+
+struct Item:
+    name: txt
+    qty: int = 1
+    tags: list[txt] = []
+
+    fn label() -> txt:
+        return "{name} x{qty}"
+
+    fn add_tag(t: txt):
+        tags.append(t)
+
+struct Bag:
+    owner: txt
+    items: list[Item] = []
+    pos: Vec2 = Vec2(0.0, 0.0)
+    open: bool = false
+
+    fn add(name: txt, qty: int):
+        items.append(Item(name, qty))
+
+    fn total() -> int:
+        var t = 0
+        for it in items:
+            t += it.qty
+        return t
+
+    fn move(dx: float, dy: float):
+        pos.x += dx
+        self.pos.y += dy
+
+    fn toggle():
+        open = not open
+        move(1.0, 1.0)
+
+struct Node:
+    value: int
+    children: list[Node] = []
+
+fn sum_tree(n: Node) -> int:
+    var s = n.value
+    for c in n.children:
+        s += sum_tree(c)
+    return s
+
+fn grow(var b: Bag, extra: int):
+    b.add("gift", extra)
+    b.owner = b.owner + "+"
+
+fn heaviest(items: list[Item]) -> Item:
+    var best = items[0]
+    for it in items:
+        if it.qty > best.qty:
+            best = it
+    return best
+
+fn noisy(tag: int, v: int) -> int:
+    print("eval", tag)
+    return v
+
+fn noisy_txt(tag: int, s: txt) -> txt:
+    print("eval", tag)
+    return s
+
+# ---- construction, printing, equality ----
+v = Vec2(3.0, 4.0)
+var w = v
+w.x = -1.5
+print(v, w, v.len2(), v == w, v != w, v == Vec2(3.0, 4.0))
+print(v.scaled(2.0), v.scaled(0.5).y, "at {v}", txt(w))
+
+# ---- references inside fields: copies share until changed ----
+var a = Item("apple", 3)
+a.add_tag("red")
+var b = a
+b.add_tag("sweet")
+b.name = b.name.upper()
+b.qty += 10
+print(a, b)
+print(a.label(), b.label(), len(b.tags), b.tags[1])
+
+# ---- changing methods, implicit self, nested fields ----
+var bag = Bag("amos")
+bag.add("pear", 2)
+bag.add("fig", 5)
+bag.items[0].qty *= 10
+bag.items[1].add_tag("dried")
+bag.toggle()
+bag.move(0.5, -2.0)
+print(bag.total(), bag.open, bag.pos, len(bag.items))
+print(bag.items)
+var copy = bag
+grow(bag, 7)
+print(bag.owner, copy.owner, bag.total(), copy.total(), bag.items[2].label())
+
+# ---- lists of structs ----
+var items = [Item("x"), Item("y", 4), Item(qty=2, name="z")]
+items.append(Item("w", 9, ["new"]))
+items[1].qty -= 1
+items[2].name = items[2].name + "!"
+items.insert(0, heaviest(items))
+var popped = items.pop()
+print(len(items), popped, items[0] == popped, popped in items, Item("x") in items)
+for it in items:
+    print(it.label(), it.tags)
+var names: list[txt] = []
+for i in 0..len(items):
+    names.append(items[i].name)
+items.reverse()
+print(names, items[0].name, heaviest(items).name)
+
+# ---- trees: a struct holding a list of itself ----
+var root = Node(1, [Node(2), Node(3, [Node(4), Node(5)])])
+var leaf = root.children[1].children[0]
+leaf.value = 40
+root.children[1].children[1].value += 100
+root.children.append(leaf)
+print(sum_tree(root), sum_tree(leaf), root.children[1])
+
+# ---- evaluation order: fields in declaration order ----
+var ord = Item(qty=noisy(1, 6), name=noisy_txt(2, "late"))
+print(ord, Vec2(noisy(3, 1), noisy(4, 2)) if ord.qty > 5 else Vec2(0.0, 0.0))
+
+# expect: Vec2(x=3.0, y=4.0) Vec2(x=-1.5, y=4.0) 25.0 false true true
+# expect: Vec2(x=6.0, y=8.0) 2.0 at Vec2(x=3.0, y=4.0) Vec2(x=-1.5, y=4.0)
+# expect: Item(name="apple", qty=3, tags=["red"]) Item(name="APPLE", qty=13, tags=["red", "sweet"])
+# expect: apple x3 APPLE x13 2 sweet
+# expect: 25 true Vec2(x=1.5, y=-1.0) 2
+# expect: [Item(name="pear", qty=20, tags=[]), Item(name="fig", qty=5, tags=["dried"])]
+# expect: amos+ amos 32 25 gift x7
+# expect: 4 Item(name="w", qty=9, tags=["new"]) true true true
+# expect: w x9 ["new"]
+# expect: x x1 []
+# expect: y x3 []
+# expect: z! x2 []
+# expect: ["w", "x", "y", "z!"] z! w
+# expect: 155 40 Node(value=3, children=[Node(value=4, children=[]), Node(value=105, children=[])])
+# expect: eval 2
+# expect: eval 1
+# expect: eval 3
+# expect: eval 4
+# expect: Item(name="late", qty=6, tags=[]) Vec2(x=1.0, y=2.0)

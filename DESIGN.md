@@ -568,10 +568,24 @@ the feature and the line.
   both backends. The sieve, arrays and sort benchmarks now compile natively:
   sort 431 ms vs 410 ms (C), sieve 204 vs 127, arrays 487 vs 122 (gcc
   vectorizes; native code checks bounds on every access).
-- **Next slices:** structs, then dicts and the rest of the language; then an
-  optimizer pass (bounds checks once per loop, common subexpressions). After that:
-  an optimizer pass (common subexpressions, inlining small functions), a
-  Linux (System V) variant, and linking without gcc.
+- **Fourth slice, structs (2026-11-15):** constructors with defaults and
+  keyword arguments, fields read and assigned at any depth, methods that
+  change the struct or not, `==`, printing, lists of structs, structs holding
+  lists of themselves, struct parameters and results. Fields are laid out in
+  declaration order; each struct gets a descriptor the runtime walks to
+  retain, release, compare and print it (decision 83). `native_structs.msr`
+  and a set of panic and aliasing programs (element and field
+  self-assignment, copy on write through fields, temporaries in loop
+  conditions, methods on temporaries, six-argument methods returning
+  structs) give identical output and exit codes with both backends. nbody,
+  particles and binarytrees now compile natively, at 4.2×, 6.5× and 3.8× the
+  C backend's time: the C backend stores `list[P]` as one array per field
+  and gcc vectorizes, while native code finds and bounds-checks the element
+  again for every field it touches.
+- **Next slices:** dicts, enums, optionals, errors and the rest of the
+  language. Then an optimizer pass (bounds checks once per loop, common
+  subexpressions, inlining small functions, keeping struct fields of locals
+  in registers), a Linux (System V) variant, and linking without gcc.
 
 ---
 
@@ -676,3 +690,4 @@ the feature and the line.
 | 80 | Native backend: one slice at a time, refusing the rest | Unsupported features stop the build with the feature and the line; only functions reachable from `main` are compiled | Falling back to the C backend silently; compiling everything up front | A silent fallback would hide what native code covers. Compiling only reachable functions lets programs import the standard library before all of it is supported |
 | 81 | Native txt: owned locals, borrowed parameters, statement temporaries | A txt stays in memory and is passed by address; each local owns one reference (new value made owned, old released, then copied); parameters are borrowed; results come through a hidden out address; temporaries die at the end of their statement, and conditions that make them release them before jumping | Moves on last use and per-block lifetimes like the C backend | The simplest rule that is provably balanced, with the leak check as the proof. Locals living until the function ends costs some memory, not correctness; the C backend's finer lifetimes can come later with the optimizer |
 | 82 | Native lists: one generic runtime | A native list is a pointer to a buffer `{rc, len, cap, kind, data[]}` whose `kind` names the element type; every list operation is one runtime function for all element types, and the generated code reads and writes elements inline with a bounds check and a slow path into the runtime | Generating helpers per list type as the C backend does | Assembly per list type would multiply the backend's size for every element type; with the kind in the buffer, release, copy, compare, sort and print recurse through nested lists by themselves. Inline element access keeps the hot path out of the runtime |
+| 83 | Native structs: declaration-order layout, runtime descriptors | A native struct is its fields in declaration order, each 8-byte aligned; the compiler emits a descriptor per struct (size, fields' offsets, kinds and names) and the runtime retains, releases, compares and prints any struct by walking it; small stubs hand the descriptor over so generated code treats a struct like any managed value | Generating retain/release/eq/repr per struct in assembly; the C backend's reordered layout and struct-of-arrays lists | Descriptors extend decision 82's "kind" to structs: a list of structs, a struct in a struct and a struct holding a list of itself all work with no new runtime code per type. Reordering fields and splitting lists into arrays are layout optimizations, which belong to the planned optimizer pass |

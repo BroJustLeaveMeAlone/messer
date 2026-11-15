@@ -5,6 +5,19 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, fourth slice: structs. Constructors (positional, keyword,
+  defaults; fields evaluated in declaration order), field reads and
+  assignments at any depth (`bag.items[0].qty += 1`, `self.pos.x = 0.0`,
+  fields named alone inside methods), methods that change the struct or
+  not (the receiver passes as a hidden `self` address), `==`/`!=`, printing
+  and f-strings, lists of structs, structs holding lists of themselves,
+  struct parameters, `var` struct parameters and results. Each struct gets a
+  descriptor the runtime uses to retain, release, compare and print it;
+  structs of plain numbers need no reference counting at all. The nbody,
+  particles and binarytrees benchmarks compile natively (3.8 to 6.5 times
+  the C backend's time until an optimizer pass exists). New test
+  `native_structs.msr`
+
 - Native backend, third slice: lists of numbers, bools, text and lists.
   Literals, comprehensions, `xs[i]` and `xs[i] = v` (nested too, compound
   assignment), slices, `+`, `==`, `in`, `append`/`insert`/`pop`/`clear`/

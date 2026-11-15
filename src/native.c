@@ -7,8 +7,10 @@
  * comparisons, in, len, indexing, slicing, methods, interpolation, txt(x),
  * for c in s); lists of those and of lists (literals, comprehensions,
  * indexing and element assignment, slices, +, ==, in, append / insert / pop /
- * clear / reverse / sort / sum, for x in xs, var list parameters);
- * functions (recursion, extern C math, txt and list parameters and results);
+ * clear / reverse / sort / sum, for x in xs, var list parameters); structs
+ * of those (constructors, fields at any depth, methods with a hidden self,
+ * ==, printing, lists of structs; one runtime descriptor per struct);
+ * functions (recursion, extern C math, txt, list and struct parameters and results);
  * if / while / for, break / continue / return, constants, unsafe blocks, and
  * print with format specs. Anything else stops the build with a
  * clear message instead of producing wrong code.
@@ -55,8 +57,9 @@ typedef struct {
     int off; /* the slot: [rbp - off] */
 } Home;
 
-/* Managed values: txt and lists. They live in memory and are passed by address. */
-enum { MK_NONE, MK_TXT, MK_LIST };
+/* Managed values: txt, lists and structs (MK_STRUCT + the struct's number).
+   They live in memory and are passed by address. */
+enum { MK_NONE, MK_TXT, MK_LIST, MK_STRUCT };
 
 /* Where a managed value is. Owned temporaries are released at the end of the
    statement unless something takes them over (moved). */
@@ -65,8 +68,9 @@ typedef struct {
     int kind;
     int off;    /* TV_LOCAL, TV_PARAM: the slot */
     int k;      /* TV_STATIC: string index; TV_TEMP: temporary number */
-    bool owned; /* TV_TEMP holds a reference of its own */
-    int mk;     /* MK_TXT or MK_LIST */
+    bool owned; /* TV_TEMP holds a reference of its own (false: a part of one, borrowed) */
+    int mk;     /* MK_TXT, MK_LIST, MK_STRUCT + i */
+    int disp;   /* TV_PARAM, TV_TEMP: a field at this offset inside the value */
 } TV;
 
 typedef struct {
@@ -103,6 +107,7 @@ typedef struct {
     Vec(bool) tlive;        /* per temporary: holds a reference to release */
     Vec(int) tkind;         /* per temporary: MK_TXT or MK_LIST */
     int tt, tt_max;         /* txt temporaries in use / most at once */
+    int tstride;            /* bytes per temporary: the largest kind this function uses (at least 24) */
     int out_off;            /* txt-returning function: slot with the caller's result address */
     int save_off;           /* slot that keeps rax/xmm0 while txt locals are released */
     Vec(int) tslits;        /* strings that need a static txt {ptr, len, NULL} (label TS<n>) */
@@ -160,22 +165,86 @@ static bool is_intlike(const Type *t) { return is_int(t) || is_bool(t); }
 static bool is_scalar(const Type *t) { return is_int(t) || is_flt(t) || is_bool(t); }
 static bool is_txt(const Type *t) { return t && t->kind == TY_TXT; }
 
-/* List elements, as the runtime numbers them (runtime/native_rt.c), or -1 */
-enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST };
+/* Value kinds, as the runtime numbers list elements (runtime/native_rt.c):
+   EK_STRUCT + i is the struct with registry number i (the runtime gets the
+   address of its descriptor SD<i> instead). -1: not handled yet. */
+enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_STRUCT };
+
+/* Structs live in memory: fields in declaration order, each at a multiple
+   of 8 (a bool uses the first byte of its 8). The registry is per program. */
+typedef struct {
+    Type *t;
+    int state; /* 0 being laid out, 1 ok, 2 has a field this backend can't handle */
+    int size;
+    bool managed; /* holds txt or lists somewhere: copies need retain / release */
+    int *off;     /* per field */
+} SInfo;
+static Vec(SInfo) sts;
+
+static int elem_kind(const Type *t);
+static int elem_size(int ek);
+static bool ek_rc(int ek);
+
+static int struct_id(Type *t) {
+    for (int i = 0; i < sts.len; i++)
+        if (sts.items[i].t == t) return sts.items[i].state == 2 ? -1 : i;
+    StructDecl *sd = t->decl;
+    SInfo si = {t, 0, 0, false, NULL};
+    vec_push(&sts, si);
+    int id = sts.len - 1, n = sd ? sd->fields.len : 0, size = 0;
+    int *off = xmalloc(sizeof(int) * (size_t)(n + 1));
+    bool managed = false, ok = sd != NULL;
+    for (int f = 0; f < n && ok; f++) {
+        int ek = elem_kind(sd->fields.items[f].type); /* a struct inside is laid out first (it can't contain this one) */
+        if (ek < 0) {
+            ok = false;
+            break;
+        }
+        off[f] = size;
+        size += ek == EK_BOOL ? 8 : elem_size(ek);
+        managed |= ek_rc(ek);
+    }
+    SInfo *s = &sts.items[id];
+    s->state = ok ? 1 : 2;
+    s->size = size ? size : 8;
+    s->managed = managed;
+    s->off = off;
+    return ok ? id : -1;
+}
+
+static bool is_struct(const Type *t) { return t && t->kind == TY_STRUCT && struct_id((Type *)t) >= 0; }
+static SInfo *sinfo(const Type *t) { return &sts.items[struct_id((Type *)t)]; }
+static int field_off(const Type *t, int field) { return sinfo(t)->off[field]; }
+
 static int elem_kind(const Type *t) {
     if (is_int(t)) return EK_INT;
     if (is_flt(t)) return EK_FLOAT;
     if (is_bool(t)) return EK_BOOL;
     if (is_txt(t)) return EK_TXT;
     if (t && t->kind == TY_LIST && elem_kind(t->elem) >= 0) return EK_LIST;
+    if (t && t->kind == TY_STRUCT) {
+        int id = struct_id((Type *)t);
+        return id < 0 ? -1 : EK_STRUCT + id;
+    }
     return -1;
 }
-static int elem_size(int ek) { return ek == EK_BOOL ? 1 : ek == EK_TXT ? 24 : 8; }
+static int elem_size(int ek) { return ek == EK_BOOL ? 1 : ek == EK_TXT ? 24 : ek >= EK_STRUCT ? sts.items[ek - EK_STRUCT].size : 8; }
 static bool is_list(const Type *t) { return t && t->kind == TY_LIST && elem_kind(t->elem) >= 0; }
-static int mkind(const Type *t) { return is_txt(t) ? MK_TXT : is_list(t) ? MK_LIST : MK_NONE; }
+
+/* Managed kinds: MK_STRUCT + i for struct i. */
+static int ek_mk(int ek) {
+    return ek == EK_TXT ? MK_TXT : ek == EK_LIST ? MK_LIST : ek >= EK_STRUCT ? MK_STRUCT + (ek - EK_STRUCT) : MK_NONE;
+}
+static int mkind(const Type *t) {
+    if (is_txt(t)) return MK_TXT;
+    if (is_list(t)) return MK_LIST;
+    if (is_struct(t)) return MK_STRUCT + struct_id((Type *)t);
+    return MK_NONE;
+}
+static int mk_size(int mk) { return mk == MK_TXT ? 24 : mk == MK_LIST ? 8 : sts.items[mk - MK_STRUCT].size; }
+static bool mk_rc(int mk) { return mk == MK_TXT || mk == MK_LIST || (mk >= MK_STRUCT && sts.items[mk - MK_STRUCT].managed); }
+static bool ek_rc(int ek) { return mk_rc(ek_mk(ek)); }
 static bool is_value(const Type *t) { return is_scalar(t) || mkind(t); } /* what this backend handles */
-static const char *retain_fn(int mk) { return mk == MK_LIST ? "msrn_list_retain" : "msrn_txt_retain"; }
-static const char *release_fn(int mk) { return mk == MK_LIST ? "msrn_list_release" : "msrn_txt_release"; }
 static bool is_mem(const char *op) { return op && op[0] == 'q'; }
 
 static int float_index(N *g, double v) {
@@ -269,6 +338,49 @@ static const char *home_op(N *g, Home *h) {
     return F(g, "qword [rbp-%d]", h->off);
 }
 
+/* ---- struct fields ---- */
+
+static bool is_field(Expr *e) {
+    return (e->kind == EX_FIELD && !e->as.field.variant_of && is_struct(e->as.field.object->type)) ||
+           (e->kind == EX_NAME && e->as.name.ref == REF_FIELD);
+}
+
+/* A field chain a.b.c (or a field of self named alone): the expression it
+   starts from, with the fields' total offset in *disp. Anything else: e. */
+static Expr *field_root(N *g, Expr *e, int *disp) {
+    *disp = 0;
+    while (e->kind == EX_FIELD && !e->as.field.variant_of && is_struct(e->as.field.object->type)) {
+        *disp += field_off(e->as.field.object->type, e->as.field.field);
+        e = e->as.field.object;
+    }
+    if (e->kind == EX_NAME && e->as.name.ref == REF_FIELD) *disp += field_off(g->fn->owner->type, e->as.name.field);
+    return e;
+}
+
+/* The home of a local, or of self (a method's hidden first parameter, keyed
+   by the method itself). */
+static Home *root_home(N *g, Expr *r) {
+    if (r->kind != EX_NAME) return NULL;
+    if (r->as.name.ref == REF_LOCAL) return home_of(g, r->as.name.local);
+    if (r->as.name.ref == REF_SELF || r->as.name.ref == REF_FIELD) return home_of(g, g->fn);
+    return NULL;
+}
+
+/* A field of a struct local (not a parameter): its fixed slot [rbp - off], or 0. */
+static int local_field_off(N *g, Expr *e) {
+    if (!is_field(e)) return 0;
+    int disp;
+    Home *h = root_home(g, field_root(g, e, &disp));
+    if (!h || h->ptr || h->mk < MK_STRUCT) return 0;
+    return h->off - disp;
+}
+
+/* An int or float field of a struct local: its slot as an operand. */
+static const char *local_field_op(N *g, Expr *e) {
+    int off = local_field_off(g, e);
+    return off ? F(g, "qword [rbp-%d]", off) : NULL;
+}
+
 static int push_tmp(N *g) {
     if (++g->tmp > g->tmp_max) g->tmp_max = g->tmp;
     return g->tmp;
@@ -287,6 +399,7 @@ static const char *iop(N *g, Expr *e, bool alu) {
         Home *h = home_of(g, e->as.name.local);
         if (h) return home_op(g, h);
     }
+    if (is_int(e->type)) return local_field_op(g, e);
     return NULL;
 }
 
@@ -299,6 +412,7 @@ static const char *fop(N *g, Expr *e) {
         Home *h = home_of(g, e->as.name.local);
         if (h) return home_op(g, h);
     }
+    if (is_flt(e->type)) return local_field_op(g, e);
     return NULL;
 }
 
@@ -315,29 +429,61 @@ static int static_txt(N *g, const char *s, int n) {
 }
 
 static TV txt_lit(N *g, const char *s, int n) {
-    TV v = {TV_STATIC, 0, static_txt(g, s, n), false, MK_TXT};
+    TV v = {TV_STATIC, 0, static_txt(g, s, n), false, MK_TXT, 0};
     return v;
 }
 
-static const char *temp_addr(N *g, int k) { return F(g, "[rbp-(TT%d+%d)]", g->fn_id, 24 * (k + 1)); }
+/* Retaining and releasing a managed value whose address is in rcx. Structs
+   go through two small stubs per struct (SR<i> / SX<i>) that hand the
+   runtime the struct's descriptor; structs of plain numbers need neither. */
+static void call_retain(N *g, int mk) {
+    if (!mk_rc(mk)) return;
+    if (mk >= MK_STRUCT) emit(g, "call SR%d", mk - MK_STRUCT);
+    else emit(g, "call %s", mk == MK_LIST ? "msrn_list_retain" : "msrn_txt_retain");
+}
+static void call_release(N *g, int mk) {
+    if (!mk_rc(mk)) return;
+    if (mk >= MK_STRUCT) emit(g, "call SX%d", mk - MK_STRUCT);
+    else emit(g, "call %s", mk == MK_LIST ? "msrn_list_release" : "msrn_txt_release");
+}
+static const char *release_name(N *g, int mk) {
+    if (mk >= MK_STRUCT) return F(g, "SX%d", mk - MK_STRUCT);
+    return mk == MK_LIST ? "msrn_list_release" : "msrn_txt_release";
+}
 
-/* Empty a temporary's slot: a txt with buf == NULL and a list pointer of
-   NULL both release as nothing, whichever kind the slot held. */
+/* Put a value kind where the runtime expects one (an element kind number, or
+   a struct's descriptor address). */
+static void kind_to(N *g, const char *reg64, int ek) {
+    if (ek >= EK_STRUCT) emit(g, "lea %s, [rel SD%d]", reg64, ek - EK_STRUCT);
+    else emit(g, "mov %s, %d", reg64, ek);
+}
+
+/* Temporary k sits at [rbp - TQ<fn>_<k>]; the symbols are defined after the
+   function, once the largest kind it uses is known. */
+static const char *temp_addr_d(N *g, int k, int disp) {
+    if (disp) return F(g, "[rbp-TQ%d_%d+%d]", g->fn_id, k, disp);
+    return F(g, "[rbp-TQ%d_%d]", g->fn_id, k);
+}
+static const char *temp_addr(N *g, int k) { return temp_addr_d(g, k, 0); }
+
+/* Empty a temporary's slot: all zero, which releases as nothing whatever
+   kind it holds next (a txt with buf == NULL, a NULL list, a struct of those). */
 static void empty_slot(N *g, int k) {
-    emit(g, "mov qword [rbp-(TT%d+%d)], 0", g->fn_id, 24 * (k + 1));
-    emit(g, "mov qword [rbp-(TT%d+%d)+16], 0", g->fn_id, 24 * (k + 1));
+    int n = mk_size(g->tkind.items[k]);
+    for (int i = 0; i < n; i += 8) emit(g, "mov qword [rbp-TQ%d_%d+%d], 0", g->fn_id, k, i);
 }
 
 /* A new temporary; it starts empty, so releasing it is harmless even on a
    path that never filled it. */
 static TV new_temp(N *g, int mk) {
-    TV t = {TV_TEMP, 0, g->tt, true, mk};
+    TV t = {TV_TEMP, 0, g->tt, true, mk, 0};
     if (g->tt == g->tlive.len) {
         vec_push(&g->tlive, false);
         vec_push(&g->tkind, 0);
     }
     g->tlive.items[g->tt] = true;
     g->tkind.items[g->tt] = mk;
+    if (mk_size(mk) > g->tstride) g->tstride = (mk_size(mk) + 7) & ~7;
     if (++g->tt > g->tt_max) g->tt_max = g->tt;
     return t;
 }
@@ -346,9 +492,12 @@ static TV new_temp(N *g, int mk) {
 static void tv_addr(N *g, TV v, const char *reg) {
     switch (v.kind) {
     case TV_LOCAL: emit(g, "lea %s, [rbp-%d]", reg, v.off); return;
-    case TV_PARAM: emit(g, "mov %s, qword [rbp-%d]", reg, v.off); return;
+    case TV_PARAM:
+        emit(g, "mov %s, qword [rbp-%d]", reg, v.off);
+        if (v.disp) emit(g, "add %s, %d", reg, v.disp);
+        return;
     case TV_STATIC: emit(g, "lea %s, [rel TS%d]", reg, v.k); return;
-    default: emit(g, "lea %s, %s", reg, temp_addr(g, v.k)); return;
+    default: emit(g, "lea %s, %s", reg, temp_addr_d(g, v.k, v.disp)); return;
     }
 }
 
@@ -359,7 +508,16 @@ static void home_addr(N *g, Home *h, const char *reg) {
 }
 
 static TV home_tv(Home *h) {
-    TV v = {h->ptr ? TV_PARAM : TV_LOCAL, h->off, 0, false, h->mk};
+    TV v = {h->ptr ? TV_PARAM : TV_LOCAL, h->off, 0, false, h->mk, 0};
+    return v;
+}
+
+/* A field (at disp) inside the value v: borrowed from it. */
+static TV part_of(TV v, int disp, int mk) {
+    if (v.kind == TV_LOCAL) v.off -= disp;
+    else v.disp += disp;
+    v.owned = false;
+    v.mk = mk;
     return v;
 }
 
@@ -367,36 +525,43 @@ static TV home_tv(Home *h) {
 static void release_temps(N *g, int mark) {
     for (int k = g->tt - 1; k >= mark; k--) {
         if (g->tlive.items[k]) {
-            emit(g, "lea rcx, %s", temp_addr(g, k));
-            emit(g, "call %s", release_fn(g->tkind.items[k]));
+            if (mk_rc(g->tkind.items[k])) {
+                emit(g, "lea rcx, %s", temp_addr(g, k));
+                call_release(g, g->tkind.items[k]);
+            }
             empty_slot(g, k);
         }
     }
     g->tt = mark;
 }
 
-/* Copy src's bytes to the address in r11 (uses r10, rax). */
-static void copy_to_r11(N *g, TV src) {
-    tv_addr(g, src, "r10");
-    for (int i = 0; i < (src.mk == MK_TXT ? 24 : 8); i += 8) {
+/* Copy n bytes from the address in r10 to the address in r11 (uses rax). */
+static void copy_bytes(N *g, int n) {
+    for (int i = 0; i < n; i += 8) {
         emit(g, "mov rax, qword [r10+%d]", i);
         emit(g, "mov qword [r11+%d], rax", i);
     }
 }
 
+/* Copy src's bytes to the address in r11 (uses r10, rax). */
+static void copy_to_r11(N *g, TV src) {
+    tv_addr(g, src, "r10");
+    copy_bytes(g, mk_size(src.mk));
+}
+
 /* A temporary handed over to its new owner: no release, and its slot is
    emptied so a later release of it does nothing. */
 static void moved(N *g, TV v) {
-    if (v.kind != TV_TEMP) return;
+    if (v.kind != TV_TEMP || !v.owned) return;
     g->tlive.items[v.k] = false;
     empty_slot(g, v.k);
 }
 
 /* Make v owned: borrowed values get +1. */
 static void own(N *g, TV v) {
-    if (v.kind == TV_TEMP && v.owned) return;
+    if ((v.kind == TV_TEMP && v.owned) || !mk_rc(v.mk)) return;
     tv_addr(g, v, "rcx");
-    emit(g, "call %s", retain_fn(v.mk));
+    call_retain(g, v.mk);
 }
 
 /* A borrowed value read now, before code that might change the variable
@@ -409,7 +574,7 @@ static TV stable(N *g, TV v, Expr *later) {
     emit(g, "lea r11, %s", temp_addr(g, t.k));
     copy_to_r11(g, v);
     tv_addr(g, t, "rcx");
-    emit(g, "call %s", retain_fn(v.mk));
+    call_retain(g, v.mk);
     return t;
 }
 
@@ -441,6 +606,11 @@ static TV gen_txt(N *g, Expr *e);
 static TV gen_list(N *g, Expr *e);
 static TV gen_managed(N *g, Expr *e);
 static TV gen_managed_call(N *g, Expr *e);
+static TV gen_struct(N *g, Expr *e);
+static TV gen_construct(N *g, Expr *e);
+static void struct_compare(N *g, TokenKind op, Expr *l, Expr *r);
+static void field_load(N *g, Expr *e);
+static TV field_tv(N *g, Expr *e);
 static void elem_read_addr(N *g, Expr *e);
 static bool is_list_index(Expr *e);
 static bool lvalue_addr(N *g, Expr *t);
@@ -496,7 +666,7 @@ static const char *expr_what(Expr *e) {
 }
 
 static void unsupported_expr(N *g, Expr *e) {
-    if (e->type && !is_scalar(e->type) && e->type->kind != TY_VOID && e->type->kind != TY_ERROR)
+    if (e->type && !is_value(e->type) && e->type->kind != TY_VOID && e->type->kind != TY_ERROR)
         unsupported(g, e->line, "values of type %s", e->type->name);
     else
         unsupported(g, e->line, "%s", expr_what(e));
@@ -536,6 +706,9 @@ static bool calls(Expr *e) {
     case EX_FLOAT:
     case EX_BOOL:
     case EX_NAME: return false;
+    case EX_FIELD: /* a field of a variable is a load; of anything else, maybe not */
+        while (e->kind == EX_FIELD) e = e->as.field.object;
+        return e->kind != EX_NAME;
     default: return true; /* list reads may call the runtime */
     }
 }
@@ -715,9 +888,10 @@ static void cond_jump(N *g, Expr *e, int label, bool when) {
                 emit(g, "j%s L%d", cc_of(op, when), label);
             } else if (is_flt(ot)) {
                 cmp_flt_jump(g, op, l, r, label, when);
-            } else if (is_txt(ot) || is_list(ot)) {
+            } else if (is_txt(ot) || is_list(ot) || (is_struct(ot) && (op == TOK_EQEQ || op == TOK_BANGEQ))) {
                 if (is_txt(ot)) txt_compare(g, op, l, r);
-                else list_compare(g, op, l, r);
+                else if (is_list(ot)) list_compare(g, op, l, r);
+                else struct_compare(g, op, l, r);
                 emit(g, "test rax, rax");
                 emit(g, "j%s L%d", when ? "nz" : "z", label);
             } else {
@@ -794,6 +968,10 @@ static void gen_int_binary(N *g, Expr *e) {
     }
     if (((op == TOK_EQEQ || op == TOK_BANGEQ) && is_list(ot)) || (op == TOK_IN && is_list(r->type))) {
         list_compare(g, op, l, r);
+        return;
+    }
+    if ((op == TOK_EQEQ || op == TOK_BANGEQ) && is_struct(ot)) {
+        struct_compare(g, op, l, r);
         return;
     }
     if (op == TOK_IN) {
@@ -927,6 +1105,11 @@ static void gen_int(N *g, Expr *e) {
         }
         unsupported_expr(g, e);
         return;
+    case EX_NAME:
+    case EX_FIELD:
+        if (is_field(e)) field_load(g, e);
+        else unsupported_expr(g, e);
+        return;
     case EX_COND: {
         int f = new_label(g), end = new_label(g);
         cond_jump(g, e->as.cond.cond, f, false);
@@ -1033,6 +1216,11 @@ static void gen_flt(N *g, Expr *e) {
         }
         unsupported_expr(g, e);
         return;
+    case EX_NAME:
+    case EX_FIELD:
+        if (is_field(e)) field_load(g, e);
+        else unsupported_expr(g, e);
+        return;
     case EX_COND: {
         int f = new_label(g), end = new_label(g);
         cond_jump(g, e->as.cond.cond, f, false);
@@ -1100,10 +1288,21 @@ static const char *int_src(N *g, Expr *e, int *pushed) {
    A function returning txt gets the address of the result's temporary first
    (out). Arguments that aren't literals or locals are computed first, so
    later arguments can't disturb them. */
-static void pass_args(N *g, Expr **args, Type **types, const bool *var, int n, const TV *out) {
+/* A method's receiver, passed as the hidden self argument (after out). */
+enum { RECV_SELF = 1, RECV_MUT, RECV_PLACE, RECV_TV };
+typedef struct {
+    int mode; /* RECV_SELF: this method's own self; RECV_MUT: a variable or element to change;
+                 RECV_PLACE: one only read; RECV_TV: a value computed before the arguments */
+    Expr *e;
+    TV tv;
+} Recv;
+
+static void place_read_addr(N *g, Expr *e);
+
+static void pass_args(N *g, Expr **args, Type **types, const bool *var, int n, const TV *out, const Recv *recv) {
     const char **src = arena_alloc(g->arena, sizeof(char *) * (size_t)(n + 1));
     TV *tv = arena_alloc(g->arena, sizeof(TV) * (size_t)(n + 1));
-    int pushed = 0, shift = out ? 1 : 0;
+    int pushed = 0, shift = (out ? 1 : 0) + (recv ? 1 : 0);
     for (int i = 0; i < n && !g->why; i++) {
         if (var && var[i]) { /* var: the address of the caller's variable */
             if (!lvalue_addr(g, args[i])) return;
@@ -1128,6 +1327,24 @@ static void pass_args(N *g, Expr **args, Type **types, const bool *var, int n, c
             emit(g, f ? "movsd %s, xmm0" : "mov %s, rax", src[i]);
         }
     }
+    const char *self_src = NULL; /* like C, a receiver that names a place is found after the arguments */
+    if (recv && !g->why) {
+        if (recv->mode == RECV_SELF) {
+            self_src = F(g, "qword [rbp-%d]", home_of(g, g->fn)->off);
+        } else {
+            if (recv->mode == RECV_MUT) {
+                if (!lvalue_addr(g, recv->e)) return;
+            } else if (recv->mode == RECV_PLACE) {
+                place_read_addr(g, recv->e);
+            } else {
+                tv_addr(g, recv->tv, "rax");
+            }
+            int t = push_tmp(g);
+            pushed++;
+            self_src = tmp_op(g, t);
+            emit(g, "mov %s, rax", self_src);
+        }
+    }
     if (n + shift > g->stack_args) g->stack_args = n + shift;
     for (int i = 0; i < n; i++) {
         int pos = i + shift;
@@ -1150,19 +1367,51 @@ static void pass_args(N *g, Expr **args, Type **types, const bool *var, int n, c
         else if (is_flt(types[i])) emit(g, "movsd xmm%d, %s", pos, src[i]);
         else emit(g, "mov %s, %s", ARG_I[pos], src[i]);
     }
+    if (recv) emit(g, "mov %s, %s", ARG_I[out ? 1 : 0], self_src);
     if (out) tv_addr(g, *out, "rcx");
     g->tmp -= pushed;
+}
+
+static bool is_root_name(Expr *t);
+
+/* A variable, a field or element of one... (something with an address) */
+static bool is_place(Expr *e) {
+    if (is_root_name(e)) return true;
+    if (e->kind == EX_FIELD && is_field(e)) return is_place(e->as.field.object);
+    if (is_list_index(e)) return is_place(e->as.index.object);
+    return false;
 }
 
 /* A call of a Messer or extern function. A txt result comes back in a new
    temporary (returned); other results in rax / xmm0. */
 static TV gen_fn_call(N *g, Expr *e) {
-    TV none = {TV_STATIC, 0, 0, false, MK_TXT};
+    TV none = {TV_STATIC, 0, 0, false, MK_TXT, 0};
     FnDecl *fn = e->as.call.fn;
     int n = e->as.call.args.len;
     if (!fn) {
         unsupported(g, e->line, "calling %s", call_name(e));
         return none;
+    }
+    Recv rv = {0, NULL, {0}}, *recv = NULL;
+    if (e->as.call.kind == CALL_METHOD) {
+        Expr *r = e->as.call.receiver;
+        if (!fn->owner || (r && !is_struct(r->type))) {
+            unsupported(g, e->line, "calling %s", call_name(e));
+            return none;
+        }
+        if (!r) {
+            rv.mode = RECV_SELF;
+        } else if (fn->is_mutating) {
+            rv.mode = RECV_MUT;
+            rv.e = r;
+        } else if (is_place(r)) {
+            rv.mode = RECV_PLACE;
+            rv.e = r;
+        } else {
+            rv.mode = RECV_TV;
+            rv.tv = gen_managed(g, r);
+        }
+        recv = &rv;
     }
     Expr **args = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
     Type **types = arena_alloc(g->arena, sizeof(Type *) * (size_t)(n + 1));
@@ -1211,7 +1460,7 @@ static TV gen_fn_call(N *g, Expr *e) {
             unsupported(g, e->line, "the library function %s", fn->name);
             return none;
         }
-        pass_args(g, args, types, var, n, NULL);
+        pass_args(g, args, types, var, n, NULL, NULL);
         need_extern(g, c);
         emit(g, "call $%s", c);
         if (is_bool(fn->ret)) emit(g, "movzx eax, al");
@@ -1220,11 +1469,11 @@ static TV gen_fn_call(N *g, Expr *e) {
     const char *sym = fn_symbol(g, fn);
     if (mkind(fn->ret)) {
         TV r = new_temp(g, mkind(fn->ret));
-        pass_args(g, args, types, var, n, &r);
+        pass_args(g, args, types, var, n, &r, recv);
         emit(g, "call %s", sym);
         return r;
     }
-    pass_args(g, args, types, var, n, NULL);
+    pass_args(g, args, types, var, n, NULL, recv);
     emit(g, "call %s", sym);
     return none;
 }
@@ -1316,7 +1565,12 @@ static void emit_pieces(N *g, Pieces *ps, int *pushed) {
         Type *t = p->e->type;
         if (p->kind == 2) {
             tv_addr(g, p->tv, "rcx");
-            emit(g, "call %s", p->tv.mk == MK_LIST ? "msrn_put_list" : "msrn_put_txt");
+            if (p->tv.mk >= MK_STRUCT) {
+                kind_to(g, "rdx", EK_STRUCT + (p->tv.mk - MK_STRUCT));
+                emit(g, "call msrn_put_val");
+            } else {
+                emit(g, "call %s", p->tv.mk == MK_LIST ? "msrn_put_list" : "msrn_put_txt");
+            }
         } else if (is_flt(t)) {
             emit(g, "movsd xmm0, %s", p->src);
             if (fs.precision >= 0) {
@@ -1367,7 +1621,7 @@ static void gen_print(N *g, Expr *e) {
 static TV gen_built_txt(N *g, Expr *x) {
     Pieces ps = {0};
     int pushed = 0;
-    TV t = {TV_STATIC, 0, 0, false, MK_TXT};
+    TV t = {TV_STATIC, 0, 0, false, MK_TXT, 0};
     if (add_piece(g, &ps, x, NULL, &pushed, NULL, 0)) {
         emit_pieces(g, &ps, &pushed);
         t = new_temp(g, MK_TXT);
@@ -1489,8 +1743,8 @@ static void gen_call(N *g, Expr *e) {
     case CALL_FN: gen_fn_call(g, e); return;
     case CALL_BUILTIN: gen_builtin(g, e); return;
     case CALL_CONVERT: gen_convert(g, e); return;
-    case CALL_METHOD: unsupported(g, e->line, "methods"); return;
-    case CALL_CONSTRUCT: unsupported(g, e->line, "structs"); return;
+    case CALL_METHOD: gen_fn_call(g, e); return;
+    case CALL_CONSTRUCT: gen_construct(g, e); return;
     case CALL_VARIANT: unsupported(g, e->line, "enums"); return;
     case CALL_IFACE: unsupported(g, e->line, "interfaces"); return;
     case CALL_VALUE: unsupported(g, e->line, "function values"); return;
@@ -1503,12 +1757,13 @@ static void gen_call(N *g, Expr *e) {
 
 /* Calls whose result is managed (txt or a list): a temporary. */
 static TV gen_managed_call(N *g, Expr *e) {
-    TV none = {TV_STATIC, 0, 0, false, mkind(e->type) ? mkind(e->type) : MK_TXT};
+    TV none = {TV_STATIC, 0, 0, false, mkind(e->type) ? mkind(e->type) : MK_TXT, 0};
     int n = e->as.call.args.len;
     Expr *recv = e->as.call.receiver;
     Expr *a0 = n > 0 ? e->as.call.args.items[0].value : NULL;
     Expr *a1 = n > 1 ? e->as.call.args.items[1].value : NULL;
-    if (e->as.call.kind == CALL_FN) return gen_fn_call(g, e);
+    if (e->as.call.kind == CALL_FN || e->as.call.kind == CALL_METHOD) return gen_fn_call(g, e);
+    if (e->as.call.kind == CALL_CONSTRUCT) return gen_construct(g, e);
     if (e->as.call.kind == CALL_CONVERT) { /* txt(x): formatted like print */
         if (is_txt(a0->type)) return gen_txt(g, a0);
         return gen_built_txt(g, a0);
@@ -1584,7 +1839,7 @@ static TV gen_managed_call(N *g, Expr *e) {
 }
 
 static TV gen_txt(N *g, Expr *e) {
-    TV none = {TV_STATIC, 0, 0, false, MK_TXT};
+    TV none = {TV_STATIC, 0, 0, false, MK_TXT, 0};
     if (g->why) return none;
     if (!is_txt(e->type)) {
         unsupported_expr(g, e);
@@ -1596,6 +1851,7 @@ static TV gen_txt(N *g, Expr *e) {
         return txt_lit(g, x->as.str.bytes, x->as.str.len);
     }
     case EX_NAME: {
+        if (x->as.name.ref == REF_FIELD) return field_tv(g, x);
         Home *h = x->as.name.ref == REF_LOCAL ? home_of(g, x->as.name.local) : NULL;
         if (!h) {
             unsupported(g, x->line, "the name '%s' here", x->as.name.name);
@@ -1603,6 +1859,9 @@ static TV gen_txt(N *g, Expr *e) {
         }
         return home_tv(h);
     }
+    case EX_FIELD:
+        if (is_field(x)) return field_tv(g, x);
+        break;
     case EX_INTERP: return gen_built_txt(g, x);
     case EX_BINARY: {
         if (x->as.binary.op != TOK_PLUS) break;
@@ -1678,7 +1937,18 @@ static TV gen_txt(N *g, Expr *e) {
 
 static TV gen_managed(N *g, Expr *e) {
     if (is_list(e->type)) return gen_list(g, e);
+    if (is_struct(e->type)) return gen_struct(g, e);
     return gen_txt(g, e);
+}
+
+/* rax = the address of element r8 in the buffer at rdx */
+static void elem_addr(N *g, int size) {
+    if (size == 1 || size == 2 || size == 4 || size == 8) {
+        emit(g, "lea rax, [rdx+r8*%d+32]", size);
+    } else {
+        emit(g, "imul rax, r8, %d", size);
+        emit(g, "lea rax, [rdx+rax+32]");
+    }
 }
 
 /* rax = the address of element idx of the list whose variable's address is
@@ -1697,12 +1967,7 @@ static void elem_at(N *g, const char *idx, int size, bool mut, int line) {
         emit(g, "cmp qword [rdx], 1");
         emit(g, "jne L%d", slow);
     }
-    if (size == 24) {
-        emit(g, "imul rax, r8, 24");
-        emit(g, "lea rax, [rdx+rax+32]");
-    } else {
-        emit(g, "lea rax, [rdx+r8*%d+32]", size);
-    }
+    elem_addr(g, size);
     put_label(g, done);
     /* the slow path sits with the panic stubs, out of the way */
     sb_printf(&g->cold, "L%d:\n    mov rcx, r9\n    mov rdx, r8\n    mov r8d, %d\n    call %s\n    jmp L%d\n", slow, line,
@@ -1721,8 +1986,13 @@ typedef struct {
     int n, pos, pushed;
 } Indices;
 
+static bool is_root_name(Expr *t) {
+    return t->kind == EX_NAME && (t->as.name.ref == REF_LOCAL || t->as.name.ref == REF_SELF || t->as.name.ref == REF_FIELD);
+}
+
 static bool lvalue_indices(N *g, Expr *t, Indices *ix) {
-    if (t->kind == EX_NAME && t->as.name.ref == REF_LOCAL) return true;
+    if (is_root_name(t)) return true;
+    if (t->kind == EX_FIELD && is_field(t)) return lvalue_indices(g, t->as.field.object, ix);
     if (is_list_index(t) && ix->n < MAX_DEPTH) {
         if (!lvalue_indices(g, t->as.index.object, ix)) return false;
         ix->src[ix->n++] = int_src(g, t->as.index.index, &ix->pushed);
@@ -1736,13 +2006,22 @@ static bool lvalue_indices(N *g, Expr *t, Indices *ix) {
    names, made ready for changing (lists on the way are made unshared), with
    the indices computed by lvalue_indices. */
 static bool lvalue_walk(N *g, Expr *t, Indices *ix) {
-    if (t->kind == EX_NAME && t->as.name.ref == REF_LOCAL) {
-        Home *h = home_of(g, t->as.name.local);
+    if (t->kind == EX_NAME) {
+        Home *h = root_home(g, t);
         if (!h || !h->mk) {
             unsupported(g, t->line, "changing this");
             return false;
         }
         home_addr(g, h, "rax");
+        int d;
+        field_root(g, t, &d); /* a field of self named alone */
+        if (d) emit(g, "add rax, %d", d);
+        return true;
+    }
+    if (t->kind == EX_FIELD) {
+        if (!lvalue_walk(g, t->as.field.object, ix)) return false;
+        int d = field_off(t->as.field.object->type, t->as.field.field);
+        if (d) emit(g, "add rax, %d", d);
         return true;
     }
     if (!lvalue_walk(g, t->as.index.object, ix)) return false;
@@ -1783,7 +2062,7 @@ typedef struct {
 
 static ElemVal elem_value(N *g, Expr *v, Type *et) {
     ElemVal r = {elem_kind(et), NULL, {0}, 0};
-    if (r.ek == EK_TXT || r.ek == EK_LIST) {
+    if (ek_mk(r.ek)) {
         r.tv = gen_managed(g, v);
         own(g, r.tv);
         return r;
@@ -1828,11 +2107,11 @@ static void put_elem(N *g, ElemVal *v) {
 /* Store over an existing element at the address in rax: a managed old
    value is released first. */
 static void replace_elem(N *g, ElemVal *v) {
-    if (v->ek == EK_TXT || v->ek == EK_LIST) {
+    if (ek_rc(v->ek)) {
         int t = push_tmp(g);
         emit(g, "mov %s, rax", tmp_op(g, t));
         emit(g, "mov rcx, rax");
-        emit(g, "call %s", release_fn(v->ek == EK_TXT ? MK_TXT : MK_LIST));
+        call_release(g, ek_mk(v->ek));
         emit(g, "mov rax, %s", tmp_op(g, t));
         g->tmp--;
     }
@@ -1849,7 +2128,7 @@ static void list_push(N *g, Expr *list_lvalue, Local *list_local, Expr *v, Type 
     } else {
         home_addr(g, home_of(g, list_local), "rcx");
     }
-    emit(g, "mov edx, %d", ev.ek);
+    kind_to(g, "rdx", ev.ek);
     emit(g, "call msrn_list_push");
     put_elem(g, &ev);
 }
@@ -1859,12 +2138,11 @@ static TV elem_to_temp(N *g, int mk) {
     TV t = new_temp(g, mk);
     emit(g, "mov r10, rax");
     emit(g, "lea r11, %s", temp_addr(g, t.k));
-    for (int i = 0; i < (mk == MK_TXT ? 24 : 8); i += 8) {
-        emit(g, "mov rax, qword [r10+%d]", i);
-        emit(g, "mov qword [r11+%d], rax", i);
+    copy_bytes(g, mk_size(mk));
+    if (mk_rc(mk)) {
+        tv_addr(g, t, "rcx");
+        call_retain(g, mk);
     }
-    tv_addr(g, t, "rcx");
-    emit(g, "call %s", retain_fn(mk));
     return t;
 }
 
@@ -1910,7 +2188,7 @@ static bool gen_list_builtin(N *g, Expr *e) {
         if (!lvalue_addr(g, recv)) return true;
         emit(g, "mov rcx, rax");
         emit(g, "mov rdx, %s", i);
-        emit(g, "mov r8d, %d", ek);
+        kind_to(g, "r8", ek);
         emit(g, "call msrn_list_insert");
         put_elem(g, &ev);
         g->tmp -= pushed;
@@ -1924,7 +2202,7 @@ static bool gen_list_builtin(N *g, Expr *e) {
         emit(g, "call %s", b == BI_CLEAR ? "msrn_list_clear" : b == BI_REVERSE ? "msrn_list_reverse" : "msrn_list_sort");
         return true;
     case BI_POP: { /* the element comes back through an 8-byte slot */
-        if (ek == EK_TXT || ek == EK_LIST) return false; /* gen_list / gen_txt handle these */
+        if (ek_mk(ek)) return false; /* gen_managed handles these */
         int pushed = 0;
         const char *i = a0 ? int_src(g, a0, &pushed) : "0";
         int out = push_tmp(g);
@@ -1946,7 +2224,7 @@ static bool gen_list_builtin(N *g, Expr *e) {
     case BI_CONTAINS: {
         TV o = gen_list(g, recv);
         int pushed = 0;
-        if (ek == EK_TXT || ek == EK_LIST) {
+        if (ek_mk(ek)) {
             TV v = gen_managed(g, a0);
             tv_addr(g, o, "rcx");
             tv_addr(g, v, "rdx");
@@ -1990,7 +2268,7 @@ static void list_compare(N *g, TokenKind op, Expr *l, Expr *r) {
 }
 
 static TV gen_list(N *g, Expr *e) {
-    TV none = {TV_STATIC, 0, 0, false, MK_LIST};
+    TV none = {TV_STATIC, 0, 0, false, MK_LIST, 0};
     if (g->why) return none;
     if (!is_list(e->type)) {
         unsupported_expr(g, e);
@@ -2000,23 +2278,27 @@ static TV gen_list(N *g, Expr *e) {
     int ek = elem_kind(e->type->elem);
     switch (x->kind) {
     case EX_NAME: {
+        if (x->as.name.ref == REF_FIELD) return field_tv(g, x);
         Home *h = x->as.name.ref == REF_LOCAL ? home_of(g, x->as.name.local) : NULL;
         if (!h) break;
         return home_tv(h);
     }
+    case EX_FIELD:
+        if (is_field(x)) return field_tv(g, x);
+        break;
     case EX_LIST: { /* [a, b, c] */
         TV t = new_temp(g, MK_LIST);
         int n = x->as.list.items.len;
         if (n) {
             tv_addr(g, t, "rcx");
-            emit(g, "mov edx, %d", ek);
+            kind_to(g, "rdx", ek);
             emit(g, "mov r8d, %d", n);
             emit(g, "call msrn_list_reserve");
         }
         for (int i = 0; i < n && !g->why; i++) {
             ElemVal ev = elem_value(g, x->as.list.items.items[i], e->type->elem);
             tv_addr(g, t, "rcx");
-            emit(g, "mov edx, %d", ek);
+            kind_to(g, "rdx", ek);
             emit(g, "call msrn_list_push");
             put_elem(g, &ev);
         }
@@ -2087,6 +2369,143 @@ static TV gen_list(N *g, Expr *e) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Structs                                                             */
+/*                                                                     */
+/* A struct value is its fields in memory, like a txt's three words.   */
+/* Locals and temporaries own one copy (references inside +1); fields  */
+/* of a variable are read in place, borrowed; a field of a list        */
+/* element is copied out first, since a later change may move the list.*/
+/* ------------------------------------------------------------------ */
+
+/* The value a field chain starts from: a variable (or self) in place, or
+   anything else computed into a temporary. */
+static TV root_value(N *g, Expr *r) {
+    Home *h = root_home(g, r);
+    if (h && h->mk) return home_tv(h);
+    return gen_managed(g, r);
+}
+
+/* rax + (returned) = the address of a struct variable, field or element,
+   for reading. */
+static int place_base(N *g, Expr *e) {
+    int disp;
+    Expr *r = field_root(g, e, &disp);
+    if (is_list_index(r)) {
+        elem_read_addr(g, r);
+    } else {
+        TV t = root_value(g, r);
+        if (t.kind == TV_LOCAL) {
+            emit(g, "lea rax, [rbp-%d]", t.off - disp);
+            return 0;
+        }
+        tv_addr(g, t, "rax");
+    }
+    return disp;
+}
+
+/* rax = the address of a struct variable, field or element, for reading. */
+static void place_read_addr(N *g, Expr *e) {
+    int disp = place_base(g, e);
+    if (disp) emit(g, "add rax, %d", disp);
+}
+
+/* An int, float or bool field: into rax / xmm0. */
+static void field_load(N *g, Expr *e) {
+    int d = place_base(g, e);
+    if (is_flt(e->type)) emit(g, "movsd xmm0, qword [rax+%d]", d);
+    else if (is_bool(e->type)) emit(g, "movzx eax, byte [rax+%d]", d);
+    else emit(g, "mov rax, qword [rax+%d]", d);
+}
+
+/* A txt, list or struct field. */
+static TV field_tv(N *g, Expr *e) {
+    int disp, mk = mkind(e->type);
+    Expr *r = field_root(g, e, &disp);
+    if (is_list_index(r)) {
+        elem_read_addr(g, r);
+        if (disp) emit(g, "add rax, %d", disp);
+        return elem_to_temp(g, mk);
+    }
+    return part_of(root_value(g, r), disp, mk);
+}
+
+/* S(a, b): a new temporary, filled field by field in declaration order
+   (missing fields take their defaults), as the C backend does. */
+static TV gen_construct(N *g, Expr *e) {
+    Type *st = e->type;
+    TV none = {TV_STATIC, 0, 0, false, MK_TXT, 0};
+    if (!is_struct(st)) {
+        unsupported(g, e->line, "values of type %s", st->name);
+        return none;
+    }
+    int id = struct_id(st);
+    StructDecl *sd = st->decl;
+    TV t = new_temp(g, MK_STRUCT + id);
+    for (int f = 0; f < sd->fields.len && !g->why; f++) {
+        Field *fd = &sd->fields.items[f];
+        Expr *v = e->as.call.field_values && e->as.call.field_values[f] ? e->as.call.field_values[f] : fd->default_value;
+        ElemVal ev = elem_value(g, v, fd->type);
+        emit(g, "lea rax, %s", temp_addr_d(g, t.k, sts.items[id].off[f]));
+        put_elem(g, &ev);
+    }
+    return t;
+}
+
+static TV gen_struct(N *g, Expr *e) {
+    TV none = {TV_STATIC, 0, 0, false, MK_TXT, 0};
+    if (g->why) return none;
+    if (!is_struct(e->type)) {
+        unsupported_expr(g, e);
+        return none;
+    }
+    switch (e->kind) {
+    case EX_NAME: {
+        RefKind ref = e->as.name.ref;
+        if (ref == REF_FIELD) return field_tv(g, e);
+        Home *h = root_home(g, e);
+        if (h) return home_tv(h);
+        break;
+    }
+    case EX_FIELD:
+        if (is_field(e)) return field_tv(g, e);
+        break;
+    case EX_INDEX:
+        if (is_list_index(e)) { /* ps[i]: a copy */
+            elem_read_addr(g, e);
+            return elem_to_temp(g, mkind(e->type));
+        }
+        break;
+    case EX_COND: {
+        TV t = new_temp(g, mkind(e->type));
+        int f = new_label(g), end = new_label(g);
+        cond_jump(g, e->as.cond.cond, f, false);
+        TV a = gen_struct(g, e->as.cond.then);
+        give(g, a, F(g, "lea r11, %s", temp_addr(g, t.k)));
+        emit(g, "jmp L%d", end);
+        put_label(g, f);
+        TV b = gen_struct(g, e->as.cond.els);
+        give(g, b, F(g, "lea r11, %s", temp_addr(g, t.k)));
+        put_label(g, end);
+        return t;
+    }
+    case EX_CALL: return gen_managed_call(g, e);
+    default: break;
+    }
+    unsupported_expr(g, e);
+    return none;
+}
+
+/* a == b / a != b for structs: field by field, in the runtime */
+static void struct_compare(N *g, TokenKind op, Expr *l, Expr *r) {
+    TV a = stable(g, gen_struct(g, l), r), b = gen_struct(g, r);
+    tv_addr(g, a, "rcx");
+    tv_addr(g, b, "rdx");
+    kind_to(g, "r8", elem_kind(l->type));
+    emit(g, "call msrn_val_eq");
+    if (op == TOK_BANGEQ) emit(g, "xor eax, 1");
+}
+
+/* ------------------------------------------------------------------ */
 /* Statements                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -2100,8 +2519,10 @@ static void store_managed(N *g, Home *h, Expr *e) {
     TV v = gen_managed(g, e);
     if (g->why) return;
     own(g, v);
-    home_addr(g, h, "rcx");
-    emit(g, "call %s", release_fn(h->mk));
+    if (mk_rc(h->mk)) {
+        home_addr(g, h, "rcx");
+        call_release(g, h->mk);
+    }
     home_addr(g, h, "r11");
     copy_to_r11(g, v);
     moved(g, v);
@@ -2157,16 +2578,29 @@ static TokenKind compound_op(TokenKind op) {
 
 /* Does evaluating e twice do anything different (calls, prints)? */
 static bool index_chain_calls(Expr *t) {
-    while (is_list_index(t)) {
-        if (calls(t->as.index.index)) return true;
-        t = t->as.index.object;
+    for (;;) {
+        if (is_list_index(t)) {
+            if (calls(t->as.index.index)) return true;
+            t = t->as.index.object;
+        } else if (t->kind == EX_FIELD) {
+            t = t->as.field.object;
+        } else {
+            return false;
+        }
     }
-    return false;
 }
 
 static void gen_assign(N *g, Stmt *s) {
     Expr *t = s->as.assign.target, *v = s->as.assign.value;
-    if (is_list_index(t)) { /* xs[i] = v, grid[i][j] += v */
+    Home fake, *h;
+    int lfo = is_int(t->type) || is_flt(t->type) ? local_field_off(g, t) : 0;
+    if (lfo) { /* p.x = v for a struct local: its slot works like a variable's */
+        Home f = {t, is_flt(t->type), MK_NONE, false, 0, -1, lfo};
+        fake = f;
+        h = &fake;
+        goto scalar;
+    }
+    if (is_list_index(t) || is_field(t)) { /* xs[i] = v, grid[i][j] += v, p.name = v, ps[i].x += v */
         Expr *value = v;
         if (s->as.assign.op != TOK_EQ) { /* xs[i] op= v  ->  xs[i] = xs[i] op v */
             if (index_chain_calls(t)) {
@@ -2192,11 +2626,12 @@ static void gen_assign(N *g, Stmt *s) {
         return;
     }
     if (t->kind != EX_NAME || t->as.name.ref != REF_LOCAL) {
-        unsupported(g, s->line, t->kind == EX_INDEX ? "assigning to list items" : "assigning to fields");
+        unsupported(g, s->line, t->kind == EX_INDEX ? "assigning to this kind of item" : "assigning to this");
         return;
     }
-    Home *h = need_home(g, t->as.name.local, s->line);
+    h = need_home(g, t->as.name.local, s->line);
     if (!h) return;
+scalar:
     if (s->as.assign.op == TOK_EQ) {
         store(g, h, v);
         return;
@@ -2263,6 +2698,7 @@ static bool mentions(Expr *e, Local *l) {
     case EX_BINARY: return mentions(e->as.binary.left, l) || mentions(e->as.binary.right, l);
     case EX_COND: return mentions(e->as.cond.cond, l) || mentions(e->as.cond.then, l) || mentions(e->as.cond.els, l);
     case EX_INDEX: return mentions(e->as.index.object, l) || mentions(e->as.index.index, l);
+    case EX_FIELD: return mentions(e->as.field.object, l);
     case EX_RANGE: return mentions(e->as.range.lo, l) || mentions(e->as.range.hi, l);
     case EX_INTERP:
         for (int i = 0; i < e->as.interp.parts.len; i++)
@@ -2286,6 +2722,7 @@ static bool makes_txt(Expr *e) {
     case EX_BINARY: return makes_txt(e->as.binary.left) || makes_txt(e->as.binary.right);
     case EX_COND: return makes_txt(e->as.cond.cond) || makes_txt(e->as.cond.then) || makes_txt(e->as.cond.els);
     case EX_INDEX: return makes_txt(e->as.index.object) || makes_txt(e->as.index.index);
+    case EX_FIELD: return makes_txt(e->as.field.object);
     case EX_RANGE: return makes_txt(e->as.range.lo) || makes_txt(e->as.range.hi);
     case EX_CALL:
         if (makes_txt(e->as.call.receiver)) return true;
@@ -2379,26 +2816,22 @@ static void gen_for_list(N *g, Stmt *s) {
     emit(g, "mov r8, %s", home_op(g, ix));
     emit(g, "cmp r8, qword [rdx+8]");
     emit(g, "jge L%d", end);
-    if (size == 24) {
-        emit(g, "imul rax, r8, 24");
-        emit(g, "lea rax, [rdx+rax+32]");
-    } else {
-        emit(g, "lea rax, [rdx+r8*%d+32]", size);
-    }
-    if (ek == EK_TXT || ek == EK_LIST) { /* the variable gets its own reference */
-        int mk = ek == EK_TXT ? MK_TXT : MK_LIST;
+    elem_addr(g, size);
+    if (ek_mk(ek)) { /* the variable gets its own copy (references +1) */
+        int mk = ek_mk(ek);
         int t = push_tmp(g);
         emit(g, "mov %s, rax", tmp_op(g, t));
-        emit(g, "mov rcx, rax");
-        emit(g, "call %s", retain_fn(mk));
-        home_addr(g, v, "rcx");
-        emit(g, "call %s", release_fn(mk));
-        emit(g, "mov r10, %s", tmp_op(g, t));
-        home_addr(g, v, "r11");
-        for (int i = 0; i < size; i += 8) {
-            emit(g, "mov rax, qword [r10+%d]", i);
-            emit(g, "mov qword [r11+%d], rax", i);
+        if (mk_rc(mk)) {
+            emit(g, "mov rcx, rax");
+            call_retain(g, mk);
+            home_addr(g, v, "rcx");
+            call_release(g, mk);
+            emit(g, "mov r10, %s", tmp_op(g, t));
+        } else {
+            emit(g, "mov r10, rax");
         }
+        home_addr(g, v, "r11");
+        copy_bytes(g, size);
         g->tmp--;
     } else if (ek == EK_FLOAT) {
         emit(g, "movsd xmm0, qword [rax]");
@@ -2496,14 +2929,14 @@ static void gen_for(N *g, Stmt *s) {
    for loop's range may still hold some), keeping rax / xmm0. */
 static void release_all_for_return(N *g) {
     bool any = false;
-    for (int k = 0; k < g->tt; k++) any |= g->tlive.items[k];
+    for (int k = 0; k < g->tt; k++) any |= g->tlive.items[k] && mk_rc(g->tkind.items[k]);
     if (!any) return;
     emit(g, "mov qword [rbp-%d], rax", g->save_off);
     emit(g, "movsd qword [rbp-%d], xmm0", g->save_off - 8);
     for (int k = g->tt - 1; k >= 0; k--) {
-        if (!g->tlive.items[k]) continue;
+        if (!g->tlive.items[k] || !mk_rc(g->tkind.items[k])) continue;
         emit(g, "lea rcx, %s", temp_addr(g, k));
-        emit(g, "call %s", release_fn(g->tkind.items[k]));
+        call_release(g, g->tkind.items[k]);
     }
     emit(g, "mov rax, qword [rbp-%d]", g->save_off);
     emit(g, "movsd xmm0, qword [rbp-%d]", g->save_off - 8);
@@ -2644,6 +3077,7 @@ static void scan_expr(N *g, Expr *e) {
         scan_expr(g, e->as.index.object);
         scan_expr(g, e->as.index.index);
         return;
+    case EX_FIELD: scan_expr(g, e->as.field.object); return;
     case EX_RANGE:
         scan_expr(g, e->as.range.lo);
         scan_expr(g, e->as.range.hi);
@@ -2741,6 +3175,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     g->stack_args = 0;
     g->unsafe = false;
     g->tt = g->tt_max = 0;
+    g->tstride = 24;
     g->iscratch = g->fscratch = 0;
     g->brk.len = g->cont.len = 0;
     g->body.len = 0;
@@ -2752,13 +3187,17 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         unsupported(g, fn->line, "functions that return %s", fn->ret->name);
         return;
     }
-    if (fn->owner) {
-        unsupported(g, fn->line, "methods");
-        return;
-    }
-
-    /* 1. every scalar local, weighted by how often it's used */
+    /* 1. every scalar local, weighted by how often it's used; a method's
+       self comes first (the address of the struct it was called on) */
     g->weight = 1;
+    if (fn->owner) {
+        if (!is_struct(fn->owner->type)) {
+            unsupported(g, fn->line, "methods of %s", fn->owner->name);
+            return;
+        }
+        add_home(g, fn, fn->owner->type);
+        home_of(g, fn)->ptr = true;
+    }
     for (int i = 0; i < fn->params.len; i++) {
         Param *p = &fn->params.items[i];
         if (!is_value(p->local->type) || (p->is_var && !mkind(p->local->type))) {
@@ -2797,8 +3236,8 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     for (int i = 0; i < nh; i++) {
         Home *h = &g->homes.items[i];
         if (h->reg >= 0) continue;
-        h->off = off += (h->mk == MK_TXT && !h->ptr) ? 24 : 8;
-        has_txt |= h->mk && !h->ptr;
+        h->off = off += (h->mk && !h->ptr) ? mk_size(h->mk) : 8;
+        has_txt |= h->mk && !h->ptr && mk_rc(h->mk);
     }
     bool ret_txt = mkind(fn->ret) != MK_NONE;
     if (ret_txt) g->out_off = off += 8;
@@ -2811,6 +3250,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     g->ret_label = new_label(g);
     int shift = ret_txt ? 1 : 0;
     if (ret_txt) emit(g, "mov qword [rbp-%d], rcx", g->out_off);
+    if (fn->owner) emit(g, "mov qword [rbp-%d], %s", home_of(g, fn)->off, ARG_I[shift++]);
     for (int i = 0; i < fn->params.len; i++) {
         int pos = i + shift;
         Home *h = home_of(g, fn->params.items[i].local);
@@ -2828,17 +3268,23 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     for (int i = 0; i < nh; i++) {
         Home *h = &g->homes.items[i];
         if (h->mk && !h->ptr)
-            for (int k = 0; k < (h->mk == MK_TXT ? 24 : 8); k += 8) emit(g, "mov qword [rbp-%d], 0", h->off - k);
+            for (int k = 0; k < mk_size(h->mk); k += 8) emit(g, "mov qword [rbp-%d], 0", h->off - k);
     }
     int zero_at = (int)g->body.len; /* the temporaries are emptied here once their count is known */
     gen_block(g, &fn->body);
     if (g->why) return;
 
-    StrBuf zero = {0};
-    for (int k = 0; k < g->tt_max; k++)
-        sb_printf(&zero, "    mov qword [rbp-(TT%d+%d)], 0\n    mov qword [rbp-(TT%d+%d)+16], 0\n", g->fn_id, 24 * (k + 1), g->fn_id, 24 * (k + 1));
+    StrBuf zero = {0}; /* every temporary starts all zero (empty) */
+    int stride = g->tstride, base = g->locals_top + 8 * g->tmp_max, words = stride / 8 * g->tt_max;
+    if (words > 0 && words <= 12) {
+        for (int i = 0; i < words; i++) sb_printf(&zero, "    mov qword [rbp-%d], 0\n", base + stride * g->tt_max - 8 * i);
+    } else if (words > 0) {
+        int l = new_label(g);
+        sb_printf(&zero, "    lea r10, [rbp-%d]\n    mov r11d, %d\n    xor eax, eax\nL%d:\n    mov qword [r10], rax\n"
+                         "    add r10, 8\n    dec r11\n    jnz L%d\n", base + stride * g->tt_max, words, l, l);
+    }
     int outgoing = 32 + 8 * (g->stack_args > 4 ? g->stack_args - 4 : 0);
-    int frame = (g->locals_top + 8 * g->tmp_max + 24 * g->tt_max + outgoing + 15) & ~15;
+    int frame = (base + stride * g->tt_max + outgoing + 15) & ~15;
 
     StrBuf *o = &g->out;
     sb_printf(o, "\n; fn %s (line %d)\n%s:\n", fn->name, fn->line, sym);
@@ -2856,7 +3302,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         sb_printf(o, "    mov qword [rbp-%d], rax\n    movsd qword [rbp-%d], xmm0\n", g->save_off, g->save_off - 8);
         for (int i = 0; i < nh; i++) {
             Home *h = &g->homes.items[i];
-            if (h->mk && !h->ptr) sb_printf(o, "    lea rcx, [rbp-%d]\n    call %s\n", h->off, release_fn(h->mk));
+            if (h->mk && !h->ptr && mk_rc(h->mk)) sb_printf(o, "    lea rcx, [rbp-%d]\n    call %s\n", h->off, release_name(g, h->mk));
         }
         sb_printf(o, "    mov rax, qword [rbp-%d]\n    movsd xmm0, qword [rbp-%d]\n", g->save_off, g->save_off - 8);
     }
@@ -2864,7 +3310,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     for (int i = 0; i < nf; i++) sb_printf(o, "    movdqu xmm%d, [rbp-%d]\n", 6 + i, fsave[i]);
     sb_puts(o, "    leave\n    ret\n");
     sb_puts(o, sb_cstr(&g->cold));
-    sb_printf(o, "TT%d equ %d\n", g->fn_id, g->locals_top + 8 * g->tmp_max);
+    for (int k = 0; k < g->tt_max; k++) sb_printf(o, "TQ%d_%d equ %d\n", g->fn_id, k, base + stride * (k + 1));
 }
 
 /* ------------------------------------------------------------------ */
@@ -2881,7 +3327,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_txt_next", "msrn_take", "msrn_list_retain", "msrn_list_release", "msrn_list_reserve", "msrn_list_push",
     "msrn_list_at", "msrn_list_at_mut", "msrn_list_pop", "msrn_list_insert", "msrn_list_clear", "msrn_list_reverse",
     "msrn_list_sort", "msrn_list_slice", "msrn_list_concat", "msrn_list_eq", "msrn_list_contains", "msrn_put_list",
-    "msrn_list_sum_i64", "msrn_list_sum_f64",
+    "msrn_list_sum_i64", "msrn_list_sum_f64", "msrn_val_retain", "msrn_val_release", "msrn_val_eq", "msrn_put_val",
 };
 
 char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **why) {
@@ -2890,6 +3336,8 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     g->arena = arena;
     g->o = opts;
     *why = NULL;
+    for (int i = 0; i < sts.len; i++) free(sts.items[i].off);
+    sts.len = 0;
 
     if (m->main && m->main->ret && m->main->ret->kind != TY_VOID && !is_int(m->main->ret)) {
         g->fn = m->main;
@@ -2927,6 +3375,31 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     sb_puts(&a, "    call msrn_exit\n    leave\n    ret\n");
     sb_puts(&a, sb_cstr(&g->out));
 
+    /* per struct: stubs that retain / release one (rcx = its address) */
+    for (int i = 0; i < sts.len; i++) {
+        if (sts.items[i].state != 1 || !sts.items[i].managed) continue;
+        sb_printf(&a, "\nSR%d:\n    lea rdx, [rel SD%d]\n    jmp msrn_val_retain\n", i, i);
+        sb_printf(&a, "SX%d:\n    lea rdx, [rel SD%d]\n    jmp msrn_val_release\n", i, i);
+    }
+
+    /* struct descriptors for the runtime: size, field count, whether it
+       holds references, name; then per field its offset, kind, name */
+    StrBuf sd = {0};
+    for (int i = 0; i < sts.len; i++) {
+        SInfo *si = &sts.items[i];
+        if (si->state != 1) continue;
+        StructDecl *d = si->t->decl;
+        int nm = str_index(g, d->name, (int)strlen(d->name));
+        sb_printf(&sd, "SD%d: dq %d, %d, %d, S%d, %d\n", i, si->size, d->fields.len, si->managed ? 1 : 0, nm, (int)strlen(d->name));
+        for (int f = 0; f < d->fields.len; f++) {
+            Field *fd = &d->fields.items[f];
+            int ek = elem_kind(fd->type);
+            int fn = str_index(g, fd->name, (int)strlen(fd->name));
+            if (ek >= EK_STRUCT) sb_printf(&sd, "    dq %d, SD%d, S%d, %d\n", si->off[f], ek - EK_STRUCT, fn, (int)strlen(fd->name));
+            else sb_printf(&sd, "    dq %d, %d, S%d, %d\n", si->off[f], ek, fn, (int)strlen(fd->name));
+        }
+    }
+
     sb_puts(&a, "\nsection .rdata rdata align=16\n");
     sb_puts(&a, "NEGMASK: dq 0x8000000000000000, 0\nABSMASK: dq 0x7fffffffffffffff, 0\n");
     for (int i = 0; i < g->floats.len; i++) sb_printf(&a, "F%d: dq 0x%016llx\n", i, (unsigned long long)g->floats.items[i]);
@@ -2939,6 +3412,11 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         for (int k = 0; k < g->strs.items[i].n; k++) sb_printf(&a, "%d,", (unsigned char)g->strs.items[i].s[k]);
         sb_puts(&a, "0\n");
     }
+    if (sd.len) { /* last: the masks above must stay 16-byte aligned for SSE */
+        sb_puts(&a, "align 8\n");
+        sb_puts(&a, sb_cstr(&sd));
+    }
+    sb_free(&sd);
 
     sb_free(&g->out);
     sb_free(&g->body);

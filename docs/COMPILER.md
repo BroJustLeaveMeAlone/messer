@@ -492,11 +492,13 @@ write owned results to an `out` address.
 - Parameters are borrowed: the callee gets the caller's address. A function
   returning txt receives the address of the caller's temporary as a hidden
   first argument (the other arguments move one position).
-- Temporaries (`new_temp`) live in a per-function area at
-  `[rbp-(TT<n>+24k)]` (`TT<n>` is an `equ` written after the function, once
-  its size is known). `gen_stmt` releases a statement's temporaries when it
-  ends; a released or moved slot gets `buf = NULL`, so releasing it again
-  (or one a skipped branch never filled) does nothing. `if`/`while`
+- Temporaries (`new_temp`) live in a per-function area: temporary `k` is at
+  `[rbp-TQ<n>_<k>]`, an `equ` written after the function, once the number of
+  temporaries and the largest kind among them (a struct can be bigger than a
+  txt's 24 bytes) are known. `gen_stmt` releases a statement's temporaries
+  when it ends; a released or moved slot is zeroed, and all of them start
+  zeroed, so releasing one again (or one a skipped branch never filled) does
+  nothing, whatever kind it held before. `if`/`while`
   conditions that make temporaries are decided first and release them before
   jumping (`cond_stmt`), and `return` releases every live one, so no jump
   skips a release.
@@ -535,6 +537,45 @@ ownership rules as text (they are "managed": `MK_LIST` beside `MK_TXT`).
 - `var` list and txt parameters get the address of the caller's variable,
   which is how managed parameters are passed anyway.
 
+**Structs.** A struct value is its fields in memory, in declaration order,
+each at a multiple of 8 (a bool uses the first byte of its 8; nested structs
+sit inline). Structs are managed values too (`MK_STRUCT + i`, `i` its number
+in the per-program registry `sts`, laid out by `struct_id`), so locals,
+temporaries, parameters (borrowed, by address), `var` parameters and results
+(the hidden out address) follow the txt rules unchanged; copying one copies
+its words and retains what's inside. A struct with a field the backend can't
+handle yet (`u8`, an optional...) makes the whole struct unsupported.
+- **Descriptors.** For each struct the program's read-only data gets
+  `SD<i>`: size, field count, whether any field holds references, the name,
+  and per field its offset, kind and name. A field's kind is an element-kind
+  number or another descriptor's address, which is also what a list of
+  structs stores as its element kind. The runtime's `ev_retain`,
+  `ev_release`, `ev_eq` and `ev_repr` recurse through descriptors, so
+  retain, release, `==` and printing work for any struct, nested lists and
+  structs included (`msrn_val_*`, `msrn_put_val`). Two stubs per struct,
+  `SR<i>` / `SX<i>`, load the descriptor and jump to the runtime, so generated
+  code retains or releases any managed value with `rcx` = its address. A
+  struct of plain numbers needs no stubs and no calls at all.
+- **Fields.** `field_root` follows a chain like `a.b.c` (or a field of self
+  named alone) to the value it starts from and the total offset. Rooted at a
+  local, the field is read in place: an int or float field of a struct local
+  is an ordinary operand (`qword [rbp-n]`, `local_field_op`), and assigning to
+  it goes through the same code as a scalar variable. Rooted at a parameter
+  or self, the address is loaded and offset. Rooted at a list element
+  (`ps[i].x`), the element's address is found as for `ps[i]`, and a txt,
+  list or struct field is copied out (+1) before anything can change the
+  list. Assigning to a field extends `lvalue_indices` / `lvalue_walk` with a
+  field step, so `bag.items[0].tags[1] = t` makes each list on the way
+  unshared and releases the old value.
+- **Constructors** fill a new temporary field by field in declaration order
+  (missing fields take their defaults), like the C backend's initializers.
+- **Methods** are functions with a hidden `self` argument (after the result
+  address, if any): the address of the receiver. A method that changes the
+  struct gets it through `lvalue_addr` (lists on the way made unshared); a
+  read-only one on a variable or element gets the place's address; any other
+  receiver is computed into a temporary first. As in the C backend, a
+  receiver that names a place is found after the arguments.
+
 **Checks.** `jo` after `add`/`sub`/`imul`/`neg` (unless `--release` or
 `unsafe`), division and shift checks, and `range step can't be 0` jump to
 stubs at the end of the function (`panic_label`) that call `msrn_panic` with
@@ -545,9 +586,9 @@ the C backend's.
 
 **Testing.** `messer test tests/programs --native` (`make test-native`, part
 of `make test`) runs every test it can compile and skips the rest.
-`tests/programs/native_scalars.msr`, `native_text.msr` and
-`native_lists.msr` exercise the corners and give the same output with both
-backends, in debug and release.
+`tests/programs/native_scalars.msr`, `native_text.msr`, `native_lists.msr`
+and `native_structs.msr` exercise the corners and give the same output with
+both backends, in debug and release.
 
 ---
 

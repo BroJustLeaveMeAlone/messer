@@ -108,24 +108,58 @@ int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
 
 enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST };
 
+/* A kind is one of the numbers above, or the address of a struct's
+   descriptor (made by the compiler in read-only data): the struct's size,
+   its fields in declaration order, whether any of them holds references. */
+typedef struct {
+    int64_t off, kind;
+    const char *name;
+    int64_t name_len;
+} SField;
+typedef struct {
+    int64_t size, nfields, managed;
+    const char *name;
+    int64_t name_len;
+    SField f[];
+} SDesc;
+#define IS_SD(k) ((uint64_t)(k) > 255)
+#define SD_OF(k) ((const SDesc *)(intptr_t)(k))
+
 typedef struct NL {
     int64_t rc, len, cap, kind;
     _Alignas(8) char data[];
 } NL;
 
-static int64_t ek_size(int64_t k) { return k == EK_BOOL ? 1 : k == EK_TXT ? 24 : 8; }
+static int64_t ek_size(int64_t k) { return IS_SD(k) ? SD_OF(k)->size : k == EK_BOOL ? 1 : k == EK_TXT ? 24 : 8; }
+static bool ek_rc(int64_t k) { return k == EK_TXT || k == EK_LIST || (IS_SD(k) && SD_OF(k)->managed); }
 #define NL_AT(b, i) ((b)->data + (i) * ek_size((b)->kind))
 
 void msrn_list_release(NL **l);
 
 static void ev_retain(int64_t k, void *p) {
-    if (k == EK_TXT) msr_txt_retain(*(T *)p);
-    else if (k == EK_LIST && *(NL **)p) (*(NL **)p)->rc++;
+    if (k == EK_TXT) {
+        msr_txt_retain(*(T *)p);
+    } else if (k == EK_LIST) {
+        if (*(NL **)p) (*(NL **)p)->rc++;
+    } else if (IS_SD(k) && SD_OF(k)->managed) {
+        const SDesc *d = SD_OF(k);
+        for (int64_t i = 0; i < d->nfields; i++) ev_retain(d->f[i].kind, (char *)p + d->f[i].off);
+    }
 }
 static void ev_release(int64_t k, void *p) {
-    if (k == EK_TXT) msr_txt_release(*(T *)p);
-    else if (k == EK_LIST) msrn_list_release((NL **)p);
+    if (k == EK_TXT) {
+        msr_txt_release(*(T *)p);
+    } else if (k == EK_LIST) {
+        msrn_list_release((NL **)p);
+    } else if (IS_SD(k) && SD_OF(k)->managed) {
+        const SDesc *d = SD_OF(k);
+        for (int64_t i = 0; i < d->nfields; i++) ev_release(d->f[i].kind, (char *)p + d->f[i].off);
+    }
 }
+
+/* structs (and any kind): the generated code's retain / release */
+void msrn_val_retain(void *p, int64_t k) { ev_retain(k, p); }
+void msrn_val_release(void *p, int64_t k) { ev_release(k, p); }
 
 static NL *nl_alloc(int64_t kind, int64_t cap) {
     NL *b = msr_alloc(sizeof(NL) + (size_t)(cap * ek_size(kind)));
@@ -143,7 +177,7 @@ static NL *nl_copy(int64_t kind, const char *src, int64_t n, int64_t cap) {
     int64_t sz = ek_size(kind);
     if (n) memcpy(r->data, src, (size_t)(n * sz));
     r->len = n;
-    if (kind >= EK_TXT)
+    if (ek_rc(kind))
         for (int64_t i = 0; i < n; i++) ev_retain(kind, r->data + i * sz);
     return r;
 }
@@ -154,7 +188,7 @@ void msrn_list_retain(NL **l) {
 void msrn_list_release(NL **l) {
     NL *b = *l;
     if (!b || --b->rc > 0) return;
-    if (b->kind >= EK_TXT)
+    if (ek_rc(b->kind))
         for (int64_t i = 0; i < b->len; i++) ev_release(b->kind, NL_AT(b, i));
     msr_free(b);
     msr_live_bufs--;
@@ -246,11 +280,13 @@ void msrn_list_reverse(NL **l) {
     NL *b = *l;
     if (!b) return;
     int64_t sz = ek_size(b->kind);
-    char tmp[24];
     for (int64_t i = 0, j = b->len - 1; i < j; i++, j--) {
-        memcpy(tmp, NL_AT(b, i), (size_t)sz);
-        memcpy(NL_AT(b, i), NL_AT(b, j), (size_t)sz);
-        memcpy(NL_AT(b, j), tmp, (size_t)sz);
+        char *x = NL_AT(b, i), *y = NL_AT(b, j);
+        for (int64_t k = 0; k < sz; k++) {
+            char c = x[k];
+            x[k] = y[k];
+            y[k] = c;
+        }
     }
 }
 
@@ -306,6 +342,12 @@ void msrn_list_concat(NL **out, NL **x, NL **y) {
 int64_t msrn_list_eq(NL **x, NL **y);
 
 static bool ev_eq(int64_t k, const void *a, const void *b) {
+    if (IS_SD(k)) {
+        const SDesc *d = SD_OF(k);
+        for (int64_t i = 0; i < d->nfields; i++)
+            if (!ev_eq(d->f[i].kind, (const char *)a + d->f[i].off, (const char *)b + d->f[i].off)) return false;
+        return true;
+    }
     switch (k) {
     case EK_INT: return *(const int64_t *)a == *(const int64_t *)b;
     case EK_FLOAT: return *(const double *)a == *(const double *)b;
@@ -324,6 +366,8 @@ int64_t msrn_list_eq(NL **x, NL **y) {
     return 1;
 }
 
+int64_t msrn_val_eq(const void *a, const void *b, int64_t k) { return ev_eq(k, a, b); }
+
 int64_t msrn_list_contains(NL **l, const void *v) {
     NL *b = *l;
     for (int64_t i = 0; b && i < b->len; i++)
@@ -331,22 +375,42 @@ int64_t msrn_list_contains(NL **l, const void *v) {
     return 0;
 }
 
+static void nl_repr(msr_sb *sb, NL *b);
+
+/* a value as print shows it inside a list or struct (txt quoted) */
+static void ev_repr(msr_sb *sb, int64_t k, const void *p) {
+    if (IS_SD(k)) { /* Point(x=1, y=2) */
+        const SDesc *d = SD_OF(k);
+        msr_sb_putn(sb, d->name, d->name_len);
+        msr_sb_putc(sb, '(');
+        for (int64_t i = 0; i < d->nfields; i++) {
+            if (i) msr_sb_cstr(sb, ", ");
+            msr_sb_putn(sb, d->f[i].name, d->f[i].name_len);
+            msr_sb_putc(sb, '=');
+            ev_repr(sb, d->f[i].kind, (const char *)p + d->f[i].off);
+        }
+        msr_sb_putc(sb, ')');
+        return;
+    }
+    switch (k) {
+    case EK_INT: msr_sb_i64(sb, *(const int64_t *)p); break;
+    case EK_FLOAT: msr_sb_f64(sb, *(const double *)p); break;
+    case EK_BOOL: msr_sb_bool(sb, *(const bool *)p); break;
+    case EK_TXT: msr_sb_txt_repr(sb, *(const T *)p); break;
+    default: nl_repr(sb, *(NL *const *)p); break;
+    }
+}
+
 static void nl_repr(msr_sb *sb, NL *b) {
     msr_sb_putc(sb, '[');
     for (int64_t i = 0; b && i < b->len; i++) {
         if (i) msr_sb_cstr(sb, ", ");
-        void *p = NL_AT(b, i);
-        switch (b->kind) {
-        case EK_INT: msr_sb_i64(sb, *(int64_t *)p); break;
-        case EK_FLOAT: msr_sb_f64(sb, *(double *)p); break;
-        case EK_BOOL: msr_sb_bool(sb, *(bool *)p); break;
-        case EK_TXT: msr_sb_txt_repr(sb, *(T *)p); break;
-        default: nl_repr(sb, *(NL **)p); break;
-        }
+        ev_repr(sb, b->kind, NL_AT(b, i));
     }
     msr_sb_putc(sb, ']');
 }
 void msrn_put_list(NL **l) { nl_repr(&msrn_line, *l); }
+void msrn_put_val(const void *p, int64_t k) { ev_repr(&msrn_line, k, p); }
 
 int64_t msrn_list_sum_i64(NL **l, int64_t line) {
     NL *b = *l;
