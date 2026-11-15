@@ -1,0 +1,205 @@
+# Lambdas and function values, written to stress the native backend (phase
+# 6): closures that copy text, lists, structs, floats, bools, optionals,
+# dicts, tuples and other closures; nested and curried lambdas; functions
+# passed, returned, swapped through var parameters and kept in struct
+# fields, lists, dicts, tuples and optionals; named functions as values
+# (also ones that can fail); map / filter / any / all over every element
+# kind; many arguments (some on the stack). Every line must print the same
+# with and without --native, and nothing may leak.
+struct P:
+    x: int
+    y: int
+
+struct Op:
+    name: txt
+    run: fn(int, int) -> int
+
+    fn apply(a: int, b: int) -> int:
+        return self.run(a, b)
+
+fn halve(n: int) -> int!:
+    if n % 2 == 1:
+        raise "odd: {n}"
+    return n // 2
+
+fn shout(s: txt) -> txt:
+    return s.upper() + "!"
+
+fn twice(f: fn(txt) -> txt, s: txt) -> txt:
+    return f(f(s))
+
+fn adder(n: int) -> fn(int) -> int:
+    return fn(x) => x + n
+
+fn curry(a: txt) -> fn(txt) -> fn(txt) -> txt:
+    return fn(b) => fn(c) => a + b + c
+
+fn many(f: fn(int, float, txt, bool, list[int], P) -> txt) -> txt:
+    return f(1, 2.5, "t", true, [7, 8], P(3, 4))
+
+fn use_halve(h: fn(int) -> int!, n: int) -> int!:
+    v = try h(n)
+    return v + 1000
+
+struct Counter:
+    base: int
+    tag: txt
+
+    fn maker() -> fn(int) -> txt:
+        b = self.base
+        t = self.tag
+        return fn(x) => "{t}{x + b}"
+
+enum Shape:
+    Dot
+    Box(w: int)
+
+
+fn swap_in(var f: fn(int) -> int, k: int):
+    f = fn(x) => x * k
+
+fn sum_with(xs: list[float], w: float) -> float:
+    var total = 0.0
+    scaled = fn(v: float) => v * w + total
+    for x in xs:
+        total += scaled(x)
+    return total
+
+# ---- closures, currying, functions in values ----
+var words = ["a", "bb"]
+var pt = P(1, 2)
+scale = 1.5
+flag = true
+opt: int? = 5
+d = {"k": [1, 2]}
+tp = (3, "three")
+cap = fn(s: txt) => "{s} {words} {pt} {scale} {flag} {opt} {d} {tp}"
+words.append("ccc")
+pt.x = 99
+print(cap("x"), words, pt)
+print(twice(shout, "hi"), twice(fn(s) => s + s, "ab"))
+a5 = adder(5)
+inc = fn(x: int) => a5(x) + 1
+print(inc(10), [adder(i)(i) for i in 0..4])
+print(curry("x")("y")("z"))
+cy = curry("1")
+c2 = cy("2")
+print(c2("3"), c2("4"), cy("5")("6"))
+print(many(fn(a, b, c, e, xs, p) => "{a} {b} {c} {e} {xs} {p.x + p.y}"))
+ops = [Op("add", fn(a, b) => a + b), Op("mul", fn(a, b) => a * b)]
+print([op.apply(6, 7) for op in ops], ops[1].run(2, 3), ops)
+var table: dict[txt, fn(int) -> int] = {}
+table["sq"] = fn(x) => x * x
+table["neg"] = fn(x) => -x
+print(table["sq"](9), table["neg"](4), table)
+
+pair = (fn(x: int) => x * 3, "label")
+print(pair[0](5), pair[1], pair)
+r1 = use_halve(halve, 10) except: -1
+r2 = use_halve(halve, 7) except e:
+    print(e)
+    -2
+print(r1, r2)
+h2 = halve
+r3 = h2(8) except: 0
+print(r3)
+var f = fn(x: int) => x
+for i in 0..3:
+    old = f
+    f = fn(x) => old(x) * 2 + i
+print(f(1))
+ps = [P(1, 2), P(3, 4), P(5, 6)]
+print(ps.map(fn(p) => p.x * p.y), ps.filter(fn(p) => p.x > 2), ps.any(fn(p) => p.y == 4), ps.all(fn(p) => p.y > 2))
+print(ps.map(fn(p) => P(p.y, p.x)), ps.map(fn(p) => "{p.x}"), ps.map(fn(p) => p.x > 1), ps.map(fn(p) => float(p.x) / 2.0))
+fl = [0.5, 1.5, 2.5]
+bs = [true, false, true]
+print(fl.map(fn(x) => x * 2.0), fl.filter(fn(x) => x > 1.0), bs.filter(fn(b) => b), bs.map(fn(b) => not b), bs.all(fn(b) => b))
+print(words.map(fn(w) => [w]), words.filter(fn(w) => len(w) > 1).map(fn(w) => w + w), [1, 2].map(adder))
+empty: list[int] = []
+print(empty.map(fn(x) => x), empty.any(fn(x) => true), empty.all(fn(x) => false))
+fns = [fn() => i * 10 for i in 0..3]
+print([g() for g in fns], fns)
+mk = fn(n: int) => [fn(x: int) => x + n, fn(x: int) => x - n]
+both = mk(3)
+print(both[0](10), both[1](10))
+greet = fn(name: txt) => print("hello", name)
+greet("dana")
+s = 0
+nested = fn(x: int) => (fn(y: int) => x * y + s)(x + 1)
+print(nested(4))
+
+# ---- methods, var parameters, results of every kind ----
+ctr = Counter(10, "n")
+m = ctr.maker()
+print(m(1), m(5))
+var gv = fn(x: int) => x + 1
+swap_in(gv, 7)
+print(gv(3))
+safe = halve
+sa = safe(4) except: -1
+sb = safe(5) except e:
+    print("caught", e)
+    -9
+print(sa, sb)
+var ops2: dict[txt, fn(int) -> int] = {"inc": fn(x) => x + 1}
+fallback = fn(x: int) => 0
+print((ops2.get("inc") ?? fallback)(4), (ops2.get("dec") ?? fallback)(4))
+pick = fn(n: int) => Shape.Box(n) if n > 0 else Shape.Dot
+print(pick(3), pick(0))
+
+tup = fn(s: txt) => (len(s), s)
+tn, ts = tup("hello")
+print(tn, ts)
+which = true
+chosen = (fn(x: int) => x * 100) if which else fn(x: int) => x
+print(chosen(2))
+print(sum_with([1.0, 2.0, 3.0], 0.5))
+var hs: list[fn() -> txt] = []
+for i in 0..4:
+    word = "w{i}"
+    hs.append(fn() => word + word)
+    hs[0] = hs[len(hs) - 1]
+print([h() for h in hs])
+rows = fn(n: int) => [[i * j for j in 0..n] for i in 0..n]
+print(rows(3))
+deep = fn(a: int) => fn(b: int) => fn(c: int) => a * 100 + b * 10 + c
+print(deep(1)(2)(3))
+ws = ["x", "yy", "zzz"]
+lens = ws.map(fn(w) => len(w))
+print(lens.map(fn(n) => ws[n - 1]), lens.filter(fn(n) => n != 2).any(fn(n) => n == 3))
+
+# expect: x ["a", "bb"] P(x=1, y=2) 1.5 true 5 {"k": [1, 2]} (3, "three") ["a", "bb", "ccc"] P(x=99, y=2)
+# expect: HI!! abababab
+# expect: 16 [0, 2, 4, 6]
+# expect: xyz
+# expect: 123 124 156
+# expect: 1 2.5 t true [7, 8] 7
+# expect: [13, 42] 6 [Op(name="add", run=<fn>), Op(name="mul", run=<fn>)]
+# expect: 81 -4 {"sq": <fn>, "neg": <fn>}
+# expect: 15 label (<fn>, "label")
+# expect: odd: 7
+# expect: 1005 -2
+# expect: 4
+# expect: 12
+# expect: [2, 12, 30] [P(x=3, y=4), P(x=5, y=6)] true false
+# expect: [P(x=2, y=1), P(x=4, y=3), P(x=6, y=5)] ["1", "3", "5"] [false, true, true] [0.5, 1.5, 2.5]
+# expect: [1.0, 3.0, 5.0] [1.5, 2.5] [true, true] [false, true, false] false
+# expect: [["a"], ["bb"], ["ccc"]] ["bbbb", "cccccc"] [<fn>, <fn>]
+# expect: [] false true
+# expect: [0, 10, 20] [<fn>, <fn>, <fn>]
+# expect: 13 7
+# expect: hello dana
+# expect: 20
+# expect: n11 n15
+# expect: 21
+# expect: caught odd: 5
+# expect: 2 -9
+# expect: 5 0
+# expect: Shape.Box(w=3) Shape.Dot
+# expect: 5 hello
+# expect: 200
+# expect: 3.0
+# expect: ["w3w3", "w1w1", "w2w2", "w3w3"]
+# expect: [[0, 0, 0], [0, 1, 2], [0, 2, 4]]
+# expect: 123
+# expect: ["x", "yy", "zzz"] true

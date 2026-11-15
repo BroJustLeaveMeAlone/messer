@@ -4573,14 +4573,6 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < ntup; i++) emit(g, "typedef struct %s %s;", ctype(g, tuple_type_at(i)), ctype(g, tuple_type_at(i)));
     int ndicts = dict_type_count();
     for (int i = 0; i < fn_type_count(); i++) emit(g, "typedef struct %s %s;", ctype(g, fn_type_at(i)), ctype(g, fn_type_at(i)));
-    for (int i = 0; i < fn_type_count(); i++) { /* { fn, env }: parameter types may still be incomplete here */
-        Type *ft = fn_type_at(i);
-        StrBuf ps = {0};
-        sb_puts(&ps, "void *");
-        for (int k = 0; k < ft->nelems; k++) sb_printf(&ps, ", %s%s", ctype(g, ft->elems[k]), ft->elems[k]->kind == TY_STRUCT ? " *" : "");
-        emit(g, "struct %s { %s (*fn)(%s); msr_env *env; };", ctype(g, ft), ctype(g, ft->elem), sb_cstr(&ps));
-        sb_free(&ps);
-    }
     for (int i = 0; i < m->ifaces.len; i++) {
         const char *I = ctype(g, m->ifaces.items[i]->type);
         emit(g, "typedef struct %s_vt %s_vt;", I, I);
@@ -4598,6 +4590,14 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
         const char *L = list_name(g, list_type_at(i));
         emit(g, "typedef struct %s_buf %s_buf;", L, L);
         emit(g, "typedef struct { %s_buf *b; } %s;", L, L);
+    }
+    for (int i = 0; i < fn_type_count(); i++) { /* { fn, env }: after every typedef (parameter and result types may still be incomplete) */
+        Type *ft = fn_type_at(i);
+        StrBuf ps = {0};
+        sb_puts(&ps, "void *");
+        for (int k = 0; k < ft->nelems; k++) sb_printf(&ps, ", %s%s", ctype(g, ft->elems[k]), ft->elems[k]->kind == TY_STRUCT ? " *" : "");
+        emit(g, "struct %s { %s (*fn)(%s); msr_env *env; };", ctype(g, ft), ctype(g, ft->elem), sb_cstr(&ps));
+        sb_free(&ps);
     }
     TypeList done = {0};
     for (int i = 0; i < m->structs.len; i++) emit_type_def(g, m->structs.items[i]->type, &done);

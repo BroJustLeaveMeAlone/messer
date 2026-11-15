@@ -14,7 +14,9 @@
  * enums and match; optionals (none, if p:, ?., ??), laid out like structs
  * with a tag word in front; errors (T!, raise, try, except: the error waits
  * in a runtime slot and callers test a flag after the call); tuples (laid
- * out like structs; unpacking, enumerate / zip / items);
+ * out like structs; unpacking, enumerate / zip / items); lambdas and
+ * function values (a pointer to a counted closure, called with the closure
+ * in r10; map / filter / any / all);
  * functions (recursion, extern C math, txt, list and struct parameters and results);
  * if / while / for, break / continue / return, constants, unsafe blocks, and
  * print with format specs. Anything else stops the build with a
@@ -64,7 +66,7 @@ typedef struct {
 
 /* Managed values: txt, lists and structs (MK_STRUCT + the struct's number).
    They live in memory and are passed by address. */
-enum { MK_NONE, MK_TXT, MK_LIST, MK_DICT, MK_STRUCT };
+enum { MK_NONE, MK_TXT, MK_LIST, MK_DICT, MK_FN, MK_STRUCT };
 
 /* Where a managed value is. Owned temporaries are released at the end of the
    statement unless something takes them over (moved). */
@@ -126,6 +128,11 @@ typedef struct {
     int except_label;
     int except_tt;
     Vec(int) except_live; /* per live temporary: its number and kind */
+
+    /* function values */
+    Vec(Expr *) lams; /* lambdas whose code is (or will be) generated as a function */
+    Vec(int) fvs;     /* functions (by number) that need a static closure FV<n> */
+    Expr *lam;        /* the lambda being generated (its captured values come from r10) */
 } N;
 
 /* ------------------------------------------------------------------ */
@@ -179,6 +186,7 @@ static bool is_bool(const Type *t) { return t && t->kind == TY_BOOL; }
 static bool is_intlike(const Type *t) { return is_int(t) || is_bool(t); }
 static bool is_scalar(const Type *t) { return is_int(t) || is_flt(t) || is_bool(t); }
 static bool is_txt(const Type *t) { return t && (t->kind == TY_TXT || t->kind == TY_ERRVAL); } /* an Error is its message */
+static bool is_fnv(const Type *t) { return t && t->kind == TY_FN; } /* a function value: a pointer to a closure */
 
 /* What a function gives back when it succeeds: T for T!, nothing for !. */
 static Type *ret_of(const FnDecl *fn) { return fn->ret && fn->ret->kind == TY_RESULT ? fn->ret->elem : fn->ret; }
@@ -187,7 +195,7 @@ static bool can_fail(const FnDecl *fn) { return fn->ret && fn->ret->kind == TY_R
 /* Value kinds, as the runtime numbers list elements (runtime/native_rt.c):
    EK_STRUCT + i is the struct with registry number i (the runtime gets the
    address of its descriptor SD<i> instead). -1: not handled yet. */
-enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_STRUCT };
+enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN, EK_STRUCT };
 
 /* Structs, enums and optionals live in memory, laid out by the registry
    (per program). A struct: its fields in declaration order, each at a
@@ -303,6 +311,7 @@ static int elem_kind(const Type *t) {
     if (is_flt(t)) return EK_FLOAT;
     if (is_bool(t)) return EK_BOOL;
     if (is_txt(t)) return EK_TXT;
+    if (is_fnv(t)) return EK_FN;
     if (t && t->kind == TY_LIST && elem_kind(t->elem) >= 0) return EK_LIST;
     if (t && t->kind == TY_DICT && (is_int(t->key) || is_bool(t->key) || is_txt(t->key)) && elem_kind(t->elem) >= 0) return EK_DICT;
     if (t && (t->kind == TY_STRUCT || t->kind == TY_ENUM || t->kind == TY_OPTIONAL || t->kind == TY_TUPLE)) {
@@ -320,6 +329,7 @@ static int ek_mk(int ek) {
     return ek == EK_TXT    ? MK_TXT
            : ek == EK_LIST ? MK_LIST
            : ek == EK_DICT ? MK_DICT
+           : ek == EK_FN   ? MK_FN
            : ek >= EK_STRUCT ? MK_STRUCT + (ek - EK_STRUCT)
                              : MK_NONE;
 }
@@ -327,6 +337,7 @@ static int mkind(const Type *t) {
     if (is_txt(t)) return MK_TXT;
     if (is_list(t)) return MK_LIST;
     if (is_dict(t)) return MK_DICT;
+    if (is_fnv(t)) return MK_FN;
     if (is_agg(t)) return MK_STRUCT + struct_id((Type *)t);
     return MK_NONE;
 }
@@ -540,7 +551,7 @@ static TV txt_lit(N *g, const char *s, int n) {
 
 static const char *release_name(N *g, int mk) {
     if (mk >= MK_STRUCT) return F(g, "SX%d", mk - MK_STRUCT);
-    return mk == MK_LIST ? "msrn_list_release" : mk == MK_DICT ? "msrn_dict_release" : "msrn_txt_release";
+    return mk == MK_LIST ? "msrn_list_release" : mk == MK_DICT ? "msrn_dict_release" : mk == MK_FN ? "msrn_fn_release" : "msrn_txt_release";
 }
 
 /* Retaining and releasing a managed value whose address is in rcx. Structs
@@ -549,7 +560,7 @@ static const char *release_name(N *g, int mk) {
 static void call_retain(N *g, int mk) {
     if (!mk_rc(mk)) return;
     if (mk >= MK_STRUCT) emit(g, "call SR%d", mk - MK_STRUCT);
-    else emit(g, "call %s", mk == MK_LIST ? "msrn_list_retain" : mk == MK_DICT ? "msrn_dict_retain" : "msrn_txt_retain");
+    else emit(g, "call %s", mk == MK_LIST ? "msrn_list_retain" : mk == MK_DICT ? "msrn_dict_retain" : mk == MK_FN ? "msrn_fn_retain" : "msrn_txt_retain");
 }
 static void call_release(N *g, int mk) {
     if (!mk_rc(mk)) return;
@@ -732,6 +743,9 @@ static TV elem_to_temp(N *g, int mk);
 static bool gen_list_builtin(N *g, Expr *e);
 static void list_compare(N *g, TokenKind op, Expr *l, Expr *r);
 static void gen_block(N *g, Block *b);
+static void copy_val(N *g, int ek);
+static TV gen_value_call(N *g, Expr *e);
+static TV gen_map(N *g, Expr *e);
 
 /* Two txt operands, then rcx = &a, rdx = &b. */
 static void txt_pair(N *g, Expr *a, Expr *b) {
@@ -1667,6 +1681,252 @@ static TV gen_fn_call(N *g, Expr *e) {
     return none;
 }
 
+/* ---- function values ----
+   A function value is a pointer to a closure (runtime/native_rt.c): a
+   reference count, the descriptor of its captured values, its code, then the
+   captured values. The code is a function like any other, called with the
+   closure's address in r10 (not an argument register, so a named function
+   can be the code of a closure as it is). A lambda copies the variables it
+   uses into a new closure when it's made; one that uses none, and a named
+   function, is a static closure that is never counted. */
+
+static int fn_index(N *g, FnDecl *fn) {
+    fn_symbol(g, fn);
+    int i = 0;
+    while (g->fns.items[i] != fn) i++;
+    return i;
+}
+
+/* The static closure of a function: its label. */
+static const char *static_closure(N *g, FnDecl *fn) {
+    int i = fn_index(g, fn);
+    bool have = false;
+    for (int k = 0; k < g->fvs.len; k++) have |= g->fvs.items[k] == i;
+    if (!have) vec_push(&g->fvs, i);
+    return F(g, "FV%d", i);
+}
+
+/* A lambda's captured values, laid out like a tuple (registry number, or -1). */
+static int caps_id(N *g, Expr *lam) {
+    int nc = lam->as.lambda.captures.len;
+    static Vec(Expr *) seen;
+    static Vec(Type *) made;
+    for (int i = 0; i < seen.len; i++)
+        if (seen.items[i] == lam) return struct_id(made.items[i]);
+    Type *t = arena_alloc(g->arena, sizeof(Type));
+    memset(t, 0, sizeof *t);
+    t->kind = TY_TUPLE;
+    t->name = "captures";
+    t->nelems = nc;
+    t->elems = arena_alloc(g->arena, sizeof(Type *) * (size_t)(nc + 1));
+    for (int i = 0; i < nc; i++) t->elems[i] = lam->as.lambda.captures.items[i]->type;
+    vec_push(&seen, lam);
+    vec_push(&made, t);
+    return struct_id(t);
+}
+
+static Expr *lambda_of(N *g, FnDecl *fn) {
+    for (int i = 0; i < g->lams.len; i++)
+        if (g->lams.items[i]->as.lambda.fn == fn) return g->lams.items[i];
+    return NULL;
+}
+
+/* Can a function of this type be called here? */
+static bool fn_type_ok(N *g, Type *ft, int line) {
+    for (int i = 0; i < ft->nelems; i++)
+        if (!is_value(ft->elems[i])) {
+            unsupported(g, line, "function values that take %s", ft->elems[i]->name);
+            return false;
+        }
+    Type *r = ft->elem && ft->elem->kind == TY_RESULT ? ft->elem->elem : ft->elem;
+    if (r && r->kind != TY_VOID && !is_value(r)) {
+        unsupported(g, line, "function values that return %s", ft->elem->name);
+        return false;
+    }
+    return true;
+}
+
+static TV gen_fnv(N *g, Expr *e) {
+    TV none = {TV_STATIC, 0, 0, false, MK_FN, 0};
+    if (g->why) return none;
+    if (!fn_type_ok(g, e->type, e->line)) return none;
+    if (e->kind == EX_NAME && e->as.name.ref == REF_FN) { /* a named function: its static closure */
+        FnDecl *fn = e->as.name.fn;
+        if (!fn || fn->is_extern || fn->owner) {
+            unsupported(g, e->line, "using %s as a value", e->as.name.name);
+            return none;
+        }
+        TV t = new_temp(g, MK_FN);
+        emit(g, "lea rax, [rel %s]", static_closure(g, fn));
+        emit(g, "mov qword %s, rax", temp_addr(g, t.k));
+        return t;
+    }
+    if (e->kind == EX_LAMBDA) {
+        FnDecl *fn = e->as.lambda.fn;
+        bool have = false;
+        for (int i = 0; i < g->lams.len; i++) have |= g->lams.items[i] == e;
+        if (!have) vec_push(&g->lams, e);
+        int nc = e->as.lambda.captures.len;
+        TV t = new_temp(g, MK_FN);
+        if (!nc) {
+            emit(g, "lea rax, [rel %s]", static_closure(g, fn));
+            emit(g, "mov qword %s, rax", temp_addr(g, t.k));
+            return t;
+        }
+        int id = caps_id(g, e);
+        if (id < 0) {
+            unsupported(g, e->line, "lambdas that capture these values");
+            return none;
+        }
+        emit(g, "lea rcx, [rel %s]", fn_symbol(g, fn));
+        emit(g, "lea rdx, [rel SD%d]", id);
+        emit(g, "call msrn_fn_new");
+        emit(g, "mov qword %s, rax", temp_addr(g, t.k));
+        for (int k = 0; k < nc && !g->why; k++) { /* each captured variable, copied in */
+            Local *l = e->as.lambda.captures.items[k];
+            Home *h = home_of(g, l);
+            int off = 24 + sts.items[id].off[k];
+            if (!h) {
+                unsupported(g, e->line, "capturing '%s'", l->name);
+                return none;
+            }
+            if (h->mk) {
+                give(g, home_tv(h), F(g, "mov r11, qword %s\n    add r11, %d", temp_addr(g, t.k), off));
+            } else {
+                emit(g, "mov r11, qword %s", temp_addr(g, t.k));
+                if (h->isf && h->reg >= 0) {
+                    emit(g, "movsd qword [r11+%d], %s", off, home_op(g, h));
+                } else {
+                    emit(g, "mov rax, %s", home_op(g, h));
+                    emit(g, "mov qword [r11+%d], rax", off);
+                }
+            }
+        }
+        return t;
+    }
+    if (e->kind == EX_CALL && e->as.call.kind == CALL_VALUE) return gen_value_call(g, e);
+    return gen_struct(g, e); /* variables, fields, elements, f() results, a if c else b */
+}
+
+/* f(x) where f is a function value: the closure in r10, then a call of its code. */
+static TV gen_value_call(N *g, Expr *e) {
+    Expr *callee = e->as.call.callee;
+    Type *ft = callee->type;
+    bool fails = ft->elem->kind == TY_RESULT;
+    Type *rt = fails ? ft->elem->elem : ft->elem;
+    TV none = {TV_STATIC, 0, 0, false, mkind(rt) ? mkind(rt) : MK_TXT, 0};
+    int n = e->as.call.args.len;
+    if (!fn_type_ok(g, ft, e->line)) return none;
+    Expr **args = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
+    for (int i = 0; i < n; i++) args[i] = e->as.call.args.items[i].value;
+    TV f = gen_fnv(g, callee); /* first, as in C */
+    for (int i = 0; i < n; i++) f = stable(g, f, args[i]);
+    TV r = none, *out = NULL;
+    if (mkind(rt)) {
+        r = new_temp(g, mkind(rt));
+        out = &r;
+    }
+    pass_args(g, args, ft->elems, NULL, n, out, NULL);
+    if (g->why) return none;
+    tv_addr(g, f, "r10");
+    emit(g, "mov r10, qword [r10]");
+    emit(g, "call qword [r10+16]");
+    if (fails) fail_check(g, e);
+    return r;
+}
+
+/* xs.map(f), xs.filter(f), xs.any(f), xs.all(f): a loop that calls f on
+   each element (borrowed from the list). map and filter give a new list;
+   any and all leave 1 or 0 in rax. */
+static TV gen_map(N *g, Expr *e) {
+    TV none = {TV_STATIC, 0, 0, false, MK_LIST, 0};
+    Builtin b = e->as.call.builtin;
+    Expr *recv = e->as.call.receiver, *f = e->as.call.args.items[0].value;
+    Type *lt = recv ? recv->type : NULL, *ft = f->type;
+    if (!is_list(lt) || !is_fnv(ft) || ft->elem->kind == TY_RESULT || (b == BI_MAP && !is_list(e->type))) {
+        unsupported(g, e->line, "%s(...)", call_name(e));
+        return none;
+    }
+    if (!fn_type_ok(g, ft, e->line)) return none;
+    int ek = elem_kind(lt->elem), size = elem_size(ek);
+    int rek = b == BI_MAP ? elem_kind(ft->elem) : ek;
+    TV xs = stable(g, gen_list(g, recv), f);
+    TV fv = gen_fnv(g, f);
+    TV out = none, r = none;
+    if (b == BI_MAP || b == BI_FILTER) out = new_temp(g, MK_LIST);
+    bool managed_r = b == BI_MAP && ek_mk(rek);
+    if (managed_r) r = new_temp(g, ek_mk(rek)); /* each call's result, moved into the list */
+    const char *it = tmp_op(g, push_tmp(g));
+    const char *sav = tmp_op(g, push_tmp(g));
+    const char *acc = tmp_op(g, push_tmp(g));
+    int top = new_label(g), next = new_label(g), end = new_label(g);
+    emit(g, "mov qword %s, 0", it);
+    if (b == BI_ANY || b == BI_ALL) emit(g, "mov qword %s, %d", acc, b == BI_ALL);
+    put_label(g, top);
+    tv_addr(g, xs, "rax");
+    emit(g, "mov rax, qword [rax]");
+    emit(g, "test rax, rax");
+    emit(g, "jz L%d", end);
+    emit(g, "mov rcx, %s", it);
+    emit(g, "cmp rcx, qword [rax+8]");
+    emit(g, "jge L%d", end);
+    emit(g, "imul rcx, rcx, %d", size);
+    emit(g, "lea rax, [rax+rcx+32]");
+    int shift = managed_r ? 1 : 0;
+    if (ek_mk(ek)) emit(g, "mov %s, rax", ARG_I[shift]);
+    else if (ek == EK_FLOAT) emit(g, "movsd xmm%d, qword [rax]", shift);
+    else if (ek == EK_BOOL) emit(g, "movzx %s, byte [rax]", shift ? "edx" : "ecx");
+    else emit(g, "mov %s, qword [rax]", ARG_I[shift]);
+    if (managed_r) tv_addr(g, r, "rcx");
+    tv_addr(g, fv, "r10");
+    emit(g, "mov r10, qword [r10]");
+    emit(g, "call qword [r10+16]");
+    if (b == BI_MAP) {
+        if (!managed_r) emit(g, rek == EK_FLOAT ? "movsd %s, xmm0" : "mov %s, rax", sav);
+        tv_addr(g, out, "rcx");
+        kind_to(g, "rdx", rek);
+        emit(g, "call msrn_list_push");
+        if (managed_r) {
+            emit(g, "mov r11, rax");
+            copy_to_r11(g, r);
+            empty_slot(g, r.k); /* moved into the list */
+        } else if (rek == EK_FLOAT) {
+            emit(g, "movsd xmm0, %s", sav);
+            emit(g, "movsd qword [rax], xmm0");
+        } else if (rek == EK_BOOL) {
+            emit(g, "mov rcx, %s", sav);
+            emit(g, "mov byte [rax], cl");
+        } else {
+            emit(g, "mov rcx, %s", sav);
+            emit(g, "mov qword [rax], rcx");
+        }
+    } else if (b == BI_FILTER) {
+        emit(g, "test al, al");
+        emit(g, "jz L%d", next);
+        tv_addr(g, out, "rcx");
+        kind_to(g, "rdx", ek);
+        emit(g, "call msrn_list_push");
+        emit(g, "mov r11, rax");
+        tv_addr(g, xs, "r10");
+        emit(g, "mov r10, qword [r10]");
+        emit(g, "mov rcx, %s", it);
+        emit(g, "imul rcx, rcx, %d", size);
+        emit(g, "lea r10, [r10+rcx+32]");
+        copy_val(g, ek);
+    } else {
+        emit(g, "test al, al");
+        emit(g, b == BI_ANY ? "jz L%d" : "jnz L%d", next);
+        emit(g, "mov qword %s, %d", acc, b == BI_ANY);
+        emit(g, "jmp L%d", end);
+    }
+    put_label(g, next);
+    emit(g, "inc qword %s", it);
+    emit(g, "jmp L%d", top);
+    put_label(g, end);
+    if (b == BI_ANY || b == BI_ALL) emit(g, "mov rax, %s", acc);
+    g->tmp -= 3;
+    return out;
+}
 /* ---- print, interpolation, txt(x): a list of pieces written to the
    runtime's text buffer. Every value is computed before the first piece is
    written (a call inside could print or build text too). */
@@ -1759,8 +2019,8 @@ static void emit_pieces(N *g, Pieces *ps, int *pushed) {
         Type *t = p->e->type;
         if (p->kind == 2) {
             tv_addr(g, p->tv, "rcx");
-            if (p->tv.mk >= MK_STRUCT) {
-                kind_to(g, "rdx", EK_STRUCT + (p->tv.mk - MK_STRUCT));
+            if (p->tv.mk >= MK_STRUCT || p->tv.mk == MK_FN) {
+                kind_to(g, "rdx", p->tv.mk == MK_FN ? EK_FN : EK_STRUCT + (p->tv.mk - MK_STRUCT));
                 emit(g, "call msrn_put_val");
             } else {
                 emit(g, "call %s", p->tv.mk == MK_LIST ? "msrn_put_list" : p->tv.mk == MK_DICT ? "msrn_put_dict" : "msrn_put_txt");
@@ -1949,7 +2209,7 @@ static void gen_call(N *g, Expr *e) {
     case CALL_CONSTRUCT: gen_construct(g, e); return;
     case CALL_VARIANT: unsupported(g, e->line, "enums"); return;
     case CALL_IFACE: unsupported(g, e->line, "interfaces"); return;
-    case CALL_VALUE: unsupported(g, e->line, "function values"); return;
+    case CALL_VALUE: gen_value_call(g, e); return;
     }
 }
 
@@ -1978,6 +2238,8 @@ static TV gen_managed_call(N *g, Expr *e) {
         if (is_txt(a0->type)) return gen_txt(g, a0);
         return gen_built_txt(g, a0);
     }
+    if (e->as.call.kind == CALL_VALUE) return gen_value_call(g, e);
+    if (e->as.call.kind == CALL_BUILTIN && (e->as.call.builtin == BI_MAP || e->as.call.builtin == BI_FILTER)) return gen_map(g, e);
     if (e->as.call.kind != CALL_BUILTIN) {
         gen_call(g, e); /* reports what isn't supported */
         return none;
@@ -2187,7 +2449,9 @@ static TV gen_txt(N *g, Expr *e) {
 
 static TV gen_dict(N *g, Expr *e);
 
+static TV gen_fnv(N *g, Expr *e);
 static TV gen_managed(N *g, Expr *e) {
+    if (is_fnv(e->type)) return gen_fnv(g, e);
     if (is_list(e->type)) return gen_list(g, e);
     if (is_dict(e->type)) return gen_dict(g, e);
     if (is_agg(e->type)) return gen_struct(g, e);
@@ -2496,6 +2760,10 @@ static bool gen_list_builtin(N *g, Expr *e) {
     Expr *a0 = n > 0 ? e->as.call.args.items[0].value : NULL;
     Expr *a1 = n > 1 ? e->as.call.args.items[1].value : NULL;
     Builtin b = e->as.call.builtin;
+    if (b == BI_ANY || b == BI_ALL) {
+        gen_map(g, e);
+        return true;
+    }
     if (b == BI_LEN && a0 && (is_list(a0->type) || is_dict(a0->type))) { /* both keep len at +8 */
         TV o = gen_managed(g, a0);
         int z = new_label(g);
@@ -3157,7 +3425,7 @@ static void gen_coalesce_scalar(N *g, Expr *e) {
 static TV gen_struct(N *g, Expr *e) {
     TV none = {TV_STATIC, 0, 0, false, MK_TXT, 0};
     if (g->why) return none;
-    if (!is_agg(e->type)) {
+    if (!is_agg(e->type) && !is_fnv(e->type)) {
         unsupported_expr(g, e);
         return none;
     }
@@ -3556,6 +3824,7 @@ static bool mentions(Expr *e, Local *l) {
         return false;
     case EX_CALL:
         if (mentions(e->as.call.receiver, l)) return true;
+        if (e->as.call.kind == CALL_VALUE && mentions(e->as.call.callee, l)) return true;
         for (int i = 0; i < e->as.call.args.len; i++)
             if (mentions(e->as.call.args.items[i].value, l)) return true;
         return false;
@@ -3577,6 +3846,7 @@ static bool makes_txt(Expr *e) {
     case EX_RANGE: return makes_txt(e->as.range.lo) || makes_txt(e->as.range.hi);
     case EX_CALL:
         if (makes_txt(e->as.call.receiver)) return true;
+        if (e->as.call.kind == CALL_VALUE && makes_txt(e->as.call.callee)) return true;
         for (int i = 0; i < e->as.call.args.len; i++)
             if (makes_txt(e->as.call.args.items[i].value)) return true;
         return false;
@@ -4128,7 +4398,11 @@ static void scan_expr(N *g, Expr *e) {
         return;
     case EX_CALL:
         scan_expr(g, e->as.call.receiver);
+        if (e->as.call.kind == CALL_VALUE) scan_expr(g, e->as.call.callee);
         for (int i = 0; i < e->as.call.args.len; i++) scan_expr(g, e->as.call.args.items[i].value);
+        return;
+    case EX_LAMBDA: /* its body is a function of its own; here it reads the captured variables */
+        for (int i = 0; i < e->as.lambda.captures.len; i++) use(g, e->as.lambda.captures.items[i], 1);
         return;
     case EX_TRY: scan_expr(g, e->as.try_.operand); return;
     case EX_INTERP:
@@ -4317,6 +4591,22 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         if (mkind(p->local->type)) home_of(g, p->local)->ptr = true; /* the caller's address */
         use(g, p->local, 1);
     }
+    /* a lambda: its closure (r10 on entry), and the captured variables, read
+       from it (managed ones in place, like parameters) */
+    Expr *lam = fn->is_lambda ? lambda_of(g, fn) : NULL;
+    int caps = lam && lam->as.lambda.captures.len ? caps_id(g, lam) : -1;
+    if (lam) {
+        add_home(g, lam, &type_i64);
+        for (int i = 0; i < lam->as.lambda.captures.len; i++) {
+            Local *l = lam->as.lambda.captures.items[i];
+            if (!is_value(l->type) || caps < 0) {
+                unsupported(g, fn->line, "lambdas that capture %s values", l->type->name);
+                return;
+            }
+            add_home(g, l, l->type);
+            if (mkind(l->type)) home_of(g, l)->ptr = true;
+        }
+    }
     scan_block(g, &fn->body);
 
     /* 2. registers for the most used ones */
@@ -4358,6 +4648,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
        address, when the function returns txt); txt locals start empty */
     g->ret_label = new_label(g);
     int shift = ret_txt ? 1 : 0;
+    if (lam) emit(g, "mov %s, r10", home_op(g, home_of(g, lam)));
     if (ret_txt) emit(g, "mov qword [rbp-%d], rcx", g->out_off);
     if (fn->owner) emit(g, "mov qword [rbp-%d], %s", home_of(g, fn)->off, ARG_I[shift++]);
     for (int i = 0; i < fn->params.len; i++) {
@@ -4378,6 +4669,20 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         Home *h = &g->homes.items[i];
         if (h->mk && !h->ptr)
             for (int k = 0; k < mk_size(h->mk); k += 8) emit(g, "mov qword [rbp-%d], 0", h->off - k);
+    }
+    for (int i = 0; lam && i < lam->as.lambda.captures.len; i++) {
+        Home *h = home_of(g, lam->as.lambda.captures.items[i]);
+        int off = 24 + sts.items[caps].off[i];
+        emit(g, "mov rax, %s", home_op(g, home_of(g, lam)));
+        if (h->mk) {
+            emit(g, "lea rcx, [rax+%d]", off);
+            emit(g, "mov qword [rbp-%d], rcx", h->off);
+        } else if (h->isf && h->reg >= 0) {
+            emit(g, "movsd %s, qword [rax+%d]", home_op(g, h), off);
+        } else {
+            emit(g, "mov rcx, qword [rax+%d]", off);
+            emit(g, "mov %s, rcx", home_op(g, h));
+        }
     }
     int zero_at = (int)g->body.len; /* the temporaries are emptied here once their count is known */
     gen_block(g, &fn->body);
@@ -4440,7 +4745,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_dict_retain", "msrn_dict_release", "msrn_dict_put", "msrn_dict_at", "msrn_dict_at_mut", "msrn_dict_contains",
     "msrn_dict_remove", "msrn_dict_clear", "msrn_dict_list", "msrn_dict_next", "msrn_dict_eq", "msrn_put_dict",
     "msrn_dict_find", "msrn_err", "msrn_failing", "msrn_err_take", "msrn_err_clear", "msrn_fail_exit",
-    "msrn_tuple_list",
+    "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release",
 };
 
 static void sd_field(N *g, StrBuf *sd, int off, int ek, const char *name) {
@@ -4566,9 +4871,11 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         for (int k = 0; k < g->strs.items[i].n; k++) sb_printf(&a, "%d,", (unsigned char)g->strs.items[i].s[k]);
         sb_puts(&a, "0\n");
     }
-    if (sd.len) { /* last: the masks above must stay 16-byte aligned for SSE */
+    if (sd.len || g->fvs.len) { /* last: the masks above must stay 16-byte aligned for SSE */
         sb_puts(&a, "align 8\n");
         sb_puts(&a, sb_cstr(&sd));
+        for (int i = 0; i < g->fvs.len; i++) /* static closures: never counted */
+            sb_printf(&a, "FV%d: dq -1, 0, %s\n", g->fvs.items[i], fn_symbol(g, g->fns.items[g->fvs.items[i]]));
     }
     sb_free(&sd);
 
@@ -4586,5 +4893,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     vec_free(&g->tkind);
     vec_free(&g->tslits);
     vec_free(&g->except_live);
+    vec_free(&g->lams);
+    vec_free(&g->fvs);
     return a.data;
 }

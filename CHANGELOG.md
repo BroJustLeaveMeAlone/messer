@@ -5,6 +5,18 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, ninth slice: lambdas and function values. Closures that
+  copy the variables they use (of every supported type, other closures
+  included), curried and nested lambdas, named functions as values (also
+  ones that can fail, with `except`), functions in struct fields, lists,
+  dicts and tuples, passed, returned and swapped through `var` parameters,
+  and `map`/`filter`/`any`/`all`. A function value is one pointer to a
+  counted closure. New test `native_lambdas.msr`; `lambdas.msr` now also
+  runs natively
+- Fixed (C backend): a function type that takes or returns a list, an
+  optional, a `T!` or a dict (`fn(int) -> list[int]`) produced C that didn't
+  compile
+
 - Native backend, eighth slice: tuples of every supported type. `(a, b)`,
   `t[0]`, `return a, b`, unpacking into new or existing variables (`_`
   skips), swaps and rotations of text and lists (`a, b = b, a`), `==`/`!=`,

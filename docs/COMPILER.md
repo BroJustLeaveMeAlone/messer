@@ -31,7 +31,7 @@ executable that depends only on the C standard library.
 | `src/check.c` | Names, types, inference, mutability, exhaustiveness. Annotates the tree. |
 | `src/consteval.c` | Runs every `const` at compile time (a small interpreter) and stores the result. |
 | `src/codegen.c` | Checked tree → C, including every memory retain/release. |
-| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors, tuples so far). |
+| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors, tuples, lambdas so far). |
 | `src/process.c` | Running gcc and programs (Windows and POSIX), temp files. |
 | `src/common.c` | Arena allocator, growable arrays, string builder, interning, diagnostics. |
 | `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics. |
@@ -687,6 +687,28 @@ storing tuples anywhere is the struct code.
   descriptor. `for a, b in ...` needs nothing: the checker already turned it
   into a loop over a hidden tuple variable followed by an unpacking.
 
+**Function values** are one more managed kind (`MK_FN` / `EK_FN`): an 8-byte
+pointer to a closure in the runtime, `{rc, captures descriptor, code,
+captured values...}`, retained and released like a list.
+- **Calling one** (`gen_value_call`) computes the function value first,
+  passes the arguments exactly as for a named function (results through the
+  hidden out address, `fail_check` for `T!`), then `mov r10, closure` /
+  `call [r10+16]`. r10 is not an argument register in the Windows x64
+  convention, so the code of a closure is an ordinary function that also
+  receives its closure, and a named function's own code works unchanged.
+- **A named function as a value**, and a lambda that captures nothing, is a
+  static closure `FV<n>: dq -1, 0, f<n>` in read-only data (rc -1: retain
+  and release skip it).
+- **A capturing lambda** calls `msrn_fn_new(code, SD<k>)`, where `SD<k>`
+  describes the captured values as a tuple (`caps_id`), then copies each
+  variable in (managed ones retained). Its body is generated as a function
+  of its own (`f<n>_lambda`, queued like any called function): the prologue
+  saves r10, copies captured numbers into their homes and points captured
+  managed variables at the closure (like borrowed parameters). The runtime
+  releases the captured values through the descriptor when the closure dies.
+- **`map`, `filter`, `any`, `all`** (`gen_map`) are a loop in the generated
+  code that reads each element in place and calls the function value.
+
 **Compound assignment to an element or field** (`xs[i] += v`) reads the
 target again for the old value; when `v` contains a call, it is computed
 first into a short-lived home (`g->extra`), so its output comes before a
@@ -704,7 +726,7 @@ the C backend's.
 of `make test`) runs every test it can compile and skips the rest.
 `tests/programs/native_scalars.msr`, `native_text.msr`, `native_lists.msr`,
 `native_structs.msr`, `native_dicts.msr`, `native_enums.msr`, `native_errors.msr`,
-`native_error_main.msr` and `native_tuples.msr` exercise the corners and give the same output with
+`native_error_main.msr`, `native_tuples.msr` and `native_lambdas.msr` exercise the corners and give the same output with
 both backends, in debug and release.
 
 ---

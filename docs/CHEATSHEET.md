@@ -1010,14 +1010,17 @@ fallback value or leaving with `return`/`break`/`continue`/`raise`,
 `e.message`, `list[Error]`, `fn main() -> !`); tuples of any of these (`(a, b)`,
 `t[0]`, `return a, b`, unpacking and swaps like `a, b = b, a`, `==`,
 printing, tuples in lists, dicts, fields and optionals, `for i, x in
-enumerate(xs)`, `zip(xs, ys)`, `d.items()`); functions (recursion, text and list parameters and results,
+enumerate(xs)`, `zip(xs, ys)`, `d.items()`); lambdas and function values
+(closures that copy the variables they use, named functions as values,
+functions in fields, lists, dicts and tuples, functions returning
+functions, `map`/`filter`/`any`/`all`); functions (recursion, text and list parameters and results,
 default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
 `assert`, `int()`/`float()`, and the `math` functions.
 
-**Not yet:** `defer`, lambdas, interfaces,
+**Not yet:** `defer`, interfaces,
 `i8`-`u64`/`f32` (also as struct fields), `var` number parameters, the `text`
 module. Using one
 stops the build with a clear message (`the native backend can't compile values
