@@ -11,6 +11,8 @@
  * of those (constructors, fields at any depth, methods with a hidden self,
  * ==, printing, lists of structs; one runtime descriptor per struct); dicts
  * with int, bool or txt keys (one runtime dict for every kind, d.get(k) ?? x);
+ * enums and match; optionals (none, if p:, ?., ??), laid out like structs
+ * with a tag word in front;
  * functions (recursion, extern C math, txt, list and struct parameters and results);
  * if / while / for, break / continue / return, constants, unsafe blocks, and
  * print with format specs. Anything else stops the build with a
@@ -173,14 +175,24 @@ static bool is_txt(const Type *t) { return t && t->kind == TY_TXT; }
    address of its descriptor SD<i> instead). -1: not handled yet. */
 enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_STRUCT };
 
-/* Structs live in memory: fields in declaration order, each at a multiple
-   of 8 (a bool uses the first byte of its 8). The registry is per program. */
+/* Structs, enums and optionals live in memory, laid out by the registry
+   (per program). A struct: its fields in declaration order, each at a
+   multiple of 8 (a bool uses the first byte of its 8). An enum: the variant's
+   number in the first 8 bytes, then that variant's fields the same way (the
+   variants overlap). An optional T?: 1 or 0 (has a value) in the first 8
+   bytes, then the T. All zero is a valid value of each (an empty struct of
+   empty fields, the first variant without data, none), which is what
+   temporaries start as. */
+enum { FORM_STRUCT, FORM_ENUM, FORM_OPT, FORM_VARIANT };
 typedef struct {
     Type *t;
     int state; /* 0 being laid out, 1 ok, 2 has a field this backend can't handle */
+    int form;  /* FORM_STRUCT, FORM_ENUM, FORM_OPT */
     int size;
     bool managed; /* holds txt or lists somewhere: copies need retain / release */
-    int *off;     /* per field */
+    int *off;     /* struct: per field; optional: off[0] = 8, where the value is */
+    int **voff;   /* enum: per variant, per field */
+    int nv;       /* enum: variants */
 } SInfo;
 static Vec(SInfo) sts;
 
@@ -188,34 +200,70 @@ static int elem_kind(const Type *t);
 static int elem_size(int ek);
 static bool ek_rc(int ek);
 
+/* Fields from byte *size on; false if one has a type this backend can't handle. */
+static bool lay_fields(FieldList *fl, int *off, int *size, bool *managed) {
+    for (int f = 0; f < fl->len; f++) {
+        int ek = elem_kind(fl->items[f].type); /* a struct inside is laid out first (it can't contain this one) */
+        if (ek < 0) return false;
+        off[f] = *size;
+        *size += ek == EK_BOOL ? 8 : elem_size(ek);
+        *managed |= ek_rc(ek);
+    }
+    return true;
+}
+
 static int struct_id(Type *t) {
+    if (!t || (t->kind != TY_STRUCT && t->kind != TY_ENUM && t->kind != TY_OPTIONAL)) return -1;
     for (int i = 0; i < sts.len; i++)
         if (sts.items[i].t == t) return sts.items[i].state == 2 ? -1 : i;
-    StructDecl *sd = t->decl;
-    SInfo si = {t, 0, 0, false, NULL};
+    int form = t->kind == TY_STRUCT ? FORM_STRUCT : t->kind == TY_ENUM ? FORM_ENUM : FORM_OPT;
+    SInfo si = {t, 0, form, 0, false, NULL, NULL, 0};
     vec_push(&sts, si);
-    int id = sts.len - 1, n = sd ? sd->fields.len : 0, size = 0;
-    int *off = xmalloc(sizeof(int) * (size_t)(n + 1));
-    bool managed = false, ok = sd != NULL;
-    for (int f = 0; f < n && ok; f++) {
-        int ek = elem_kind(sd->fields.items[f].type); /* a struct inside is laid out first (it can't contain this one) */
-        if (ek < 0) {
-            ok = false;
-            break;
+    int id = sts.len - 1, size = 0, nv = 0;
+    int *off = NULL, **voff = NULL;
+    bool managed = false, ok = true;
+    if (form == FORM_STRUCT) {
+        StructDecl *sd = t->decl;
+        ok = sd != NULL;
+        off = xmalloc(sizeof(int) * (size_t)((sd ? sd->fields.len : 0) + 1));
+        if (ok) ok = lay_fields(&sd->fields, off, &size, &managed);
+    } else if (form == FORM_ENUM) {
+        EnumDecl *ed = t->enum_decl;
+        nv = ed->variants.len;
+        voff = xmalloc(sizeof(int *) * (size_t)(nv + 1));
+        size = 8;
+        for (int v = 0; v < nv; v++) {
+            FieldList *fl = &ed->variants.items[v].fields;
+            voff[v] = xmalloc(sizeof(int) * (size_t)(fl->len + 1));
+            int s = 8;
+            if (ok) ok = lay_fields(fl, voff[v], &s, &managed);
+            if (s > size) size = s;
         }
-        off[f] = size;
-        size += ek == EK_BOOL ? 8 : elem_size(ek);
-        managed |= ek_rc(ek);
+    } else {
+        off = xmalloc(sizeof(int) * 2);
+        off[0] = 8;
+        int ek = elem_kind(t->elem);
+        if (ek < 0) ok = false;
+        else {
+            size = 8 + (ek == EK_BOOL ? 8 : elem_size(ek));
+            managed = ek_rc(ek);
+        }
     }
     SInfo *s = &sts.items[id];
     s->state = ok ? 1 : 2;
     s->size = size ? size : 8;
     s->managed = managed;
     s->off = off;
+    s->voff = voff;
+    s->nv = nv;
     return ok ? id : -1;
 }
 
 static bool is_struct(const Type *t) { return t && t->kind == TY_STRUCT && struct_id((Type *)t) >= 0; }
+static bool is_agg(const Type *t) { return struct_id((Type *)t) >= 0; } /* a struct, enum or optional */
+static bool is_opt(const Type *t) { return t && t->kind == TY_OPTIONAL && struct_id((Type *)t) >= 0; }
+static bool is_enum(const Type *t) { return t && t->kind == TY_ENUM && struct_id((Type *)t) >= 0; }
+static int mk_form(int mk);
 static SInfo *sinfo(const Type *t) { return &sts.items[struct_id((Type *)t)]; }
 static int field_off(const Type *t, int field) { return sinfo(t)->off[field]; }
 
@@ -226,7 +274,7 @@ static int elem_kind(const Type *t) {
     if (is_txt(t)) return EK_TXT;
     if (t && t->kind == TY_LIST && elem_kind(t->elem) >= 0) return EK_LIST;
     if (t && t->kind == TY_DICT && (is_int(t->key) || is_bool(t->key) || is_txt(t->key)) && elem_kind(t->elem) >= 0) return EK_DICT;
-    if (t && t->kind == TY_STRUCT) {
+    if (t && (t->kind == TY_STRUCT || t->kind == TY_ENUM || t->kind == TY_OPTIONAL)) {
         int id = struct_id((Type *)t);
         return id < 0 ? -1 : EK_STRUCT + id;
     }
@@ -248,9 +296,10 @@ static int mkind(const Type *t) {
     if (is_txt(t)) return MK_TXT;
     if (is_list(t)) return MK_LIST;
     if (is_dict(t)) return MK_DICT;
-    if (is_struct(t)) return MK_STRUCT + struct_id((Type *)t);
+    if (is_agg(t)) return MK_STRUCT + struct_id((Type *)t);
     return MK_NONE;
 }
+static int mk_form(int mk) { return mk >= MK_STRUCT ? sts.items[mk - MK_STRUCT].form : -1; }
 static int mk_size(int mk) { return mk == MK_TXT ? 24 : mk < MK_STRUCT ? 8 : sts.items[mk - MK_STRUCT].size; }
 static bool mk_rc(int mk) { return (mk > MK_NONE && mk < MK_STRUCT) || (mk >= MK_STRUCT && sts.items[mk - MK_STRUCT].managed); }
 static bool ek_rc(int ek) { return mk_rc(ek_mk(ek)); }
@@ -622,6 +671,10 @@ static TV gen_managed(N *g, Expr *e);
 static TV gen_managed_call(N *g, Expr *e);
 static TV gen_struct(N *g, Expr *e);
 static TV gen_construct(N *g, Expr *e);
+static TV gen_as_mk(N *g, Expr *e, int mk);
+static bool is_coalesce(Expr *e);
+static TV gen_coalesce(N *g, Expr *e);
+static void gen_coalesce_scalar(N *g, Expr *e);
 static void struct_compare(N *g, TokenKind op, Expr *l, Expr *r);
 static void dict_compare(N *g, TokenKind op, Expr *l, Expr *r);
 static bool gen_dict_builtin(N *g, Expr *e);
@@ -905,7 +958,7 @@ static void cond_jump(N *g, Expr *e, int label, bool when) {
                 emit(g, "j%s L%d", cc_of(op, when), label);
             } else if (is_flt(ot)) {
                 cmp_flt_jump(g, op, l, r, label, when);
-            } else if (is_txt(ot) || is_list(ot) || ((is_struct(ot) || is_dict(ot)) && (op == TOK_EQEQ || op == TOK_BANGEQ))) {
+            } else if (is_txt(ot) || is_list(ot) || ((is_agg(ot) || is_dict(ot)) && (op == TOK_EQEQ || op == TOK_BANGEQ))) {
                 if (is_txt(ot)) txt_compare(g, op, l, r);
                 else if (is_list(ot)) list_compare(g, op, l, r);
                 else if (is_dict(ot)) dict_compare(g, op, l, r);
@@ -986,6 +1039,10 @@ static void gen_int_binary(N *g, Expr *e) {
         gen_get_or_scalar(g, e);
         return;
     }
+    if (is_coalesce(e)) {
+        gen_coalesce_scalar(g, e);
+        return;
+    }
     Expr *l = e->as.binary.left, *r = e->as.binary.right;
     Type *ot = e->as.binary.operand_type;
     if ((is_cmp(op) && is_txt(ot)) || (op == TOK_IN && is_txt(r->type))) {
@@ -996,7 +1053,7 @@ static void gen_int_binary(N *g, Expr *e) {
         list_compare(g, op, l, r);
         return;
     }
-    if ((op == TOK_EQEQ || op == TOK_BANGEQ) && is_struct(ot)) {
+    if ((op == TOK_EQEQ || op == TOK_BANGEQ) && is_agg(ot)) {
         struct_compare(g, op, l, r);
         return;
     }
@@ -1194,6 +1251,10 @@ static void gen_flt(N *g, Expr *e) {
             gen_get_or_scalar(g, e);
             return;
         }
+        if (is_coalesce(e)) {
+            gen_coalesce_scalar(g, e);
+            return;
+        }
         if (is_int(ot) && op2 == TOK_SLASH) { /* int / int is a float */
             load2(g, l, r);
             emit(g, "test rcx, rcx");
@@ -1347,7 +1408,7 @@ static void pass_args(N *g, Expr **args, Type **types, const bool *var, int n, c
             continue;
         }
         if (mkind(types[i])) {
-            tv[i] = gen_managed(g, args[i]);
+            tv[i] = gen_as_mk(g, args[i], mkind(types[i]));
             for (int j = i + 1; j < n; j++) tv[i] = stable(g, tv[i], args[j]);
             continue;
         }
@@ -1553,6 +1614,11 @@ static bool add_piece(N *g, Pieces *ps, Expr *x, const char *spec, int *pushed, 
         return true;
     }
     if (mkind(x->type)) {
+        FormatSpec fs = {0, false, 0, -1};
+        if (spec && (!parse_format_spec(spec, &fs) || fs.precision >= 0) && is_agg(x->type)) {
+            unsupported(g, x->line, "a precision for %s values", x->type->name);
+            return false;
+        }
         TV tv = gen_managed(g, x);
         for (int j = 0; j < nlater; j++) tv = stable(g, tv, later[j]);
         Piece v = {2, NULL, 0, x, NULL, tv, spec};
@@ -1908,6 +1974,7 @@ static TV gen_txt(N *g, Expr *e) {
     case EX_INTERP: return gen_built_txt(g, x);
     case EX_BINARY: {
         if (is_get_or(x)) return gen_get_or(g, x);
+        if (is_coalesce(x)) return gen_coalesce(g, x);
         if (x->as.binary.op != TOK_PLUS) break;
         TV a = stable(g, gen_txt(g, x->as.binary.left), x->as.binary.right), b = gen_txt(g, x->as.binary.right);
         TV t = new_temp(g, MK_TXT);
@@ -1984,7 +2051,7 @@ static TV gen_dict(N *g, Expr *e);
 static TV gen_managed(N *g, Expr *e) {
     if (is_list(e->type)) return gen_list(g, e);
     if (is_dict(e->type)) return gen_dict(g, e);
-    if (is_struct(e->type)) return gen_struct(g, e);
+    if (is_agg(e->type)) return gen_struct(g, e);
     return gen_txt(g, e);
 }
 
@@ -2172,7 +2239,7 @@ typedef struct {
 static ElemVal elem_value(N *g, Expr *v, Type *et) {
     ElemVal r = {elem_kind(et), NULL, {0}, 0};
     if (ek_mk(r.ek)) {
-        r.tv = gen_managed(g, v);
+        r.tv = gen_as_mk(g, v, ek_mk(r.ek));
         own(g, r.tv);
         return r;
     }
@@ -2225,6 +2292,33 @@ static void replace_elem(N *g, ElemVal *v) {
         g->tmp--;
     }
     put_elem(g, v);
+}
+
+/* e as a value of managed kind mk: a T where a T? is wanted is wrapped
+   (has = 1, then the value), anything else is e itself. */
+static TV gen_as_mk(N *g, Expr *e, int mk) {
+    if (mk_form(mk) != FORM_OPT || e->type->kind == TY_OPTIONAL) return gen_managed(g, e);
+    Type *ot = sts.items[mk - MK_STRUCT].t;
+    TV t = new_temp(g, mk);
+    ElemVal ev = elem_value(g, e, ot->elem);
+    emit(g, "lea rax, %s", temp_addr_d(g, t.k, 8));
+    put_elem(g, &ev);
+    emit(g, "mov qword %s, 1", temp_addr(g, t.k));
+    return t;
+}
+
+/* Copy one value of kind ek from [r10] to [r11] (uses rax), then retain it. */
+static void copy_val(N *g, int ek) {
+    if (ek == EK_BOOL) {
+        emit(g, "movzx eax, byte [r10]");
+        emit(g, "mov byte [r11], al");
+        return;
+    }
+    copy_bytes(g, elem_size(ek));
+    if (ek_rc(ek)) {
+        emit(g, "mov rcx, r11");
+        call_retain(g, ek_mk(ek));
+    }
 }
 
 /* xs.append(v), and the hidden pushes of comprehensions: rax = the list
@@ -2334,7 +2428,7 @@ static bool gen_list_builtin(N *g, Expr *e) {
         TV o = gen_list(g, recv);
         int pushed = 0;
         if (ek_mk(ek)) {
-            TV v = gen_managed(g, a0);
+            TV v = gen_as_mk(g, a0, ek_mk(ek));
             tv_addr(g, o, "rcx");
             tv_addr(g, v, "rdx");
         } else {
@@ -2429,6 +2523,7 @@ static TV gen_list(N *g, Expr *e) {
     }
     case EX_BINARY: {
         if (is_get_or(x)) return gen_get_or(g, x);
+        if (is_coalesce(x)) return gen_coalesce(g, x);
         if (x->as.binary.op != TOK_PLUS) break;
         TV a = stable(g, gen_list(g, x->as.binary.left), x->as.binary.right), b = gen_list(g, x->as.binary.right);
         TV t = new_temp(g, MK_LIST);
@@ -2596,7 +2691,7 @@ static TV gen_get_or(N *g, Expr *e) {
     }
     emit(g, "jmp L%d", end);
     put_label(g, other);
-    TV b = gen_managed(g, e->as.binary.right);
+    TV b = gen_as_mk(g, e->as.binary.right, mk);
     give(g, b, F(g, "lea r11, %s", temp_addr(g, t.k)));
     put_label(g, end);
     return t;
@@ -2691,6 +2786,7 @@ static TV gen_dict(N *g, Expr *e) {
     }
     case EX_BINARY:
         if (is_get_or(e)) return gen_get_or(g, e);
+        if (is_coalesce(e)) return gen_coalesce(g, e);
         break;
     case EX_CALL: return gen_managed_call(g, e);
     default: break;
@@ -2782,14 +2878,137 @@ static TV gen_construct(N *g, Expr *e) {
     return t;
 }
 
+/* Shape.Circle(r) / Color.Red: a new temporary with the variant's number,
+   its fields filled in declaration order like a constructor's. */
+static TV gen_variant(N *g, Expr *e) {
+    int mk = mkind(e->type), id = mk - MK_STRUCT;
+    TV t = new_temp(g, mk);
+    if (e->kind == EX_CALL) {
+        int v = e->as.call.variant;
+        FieldList *fl = &e->as.call.enum_decl->variants.items[v].fields;
+        for (int f = 0; f < fl->len && !g->why; f++) {
+            Field *fd = &fl->items[f];
+            Expr *x = e->as.call.field_values && e->as.call.field_values[f] ? e->as.call.field_values[f] : fd->default_value;
+            if (!x) {
+                unsupported(g, e->line, "this variant");
+                return t;
+            }
+            ElemVal ev = elem_value(g, x, fd->type);
+            emit(g, "lea rax, %s", temp_addr_d(g, t.k, sts.items[id].voff[v][f]));
+            put_elem(g, &ev);
+        }
+        if (v) emit(g, "mov qword %s, %d", temp_addr(g, t.k), v);
+    } else if (e->as.field.field) {
+        emit(g, "mov qword %s, %d", temp_addr(g, t.k), e->as.field.field);
+    }
+    return t;
+}
+
+/* p?.f: none when p is none, else p's field f (as an optional) */
+static TV gen_safe_field(N *g, Expr *e) {
+    Expr *obj = e->as.field.object;
+    Type *st = obj->type->elem;
+    int mk = mkind(e->type);
+    if (!is_opt(obj->type) || !is_struct(st) || !mk) {
+        unsupported_expr(g, e);
+        return new_temp(g, MK_TXT);
+    }
+    TV o = gen_struct(g, obj);
+    TV t = new_temp(g, mk);
+    Type *ft = st->decl->fields.items[e->as.field.field].type;
+    int skip = new_label(g);
+    tv_addr(g, o, "r10");
+    emit(g, "cmp qword [r10], 0");
+    emit(g, "je L%d", skip);
+    emit(g, "add r10, %d", 8 + field_off(st, e->as.field.field));
+    if (ft->kind == TY_OPTIONAL) { /* the field is optional itself: p?.f is it */
+        emit(g, "lea r11, %s", temp_addr(g, t.k));
+        copy_val(g, elem_kind(ft));
+    } else {
+        emit(g, "lea r11, %s", temp_addr_d(g, t.k, 8));
+        copy_val(g, elem_kind(ft));
+        emit(g, "mov qword %s, 1", temp_addr(g, t.k));
+    }
+    put_label(g, skip);
+    return t;
+}
+
+/* d.get(k) as an optional value */
+static bool is_dict_get(Expr *e) {
+    return e->kind == EX_CALL && e->as.call.kind == CALL_BUILTIN && e->as.call.builtin == BI_GET && e->as.call.receiver &&
+           is_dict(e->as.call.receiver->type) && e->as.call.args.len == 1;
+}
+static void dict_find(N *g, Expr *get);
+static TV gen_dict_get(N *g, Expr *e) {
+    TV t = new_temp(g, mkind(e->type));
+    int skip = new_label(g);
+    dict_find(g, e);
+    emit(g, "test rax, rax");
+    emit(g, "jz L%d", skip);
+    emit(g, "mov r10, rax");
+    emit(g, "lea r11, %s", temp_addr_d(g, t.k, 8));
+    copy_val(g, elem_kind(e->as.call.receiver->type->elem));
+    emit(g, "mov qword %s, 1", temp_addr(g, t.k));
+    put_label(g, skip);
+    return t;
+}
+
+/* a ?? b (other than d.get(k) ?? b): a's value if it has one, else b */
+static bool is_coalesce(Expr *e) {
+    return e->kind == EX_BINARY && e->as.binary.op == TOK_QQ && !is_get_or(e) && is_opt(e->as.binary.left->type);
+}
+
+static TV gen_coalesce(N *g, Expr *e) {
+    int mk = mkind(e->type);
+    Expr *l = e->as.binary.left;
+    TV a = gen_struct(g, l);
+    TV t = new_temp(g, mk);
+    int other = new_label(g), end = new_label(g);
+    tv_addr(g, a, "r10");
+    emit(g, "cmp qword [r10], 0");
+    emit(g, "je L%d", other);
+    if (e->type->kind == TY_OPTIONAL) { /* both optional: a itself */
+        emit(g, "lea r11, %s", temp_addr(g, t.k));
+        copy_val(g, elem_kind(e->type));
+    } else {
+        emit(g, "add r10, 8");
+        emit(g, "lea r11, %s", temp_addr(g, t.k));
+        copy_val(g, elem_kind(e->type));
+    }
+    emit(g, "jmp L%d", end);
+    put_label(g, other);
+    TV b = gen_as_mk(g, e->as.binary.right, mk);
+    give(g, b, F(g, "lea r11, %s", temp_addr(g, t.k)));
+    put_label(g, end);
+    return t;
+}
+
+/* ... with an int, float or bool result: into rax / xmm0 */
+static void gen_coalesce_scalar(N *g, Expr *e) {
+    int other = new_label(g), end = new_label(g);
+    TV a = gen_struct(g, e->as.binary.left);
+    tv_addr(g, a, "rax");
+    emit(g, "cmp qword [rax], 0");
+    emit(g, "je L%d", other);
+    if (is_flt(e->type)) emit(g, "movsd xmm0, qword [rax+8]");
+    else if (is_bool(e->type)) emit(g, "movzx eax, byte [rax+8]");
+    else emit(g, "mov rax, qword [rax+8]");
+    emit(g, "jmp L%d", end);
+    put_label(g, other);
+    gen_as(g, e->as.binary.right, e->type);
+    put_label(g, end);
+}
+
 static TV gen_struct(N *g, Expr *e) {
     TV none = {TV_STATIC, 0, 0, false, MK_TXT, 0};
     if (g->why) return none;
-    if (!is_struct(e->type)) {
+    if (!is_agg(e->type)) {
         unsupported_expr(g, e);
         return none;
     }
     switch (e->kind) {
+    case EX_NONE: return new_temp(g, mkind(e->type)); /* all zero */
+    case EX_SAFE_FIELD: return gen_safe_field(g, e);
     case EX_NAME: {
         RefKind ref = e->as.name.ref;
         if (ref == REF_FIELD) return field_tv(g, e);
@@ -2798,6 +3017,7 @@ static TV gen_struct(N *g, Expr *e) {
         break;
     }
     case EX_FIELD:
+        if (e->as.field.variant_of) return gen_variant(g, e);
         if (is_field(e)) return field_tv(g, e);
         break;
     case EX_INDEX:
@@ -2807,34 +3027,51 @@ static TV gen_struct(N *g, Expr *e) {
         }
         break;
     case EX_COND: {
-        TV t = new_temp(g, mkind(e->type));
+        int mk = mkind(e->type);
+        TV t = new_temp(g, mk);
         int f = new_label(g), end = new_label(g);
         cond_jump(g, e->as.cond.cond, f, false);
-        TV a = gen_struct(g, e->as.cond.then);
+        TV a = gen_as_mk(g, e->as.cond.then, mk);
         give(g, a, F(g, "lea r11, %s", temp_addr(g, t.k)));
         emit(g, "jmp L%d", end);
         put_label(g, f);
-        TV b = gen_struct(g, e->as.cond.els);
+        TV b = gen_as_mk(g, e->as.cond.els, mk);
         give(g, b, F(g, "lea r11, %s", temp_addr(g, t.k)));
         put_label(g, end);
         return t;
     }
     case EX_BINARY:
         if (is_get_or(e)) return gen_get_or(g, e);
+        if (is_coalesce(e)) return gen_coalesce(g, e);
         break;
-    case EX_CALL: return gen_managed_call(g, e);
+    case EX_CALL:
+        if (e->as.call.kind == CALL_VARIANT) return gen_variant(g, e);
+        if (is_dict_get(e)) return gen_dict_get(g, e);
+        return gen_managed_call(g, e);
     default: break;
     }
     unsupported_expr(g, e);
     return none;
 }
 
-/* a == b / a != b for structs: field by field, in the runtime */
+/* a == b / a != b for structs, enums and optionals: in the runtime, by the
+   type's descriptor. x == none just looks at x's first word; a T compared
+   with a T? is wrapped first. */
 static void struct_compare(N *g, TokenKind op, Expr *l, Expr *r) {
-    TV a = stable(g, gen_struct(g, l), r), b = gen_struct(g, r);
+    Type *ot = l->type->kind == TY_OPTIONAL ? l->type : r->type;
+    int mk = mkind(ot);
+    if (l->kind == EX_NONE || r->kind == EX_NONE) {
+        TV a = gen_struct(g, l->kind == EX_NONE ? r : l);
+        tv_addr(g, a, "rax");
+        emit(g, "cmp qword [rax], 0");
+        emit(g, "set%s al", op == TOK_EQEQ ? "e" : "ne");
+        emit(g, "movzx eax, al");
+        return;
+    }
+    TV a = stable(g, gen_as_mk(g, l, mk), r), b = gen_as_mk(g, r, mk);
     tv_addr(g, a, "rcx");
     tv_addr(g, b, "rdx");
-    kind_to(g, "r8", elem_kind(l->type));
+    kind_to(g, "r8", mk - MK_STRUCT + EK_STRUCT);
     emit(g, "call msrn_val_eq");
     if (op == TOK_BANGEQ) emit(g, "xor eax, 1");
 }
@@ -2850,7 +3087,7 @@ static bool mentions(Expr *e, Local *l);
    get +1), then the old value is released, then the new one is copied in.
    In that order, s = s and xs = xs + [1] are both right. */
 static void store_managed(N *g, Home *h, Expr *e) {
-    TV v = gen_managed(g, e);
+    TV v = gen_as_mk(g, e, h->mk);
     if (g->why) return;
     own(g, v);
     if (mk_rc(h->mk)) {
@@ -2919,7 +3156,9 @@ static bool has_call(Expr *e) {
     case EX_FLOAT:
     case EX_BOOL:
     case EX_STRING:
+    case EX_NONE:
     case EX_NAME: return false;
+    case EX_SAFE_FIELD: return has_call(e->as.field.object);
     case EX_UNARY: return has_call(e->as.unary.operand);
     case EX_BINARY: return has_call(e->as.binary.left) || has_call(e->as.binary.right);
     case EX_COND: return has_call(e->as.cond.cond) || has_call(e->as.cond.then) || has_call(e->as.cond.els);
@@ -3088,7 +3327,8 @@ static bool mentions(Expr *e, Local *l) {
     case EX_BINARY: return mentions(e->as.binary.left, l) || mentions(e->as.binary.right, l);
     case EX_COND: return mentions(e->as.cond.cond, l) || mentions(e->as.cond.then, l) || mentions(e->as.cond.els, l);
     case EX_INDEX: return mentions(e->as.index.object, l) || mentions(e->as.index.index, l);
-    case EX_FIELD: return mentions(e->as.field.object, l);
+    case EX_FIELD:
+    case EX_SAFE_FIELD: return e->as.field.object && mentions(e->as.field.object, l);
     case EX_RANGE: return mentions(e->as.range.lo, l) || mentions(e->as.range.hi, l);
     case EX_INTERP:
         for (int i = 0; i < e->as.interp.parts.len; i++)
@@ -3106,7 +3346,7 @@ static bool mentions(Expr *e, Local *l) {
 /* Does computing e make txt temporaries? */
 static bool makes_txt(Expr *e) {
     if (!e) return false;
-    if (mkind(e->type) && e->kind != EX_STRING && e->kind != EX_NAME) return true;
+    if (mkind(e->type) && e->kind != EX_STRING && e->kind != EX_NAME && e->kind != EX_NONE) return true;
     switch (e->kind) {
     case EX_UNARY: return makes_txt(e->as.unary.operand);
     case EX_BINARY: return makes_txt(e->as.binary.left) || makes_txt(e->as.binary.right);
@@ -3346,7 +3586,7 @@ static void release_all_for_return(N *g) {
 static void gen_return(N *g, Stmt *s) {
     Expr *v = s->as.ret.value;
     if (v && mkind(g->fn->ret)) { /* into the caller's result temporary */
-        TV r = gen_managed(g, v);
+        TV r = gen_as_mk(g, v, mkind(g->fn->ret));
         give(g, r, F(g, "mov r11, qword [rbp-%d]", g->out_off));
     } else if (v) {
         if (!is_scalar(g->fn->ret)) {
@@ -3357,6 +3597,102 @@ static void gen_return(N *g, Stmt *s) {
     }
     release_all_for_return(g);
     emit(g, "jmp L%d", g->ret_label);
+}
+
+/* A name bound to a value inside another one (if p: / a match pattern):
+   the value of kind ek at [base + disp]. Scalars are copied into the name's
+   home; anything else is borrowed (the home holds its address). */
+static void bind_value(N *g, Home *h, const char *base, int disp, int ek) {
+    if (h->mk) {
+        emit(g, "lea rax, [%s+%d]", base, disp);
+        emit(g, "mov %s, rax", home_op(g, h));
+    } else if (ek == EK_FLOAT) {
+        emit(g, "movsd xmm0, qword [%s+%d]", base, disp);
+        emit(g, "movsd %s, xmm0", home_op(g, h));
+    } else if (ek == EK_BOOL) {
+        emit(g, "movzx eax, byte [%s+%d]", base, disp);
+        emit(g, "mov %s, rax", home_op(g, h));
+    } else {
+        emit(g, "mov rax, qword [%s+%d]", base, disp);
+        emit(g, "mov %s, rax", home_op(g, h));
+    }
+}
+
+/* match: the subject is copied into a home of the statement's own (the arms
+   may change the variable it came from), then compared with each arm's
+   patterns in order, like the C backend's if / else chain. A variant
+   pattern's names are bound to the fields of that copy. */
+static void gen_match(N *g, Stmt *s) {
+    Expr *subj = s->as.match.subject;
+    Type *t = subj->type;
+    Home *h = home_of(g, &s->as.match.subject);
+    if (!h || !(is_enum(t) || is_intlike(t) || is_txt(t))) {
+        unsupported(g, s->line, "match on %s", t->name);
+        return;
+    }
+    int mark = g->tt;
+    store(g, h, subj);
+    release_temps(g, mark);
+    int end = new_label(g);
+    for (int a = 0; a < s->as.match.arms.len && !g->why; a++) {
+        MatchArm *arm = &s->as.match.arms.items[a];
+        int body = new_label(g), next = new_label(g);
+        for (int k = 0; k < arm->patterns.len; k++) {
+            Pattern *p = &arm->patterns.items[k];
+            if (p->kind == PAT_WILD) {
+                emit(g, "jmp L%d", body);
+            } else if (p->kind == PAT_VARIANT) {
+                emit(g, "cmp qword [rbp-%d], %d", h->off, p->variant_index);
+                emit(g, "je L%d", body);
+            } else if (is_txt(t)) {
+                int m = g->tt;
+                TV lit = gen_txt(g, p->literal);
+                emit(g, "lea rcx, [rbp-%d]", h->off);
+                tv_addr(g, lit, "rdx");
+                emit(g, "call msrn_txt_eq");
+                release_temps(g, m);
+                emit(g, "test rax, rax");
+                emit(g, "jnz L%d", body);
+            } else {
+                int64_t v;
+                const char *x = home_op(g, h);
+                if (lit_int(p->literal, &v) && fits32(v)) {
+                    emit(g, "cmp %s, %lld", x, (long long)v);
+                } else {
+                    gen_int(g, p->literal);
+                    emit(g, "cmp %s, rax", x);
+                }
+                emit(g, "je L%d", body);
+            }
+        }
+        emit(g, "jmp L%d", next);
+        put_label(g, body);
+        if (is_enum(t) && arm->patterns.len == 1 && arm->patterns.items[0].kind == PAT_VARIANT) {
+            Pattern *p = &arm->patterns.items[0];
+            Variant *var = &t->enum_decl->variants.items[p->variant_index];
+            SInfo *si = sinfo(t);
+            for (int b = 0; b < p->bind_locals.len; b++) {
+                Local *l = p->bind_locals.items[b];
+                if (!l) continue;
+                Home *bh = home_of(g, l);
+                if (!bh) {
+                    unsupported(g, p->line, "binding values of type %s", l->type->name);
+                    return;
+                }
+                emit(g, "lea r10, [rbp-%d]", h->off);
+                bind_value(g, bh, "r10", si->voff[p->variant_index][b], elem_kind(var->fields.items[b].type));
+            }
+        }
+        gen_block(g, &arm->body);
+        emit(g, "jmp L%d", end);
+        put_label(g, next);
+    }
+    put_label(g, end);
+    if (h->mk && mk_rc(h->mk)) { /* the copy is done with */
+        emit(g, "lea rcx, [rbp-%d]", h->off);
+        call_release(g, h->mk);
+        for (int k = 0; k < mk_size(h->mk); k += 8) emit(g, "mov qword [rbp-%d], 0", h->off - k);
+    }
 }
 
 static void gen_stmt_inner(N *g, Stmt *s) {
@@ -3378,12 +3714,18 @@ static void gen_stmt_inner(N *g, Stmt *s) {
     case ST_IF: {
         int end = new_label(g), n = s->as.if_.conds.len;
         for (int i = 0; i < n; i++) {
-            if (s->as.if_.narrowed.len > i && s->as.if_.narrowed.items[i]) {
-                unsupported(g, s->line, "optionals");
-                return;
-            }
             int next = new_label(g);
             cond_stmt(g, s->as.if_.conds.items[i], next, false);
+            Local *nl = s->as.if_.narrowed.len > i ? s->as.if_.narrowed.items[i] : NULL;
+            if (nl) { /* if p: inside, p is p's value (borrowed; p can't change there) */
+                Home *nh = home_of(g, nl), *oh = home_of(g, nl->narrowed_from);
+                if (!nh || !oh) {
+                    unsupported(g, s->line, "optionals of type %s", nl->type->name);
+                    return;
+                }
+                home_addr(g, oh, "rax");
+                bind_value(g, nh, "rax", 8, elem_kind(nl->type));
+            }
             gen_block(g, &s->as.if_.blocks.items[i]);
             if (i < n - 1 || s->as.if_.has_else) emit(g, "jmp L%d", end);
             put_label(g, next);
@@ -3415,7 +3757,7 @@ static void gen_stmt_inner(N *g, Stmt *s) {
         g->unsafe = was;
         return;
     }
-    case ST_MATCH: unsupported(g, s->line, "match"); return;
+    case ST_MATCH: gen_match(g, s); return;
     case ST_RAISE: unsupported(g, s->line, "raise"); return;
     case ST_UNPACK: unsupported(g, s->line, "unpacking"); return;
     case ST_DEFER: unsupported(g, s->line, "defer"); return;
@@ -3484,7 +3826,10 @@ static void scan_expr(N *g, Expr *e) {
         scan_expr(g, e->as.index.object);
         scan_expr(g, e->as.index.index);
         return;
-    case EX_FIELD: scan_expr(g, e->as.field.object); return;
+    case EX_FIELD:
+    case EX_SAFE_FIELD:
+        if (e->as.field.object) scan_expr(g, e->as.field.object);
+        return;
     case EX_RANGE:
         scan_expr(g, e->as.range.lo);
         scan_expr(g, e->as.range.hi);
@@ -3509,6 +3854,13 @@ static void scan_expr(N *g, Expr *e) {
     }
 }
 
+/* A name bound inside a value (see bind_value): managed ones hold an address. */
+static void add_bound(N *g, Local *l) {
+    add_home(g, l, l->type);
+    Home *h = home_of(g, l);
+    if (h && h->mk) h->ptr = true;
+}
+
 static void scan_stmt(N *g, Stmt *s) {
     double w = g->weight;
     switch (s->kind) {
@@ -3526,9 +3878,23 @@ static void scan_stmt(N *g, Stmt *s) {
     case ST_IF:
         for (int i = 0; i < s->as.if_.conds.len; i++) {
             scan_expr(g, s->as.if_.conds.items[i]);
+            if (i < s->as.if_.narrowed.len && s->as.if_.narrowed.items[i]) add_bound(g, s->as.if_.narrowed.items[i]);
             scan_block(g, &s->as.if_.blocks.items[i]);
         }
         scan_block(g, &s->as.if_.else_block);
+        break;
+    case ST_MATCH:
+        add_home(g, &s->as.match.subject, s->as.match.subject->type);
+        scan_expr(g, s->as.match.subject);
+        for (int a = 0; a < s->as.match.arms.len; a++) {
+            MatchArm *arm = &s->as.match.arms.items[a];
+            for (int k = 0; k < arm->patterns.len; k++) {
+                Pattern *p = &arm->patterns.items[k];
+                for (int b = 0; b < p->bind_locals.len; b++)
+                    if (p->bind_locals.items[b]) add_bound(g, p->bind_locals.items[b]);
+            }
+            scan_block(g, &arm->body);
+        }
         break;
     case ST_WHILE:
         g->weight = w * 8 > 1e12 ? 1e12 : w * 8;
@@ -3749,13 +4115,23 @@ static const char *RUNTIME_FNS[] = {
     "msrn_dict_find",
 };
 
+static void sd_field(N *g, StrBuf *sd, int off, int ek, const char *name) {
+    int s = str_index(g, name, (int)strlen(name));
+    if (ek >= EK_STRUCT) sb_printf(sd, "    dq %d, SD%d, S%d, %d\n", off, ek - EK_STRUCT, s, (int)strlen(name));
+    else sb_printf(sd, "    dq %d, %d, S%d, %d\n", off, ek, s, (int)strlen(name));
+}
+
 char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **why) {
     N g0 = {0};
     N *g = &g0;
     g->arena = arena;
     g->o = opts;
     *why = NULL;
-    for (int i = 0; i < sts.len; i++) free(sts.items[i].off);
+    for (int i = 0; i < sts.len; i++) {
+        free(sts.items[i].off);
+        for (int v = 0; sts.items[i].voff && v < sts.items[i].nv; v++) free(sts.items[i].voff[v]);
+        free(sts.items[i].voff);
+    }
     sts.len = 0;
 
     if (m->main && m->main->ret && m->main->ret->kind != TY_VOID && !is_int(m->main->ret)) {
@@ -3801,22 +4177,45 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         sb_printf(&a, "SX%d:\n    lea rdx, [rel SD%d]\n    jmp msrn_val_release\n", i, i);
     }
 
-    /* struct descriptors for the runtime: size, field count, whether it
-       holds references, name; then per field its offset, kind, name */
+    /* descriptors for the runtime: size, form, field count, whether it
+       holds references, name; then per field its offset, kind, name. An
+       enum's "fields" are its variants, each pointing at a descriptor of its
+       own (form FORM_VARIANT, named Enum.Variant); an optional's one field is
+       the value at 8. */
     StrBuf sd = {0};
     for (int i = 0; i < sts.len; i++) {
         SInfo *si = &sts.items[i];
         if (si->state != 1) continue;
+        if (si->form == FORM_OPT) {
+            sb_printf(&sd, "SD%d: dq %d, %d, 1, %d, S%d, 0\n", i, si->size, FORM_OPT, si->managed ? 1 : 0, str_index(g, "", 0));
+            sd_field(g, &sd, 8, elem_kind(si->t->elem), "");
+            continue;
+        }
+        if (si->form == FORM_ENUM) {
+            EnumDecl *ed = si->t->enum_decl;
+            sb_printf(&sd, "SD%d: dq %d, %d, %d, %d, S%d, %d\n", i, si->size, FORM_ENUM, si->nv, si->managed ? 1 : 0,
+                      str_index(g, ed->name, (int)strlen(ed->name)), (int)strlen(ed->name));
+            for (int v = 0; v < si->nv; v++) {
+                const char *vn = ed->variants.items[v].name;
+                sb_printf(&sd, "    dq 0, SD%d_%d, S%d, %d\n", i, v, str_index(g, vn, (int)strlen(vn)), (int)strlen(vn));
+            }
+            for (int v = 0; v < si->nv; v++) {
+                FieldList *fl = &ed->variants.items[v].fields;
+                const char *full = F(g, "%s.%s", ed->name, ed->variants.items[v].name);
+                bool managed = false;
+                for (int f = 0; f < fl->len; f++) managed |= ek_rc(elem_kind(fl->items[f].type));
+                sb_printf(&sd, "SD%d_%d: dq %d, %d, %d, %d, S%d, %d\n", i, v, si->size, FORM_VARIANT, fl->len, managed ? 1 : 0,
+                          str_index(g, full, (int)strlen(full)), (int)strlen(full));
+                for (int f = 0; f < fl->len; f++)
+                    sd_field(g, &sd, si->voff[v][f], elem_kind(fl->items[f].type), fl->items[f].name);
+            }
+            continue;
+        }
         StructDecl *d = si->t->decl;
         int nm = str_index(g, d->name, (int)strlen(d->name));
-        sb_printf(&sd, "SD%d: dq %d, %d, %d, S%d, %d\n", i, si->size, d->fields.len, si->managed ? 1 : 0, nm, (int)strlen(d->name));
-        for (int f = 0; f < d->fields.len; f++) {
-            Field *fd = &d->fields.items[f];
-            int ek = elem_kind(fd->type);
-            int fn = str_index(g, fd->name, (int)strlen(fd->name));
-            if (ek >= EK_STRUCT) sb_printf(&sd, "    dq %d, SD%d, S%d, %d\n", si->off[f], ek - EK_STRUCT, fn, (int)strlen(fd->name));
-            else sb_printf(&sd, "    dq %d, %d, S%d, %d\n", si->off[f], ek, fn, (int)strlen(fd->name));
-        }
+        sb_printf(&sd, "SD%d: dq %d, %d, %d, %d, S%d, %d\n", i, si->size, FORM_STRUCT, d->fields.len, si->managed ? 1 : 0, nm,
+                  (int)strlen(d->name));
+        for (int f = 0; f < d->fields.len; f++) sd_field(g, &sd, si->off[f], elem_kind(d->fields.items[f].type), d->fields.items[f].name);
     }
 
     sb_puts(&a, "\nsection .rdata rdata align=16\n");

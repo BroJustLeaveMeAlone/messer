@@ -994,7 +994,11 @@ of themselves, struct parameters, `var` struct parameters and results); dicts wi
 `bool` or `txt` keys and any of these as values (literals, comprehensions,
 `d[k]`, `d[k] = v`, `d[k] += v`, nested like `d[k][i] = v`, `in`, `==`,
 `len`, `keys`/`values`/`remove`/`clear`/`contains`, `for k in d`, and
-`d.get(k) ?? default`);
+`d.get(k)`); enums with or without data (`Shape.Circle(2.0)`, `Color.Red`,
+`==`, printing, enums in lists, dicts and fields, enums holding lists of
+themselves) and `match` on enums, ints, bools and text (bindings, `_`,
+`A | B`, literal patterns); optionals of any of these (`none`, `if p:`
+unwrapping, `?.`, `??`, `== none`, `T?` parameters, fields and results);
 functions (recursion, text and list parameters and results,
 default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
@@ -1002,7 +1006,7 @@ every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
 `assert`, `int()`/`float()`, and the `math` functions.
 
-**Not yet:** enums, optionals (other than `d.get(k) ?? x`), `d.items()`, errors, tuples, lambdas, interfaces,
+**Not yet:** `d.items()`, errors, tuples, lambdas, interfaces,
 `i8`-`u64`/`f32` (also as struct fields), `var` number parameters, the `text`
 module. Using one
 stops the build with a clear message (`the native backend can't compile values

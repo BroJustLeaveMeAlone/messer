@@ -108,22 +108,31 @@ int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
 
 enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT };
 
-/* A kind is one of the numbers above, or the address of a struct's
-   descriptor (made by the compiler in read-only data): the struct's size,
-   its fields in declaration order, whether any of them holds references. */
+/* A kind is one of the numbers above, or the address of a descriptor made by
+   the compiler in read-only data: the value's size, its form, its fields,
+   whether any of them holds references.
+    - a struct: its fields in declaration order
+    - an enum: the variant's number is the value's first word; f[v].kind is
+      variant v's own descriptor (form SD_VARIANT, named Enum.Variant, with
+      that variant's fields at their offsets in the whole value)
+    - an optional T?: the first word is 1 when it has a value, which is f[0]
+      (at 8) */
+enum { SD_STRUCT, SD_ENUM, SD_OPT, SD_VARIANT };
 typedef struct {
     int64_t off, kind;
     const char *name;
     int64_t name_len;
 } SField;
 typedef struct {
-    int64_t size, nfields, managed;
+    int64_t size, form, nfields, managed;
     const char *name;
     int64_t name_len;
     SField f[];
 } SDesc;
 #define IS_SD(k) ((uint64_t)(k) > 255)
 #define SD_OF(k) ((const SDesc *)(intptr_t)(k))
+#define TAG(p) (*(const int64_t *)(p))
+#define VARIANT(d, p) SD_OF((d)->f[TAG(p)].kind)
 
 typedef struct NL {
     int64_t rc, len, cap, kind;
@@ -150,7 +159,11 @@ static void ev_retain(int64_t k, void *p) {
         nd_retain(*(ND **)p);
     } else if (IS_SD(k) && SD_OF(k)->managed) {
         const SDesc *d = SD_OF(k);
-        for (int64_t i = 0; i < d->nfields; i++) ev_retain(d->f[i].kind, (char *)p + d->f[i].off);
+        if (d->form == SD_ENUM) ev_retain(d->f[TAG(p)].kind, p);
+        else if (d->form == SD_OPT) {
+            if (TAG(p)) ev_retain(d->f[0].kind, (char *)p + 8);
+        } else
+            for (int64_t i = 0; i < d->nfields; i++) ev_retain(d->f[i].kind, (char *)p + d->f[i].off);
     }
 }
 static void ev_release(int64_t k, void *p) {
@@ -162,7 +175,11 @@ static void ev_release(int64_t k, void *p) {
         msrn_dict_release((ND **)p);
     } else if (IS_SD(k) && SD_OF(k)->managed) {
         const SDesc *d = SD_OF(k);
-        for (int64_t i = 0; i < d->nfields; i++) ev_release(d->f[i].kind, (char *)p + d->f[i].off);
+        if (d->form == SD_ENUM) ev_release(d->f[TAG(p)].kind, p);
+        else if (d->form == SD_OPT) {
+            if (TAG(p)) ev_release(d->f[0].kind, (char *)p + 8);
+        } else
+            for (int64_t i = 0; i < d->nfields; i++) ev_release(d->f[i].kind, (char *)p + d->f[i].off);
     }
 }
 
@@ -353,6 +370,8 @@ int64_t msrn_list_eq(NL **x, NL **y);
 static bool ev_eq(int64_t k, const void *a, const void *b) {
     if (IS_SD(k)) {
         const SDesc *d = SD_OF(k);
+        if (d->form == SD_ENUM) return TAG(a) == TAG(b) && ev_eq(d->f[TAG(a)].kind, a, b);
+        if (d->form == SD_OPT) return TAG(a) == TAG(b) && (!TAG(a) || ev_eq(d->f[0].kind, (const char *)a + 8, (const char *)b + 8));
         for (int64_t i = 0; i < d->nfields; i++)
             if (!ev_eq(d->f[i].kind, (const char *)a + d->f[i].off, (const char *)b + d->f[i].off)) return false;
         return true;
@@ -389,9 +408,19 @@ static void nl_repr(msr_sb *sb, NL *b);
 
 /* a value as print shows it inside a list or struct (txt quoted) */
 static void ev_repr(msr_sb *sb, int64_t k, const void *p) {
-    if (IS_SD(k)) { /* Point(x=1, y=2) */
+    if (IS_SD(k)) { /* Point(x=1, y=2), Shape.Circle(r=2.0), Color.Red, none */
         const SDesc *d = SD_OF(k);
+        if (d->form == SD_ENUM) {
+            ev_repr(sb, d->f[TAG(p)].kind, p);
+            return;
+        }
+        if (d->form == SD_OPT) {
+            if (TAG(p)) ev_repr(sb, d->f[0].kind, (const char *)p + 8);
+            else msr_sb_cstr(sb, "none");
+            return;
+        }
         msr_sb_putn(sb, d->name, d->name_len);
+        if (d->form == SD_VARIANT && d->nfields == 0) return;
         msr_sb_putc(sb, '(');
         for (int64_t i = 0; i < d->nfields; i++) {
             if (i) msr_sb_cstr(sb, ", ");
@@ -421,7 +450,16 @@ static void nl_repr(msr_sb *sb, NL *b) {
     msr_sb_putc(sb, ']');
 }
 void msrn_put_list(NL **l) { nl_repr(&msrn_line, *l); }
-void msrn_put_val(const void *p, int64_t k) { ev_repr(&msrn_line, k, p); }
+/* print(x): like inside a list, except that text (also an optional's) is
+   written as it is, not quoted */
+void msrn_put_val(const void *p, int64_t k) {
+    while (IS_SD(k) && SD_OF(k)->form == SD_OPT && TAG(p)) {
+        k = SD_OF(k)->f[0].kind;
+        p = (const char *)p + 8;
+    }
+    if (k == EK_TXT) msr_sb_txt(&msrn_line, *(const T *)p);
+    else ev_repr(&msrn_line, k, p);
+}
 
 int64_t msrn_list_sum_i64(NL **l, int64_t line) {
     NL *b = *l;

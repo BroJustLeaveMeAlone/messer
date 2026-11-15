@@ -5,6 +5,16 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, sixth slice: enums and optionals. Enums with or without
+  data (constructors, `Color.Red`, `==`, printing, in lists, dicts and
+  fields, enums holding lists of themselves), `match` on enums, ints, bools
+  and text (bindings, `_`, `A | B`, literals; the matched value is a copy,
+  so an arm may reassign the variable), and optionals of every supported
+  type: `none`, `if p:` unwrapping, `?.`, `??` (also chained), `== none`,
+  comparisons with plain values, optional parameters, fields, elements and
+  results, `d.get(k)` as a value. Both reuse the struct layout and runtime
+  descriptors with a tag word in front. New test `native_enums.msr`; the
+  `enums.msr` and `optionals.msr` tests now also run natively
 - Native backend, fifth slice: dicts with `int`, `bool` or `txt` keys and
   any supported value (numbers, text, lists, structs, dicts). Literals and
   comprehensions, `d[k]`, `d[k] = v`, compound updates, nested places

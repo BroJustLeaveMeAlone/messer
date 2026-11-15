@@ -31,7 +31,7 @@ executable that depends only on the C standard library.
 | `src/check.c` | Names, types, inference, mutability, exhaustiveness. Annotates the tree. |
 | `src/consteval.c` | Runs every `const` at compile time (a small interpreter) and stores the result. |
 | `src/codegen.c` | Checked tree → C, including every memory retain/release. |
-| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; the scalar core so far). |
+| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals so far). |
 | `src/process.c` | Running gcc and programs (Windows and POSIX), temp files. |
 | `src/common.c` | Arena allocator, growable arrays, string builder, interning, diagnostics. |
 | `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics. |
@@ -599,7 +599,46 @@ slot).
 - `for k in d` loops over a snapshot; `msrn_dict_next` skips removed entries
   and hands back the key's address.
 - `d.get(k) ?? x` is compiled as one lookup (`msrn_dict_find`, NULL when
-  missing) and `x` only when needed; other optionals aren't supported yet.
+  missing) and `x` only when needed; `d.get(k)` alone fills an optional.
+
+**Enums and optionals** share the struct registry (`struct_id`, `MK_STRUCT +
+i`, `EK_STRUCT + i`), so copying, retaining, releasing, comparing and
+printing them, and keeping them in lists, dicts and fields, is the struct
+code. `SInfo.form` says which layout an entry has:
+- an enum (`FORM_ENUM`) is the variant's number in the first 8 bytes, then
+  that variant's fields from byte 8 (`voff[v][f]`); variants overlap, the
+  size is the largest. Its descriptor's "fields" are the variants, each
+  pointing at a descriptor of its own (`SD<i>_<v>`, form `FORM_VARIANT`,
+  named `Shape.Circle`, field offsets counted from the enum's start), so the
+  runtime retains, compares or prints the variant the first word names.
+- an optional `T?` (`FORM_OPT`) is 1 or 0 in the first 8 bytes, then the
+  `T` at 8. All zero is `none`, so `none` is just an empty temporary.
+
+Descriptors start `size, form, nfields, managed, name, name_len`; the
+runtime's `ev_retain` / `ev_release` / `ev_eq` / `ev_repr` switch on the form.
+`msrn_put_val` prints an optional's text unquoted at the top level, as the C
+backend does.
+- **Wrapping.** A `T` where a `T?` is wanted gets no node from the checker;
+  `gen_as_mk` wraps it (a new temporary: the value at 8, then 1) wherever a
+  value meets its destination's type: `elem_value` (list elements, fields,
+  dict values, constructor and variant fields), stores to locals, arguments,
+  returns, both branches of `a if c else b`, the right side of `??`, and the
+  other side of `opt == v`.
+- **`x == none`** compares x's first word; other comparisons go to
+  `msrn_val_eq` with the type's descriptor.
+- **`a ?? b`** (`gen_coalesce`, `gen_coalesce_scalar`) tests a's first word,
+  copies the value at 8 (or all of `a` when the result is optional too), and
+  computes `b` only when needed. **`p?.f`** gives none or the field, wrapped
+  unless the field is optional already.
+- **`if p:`** gives the narrowed local the checker made a home of its own,
+  filled after the test (`bind_value`): a number is copied, anything else is
+  borrowed (the home holds the address of p's value; p can't change inside).
+- **`match`** copies the subject into a home of the statement's own
+  (`&s->as.match.subject`), since an arm may assign to the matched variable,
+  then tests each arm's patterns in order: a variant compares the first
+  word, a literal compares like `==`. Pattern names are bound like `if p:`,
+  to fields of that copy, which is released when the match ends (a `break`
+  or `return` inside leaves it to the next store or the function's end).
 
 **Compound assignment to an element or field** (`xs[i] += v`) reads the
 target again for the old value; when `v` contains a call, it is computed
@@ -617,7 +656,7 @@ the C backend's.
 **Testing.** `messer test tests/programs --native` (`make test-native`, part
 of `make test`) runs every test it can compile and skips the rest.
 `tests/programs/native_scalars.msr`, `native_text.msr`, `native_lists.msr`,
-`native_structs.msr` and `native_dicts.msr` exercise the corners and give the same output with
+`native_structs.msr`, `native_dicts.msr` and `native_enums.msr` exercise the corners and give the same output with
 both backends, in debug and release.
 
 ---

@@ -1,0 +1,206 @@
+# Enums and optionals, written to stress the native backend (phase 6):
+# payloads that hold references (text, lists, structs, other enums), copies
+# that share until changed, match (bindings, literals, break / continue /
+# return inside arms, the matched variable changed inside an arm), optionals
+# of every kind, ?. and ??, unwrapping with if. Every line must print the
+# same with and without --native, and nothing may leak.
+
+struct Pos:
+    x: int
+    y: int
+
+enum Cmd:
+    Move(to: Pos, speed: float)
+    Say(text: txt, loud: bool)
+    Batch(items: list[Cmd])
+    Wait
+    Quit
+
+enum Tree:
+    Leaf(value: int)
+    Node(kids: list[Tree], tag: txt)
+
+struct Unit:
+    name: txt
+    order: Cmd = Cmd.Wait
+    target: Pos? = none
+    nick: txt? = none
+    boss: Unit2? = none
+
+struct Unit2:
+    title: txt
+    rank: int? = none
+
+fn describe(c: Cmd) -> txt:
+    match c:
+        Move(p, s): return "move to {p.x},{p.y} at {s}"
+        Say(t, loud):
+            if loud:
+                return t.upper() + "!"
+            return t
+        Batch(items):
+            var parts: list[txt] = []
+            for it in items:
+                parts.append(describe(it))
+            return "[" + txt(len(parts)) + ": " + txt(parts) + "]"
+        Wait | Quit: return "idle"
+
+fn total(t: Tree) -> int:
+    match t:
+        Leaf(v): return v
+        Node(kids, _):
+            var s = 0
+            for k in kids:
+                s += total(k)
+            return s
+
+fn first_say(cmds: list[Cmd]) -> txt?:
+    for c in cmds:
+        match c:
+            Say(t, _): return t
+            Quit: return none
+            _: continue
+    return none
+
+fn half(n: int) -> int?:
+    if n % 2 == 0:
+        return n // 2
+    return none
+
+fn pick(a: Pos?, b: Pos?) -> Pos:
+    return a ?? b ?? Pos(-1, -1)
+
+fn grade(score: int) -> txt:
+    var out = ""
+    match score // 10:
+        10 | 9: out = "A"
+        8: out = "B"
+        -1: out = "neg"
+        _: out = "C"
+    return out
+
+# ---- enums with references inside: copies share until changed ----
+var a = Cmd.Say("hello", false)
+var b = a
+a = Cmd.Batch([b, Cmd.Move(Pos(1, 2), 0.5), Cmd.Quit])
+var c = a
+print(describe(a), describe(b), a == c, a != b, b == Cmd.Say("hello", false))
+print(a)
+print(c, Cmd.Wait, [Cmd.Wait, Cmd.Quit] == [Cmd.Wait, Cmd.Quit])
+
+# ---- match: bindings borrow from a copy, so changing the variable is safe ----
+var cur = Cmd.Say("first", true)
+match cur:
+    Say(t, loud):
+        cur = Cmd.Say("second", false)
+        cur = Cmd.Wait
+        print(t, loud, cur)
+    _: print("no")
+var count = 0
+for cmd in [Cmd.Wait, Cmd.Say("x", false), Cmd.Quit, Cmd.Move(Pos(0, 0), 1.0)]:
+    match cmd:
+        Wait: continue
+        Quit: break
+        Say(t, _): count += len(t) * 10
+        Move(_, _): count += 1000
+        Batch: pass
+print(count, first_say([Cmd.Wait, Cmd.Move(Pos(3, 4), 2.0), Cmd.Say("hi", true)]), first_say([Cmd.Quit, Cmd.Say("no", false)]))
+print(grade(95), grade(100), grade(81), grade(-5), grade(42))
+match "two":
+    "one": print(1)
+    "two" | "three": print("2 or 3")
+    _: print("other")
+
+# ---- recursive enums ----
+var tree = Tree.Node([Tree.Leaf(1), Tree.Node([Tree.Leaf(2), Tree.Leaf(3)], "inner"), Tree.Leaf(4)], "root")
+var copy = tree
+match copy:
+    Node(kids, tag): print(len(kids), tag, total(kids[1]))
+    Leaf(v): print(v)
+copy = Tree.Leaf(99)
+print(total(tree), total(copy), tree)
+
+# ---- enums in structs, lists and dicts ----
+var units = [Unit("a"), Unit("b", Cmd.Move(Pos(5, 5), 1.5)), Unit("c", nick="cc")]
+units[0].order = Cmd.Batch([Cmd.Say("go", true)])
+units[2].target = Pos(7, 8)
+units.append(units[1])
+units[3].order = Cmd.Quit
+var by_name: dict[txt, Cmd] = {}
+for u in units:
+    by_name[u.name] = u.order
+print([describe(u.order) for u in units])
+print(by_name, units[1].order == by_name["b"], Cmd.Quit in by_name.values())
+
+# ---- optionals of every kind ----
+var oi: int? = none
+var of: float? = 2.5
+var ob: bool? = false
+var ot: txt? = "text"
+var ol: list[int]? = [1, 2]
+var op: Pos? = Pos(1, 1)
+var oc: Cmd? = Cmd.Wait
+print(oi, of, ob, ot, ol, op, oc)
+oi = 7
+of = none
+ot = ot ?? "x"
+ol = none
+op = none
+oc = Cmd.Say("o", false)
+print(oi, of, ob, ot, ol, op, oc, oi == 7, oi != 8, of == none, ob == false, ot == "text", oc == Cmd.Say("o", false))
+print(half(10), half(7), half(4) ?? -1, half(5) ?? -1, (half(8) ?? 0) + (half(9) ?? 100))
+print(pick(none, Pos(2, 2)), pick(Pos(1, 1), none), pick(none, none))
+var maybes: list[int?] = [1, none, 3]
+maybes.append(none)
+maybes[1] = 20
+print(maybes, 3 in maybes, 4 in maybes, len(maybes), maybes[3] ?? 0)
+
+# ---- if p: unwraps; ?. reads through ----
+for u in units:
+    var t = u.target
+    if t:
+        print(u.name, "targets", t.x + t.y, t)
+    else:
+        print(u.name, "has no target")
+    var n = u.nick
+    if n != none:
+        print("nick", n.upper(), len(n))
+var boss = Unit("d", boss=Unit2("chief", 3))
+var plain = Unit("e")
+print(boss.boss?.title ?? "-", plain.boss?.title ?? "-", boss.boss?.rank ?? 0, plain.boss?.rank, boss.boss?.rank)
+var sp = units[2].target?.x
+print(sp, units[0].target?.x, "{sp}!", "[{oi:>4}]", "{ot}")
+
+# ---- d.get(k) as a value ----
+var ages = {"amos": 30, "dana": 28}
+var found = ages.get("dana")
+var missing = ages.get("zed")
+print(found, missing, found == 28, missing == none)
+if found:
+    print("dana is", found + 1)
+
+# expect: [3: ["hello", "move to 1,2 at 0.5", "idle"]] hello true true true
+# expect: Cmd.Batch(items=[Cmd.Say(text="hello", loud=false), Cmd.Move(to=Pos(x=1, y=2), speed=0.5), Cmd.Quit])
+# expect: Cmd.Batch(items=[Cmd.Say(text="hello", loud=false), Cmd.Move(to=Pos(x=1, y=2), speed=0.5), Cmd.Quit]) Cmd.Wait true
+# expect: first true Cmd.Wait
+# expect: 10 hi none
+# expect: A A B neg C
+# expect: 2 or 3
+# expect: 3 root 5
+# expect: 10 99 Tree.Node(kids=[Tree.Leaf(value=1), Tree.Node(kids=[Tree.Leaf(value=2), Tree.Leaf(value=3)], tag="inner"), Tree.Leaf(value=4)], tag="root")
+# expect: ["[1: [\"GO!\"]]", "move to 5,5 at 1.5", "idle", "idle"]
+# expect: {"a": Cmd.Batch(items=[Cmd.Say(text="go", loud=true)]), "b": Cmd.Quit, "c": Cmd.Wait} false true
+# expect: none 2.5 false text [1, 2] Pos(x=1, y=1) Cmd.Wait
+# expect: 7 none false text none none Cmd.Say(text="o", loud=false) true true true true true true
+# expect: 5 none 2 -1 104
+# expect: Pos(x=2, y=2) Pos(x=1, y=1) Pos(x=-1, y=-1)
+# expect: [1, 20, 3, none] true false 4 0
+# expect: a has no target
+# expect: b has no target
+# expect: c targets 15 Pos(x=7, y=8)
+# expect: nick CC 2
+# expect: b has no target
+# expect: chief - 3 none 3
+# expect: 7 none 7! [   7] text
+# expect: 28 none true true
+# expect: dana is 29

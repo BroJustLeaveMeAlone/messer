@@ -419,7 +419,7 @@ Every phase produces a working language.
 | **3** ✅ | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` ✅ | `with arena` regions ✅ (inferred regions moved to phase 4) | C |
 | **4** ✅ | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` ✅ | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis), inferred regions for loops ✅ | C |
 | **5** ✅ | Loops checked once + SIMD through the C compiler ✅, field reordering ✅, automatic SoA layout ✅ | | C |
-| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print), text ✅, lists ✅; structs, dicts, ... next | Text and lists: compiler-inserted reference counting in the generated assembly; one runtime for every list type | NASM x86-64 |
+| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print), text ✅, lists ✅, structs ✅, dicts ✅, enums and optionals ✅; errors, tuples, ... next | Text and lists: compiler-inserted reference counting in the generated assembly; one runtime for every list type | NASM x86-64 |
 | **7** | Self-hosting: rewrite the compiler in Messer | | |
 
 ### 9.1 Phase 1: what was built (2026-11-13)
@@ -590,7 +590,17 @@ the feature and the line.
   programs (missing keys of each type, nested missing keys, compound updates
   whose value prints before the lookup panics) match the C backend. wordfreq
   compiles natively: 284 ms vs 190 ms.
-- **Next slices:** enums, optionals, errors, tuples and the rest of the
+- **Sixth slice, enums and optionals (2026-11-15):** enums with or without
+  data, `match` (variant patterns with bindings, literal patterns on ints,
+  bools and text, `_`, `A | B`), optionals of every supported type (`none`,
+  `if p:` unwrapping, `?.`, `??`, `== none`, `d.get(k)` as a value). Both
+  join the struct registry with a descriptor form of their own (decision 85),
+  so lists, dicts, fields, copies and printing needed no new code.
+  `native_enums.msr` (references inside payloads, an enum holding a list of
+  itself, the matched variable reassigned inside its arm, `break` /
+  `continue` / `return` in arms, optionals of numbers, text, lists, structs
+  and enums) matches the C backend with no leaks, debug and release.
+- **Next slices:** errors, tuples and the rest of the
   language. Then an optimizer pass (bounds checks once per loop, common
   subexpressions, inlining small functions, keeping struct fields of locals
   in registers), a Linux (System V) variant, and linking without gcc.
@@ -700,3 +710,4 @@ the feature and the line.
 | 82 | Native lists: one generic runtime | A native list is a pointer to a buffer `{rc, len, cap, kind, data[]}` whose `kind` names the element type; every list operation is one runtime function for all element types, and the generated code reads and writes elements inline with a bounds check and a slow path into the runtime | Generating helpers per list type as the C backend does | Assembly per list type would multiply the backend's size for every element type; with the kind in the buffer, release, copy, compare, sort and print recurse through nested lists by themselves. Inline element access keeps the hot path out of the runtime |
 | 83 | Native structs: declaration-order layout, runtime descriptors | A native struct is its fields in declaration order, each 8-byte aligned; the compiler emits a descriptor per struct (size, fields' offsets, kinds and names) and the runtime retains, releases, compares and prints any struct by walking it; small stubs hand the descriptor over so generated code treats a struct like any managed value | Generating retain/release/eq/repr per struct in assembly; the C backend's reordered layout and struct-of-arrays lists | Descriptors extend decision 82's "kind" to structs: a list of structs, a struct in a struct and a struct holding a list of itself all work with no new runtime code per type. Reordering fields and splitting lists into arrays are layout optimizations, which belong to the planned optimizer pass |
 | 84 | Native dicts: one runtime dict for every key and value kind | The native dict is the C backend's design (insertion-ordered entries, open-addressing index, copy on write, SipHash under attack) written once in the runtime, parameterized by the key and value kinds stored in the buffer | Generating a specialized table per dict type in assembly | Same reasoning as lists (decision 82): one implementation, nested values for free. The cost is a switch on the kind per hash and compare (wordfreq 1.5× the C backend); specializing the common key types can come with the optimizer |
+| 85 | Native enums and optionals: struct-registry values with a tag word | An enum is its variant's number (8 bytes) followed by that variant's fields; `T?` is a has-value word followed by the `T`; both get descriptors (a form field added to decision 83's) that the runtime follows to the live variant or value. All zero is a valid value of each, so `none` is an empty temporary. A `T` stored where a `T?` is wanted is wrapped by the code generator where the value meets its destination | A 4-byte tag like the C backend's; optionals as nullable pointers; an AST pass that inserts explicit wrap nodes | Riding on the struct machinery made every container, copy, comparison and print work with no per-type code. An 8-byte tag keeps every field 8-aligned with no special cases. Wrapping in the generator keeps the shared tree untouched for the C backend |
