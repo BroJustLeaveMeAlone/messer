@@ -12,7 +12,8 @@
  * ==, printing, lists of structs; one runtime descriptor per struct); dicts
  * with int, bool or txt keys (one runtime dict for every kind, d.get(k) ?? x);
  * enums and match; optionals (none, if p:, ?., ??), laid out like structs
- * with a tag word in front;
+ * with a tag word in front; errors (T!, raise, try, except: the error waits
+ * in a runtime slot and callers test a flag after the call);
  * functions (recursion, extern C math, txt, list and struct parameters and results);
  * if / while / for, break / continue / return, constants, unsafe blocks, and
  * print with format specs. Anything else stops the build with a
@@ -116,6 +117,14 @@ typedef struct {
     Vec(int) tslits;        /* strings that need a static txt {ptr, len, NULL} (label TS<n>) */
     Home extra[4];          /* short-lived homes for values computed ahead (fixed: pointers stay valid) */
     int nextra;
+
+    /* x = f() except e: ...  while its statement is generated: the call whose
+       failure jumps to the except block (label), and which temporaries hold
+       a reference at that moment (they are released before the block runs) */
+    Expr *except_call;
+    int except_label;
+    int except_tt;
+    Vec(int) except_live; /* per live temporary: its number and kind */
 } N;
 
 /* ------------------------------------------------------------------ */
@@ -168,7 +177,11 @@ static bool is_flt(const Type *t) { return t && t->kind == TY_FLOAT && t->bits =
 static bool is_bool(const Type *t) { return t && t->kind == TY_BOOL; }
 static bool is_intlike(const Type *t) { return is_int(t) || is_bool(t); }
 static bool is_scalar(const Type *t) { return is_int(t) || is_flt(t) || is_bool(t); }
-static bool is_txt(const Type *t) { return t && t->kind == TY_TXT; }
+static bool is_txt(const Type *t) { return t && (t->kind == TY_TXT || t->kind == TY_ERRVAL); } /* an Error is its message */
+
+/* What a function gives back when it succeeds: T for T!, nothing for !. */
+static Type *ret_of(const FnDecl *fn) { return fn->ret && fn->ret->kind == TY_RESULT ? fn->ret->elem : fn->ret; }
+static bool can_fail(const FnDecl *fn) { return fn->ret && fn->ret->kind == TY_RESULT; }
 
 /* Value kinds, as the runtime numbers list elements (runtime/native_rt.c):
    EK_STRUCT + i is the struct with registry number i (the runtime gets the
@@ -1207,7 +1220,8 @@ static void gen_int(N *g, Expr *e) {
         put_label(g, end);
         return;
     }
-    case EX_CALL: gen_call(g, e); return;
+    case EX_CALL:
+    case EX_TRY: gen_call(g, e); return;
     default: unsupported_expr(g, e); return;
     }
 }
@@ -1326,7 +1340,8 @@ static void gen_flt(N *g, Expr *e) {
         put_label(g, end);
         return;
     }
-    case EX_CALL: gen_call(g, e); return;
+    case EX_CALL:
+    case EX_TRY: gen_call(g, e); return;
     default: unsupported_expr(g, e); return;
     }
 }
@@ -1477,6 +1492,43 @@ static bool is_place(Expr *e) {
     return false;
 }
 
+/* ---- errors ----
+   Leaving the function with the pending error (msrn_err / msrn_failing set):
+   a stub at the end of the function that releases the temporaries holding
+   a reference right now, then takes the normal way out (the epilogue
+   releases the locals). In a function that can't fail (top-level code,
+   main without !) the error ends the program instead, as in C. */
+static int fail_stub(N *g) {
+    int l = new_label(g);
+    sb_printf(&g->cold, "L%d:\n", l);
+    if (!can_fail(g->fn)) {
+        sb_puts(&g->cold, "    call msrn_fail_exit\n");
+        return l;
+    }
+    for (int k = g->tt - 1; k >= 0; k--)
+        if (g->tlive.items[k] && mk_rc(g->tkind.items[k]))
+            sb_printf(&g->cold, "    lea rcx, %s\n    call %s\n", temp_addr(g, k), release_name(g, g->tkind.items[k]));
+    sb_printf(&g->cold, "    jmp L%d\n", g->ret_label);
+    return l;
+}
+
+/* Right after calling a function that can fail: on failure, go to the
+   except block handling this call, or pass the error up (try). */
+static void fail_check(N *g, Expr *call) {
+    emit(g, "cmp byte [rel msrn_failing], 0");
+    if (call != g->except_call) {
+        emit(g, "jne L%d", fail_stub(g));
+        return;
+    }
+    emit(g, "jne L%d", g->except_label);
+    g->except_live.len = 0; /* what the except block must release first */
+    for (int k = g->except_tt; k < g->tt; k++)
+        if (g->tlive.items[k]) {
+            vec_push(&g->except_live, k);
+            vec_push(&g->except_live, g->tkind.items[k]);
+        }
+}
+
 /* A call of a Messer or extern function. A txt result comes back in a new
    temporary (returned); other results in rax / xmm0. */
 static TV gen_fn_call(N *g, Expr *e) {
@@ -1511,7 +1563,7 @@ static TV gen_fn_call(N *g, Expr *e) {
     Expr **args = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
     Type **types = arena_alloc(g->arena, sizeof(Type *) * (size_t)(n + 1));
     bool *var = arena_alloc(g->arena, sizeof(bool) * (size_t)(n + 1));
-    bool any_txt = mkind(fn->ret) != MK_NONE;
+    bool any_txt = mkind(ret_of(fn)) != MK_NONE;
     for (int i = 0; i < n; i++) {
         Param *p = &fn->params.items[i];
         args[i] = e->as.call.args.items[i].value;
@@ -1523,7 +1575,7 @@ static TV gen_fn_call(N *g, Expr *e) {
         }
         any_txt |= mkind(types[i]) != MK_NONE;
     }
-    if (fn->ret->kind != TY_VOID && !is_value(fn->ret)) {
+    if (ret_of(fn)->kind != TY_VOID && !is_value(ret_of(fn))) {
         unsupported(g, e->line, "functions that return %s", fn->ret->name);
         return none;
     }
@@ -1562,14 +1614,16 @@ static TV gen_fn_call(N *g, Expr *e) {
         return none;
     }
     const char *sym = fn_symbol(g, fn);
-    if (mkind(fn->ret)) {
-        TV r = new_temp(g, mkind(fn->ret));
+    if (mkind(ret_of(fn))) {
+        TV r = new_temp(g, mkind(ret_of(fn)));
         pass_args(g, args, types, var, n, &r, recv);
         emit(g, "call %s", sym);
+        if (can_fail(fn)) fail_check(g, e);
         return r;
     }
     pass_args(g, args, types, var, n, NULL, recv);
     emit(g, "call %s", sym);
+    if (can_fail(fn)) fail_check(g, e);
     return none;
 }
 
@@ -1839,6 +1893,14 @@ static void gen_convert(N *g, Expr *e) {
 /* Calls with an int, float or bool result, or none. */
 static void gen_call(N *g, Expr *e) {
     if (g->why) return;
+    if (e->kind == EX_TRY) { /* try f(): the call, as a T (it checks for failure itself) */
+        Expr *x = e->as.try_.operand;
+        Type *t = x->type;
+        x->type = e->type;
+        gen_call(g, x);
+        x->type = t;
+        return;
+    }
     switch (e->as.call.kind) {
     case CALL_FN: gen_fn_call(g, e); return;
     case CALL_BUILTIN: gen_builtin(g, e); return;
@@ -1857,6 +1919,14 @@ static void gen_call(N *g, Expr *e) {
 
 /* Calls whose result is managed (txt or a list): a temporary. */
 static TV gen_managed_call(N *g, Expr *e) {
+    if (e->kind == EX_TRY) { /* see gen_call */
+        Expr *x = e->as.try_.operand;
+        Type *t = x->type;
+        x->type = e->type;
+        TV r = gen_managed_call(g, x);
+        x->type = t;
+        return r;
+    }
     TV none = {TV_STATIC, 0, 0, false, mkind(e->type) ? mkind(e->type) : MK_TXT, 0};
     int n = e->as.call.args.len;
     Expr *recv = e->as.call.receiver;
@@ -1970,6 +2040,7 @@ static TV gen_txt(N *g, Expr *e) {
     }
     case EX_FIELD:
         if (is_field(x)) return field_tv(g, x);
+        if (x->as.field.object->type && x->as.field.object->type->kind == TY_ERRVAL) return gen_txt(g, x->as.field.object); /* e.message */
         break;
     case EX_INTERP: return gen_built_txt(g, x);
     case EX_BINARY: {
@@ -2028,7 +2099,8 @@ static TV gen_txt(N *g, Expr *e) {
         g->tmp -= pushed;
         return t;
     }
-    case EX_CALL: return gen_managed_call(g, x);
+    case EX_CALL:
+    case EX_TRY: return gen_managed_call(g, x);
     default: break;
     }
     unsupported_expr(g, x);
@@ -2570,7 +2642,8 @@ static TV gen_list(N *g, Expr *e) {
         elem_read_addr(g, x); /* a list of lists: grid[i] */
         return elem_to_temp(g, MK_LIST);
     }
-    case EX_CALL: return gen_managed_call(g, x);
+    case EX_CALL:
+    case EX_TRY: return gen_managed_call(g, x);
     default: break;
     }
     unsupported_expr(g, x);
@@ -2788,7 +2861,8 @@ static TV gen_dict(N *g, Expr *e) {
         if (is_get_or(e)) return gen_get_or(g, e);
         if (is_coalesce(e)) return gen_coalesce(g, e);
         break;
-    case EX_CALL: return gen_managed_call(g, e);
+    case EX_CALL:
+    case EX_TRY: return gen_managed_call(g, e);
     default: break;
     }
     unsupported_expr(g, e);
@@ -3044,6 +3118,7 @@ static TV gen_struct(N *g, Expr *e) {
         if (is_get_or(e)) return gen_get_or(g, e);
         if (is_coalesce(e)) return gen_coalesce(g, e);
         break;
+    case EX_TRY: return gen_managed_call(g, e);
     case EX_CALL:
         if (e->as.call.kind == CALL_VARIANT) return gen_variant(g, e);
         if (is_dict_get(e)) return gen_dict_get(g, e);
@@ -3353,6 +3428,7 @@ static bool makes_txt(Expr *e) {
     case EX_COND: return makes_txt(e->as.cond.cond) || makes_txt(e->as.cond.then) || makes_txt(e->as.cond.els);
     case EX_INDEX: return makes_txt(e->as.index.object) || makes_txt(e->as.index.index);
     case EX_FIELD: return makes_txt(e->as.field.object);
+    case EX_TRY: return makes_txt(e->as.try_.operand);
     case EX_RANGE: return makes_txt(e->as.range.lo) || makes_txt(e->as.range.hi);
     case EX_CALL:
         if (makes_txt(e->as.call.receiver)) return true;
@@ -3585,15 +3661,16 @@ static void release_all_for_return(N *g) {
 
 static void gen_return(N *g, Stmt *s) {
     Expr *v = s->as.ret.value;
-    if (v && mkind(g->fn->ret)) { /* into the caller's result temporary */
-        TV r = gen_as_mk(g, v, mkind(g->fn->ret));
+    Type *rt = ret_of(g->fn);
+    if (v && mkind(rt)) { /* into the caller's result temporary */
+        TV r = gen_as_mk(g, v, mkind(rt));
         give(g, r, F(g, "mov r11, qword [rbp-%d]", g->out_off));
     } else if (v) {
-        if (!is_scalar(g->fn->ret)) {
+        if (!is_scalar(rt)) {
             unsupported(g, s->line, "returning %s values", g->fn->ret->name);
             return;
         }
-        gen_as(g, v, g->fn->ret);
+        gen_as(g, v, rt);
     }
     release_all_for_return(g);
     emit(g, "jmp L%d", g->ret_label);
@@ -3700,7 +3777,7 @@ static void gen_stmt_inner(N *g, Stmt *s) {
     case ST_EXPR: {
         Expr *x = s->as.expr.expr;
         if (is_txt(x->type)) gen_txt(g, x);
-        else if (x->kind == EX_CALL) gen_call(g, x);
+        else if (x->kind == EX_CALL || x->kind == EX_TRY) gen_call(g, x);
         else if (is_flt(x->type)) gen_flt(g, x);
         else gen_int(g, x);
         return;
@@ -3758,7 +3835,13 @@ static void gen_stmt_inner(N *g, Stmt *s) {
         return;
     }
     case ST_MATCH: gen_match(g, s); return;
-    case ST_RAISE: unsupported(g, s->line, "raise"); return;
+    case ST_RAISE: { /* the message moves into msrn_err, then out as with try */
+        TV r = gen_as_mk(g, s->as.raise.value, MK_TXT);
+        give(g, r, "lea r11, [rel msrn_err]");
+        emit(g, "mov byte [rel msrn_failing], 1");
+        emit(g, "jmp L%d", fail_stub(g));
+        return;
+    }
     case ST_UNPACK: unsupported(g, s->line, "unpacking"); return;
     case ST_DEFER: unsupported(g, s->line, "defer"); return;
     case ST_COMP_PUSH:
@@ -3777,11 +3860,94 @@ static void gen_stmt_inner(N *g, Stmt *s) {
     }
 }
 
+static void gen_stmt(N *g, Stmt *s);
+
+/* x = f() except e: ...  /  f() except: ...
+   The statement is generated as usual with f's result taken as a T; a
+   failure right after the call jumps to the except block instead. There,
+   the temporaries that held a reference at the call are released, the error
+   moves into e (or is dropped), the block runs, and its last value (the
+   fallback) is stored like x = fallback. */
+static void gen_except(N *g, Stmt *s) {
+    ExceptClause *ex = s->except;
+    Expr *value = s->kind == ST_EXPR ? s->as.expr.expr : s->kind == ST_LET ? s->as.let.init : s->as.assign.value;
+    if (value->kind != EX_CALL || value->type->kind != TY_RESULT) {
+        unsupported(g, s->line, "except here");
+        return;
+    }
+    Expr *target = NULL;
+    if (s->kind == ST_LET || (s->kind == ST_ASSIGN && s->as.assign.declares)) {
+        Local *l = s->kind == ST_LET ? s->as.let.local : s->as.assign.declares;
+        target = arena_new(g->arena, Expr);
+        target->kind = EX_NAME;
+        target->line = s->line;
+        target->col = s->col;
+        target->type = l->type;
+        target->as.name.name = l->name;
+        target->as.name.ref = REF_LOCAL;
+        target->as.name.local = l;
+    } else if (s->kind == ST_ASSIGN) {
+        target = s->as.assign.target;
+        if (has_call(target)) { /* the fallback is stored by finding the place again */
+            unsupported(g, s->line, "except storing into a place that calls a function");
+            return;
+        }
+    }
+
+    int mark = g->tt, handler = new_label(g), done = new_label(g);
+    Expr *saved_call = g->except_call;
+    int saved_label = g->except_label, saved_tt = g->except_tt;
+    g->except_call = value;
+    g->except_label = handler;
+    g->except_tt = mark;
+    g->except_live.len = 0;
+    Type *rt = value->type;
+    value->type = rt->elem;
+    gen_stmt_inner(g, s);
+    value->type = rt;
+    g->except_call = saved_call;
+    g->except_label = saved_label;
+    g->except_tt = saved_tt;
+    if (g->why) return;
+    release_temps(g, mark);
+    emit(g, "jmp L%d", done);
+
+    put_label(g, handler);
+    for (int i = g->except_live.len - 2; i >= 0; i -= 2) { /* exactly what was alive at the call */
+        int k = g->except_live.items[i], mk = g->except_live.items[i + 1];
+        if (mk_rc(mk)) {
+            emit(g, "lea rcx, %s", temp_addr(g, k));
+            call_release(g, mk);
+        }
+        for (int b = 0; b < mk_size(mk); b += 8) emit(g, "mov qword [rbp-TQ%d_%d+%d], 0", g->fn_id, k, b);
+    }
+    Home *eh = ex->local ? home_of(g, ex->local) : NULL;
+    if (eh) {
+        emit(g, "lea rcx, [rbp-%d]", eh->off);
+        emit(g, "call msrn_err_take");
+    } else {
+        emit(g, "call msrn_err_clear");
+    }
+    Block *b = &ex->body;
+    for (int i = 0; i < b->len - (ex->value ? 1 : 0) && !g->why; i++) gen_stmt(g, b->items[i]);
+    if (ex->value && target) { /* x = fallback */
+        Stmt *a = arena_new(g->arena, Stmt);
+        a->kind = ST_ASSIGN;
+        a->line = ex->value->line;
+        a->col = ex->value->col;
+        a->as.assign.target = target;
+        a->as.assign.op = TOK_EQ;
+        a->as.assign.value = ex->value;
+        gen_stmt(g, a);
+    }
+    put_label(g, done);
+}
+
 /* Temporaries made by a statement are released when it ends. */
 static void gen_stmt(N *g, Stmt *s) {
     if (g->why) return;
     if (s->except) {
-        unsupported(g, s->line, "except");
+        gen_except(g, s);
         return;
     }
     int mark = g->tt;
@@ -3819,6 +3985,7 @@ static void scan_expr(N *g, Expr *e) {
         scan_expr(g, e->as.call.receiver);
         for (int i = 0; i < e->as.call.args.len; i++) scan_expr(g, e->as.call.args.items[i].value);
         return;
+    case EX_TRY: scan_expr(g, e->as.try_.operand); return;
     case EX_INTERP:
         for (int i = 0; i < e->as.interp.parts.len; i++) scan_expr(g, e->as.interp.parts.items[i].expr);
         return;
@@ -3926,6 +4093,7 @@ static void scan_stmt(N *g, Stmt *s) {
         scan_block(g, &s->as.for_.body);
         break;
     case ST_RETURN: scan_expr(g, s->as.ret.value); break;
+    case ST_RAISE: scan_expr(g, s->as.raise.value); break;
     case ST_COMP_PUSH:
         scan_expr(g, s->as.push.key);
         scan_expr(g, s->as.push.value);
@@ -3933,6 +4101,10 @@ static void scan_stmt(N *g, Stmt *s) {
     case ST_ARENA: scan_block(g, &s->as.arena.body); break;
     case ST_UNSAFE: scan_block(g, &s->as.unsafe.body); break;
     default: break;
+    }
+    if (s->except && (s->kind == ST_EXPR || s->kind == ST_LET || s->kind == ST_ASSIGN)) {
+        if (s->except->local) add_home(g, s->except->local, s->except->local->type); /* e: owns the error */
+        scan_block(g, &s->except->body);
     }
     g->weight = w;
 }
@@ -3965,7 +4137,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     if (g->body.data) g->body.data[0] = '\0';
     if (g->cold.data) g->cold.data[0] = '\0';
 
-    if (fn->ret->kind != TY_VOID && !is_value(fn->ret)) {
+    if (ret_of(fn)->kind != TY_VOID && !is_value(ret_of(fn))) {
         unsupported(g, fn->line, "functions that return %s", fn->ret->name);
         return;
     }
@@ -4021,7 +4193,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         h->off = off += (h->mk && !h->ptr) ? mk_size(h->mk) : 8;
         has_txt |= h->mk && !h->ptr && mk_rc(h->mk);
     }
-    bool ret_txt = mkind(fn->ret) != MK_NONE;
+    bool ret_txt = mkind(ret_of(fn)) != MK_NONE;
     if (ret_txt) g->out_off = off += 8;
     g->save_off = off += 16;
     g->locals_top = off;
@@ -4112,7 +4284,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_list_sum_i64", "msrn_list_sum_f64", "msrn_val_retain", "msrn_val_release", "msrn_val_eq", "msrn_put_val",
     "msrn_dict_retain", "msrn_dict_release", "msrn_dict_put", "msrn_dict_at", "msrn_dict_at_mut", "msrn_dict_contains",
     "msrn_dict_remove", "msrn_dict_clear", "msrn_dict_list", "msrn_dict_next", "msrn_dict_eq", "msrn_put_dict",
-    "msrn_dict_find",
+    "msrn_dict_find", "msrn_err", "msrn_failing", "msrn_err_take", "msrn_err_clear", "msrn_fail_exit",
 };
 
 static void sd_field(N *g, StrBuf *sd, int off, int ek, const char *name) {
@@ -4134,7 +4306,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     }
     sts.len = 0;
 
-    if (m->main && m->main->ret && m->main->ret->kind != TY_VOID && !is_int(m->main->ret)) {
+    if (m->main && m->main->ret && m->main->ret->kind != TY_VOID && !is_int(m->main->ret) && !can_fail(m->main)) {
         g->fn = m->main;
         unsupported(g, m->main->line, "main returning %s", m->main->ret->name);
     }
@@ -4165,6 +4337,8 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     sb_puts(&a, "main:\n    push rbp\n    mov rbp, rsp\n    sub rsp, 32\n");
     sb_printf(&a, "    lea r8, [rel S%d]\n    call msrn_start\n", src);
     if (main_sym) sb_printf(&a, "    call %s\n", main_sym);
+    if (main_sym && can_fail(m->main)) /* main() -> !: an error that got out ends the program */
+        sb_puts(&a, "    cmp byte [rel msrn_failing], 0\n    je .ok\n    call msrn_fail_exit\n.ok:\n");
     if (main_sym && is_int(m->main->ret)) sb_puts(&a, "    mov rcx, rax\n");
     else sb_puts(&a, "    xor ecx, ecx\n");
     sb_puts(&a, "    call msrn_exit\n    leave\n    ret\n");
@@ -4249,5 +4423,6 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     vec_free(&g->tlive);
     vec_free(&g->tkind);
     vec_free(&g->tslits);
+    vec_free(&g->except_live);
     return a.data;
 }

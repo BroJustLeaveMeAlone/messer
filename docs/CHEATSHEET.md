@@ -595,9 +595,14 @@ save() except e: print("couldn't save: {e}")   # value not needed
 fn check(age: int) -> !:                  # can fail, returns nothing
     if age < 0:
         raise "negative age"
+
+fn register(age: int) -> !:
+    try check(age)                        # on its own line: pass the error up
 ```
 
 - A call that can fail **must** be handled: `try` or `except`. Ignoring it is a compile error.
+- Errors compare by their message: `e == Error("negative age")`.
+- `x = f() except ...` stores into any place: `xs[i]`, `p.x`, and `d[k]` (a new key is inserted).
 - `try` works in functions declared to fail (`-> T!`, `-> !`) and in top-level code /
   `main`, where an unhandled error prints `error: ...` and exits with code 1.
 - An `except` block ends with a fallback value, or leaves (`return`, `raise`, `break`, `continue`).
@@ -999,14 +1004,17 @@ of themselves, struct parameters, `var` struct parameters and results); dicts wi
 themselves) and `match` on enums, ints, bools and text (bindings, `_`,
 `A | B`, literal patterns); optionals of any of these (`none`, `if p:`
 unwrapping, `?.`, `??`, `== none`, `T?` parameters, fields and results);
-functions (recursion, text and list parameters and results,
+errors (`T!` and `!` functions and methods, `raise` with text or `Error(...)`,
+`try` anywhere in an expression, `except` with or without a name, with a
+fallback value or leaving with `return`/`break`/`continue`/`raise`,
+`e.message`, `list[Error]`, `fn main() -> !`); functions (recursion, text and list parameters and results,
 default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
 `assert`, `int()`/`float()`, and the `math` functions.
 
-**Not yet:** `d.items()`, errors, tuples, lambdas, interfaces,
+**Not yet:** `d.items()`, tuples, `defer`, lambdas, interfaces,
 `i8`-`u64`/`f32` (also as struct fields), `var` number parameters, the `text`
 module. Using one
 stops the build with a clear message (`the native backend can't compile values

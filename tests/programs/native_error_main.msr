@@ -1,0 +1,23 @@
+# main() -> !: an error that gets out of main prints "error: ..." and exits
+# with code 1, after what was printed before (both backends).
+
+fn load(n: int) -> int!:
+    if n > 2:
+        raise "too far: {n}"
+    return n * 10
+
+fn step(names: list[txt], i: int) -> txt!:
+    v = try load(i)
+    return names[0] + txt(v)
+
+fn main() -> !:
+    var names = ["a", "b"]
+    for i in 0..5:
+        names.append(try step(names, i))
+        print(names[len(names) - 1])
+
+# expect: a0
+# expect: a10
+# expect: a20
+# expect-exit: 1
+# expect-stderr: error: too far: 3

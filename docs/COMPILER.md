@@ -31,7 +31,7 @@ executable that depends only on the C standard library.
 | `src/check.c` | Names, types, inference, mutability, exhaustiveness. Annotates the tree. |
 | `src/consteval.c` | Runs every `const` at compile time (a small interpreter) and stores the result. |
 | `src/codegen.c` | Checked tree → C, including every memory retain/release. |
-| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals so far). |
+| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors so far). |
 | `src/process.c` | Running gcc and programs (Windows and POSIX), temp files. |
 | `src/common.c` | Arena allocator, growable arrays, string builder, interning, diagnostics. |
 | `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics. |
@@ -640,6 +640,36 @@ backend does.
   to fields of that copy, which is released when the match ends (a `break`
   or `return` inside leaves it to the next store or the function's end).
 
+**Errors** (`T!`, `!`). A function that can fail returns its `T` exactly as
+a function returning `T` would (`ret_of`); the failure travels separately,
+in two runtime globals: `msrn_err` (the error, an owned txt; an `Error` is
+handled as its message everywhere, `is_txt`) and the byte `msrn_failing`.
+Nothing runs between a failure and the code that deals with it except
+releases, so one slot is enough, like `errno`.
+- **`raise v`** moves `v` into `msrn_err`, sets `msrn_failing`, and jumps to
+  a fail stub.
+- **After every call of a function that can fail** (`fail_check`):
+  `cmp byte [rel msrn_failing], 0` / `jne`. The target is the except block
+  handling this call, or else a fail stub.
+- **A fail stub** (`fail_stub`, in the cold section) releases the
+  temporaries holding a reference at that point and jumps to the function's
+  return label, whose epilogue releases the locals: the same way out as
+  `return`, with the error still pending for the caller. In a function that
+  can't fail (top-level code, `main` without `!`), the stub calls
+  `msrn_fail_exit` (`error: ...` on stderr, exit 1). `fn main() -> !` checks
+  the flag after main returns.
+- **`try f()`** is just the call with its result typed as `T` (the type is
+  swapped while it's generated); the call checks for failure itself.
+- **`x = f() except e: ...`** (`gen_except`) generates the statement as
+  usual with `f()` typed `T`, recording `f()` as the call to watch
+  (`g->except_call`). At that call, `fail_check` records which temporaries
+  are alive; the except block first releases exactly those (later ones are
+  still empty on that path), moves the error into `e` (`msrn_err_take`,
+  which releases `e`'s previous error) or drops it (`msrn_err_clear`), runs
+  the block, and stores the fallback with a generated `x = fallback`. The
+  place is found again for that store, so a target whose indices call a
+  function is refused.
+
 **Compound assignment to an element or field** (`xs[i] += v`) reads the
 target again for the old value; when `v` contains a call, it is computed
 first into a short-lived home (`g->extra`), so its output comes before a
@@ -656,7 +686,8 @@ the C backend's.
 **Testing.** `messer test tests/programs --native` (`make test-native`, part
 of `make test`) runs every test it can compile and skips the rest.
 `tests/programs/native_scalars.msr`, `native_text.msr`, `native_lists.msr`,
-`native_structs.msr`, `native_dicts.msr` and `native_enums.msr` exercise the corners and give the same output with
+`native_structs.msr`, `native_dicts.msr`, `native_enums.msr`, `native_errors.msr`
+and `native_error_main.msr` exercise the corners and give the same output with
 both backends, in debug and release.
 
 ---

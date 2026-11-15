@@ -935,7 +935,7 @@ static bool is_lvalue(Expr *e) {
 
 static const char *binop(Gen *g, TokenKind op, Type *ot, const char *a, const char *b, int line) {
     bool isint = ot->kind == TY_INT;
-    bool istxt = ot->kind == TY_TXT;
+    bool istxt = ot->kind == TY_TXT || ot->kind == TY_ERRVAL; /* an Error compares by its message */
     const char *s = (isint || ot->kind == TY_FLOAT) ? tsuffix(g, ot) : "";
     bool f32 = ot->kind == TY_FLOAT && ot->bits == 32;
     if (g->unsafe && isint && (op == TOK_PLUS || op == TOK_MINUS || op == TOK_STAR)) /* unchecked: wraps around */
@@ -2779,6 +2779,22 @@ static void store_into(Gen *g, const char *lv, Type *to, const char *code, Type 
     emit(g, "%s = %s;", lv, n);
 }
 
+/* The except statement's store: into a place, or d[k] = v when dbase is set
+   (inserts the key like any d[k] = v; the key stays the statement's). */
+static void except_store(Gen *g, const char *dbase, const char *dkey, Type *dt, const char *target, Type *tt,
+                         const char *code, Type *from, bool owned, bool fresh) {
+    if (!dbase) {
+        store_into(g, target, tt, code, from, owned, fresh);
+        return;
+    }
+    const char *v = new_tmp(g), *k = new_tmp(g);
+    emit(g, "%s %s = %s;", ctype(g, dt->elem), v, cast(g, code, from, dt->elem));
+    if (!owned) emit_retain(g, dt->elem, v);
+    emit(g, "%s %s = %s;", ctype(g, dt->key), k, dkey);
+    emit_retain(g, dt->key, k);
+    emit(g, "%s__set(&%s, %s, %s);", ctype(g, dt), dbase, k, v);
+}
+
 /* x = f() except e: fallback   /   f() except e: ...
    The result and the statement's other temporaries live in a scope around
    the whole thing, so leaving the except block (return/break) frees them. */
@@ -2799,16 +2815,28 @@ static void gen_except_stmt(Gen *g, Stmt *s) {
     scope_push(g);
     int m = stmt_begin(g);
     CVal r = gen_expr(g, value);
+    const char *dbase = NULL, *dkey = NULL; /* d[k] = f() except ...: inserts k */
+    Type *dt = NULL;
     if (s->kind == ST_ASSIGN && !decl) {
-        target = gen_lvalue(g, s->as.assign.target);
-        tt = s->as.assign.target->type;
+        Expr *te = s->as.assign.target;
+        tt = te->type;
+        if (te->kind == EX_INDEX && te->as.index.object->type->kind == TY_DICT) {
+            dt = te->as.index.object->type;
+            Expr *ix = te->as.index.index;
+            CVal k = materialize(g, gen_expr(g, ix), ix->type);
+            dkey = cast(g, k.code, ix->type, dt->key);
+            dbase = gen_lvalue(g, te->as.index.object);
+            target = dbase;
+        } else {
+            target = gen_lvalue(g, te);
+        }
     }
     temps_to_scope(g, m);
     bool fresh = decl != NULL;
 
     emit(g, "if ((%s).ok) {", r.code);
     g->indent++;
-    if (target && u->kind != TY_VOID) store_into(g, target, tt, F("(%s).val", r.code), u, false, fresh);
+    if (target && u->kind != TY_VOID) except_store(g, dbase, dkey, dt, target, tt, F("(%s).val", r.code), u, false, fresh);
     g->indent--;
     emit(g, "} else {");
     g->indent++;
@@ -2826,7 +2854,7 @@ static void gen_except_stmt(Gen *g, Stmt *s) {
         bool managed = type_is_managed(ex->value->type);
         CVal v = gen_expr(g, ex->value);
         bool owned = managed && v.owned && take_temp(g, v.code);
-        store_into(g, target, tt, v.code, ex->value->type, owned, fresh);
+        except_store(g, dbase, dkey, dt, target, tt, v.code, ex->value->type, owned, fresh);
         stmt_end(g, m2);
     }
     scope_pop(g, !ends_with_jump(b));

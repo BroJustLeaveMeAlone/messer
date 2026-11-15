@@ -5,6 +5,22 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, seventh slice: errors. `T!` and `!` functions and methods,
+  `raise` (text, `Error(...)`, a caught error raised again), `try` anywhere
+  in an expression (also in conditions and arguments), `except` with or
+  without a name, with a fallback or leaving with `return`/`break`/
+  `continue`/`raise`, storing into locals, elements, fields and dict
+  entries, `e.message`, `list[Error]`, and `fn main() -> !`. A failing call
+  costs the caller one compare after the call; the error waits in a runtime
+  slot and leaves each function the way `return` does, freeing what it
+  held. New tests `native_errors.msr` and `native_error_main.msr`; the
+  `errors.msr` and `uncaught_error.msr` tests now also run natively
+- Fixed (both backends): `try f()` on its own line, for a function that
+  returns `!`, was rejected as "does nothing", so such errors couldn't be
+  passed up; `return none` in a `-> T?!` function didn't compile;
+  `d[k] = f() except ...` panicked on a new key instead of inserting it;
+  comparing two `Error` values produced invalid C
+
 - Native backend, sixth slice: enums and optionals. Enums with or without
   data (constructors, `Color.Red`, `==`, printing, in lists, dicts and
   fields, enums holding lists of themselves), `match` on enums, ints, bools

@@ -87,6 +87,30 @@ void msrn_assert_fail(const T *msg, int64_t line) {
     msr_panicf((int)line, "assertion failed: %.*s", (int)msg->len, msg->ptr);
 }
 
+/* ---- errors (T!) ----
+   A function that fails stores its error (owned) in msrn_err, sets
+   msrn_failing and returns; the caller tests msrn_failing right after the
+   call. Nothing else runs between the raise and the code that handles it
+   (try passes it up the same way, except takes it), so one slot is enough. */
+T msrn_err;
+unsigned char msrn_failing;
+
+/* except e: the error moves into e (e's old value is released) */
+void msrn_err_take(T *dst) {
+    msr_txt_release(*dst);
+    *dst = msrn_err;
+    msrn_err = (T){0};
+    msrn_failing = 0;
+}
+/* except without a name: the error is dropped */
+void msrn_err_clear(void) {
+    msr_txt_release(msrn_err);
+    msrn_err = (T){0};
+    msrn_failing = 0;
+}
+/* an error nobody handles: "error: ..." on stderr, exit code 1 */
+void msrn_fail_exit(void) { msr_fail_exit(msrn_err, 0); }
+
 /* for c in s: the next character after byte offset `off` goes to *c (the old
    one is released); returns the next offset, or -1 at the end */
 int64_t msrn_txt_next(T *c, const T *s, int64_t off) {

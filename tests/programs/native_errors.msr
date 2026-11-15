@@ -1,0 +1,279 @@
+# Errors as values, written to stress the native backend (phase 6): every
+# kind of T! result (numbers, bools, text, lists, structs, enums, optionals,
+# nothing), raise with text, interpolation, Error(...) and a caught error
+# raised again; try in the middle of expressions that hold text and lists
+# (they must be freed on the way out), across several calls; except with a
+# fallback, without a name, leaving with return / break / continue, storing
+# into variables, list elements, fields and dict entries; methods that fail.
+# Every line must print the same with and without --native, and nothing may
+# leak.
+
+struct Pos:
+    x: int
+    y: int
+
+struct Account:
+    owner: txt
+    balance: int = 0
+    log: list[txt] = []
+
+    fn withdraw(amount: int) -> !:
+        log.append("withdraw {amount}")
+        if amount > balance:
+            raise "{owner}: only {balance} left, wanted {amount}"
+        balance -= amount
+
+    fn report() -> txt!:
+        if len(log) == 0:
+            raise "{owner}: nothing happened"
+        return "{owner}: " + txt(log)
+
+enum Shape:
+    Dot
+    Box(w: int, h: int)
+
+fn parse_int(s: txt) -> int!:
+    if len(s) == 0:
+        raise "empty"
+    var n = 0
+    for c in s:
+        if c < "0" or c > "9":
+            raise Error("bad digit '{c}' in \"{s}\"")
+        n = n * 10 + (try digit(c))
+    return n
+
+fn digit(c: txt) -> int!:
+    for d in 0..10:
+        if txt(d) == c:
+            return d
+    raise "not a digit: " + c
+
+fn half(x: float) -> float!:
+    if x < 0.0:
+        raise "negative"
+    return x / 2.0
+
+fn is_even(n: int) -> bool!:
+    if n < 0:
+        raise "no sign allowed"
+    return n % 2 == 0
+
+fn shout(s: txt) -> txt!:
+    if s == "":
+        raise "nothing to shout"
+    return s.upper() + "!"
+
+fn split_nums(s: txt) -> list[int]!:
+    var out: list[int] = []
+    var cur = ""
+    for c in s + ",":
+        if c == ",":
+            out.append(try parse_int(cur))
+            cur = ""
+        else:
+            cur += c
+    return out
+
+fn pos_of(s: txt) -> Pos!:
+    nums = try split_nums(s)
+    if len(nums) != 2:
+        raise "need 2 numbers, got {len(nums)}"
+    return Pos(nums[0], nums[1])
+
+fn shape_of(w: int, h: int) -> Shape!:
+    if w < 0 or h < 0:
+        raise "negative size"
+    if w == 0 and h == 0:
+        return Shape.Dot
+    return Shape.Box(w, h)
+
+fn find(names: list[txt], who: txt) -> int?!:
+    if len(names) == 0:
+        raise "no names"
+    for i in 0..len(names):
+        if names[i] == who:
+            return i
+    return none
+
+fn check(n: int) -> !:
+    if n > 100:
+        raise "too big: {n}"
+
+# deep: text and lists alive in every frame when the error passes through
+fn level3(n: int) -> txt!:
+    var parts = ["three"]
+    parts.append(txt(n))
+    try check(n)
+    return parts[0] + parts[1]
+
+fn level2(n: int) -> txt!:
+    var label = "two-" + txt(n)
+    r = "<" + label + ":" + (try level3(n)) + ">"
+    return r
+
+fn level1(n: int) -> txt!:
+    var acc: list[txt] = []
+    acc.append("one")
+    acc.append(try level2(n))
+    return txt(acc)
+
+fn reraise(s: txt) -> int!:
+    v = parse_int(s) except e:
+        raise "while reading '{s}': {e.message}"
+    return v
+
+fn first_good(items: list[txt]) -> int:
+    for s in items:
+        v = parse_int(s) except:
+            continue
+        return v
+    return -1
+
+fn count_until_bad(items: list[txt]) -> int:
+    var n = 0
+    for s in items:
+        parse_int(s) except:
+            break
+        n += 1
+    return n
+
+fn label_for(s: txt) -> txt:
+    v = parse_int(s) except e:
+        return "bad: " + e.message
+    return "ok {v}"
+
+# ---- every kind of result ----
+i1 = parse_int("2026") except: -1
+i2 = parse_int("20x6") except: -1
+i3 = parse_int("") except: -2
+print(i1, i2, i3)
+h = half(5.0) except: 0.0
+h2 = half(-1.0) except e: -1.5
+print(h, h2)
+ev = is_even(4) except: false
+ev2 = is_even(-3) except: true
+print(ev, ev2)
+s = shout("hi") except: "?"
+s2 = shout("") except e: "<{e}>"
+print(s, s2)
+ns = split_nums("1,22,333") except: []
+ns2 = split_nums("1,x,3") except e:
+    print("split failed:", e)
+    [0]
+print(ns, ns2)
+p = pos_of("3,4") except: Pos(0, 0)
+p2 = pos_of("3,4,5") except e:
+    print(e.message)
+    Pos(-1, -1)
+p3 = pos_of("3,a") except e: Pos(-2, -2)
+print(p, p2, p3)
+sh = shape_of(2, 3) except: Shape.Dot
+sh2 = shape_of(0, 0) except: Shape.Box(9, 9)
+sh3 = shape_of(-1, 0) except e: Shape.Box(-1, -1)
+print(sh, sh2, sh3)
+f1 = find(["a", "b"], "b") except: -1
+f2 = find(["a", "b"], "z") except: -1
+f3 = find([], "z") except: -1
+print(f1, f2, f3)
+check(5) except: print("never")
+check(500) except e: print("caught", e)
+check(7) except: pass
+
+# ---- through several frames, with text and lists alive in each ----
+l1 = level1(5) except e: "failed: {e}"
+l2 = level1(101) except e: "failed: {e}"
+print(l1)
+print(l2)
+var results: list[txt] = []
+for n in [1, 200, 3]:
+    one = level1(n) except e: e.message
+    results.append(one)
+print(results)
+
+# ---- re-raising, loops, early exits ----
+r0 = reraise("12") except e: -1
+print(r0)
+r = reraise("1z") except e:
+    print(e)
+    -1
+print(r)
+print(first_good(["x", "", "42", "7"]), first_good(["x"]))
+print(count_until_bad(["1", "2", "three", "4"]), count_until_bad([]))
+print(label_for("88"), label_for("8.8"))
+
+# ---- storing the fallback into elements, fields and entries ----
+var nums = [10, 20, 30]
+nums[1] = parse_int("x") except: -20
+nums[2] = parse_int("33") except: -30
+var names = ["a", "b"]
+names[0] = shout("") except e: e.message
+var where = Pos(1, 1)
+where.x = parse_int("?") except: 77
+var ages = {"amos": 1}
+ages["dana"] = parse_int("28") except: 0
+ages["amos"] = parse_int("") except: -1
+print(nums, names, where, ages)
+
+# ---- the old value is still there for the fallback to use ----
+var msg = "start"
+msg = shout("go") except: "?"
+msg = shout("") except e:
+    "{msg} then {e}"
+print(msg)
+
+# ---- methods that fail (changes made before the raise stay) ----
+var acct = Account("amos", 50)
+acct.withdraw(20) except e: print(e)
+acct.withdraw(100) except e: print(e)
+print(acct.balance, acct.log)
+rep = acct.report() except: "-"
+print(rep)
+var fresh = Account("dana")
+rep2 = fresh.report() except e: e.message
+print(rep2)
+
+# ---- try inside conditions, arguments and loops in a function ----
+fn sum_valid(items: list[txt]) -> int!:
+    var total = 0
+    for s in items:
+        if try is_even(try parse_int(s)):
+            total += try parse_int(s)
+    return total
+
+t1 = sum_valid(["2", "3", "4"]) except: -1
+t2 = sum_valid(["2", "bad"]) except e: -1
+print(t1, t2)
+var errs: list[Error] = []
+for w in ["1", "b", "", "4"]:
+    parse_int(w) except e:
+        errs.append(e)
+print(len(errs), errs, errs[0] == Error("bad digit 'b' in \"b\""))
+
+# expect: 2026 -1 -2
+# expect: 2.5 -1.5
+# expect: true true
+# expect: HI! <nothing to shout>
+# expect: split failed: bad digit 'x' in "x"
+# expect: [1, 22, 333] [0]
+# expect: need 2 numbers, got 3
+# expect: Pos(x=3, y=4) Pos(x=-1, y=-1) Pos(x=-2, y=-2)
+# expect: Shape.Box(w=2, h=3) Shape.Dot Shape.Box(w=-1, h=-1)
+# expect: 1 none -1
+# expect: caught too big: 500
+# expect: ["one", "<two-5:three5>"]
+# expect: failed: too big: 101
+# expect: ["[\"one\", \"<two-1:three1>\"]", "too big: 200", "[\"one\", \"<two-3:three3>\"]"]
+# expect: 12
+# expect: while reading '1z': bad digit 'z' in "1z"
+# expect: -1
+# expect: 42 -1
+# expect: 2 0
+# expect: ok 88 bad: bad digit '.' in "8.8"
+# expect: [10, -20, 33] ["nothing to shout", "b"] Pos(x=77, y=1) {"amos": -1, "dana": 28}
+# expect: GO! then nothing to shout
+# expect: amos: only 30 left, wanted 100
+# expect: 30 ["withdraw 20", "withdraw 100"]
+# expect: amos: ["withdraw 20", "withdraw 100"]
+# expect: dana: nothing happened
+# expect: 6 -1
+# expect: 2 ["bad digit 'b' in \"b\"", "empty"] true

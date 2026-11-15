@@ -3502,7 +3502,7 @@ static void check_stmt(Checker *c, Stmt *s) {
             break;
         }
         check_expr(c, e, NULL);
-        if (e->kind != EX_CALL && !is_error(e->type)) {
+        if (e->kind != EX_CALL && !(e->kind == EX_TRY && e->as.try_.operand->kind == EX_CALL) && !is_error(e->type)) {
             if (e->kind == EX_BINARY && e->as.binary.op == TOK_EQEQ)
                 err(c, e->line, e->col, "this comparison does nothing; did you mean '=' to assign?");
             else
@@ -3575,7 +3575,7 @@ static void check_stmt(Checker *c, Stmt *s) {
                 err(c, s->line, s->col, "'%s' must return a %s value", fn->name, ret->name);
             break;
         }
-        check_expr(c, v, ret->kind == TY_VOID ? NULL : ret);
+        check_expr(c, v, core->kind == TY_VOID ? NULL : core); /* return none from a T?! function: none is a T? */
         if (ret->kind == TY_VOID) {
             if (fn && fn->is_script)
                 err(c, v->line, v->col, "top-level code can't return a value");
