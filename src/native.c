@@ -13,7 +13,8 @@
  * with int, bool or txt keys (one runtime dict for every kind, d.get(k) ?? x);
  * enums and match; optionals (none, if p:, ?., ??), laid out like structs
  * with a tag word in front; errors (T!, raise, try, except: the error waits
- * in a runtime slot and callers test a flag after the call);
+ * in a runtime slot and callers test a flag after the call); tuples (laid
+ * out like structs; unpacking, enumerate / zip / items);
  * functions (recursion, extern C math, txt, list and struct parameters and results);
  * if / while / for, break / continue / return, constants, unsafe blocks, and
  * print with format specs. Anything else stops the build with a
@@ -195,15 +196,16 @@ enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_STRUCT };
    variants overlap). An optional T?: 1 or 0 (has a value) in the first 8
    bytes, then the T. All zero is a valid value of each (an empty struct of
    empty fields, the first variant without data, none), which is what
-   temporaries start as. */
-enum { FORM_STRUCT, FORM_ENUM, FORM_OPT, FORM_VARIANT };
+   temporaries start as. A tuple is laid out like a struct whose fields are
+   its elements. */
+enum { FORM_STRUCT, FORM_ENUM, FORM_OPT, FORM_VARIANT, FORM_TUPLE };
 typedef struct {
     Type *t;
     int state; /* 0 being laid out, 1 ok, 2 has a field this backend can't handle */
-    int form;  /* FORM_STRUCT, FORM_ENUM, FORM_OPT */
+    int form;  /* FORM_STRUCT, FORM_ENUM, FORM_OPT, FORM_TUPLE */
     int size;
     bool managed; /* holds txt or lists somewhere: copies need retain / release */
-    int *off;     /* struct: per field; optional: off[0] = 8, where the value is */
+    int *off;     /* struct, tuple: per field; optional: off[0] = 8, where the value is */
     int **voff;   /* enum: per variant, per field */
     int nv;       /* enum: variants */
 } SInfo;
@@ -213,7 +215,19 @@ static int elem_kind(const Type *t);
 static int elem_size(int ek);
 static bool ek_rc(int ek);
 
-/* Fields from byte *size on; false if one has a type this backend can't handle. */
+/* Fields of these types from byte *size on; false if one has a type this
+   backend can't handle. */
+static bool lay_types(Type **ts, int n, int *off, int *size, bool *managed) {
+    for (int f = 0; f < n; f++) {
+        int ek = elem_kind(ts[f]); /* a struct inside is laid out first (it can't contain this one) */
+        if (ek < 0) return false;
+        off[f] = *size;
+        *size += ek == EK_BOOL ? 8 : elem_size(ek);
+        *managed |= ek_rc(ek);
+    }
+    return true;
+}
+
 static bool lay_fields(FieldList *fl, int *off, int *size, bool *managed) {
     for (int f = 0; f < fl->len; f++) {
         int ek = elem_kind(fl->items[f].type); /* a struct inside is laid out first (it can't contain this one) */
@@ -226,10 +240,10 @@ static bool lay_fields(FieldList *fl, int *off, int *size, bool *managed) {
 }
 
 static int struct_id(Type *t) {
-    if (!t || (t->kind != TY_STRUCT && t->kind != TY_ENUM && t->kind != TY_OPTIONAL)) return -1;
+    if (!t || (t->kind != TY_STRUCT && t->kind != TY_ENUM && t->kind != TY_OPTIONAL && t->kind != TY_TUPLE)) return -1;
     for (int i = 0; i < sts.len; i++)
         if (sts.items[i].t == t) return sts.items[i].state == 2 ? -1 : i;
-    int form = t->kind == TY_STRUCT ? FORM_STRUCT : t->kind == TY_ENUM ? FORM_ENUM : FORM_OPT;
+    int form = t->kind == TY_STRUCT ? FORM_STRUCT : t->kind == TY_ENUM ? FORM_ENUM : t->kind == TY_TUPLE ? FORM_TUPLE : FORM_OPT;
     SInfo si = {t, 0, form, 0, false, NULL, NULL, 0};
     vec_push(&sts, si);
     int id = sts.len - 1, size = 0, nv = 0;
@@ -240,6 +254,9 @@ static int struct_id(Type *t) {
         ok = sd != NULL;
         off = xmalloc(sizeof(int) * (size_t)((sd ? sd->fields.len : 0) + 1));
         if (ok) ok = lay_fields(&sd->fields, off, &size, &managed);
+    } else if (form == FORM_TUPLE) {
+        off = xmalloc(sizeof(int) * (size_t)(t->nelems + 1));
+        ok = lay_types(t->elems, t->nelems, off, &size, &managed);
     } else if (form == FORM_ENUM) {
         EnumDecl *ed = t->enum_decl;
         nv = ed->variants.len;
@@ -276,6 +293,7 @@ static bool is_struct(const Type *t) { return t && t->kind == TY_STRUCT && struc
 static bool is_agg(const Type *t) { return struct_id((Type *)t) >= 0; } /* a struct, enum or optional */
 static bool is_opt(const Type *t) { return t && t->kind == TY_OPTIONAL && struct_id((Type *)t) >= 0; }
 static bool is_enum(const Type *t) { return t && t->kind == TY_ENUM && struct_id((Type *)t) >= 0; }
+static bool is_tuple(const Type *t) { return t && t->kind == TY_TUPLE && struct_id((Type *)t) >= 0; }
 static int mk_form(int mk);
 static SInfo *sinfo(const Type *t) { return &sts.items[struct_id((Type *)t)]; }
 static int field_off(const Type *t, int field) { return sinfo(t)->off[field]; }
@@ -287,7 +305,7 @@ static int elem_kind(const Type *t) {
     if (is_txt(t)) return EK_TXT;
     if (t && t->kind == TY_LIST && elem_kind(t->elem) >= 0) return EK_LIST;
     if (t && t->kind == TY_DICT && (is_int(t->key) || is_bool(t->key) || is_txt(t->key)) && elem_kind(t->elem) >= 0) return EK_DICT;
-    if (t && (t->kind == TY_STRUCT || t->kind == TY_ENUM || t->kind == TY_OPTIONAL)) {
+    if (t && (t->kind == TY_STRUCT || t->kind == TY_ENUM || t->kind == TY_OPTIONAL || t->kind == TY_TUPLE)) {
         int id = struct_id((Type *)t);
         return id < 0 ? -1 : EK_STRUCT + id;
     }
@@ -414,18 +432,31 @@ static const char *home_op(N *g, Home *h) {
 
 /* ---- struct fields ---- */
 
+/* t[0]: an element of a tuple, always at a constant position */
+static bool is_tuple_part(Expr *e) {
+    return e->kind == EX_INDEX && is_tuple(e->as.index.object->type) && e->as.index.index->kind == EX_INT;
+}
+
+/* A struct field, or a tuple element (laid out the same way). */
 static bool is_field(Expr *e) {
     return (e->kind == EX_FIELD && !e->as.field.variant_of && is_struct(e->as.field.object->type)) ||
-           (e->kind == EX_NAME && e->as.name.ref == REF_FIELD);
+           (e->kind == EX_NAME && e->as.name.ref == REF_FIELD) || is_tuple_part(e);
 }
 
 /* A field chain a.b.c (or a field of self named alone): the expression it
    starts from, with the fields' total offset in *disp. Anything else: e. */
 static Expr *field_root(N *g, Expr *e, int *disp) {
     *disp = 0;
-    while (e->kind == EX_FIELD && !e->as.field.variant_of && is_struct(e->as.field.object->type)) {
-        *disp += field_off(e->as.field.object->type, e->as.field.field);
-        e = e->as.field.object;
+    for (;;) {
+        if (e->kind == EX_FIELD && !e->as.field.variant_of && is_struct(e->as.field.object->type)) {
+            *disp += field_off(e->as.field.object->type, e->as.field.field);
+            e = e->as.field.object;
+        } else if (is_tuple_part(e)) {
+            *disp += field_off(e->as.index.object->type, (int)e->as.index.index->as.int_lit.value);
+            e = e->as.index.object;
+        } else {
+            break;
+        }
     }
     if (e->kind == EX_NAME && e->as.name.ref == REF_FIELD) *disp += field_off(g->fn->owner->type, e->as.name.field);
     return e;
@@ -1197,6 +1228,10 @@ static void gen_int(N *g, Expr *e) {
     }
     case EX_BINARY: gen_int_binary(g, e); return;
     case EX_INDEX:
+        if (is_tuple_part(e)) {
+            field_load(g, e);
+            return;
+        }
         if (is_elem_index(e)) { /* xs[i] */
             elem_read_addr(g, e);
             if (is_bool(e->type)) emit(g, "movzx eax, byte [rax]");
@@ -1318,6 +1353,10 @@ static void gen_flt(N *g, Expr *e) {
         }
     }
     case EX_INDEX:
+        if (is_tuple_part(e)) {
+            field_load(g, e);
+            return;
+        }
         if (is_elem_index(e)) {
             elem_read_addr(g, e);
             emit(g, "movsd xmm0, qword [rax]");
@@ -1488,6 +1527,7 @@ static bool is_root_name(Expr *t);
 static bool is_place(Expr *e) {
     if (is_root_name(e)) return true;
     if (e->kind == EX_FIELD && is_field(e)) return is_place(e->as.field.object);
+    if (is_tuple_part(e)) return is_place(e->as.index.object);
     if (is_elem_index(e)) return is_place(e->as.index.object);
     return false;
 }
@@ -1958,6 +1998,32 @@ static TV gen_managed_call(N *g, Expr *e) {
         g->tmp -= pushed;
         return t;
     }
+    if (e->as.call.builtin == BI_ENUMERATE || e->as.call.builtin == BI_ZIP || e->as.call.builtin == BI_ITEMS) {
+        /* a new list of 2-tuples, made by the runtime from the tuple's descriptor */
+        Builtin b = e->as.call.builtin;
+        Expr *x = b == BI_ITEMS ? recv : a0, *y = b == BI_ZIP ? a1 : NULL;
+        int ek = is_list(e->type) ? elem_kind(e->type->elem) : -1;
+        if (ek < EK_STRUCT || !x || (b == BI_ITEMS ? !is_dict(x->type) : !is_list(x->type)) || (y && !is_list(y->type))) {
+            unsupported(g, e->line, "%s(...)", call_name(e));
+            return none;
+        }
+        TV xs = b == BI_ITEMS ? gen_dict(g, x) : gen_list(g, x);
+        TV ys = xs;
+        if (y) {
+            xs = stable(g, xs, y);
+            ys = gen_list(g, y);
+        }
+        TV t = new_temp(g, MK_LIST);
+        if (g->stack_args < 5) g->stack_args = 5;
+        kind_to(g, "rax", ek);
+        emit(g, "mov qword [rsp+32], rax");
+        tv_addr(g, t, "rcx");
+        emit(g, "mov edx, %d", b == BI_ENUMERATE ? 0 : b == BI_ZIP ? 1 : 2);
+        tv_addr(g, xs, "r8");
+        tv_addr(g, ys, "r9");
+        emit(g, "call msrn_tuple_list");
+        return t;
+    }
     if ((e->as.call.builtin == BI_KEYS || e->as.call.builtin == BI_VALUES) && recv && is_dict(recv->type)) {
         TV d = gen_dict(g, recv);
         TV t = new_temp(g, MK_LIST);
@@ -2070,6 +2136,7 @@ static TV gen_txt(N *g, Expr *e) {
     }
     case EX_INDEX: {
         Expr *obj = x->as.index.object, *ix = x->as.index.index;
+        if (is_tuple_part(x)) return field_tv(g, x);
         if (is_elem_index(x)) { /* names[i] */
             elem_read_addr(g, x);
             return elem_to_temp(g, MK_TXT);
@@ -2620,6 +2687,7 @@ static TV gen_list(N *g, Expr *e) {
     }
     case EX_INDEX: {
         Expr *obj = x->as.index.object, *ix = x->as.index.index;
+        if (is_tuple_part(x)) return field_tv(g, x);
         if (is_dict_index(x)) {
             elem_read_addr(g, x);
             return elem_to_temp(g, MK_LIST);
@@ -2839,6 +2907,7 @@ static TV gen_dict(N *g, Expr *e) {
         return t;
     }
     case EX_INDEX:
+        if (is_tuple_part(e)) return field_tv(g, e);
         if (is_elem_index(e)) { /* a dict inside a list or dict: a reference of its own */
             elem_read_addr(g, e);
             return elem_to_temp(g, MK_DICT);
@@ -2946,6 +3015,18 @@ static TV gen_construct(N *g, Expr *e) {
         Field *fd = &sd->fields.items[f];
         Expr *v = e->as.call.field_values && e->as.call.field_values[f] ? e->as.call.field_values[f] : fd->default_value;
         ElemVal ev = elem_value(g, v, fd->type);
+        emit(g, "lea rax, %s", temp_addr_d(g, t.k, sts.items[id].off[f]));
+        put_elem(g, &ev);
+    }
+    return t;
+}
+
+/* (a, b): a new temporary, filled element by element, left to right. */
+static TV gen_tuple(N *g, Expr *e) {
+    int id = struct_id(e->type);
+    TV t = new_temp(g, MK_STRUCT + id);
+    for (int f = 0; f < e->as.list.items.len && !g->why; f++) {
+        ElemVal ev = elem_value(g, e->as.list.items.items[f], e->type->elems[f]);
         emit(g, "lea rax, %s", temp_addr_d(g, t.k, sts.items[id].off[f]));
         put_elem(g, &ev);
     }
@@ -3082,6 +3163,7 @@ static TV gen_struct(N *g, Expr *e) {
     }
     switch (e->kind) {
     case EX_NONE: return new_temp(g, mkind(e->type)); /* all zero */
+    case EX_TUPLE: return gen_tuple(g, e);
     case EX_SAFE_FIELD: return gen_safe_field(g, e);
     case EX_NAME: {
         RefKind ref = e->as.name.ref;
@@ -3095,6 +3177,7 @@ static TV gen_struct(N *g, Expr *e) {
         if (is_field(e)) return field_tv(g, e);
         break;
     case EX_INDEX:
+        if (is_tuple_part(e)) return field_tv(g, e);
         if (is_elem_index(e)) { /* ps[i]: a copy */
             elem_read_addr(g, e);
             return elem_to_temp(g, mkind(e->type));
@@ -3197,6 +3280,68 @@ static void store(N *g, Home *h, Expr *e) {
     }
     gen_int(g, e);
     emit(g, "mov %s, rax", dst);
+}
+
+static Home *need_home(N *g, Local *l, int line);
+
+/* a, b = value: the tuple is computed (into a copy of its own when it is a
+   variable, since the names may include parts of it), then each name gets
+   its element, as by assignment. */
+static void gen_unpack(N *g, Stmt *s) {
+    Expr *v = s->as.unpack.value;
+    Type *tt = v->type;
+    if (!is_tuple(tt)) {
+        unsupported(g, s->line, "unpacking %s", tt->name);
+        return;
+    }
+    int id = struct_id(tt);
+    for (int i = 0; i < s->as.unpack.names.len; i++) {
+        Local *l = s->as.unpack.locals ? s->as.unpack.locals[i] : NULL;
+        if (l && l->type != tt->elems[i]) {
+            unsupported(g, s->line, "unpacking %s into a %s", tt->elems[i]->name, l->type->name);
+            return;
+        }
+    }
+    TV src = gen_struct(g, v);
+    if (g->why) return;
+    if (!(src.kind == TV_TEMP && src.owned)) {
+        TV c = new_temp(g, src.mk);
+        emit(g, "lea r11, %s", temp_addr(g, c.k));
+        copy_to_r11(g, src);
+        tv_addr(g, c, "rcx");
+        call_retain(g, src.mk);
+        src = c;
+    }
+    for (int i = 0; i < s->as.unpack.names.len && !g->why; i++) {
+        Local *l = s->as.unpack.locals ? s->as.unpack.locals[i] : NULL;
+        if (!l) continue;
+        Home *h = need_home(g, l, s->line);
+        if (!h) return;
+        int off = sts.items[id].off[i], ek = elem_kind(l->type);
+        if (h->mk) { /* release the old value, copy the element, retain it */
+            if (mk_rc(h->mk)) {
+                home_addr(g, h, "rcx");
+                call_release(g, h->mk);
+            }
+            tv_addr(g, src, "r10");
+            if (off) emit(g, "add r10, %d", off);
+            home_addr(g, h, "r11");
+            copy_bytes(g, mk_size(h->mk));
+            if (mk_rc(h->mk)) {
+                home_addr(g, h, "rcx");
+                call_retain(g, h->mk);
+            }
+        } else {
+            tv_addr(g, src, "r10");
+            if (ek == EK_FLOAT) {
+                emit(g, "movsd xmm0, qword [r10+%d]", off);
+                emit(g, "movsd %s, xmm0", home_op(g, h));
+            } else {
+                emit(g, ek == EK_BOOL ? "movzx eax, byte [r10+%d]" : "mov rax, qword [r10+%d]", off);
+                emit(g, "mov %s, rax", home_op(g, h));
+            }
+        }
+    }
 }
 
 static Home *need_home(N *g, Local *l, int line) {
@@ -3842,7 +3987,7 @@ static void gen_stmt_inner(N *g, Stmt *s) {
         emit(g, "jmp L%d", fail_stub(g));
         return;
     }
-    case ST_UNPACK: unsupported(g, s->line, "unpacking"); return;
+    case ST_UNPACK: gen_unpack(g, s); return;
     case ST_DEFER: unsupported(g, s->line, "defer"); return;
     case ST_COMP_PUSH:
         if (!home_of(g, s->as.push.target)) {
@@ -4002,6 +4147,7 @@ static void scan_expr(N *g, Expr *e) {
         scan_expr(g, e->as.range.hi);
         return;
     case EX_LIST:
+    case EX_TUPLE:
         for (int i = 0; i < e->as.list.items.len; i++) scan_expr(g, e->as.list.items.items[i]);
         return;
     case EX_DICT:
@@ -4094,6 +4240,15 @@ static void scan_stmt(N *g, Stmt *s) {
         break;
     case ST_RETURN: scan_expr(g, s->as.ret.value); break;
     case ST_RAISE: scan_expr(g, s->as.raise.value); break;
+    case ST_UNPACK:
+        scan_expr(g, s->as.unpack.value);
+        for (int i = 0; i < s->as.unpack.names.len; i++) {
+            Local *l = s->as.unpack.locals ? s->as.unpack.locals[i] : NULL;
+            if (!l) continue;
+            add_home(g, l, l->type);
+            use(g, l, 1);
+        }
+        break;
     case ST_COMP_PUSH:
         scan_expr(g, s->as.push.key);
         scan_expr(g, s->as.push.value);
@@ -4285,6 +4440,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_dict_retain", "msrn_dict_release", "msrn_dict_put", "msrn_dict_at", "msrn_dict_at_mut", "msrn_dict_contains",
     "msrn_dict_remove", "msrn_dict_clear", "msrn_dict_list", "msrn_dict_next", "msrn_dict_eq", "msrn_put_dict",
     "msrn_dict_find", "msrn_err", "msrn_failing", "msrn_err_take", "msrn_err_clear", "msrn_fail_exit",
+    "msrn_tuple_list",
 };
 
 static void sd_field(N *g, StrBuf *sd, int off, int ek, const char *name) {
@@ -4363,6 +4519,12 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         if (si->form == FORM_OPT) {
             sb_printf(&sd, "SD%d: dq %d, %d, 1, %d, S%d, 0\n", i, si->size, FORM_OPT, si->managed ? 1 : 0, str_index(g, "", 0));
             sd_field(g, &sd, 8, elem_kind(si->t->elem), "");
+            continue;
+        }
+        if (si->form == FORM_TUPLE) {
+            sb_printf(&sd, "SD%d: dq %d, %d, %d, %d, S%d, 0\n", i, si->size, FORM_TUPLE, si->t->nelems, si->managed ? 1 : 0,
+                      str_index(g, "", 0));
+            for (int f = 0; f < si->t->nelems; f++) sd_field(g, &sd, si->off[f], elem_kind(si->t->elems[f]), "");
             continue;
         }
         if (si->form == FORM_ENUM) {

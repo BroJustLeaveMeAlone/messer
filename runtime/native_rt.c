@@ -140,8 +140,9 @@ enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT };
       variant v's own descriptor (form SD_VARIANT, named Enum.Variant, with
       that variant's fields at their offsets in the whole value)
     - an optional T?: the first word is 1 when it has a value, which is f[0]
-      (at 8) */
-enum { SD_STRUCT, SD_ENUM, SD_OPT, SD_VARIANT };
+      (at 8)
+    - a tuple: its elements, like a struct's fields (printed (a, b)) */
+enum { SD_STRUCT, SD_ENUM, SD_OPT, SD_VARIANT, SD_TUPLE };
 typedef struct {
     int64_t off, kind;
     const char *name;
@@ -443,6 +444,15 @@ static void ev_repr(msr_sb *sb, int64_t k, const void *p) {
             else msr_sb_cstr(sb, "none");
             return;
         }
+        if (d->form == SD_TUPLE) { /* (1, "a") */
+            msr_sb_putc(sb, '(');
+            for (int64_t i = 0; i < d->nfields; i++) {
+                if (i) msr_sb_cstr(sb, ", ");
+                ev_repr(sb, d->f[i].kind, (const char *)p + d->f[i].off);
+            }
+            msr_sb_putc(sb, ')');
+            return;
+        }
         msr_sb_putn(sb, d->name, d->name_len);
         if (d->form == SD_VARIANT && d->nfields == 0) return;
         msr_sb_putc(sb, '(');
@@ -739,6 +749,49 @@ void msrn_dict_list(NL **out, ND **d, int64_t values) {
         ev_retain(k, NL_AT(l, l->len));
         l->len++;
     }
+    *out = l;
+}
+
+/* enumerate(xs) (which 0), zip(xs, ys) (1), d.items() (2): a new list of
+   2-tuples laid out as the descriptor t says, each element retained */
+void msrn_tuple_list(NL **out, int64_t which, void *x, void *y, const SDesc *t) {
+    int64_t tk = (int64_t)(intptr_t)t, sz = t->size;
+    const SField *a = &t->f[0], *b = &t->f[1];
+    *out = NULL;
+    if (which == 2) {
+        ND *d = *(ND **)x;
+        if (!d || !d->len) return;
+        NL *l = nl_alloc(tk, d->len);
+        for (int64_t i = 0; i < d->n; i++) {
+            if (!ND_ALIVE(d, i)) continue;
+            char *slot = NL_AT(l, l->len);
+            memset(slot, 0, (size_t)sz);
+            memcpy(slot + a->off, ND_KEY(d, i), (size_t)ek_size(a->kind));
+            memcpy(slot + b->off, ND_VAL(d, i), (size_t)ek_size(b->kind));
+            ev_retain(tk, slot);
+            l->len++;
+        }
+        *out = l;
+        return;
+    }
+    NL *xs = *(NL **)x, *ys = which == 1 ? *(NL **)y : NULL;
+    int64_t n = xs ? xs->len : 0;
+    if (which == 1 && (ys ? ys->len : 0) < n) n = ys ? ys->len : 0;
+    if (!n) return;
+    NL *l = nl_alloc(tk, n);
+    for (int64_t i = 0; i < n; i++) {
+        char *slot = NL_AT(l, i);
+        memset(slot, 0, (size_t)sz);
+        if (which == 0) {
+            *(int64_t *)(slot + a->off) = i;
+            memcpy(slot + b->off, NL_AT(xs, i), (size_t)ek_size(b->kind));
+        } else {
+            memcpy(slot + a->off, NL_AT(xs, i), (size_t)ek_size(a->kind));
+            memcpy(slot + b->off, NL_AT(ys, i), (size_t)ek_size(b->kind));
+        }
+        ev_retain(tk, slot);
+    }
+    l->len = n;
     *out = l;
 }
 

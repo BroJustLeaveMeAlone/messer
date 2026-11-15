@@ -5,6 +5,16 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, eighth slice: tuples of every supported type. `(a, b)`,
+  `t[0]`, `return a, b`, unpacking into new or existing variables (`_`
+  skips), swaps and rotations of text and lists (`a, b = b, a`), `==`/`!=`,
+  printing, tuples in lists, dicts, struct fields and optionals, tuple
+  parameters and results (also `T!`), `for i, x in enumerate(xs)`,
+  `zip(xs, ys)`, `d.items()`, and `for a, b in` loops and comprehensions.
+  Tuples reuse the struct layout and descriptors. New test
+  `native_tuples.msr`; `tuples.msr` and `dict_collisions.msr` now also run
+  natively
+
 - Native backend, seventh slice: errors. `T!` and `!` functions and methods,
   `raise` (text, `Error(...)`, a caught error raised again), `try` anywhere
   in an expression (also in conditions and arguments), `except` with or

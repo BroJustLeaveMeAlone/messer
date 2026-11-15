@@ -1,0 +1,183 @@
+# Tuples, written to stress the native backend (phase 6): elements that hold
+# references (text, lists, structs, enums, optionals, other tuples), copies
+# that share until changed, swaps and rotations of text and lists,
+# unpacking from variables, loops over enumerate / zip / items, tuples in
+# lists, dicts, fields, parameters, results and optionals. Every line must
+# print the same with and without --native, and nothing may leak.
+
+struct Pos:
+    x: int
+    y: int
+
+struct Edge:
+    ends: (Pos, Pos)
+    label: txt
+
+enum Tok:
+    Num(v: int)
+    Word(w: txt)
+
+fn split_name(full: txt) -> (txt, txt):
+    var first = ""
+    var rest = ""
+    var seen = false
+    for c in full:
+        if c == " " and not seen:
+            seen = true
+        elif seen:
+            rest += c
+        else:
+            first += c
+    return first, rest
+
+fn stats(xs: list[int]) -> (int, int, float):
+    var lo = xs[0]
+    var hi = xs[0]
+    for x in xs:
+        lo = min(lo, x)
+        hi = max(hi, x)
+    return lo, hi, float(sum(xs)) / float(len(xs))
+
+fn lookup(d: dict[txt, int], k: txt) -> (bool, int):
+    if k in d:
+        return true, d[k]
+    return false, 0
+
+fn find_pair(ps: list[(txt, int)], name: txt) -> (txt, int)?:
+    for p in ps:
+        if p[0] == name:
+            return p
+    return none
+
+fn parse(s: txt) -> (int, txt)!:
+    if len(s) < 2:
+        raise "too short: '{s}'"
+    return len(s), s.upper()
+
+fn longer(p: (txt, list[int])) -> int:
+    return len(p[0]) + len(p[1])
+
+fn tokens(words: list[txt]) -> list[(int, Tok)]:
+    var out: list[(int, Tok)] = []
+    for i, w in enumerate(words):
+        if w == "1" or w == "2":
+            out.append((i, Tok.Num(int(w == "2") + 1)))
+        else:
+            out.append((i, Tok.Word(w)))
+    return out
+
+# ---- values with references inside; copies share until changed ----
+var xs = [1, 2]
+t = (xs, "names", Pos(1, 2))
+xs.append(3)
+print(t, xs, t[0], t[1].upper(), t[2].x + t[2].y)
+nested = ((1, true), ("a", [Pos(0, 0)]), len(xs) == 3)
+print(nested, nested[0][1], nested[1][1][0].x, len(nested[1][1]))
+var l2, n2 = (["p"], 5)
+l2.append("q")
+print(l2, n2)
+
+# ---- swaps and rotations of managed values ----
+var a = "first"
+var b = "second"
+var c = "third"
+a, b = b, a
+print(a, b)
+a, b, c = b, c, a
+print(a, b, c)
+var la = [1]
+var lb = [2, 2]
+la, lb = lb, la
+la.append(9)
+print(la, lb)
+var pair = ("left", [10])
+var s1, l1 = pair
+l1.append(11)
+s1 += "!"
+print(pair, s1, l1)
+pair = (s1, l1)
+print(pair == ("left!", [10, 11]), pair != ("left", [10, 11]))
+
+# ---- results, parameters, optionals, errors ----
+first, last = split_name("Amos Ron")
+_, only = split_name("Dana Levi Cohen")
+print(first, last, only)
+lo, hi, avg = stats([4, 8, -1, 5])
+print(lo, hi, avg)
+ages = {"amos": 30, "dana": 28}
+found, age = lookup(ages, "dana")
+missing, zero = lookup(ages, "zed")
+print(found, age, missing, zero)
+ps = [("x", 1), ("y", 2)]
+fp = find_pair(ps, "y")
+if fp:
+    name, val = fp
+    print("found", name, val, fp)
+print(find_pair(ps, "q"), (find_pair(ps, "q") ?? ("none", 0))[0])
+r1 = parse("hello") except: (0, "")
+n, up = r1
+print(n, up)
+r2 = parse("h") except e:
+    print(e)
+    (-1, "?")
+m, w = r2
+print(m, w)
+print(longer(("abc", [1, 2])), longer(("", [])))
+
+# ---- in lists, dicts and fields ----
+var pts: list[(int, int)] = [(1, 2), (3, 4)]
+pts.append((5, 6))
+pts[0] = (7, 8)
+print(pts, (3, 4) in pts, (4, 3) in pts, [x * y for x, y in pts], pts[2][1])
+var by_name: dict[txt, (int, list[txt])] = {}
+by_name["a"] = (1, ["x"])
+by_name["b"] = (2, [])
+print(by_name, by_name["a"][1], len(by_name["b"][1]))
+var e = Edge((Pos(0, 0), Pos(3, 4)), "diag")
+e.ends = (e.ends[1], e.ends[0])
+print(e, e.ends[0].x, e.label)
+print(tokens(["1", "go", "2"]))
+
+# ---- enumerate, zip, items ----
+for i, p in enumerate([Pos(1, 1), Pos(2, 2)]):
+    print(i, p, p.x * i)
+for x, y in zip(["a", "b", "c"], [[1], [2, 2]]):
+    print(x, y)
+var total = 0
+var none_yet: list[int] = []
+var empty: list[txt] = []
+for k, v in {"one": [1], "two": [2, 2], "three": none_yet}.items():
+    total += len(k) * 10 + len(v)
+print(total, len(enumerate(empty)), zip([1], empty), len({"a": 1}.items()))
+var log: list[txt] = []
+for i, wd in enumerate(["x", "y"]):
+    log.append("{i}:{wd}")
+print(log, "{pts[0]} and {nested[0]}")
+
+# expect: ([1, 2], "names", Pos(x=1, y=2)) [1, 2, 3] [1, 2] NAMES 3
+# expect: ((1, true), ("a", [Pos(x=0, y=0)]), true) true 0 1
+# expect: ["p", "q"] 5
+# expect: second first
+# expect: first third second
+# expect: [2, 2, 9] [1]
+# expect: ("left", [10]) left! [10, 11]
+# expect: true true
+# expect: Amos Ron Levi Cohen
+# expect: -1 8 4.0
+# expect: true 28 false 0
+# expect: found y 2 ("y", 2)
+# expect: none none
+# expect: 5 HELLO
+# expect: too short: 'h'
+# expect: -1 ?
+# expect: 5 0
+# expect: [(7, 8), (3, 4), (5, 6)] true false [56, 12, 30] 6
+# expect: {"a": (1, ["x"]), "b": (2, [])} ["x"] 0
+# expect: Edge(ends=(Pos(x=3, y=4), Pos(x=0, y=0)), label="diag") 3 diag
+# expect: [(0, Tok.Num(v=1)), (1, Tok.Word(w="go")), (2, Tok.Num(v=2))]
+# expect: 0 Pos(x=1, y=1) 0
+# expect: 1 Pos(x=2, y=2) 2
+# expect: a [1]
+# expect: b [2, 2]
+# expect: 113 0 [] 1
+# expect: ["0:x", "1:y"] (7, 8) and (1, true)

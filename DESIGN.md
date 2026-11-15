@@ -419,7 +419,7 @@ Every phase produces a working language.
 | **3** ✅ | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` ✅ | `with arena` regions ✅ (inferred regions moved to phase 4) | C |
 | **4** ✅ | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` ✅ | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis), inferred regions for loops ✅ | C |
 | **5** ✅ | Loops checked once + SIMD through the C compiler ✅, field reordering ✅, automatic SoA layout ✅ | | C |
-| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print), text ✅, lists ✅, structs ✅, dicts ✅, enums and optionals ✅, errors ✅; tuples, ... next | Text and lists: compiler-inserted reference counting in the generated assembly; one runtime for every list type | NASM x86-64 |
+| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print), text ✅, lists ✅, structs ✅, dicts ✅, enums and optionals ✅, errors ✅, tuples ✅; defer, lambdas, interfaces, ... next | Text and lists: compiler-inserted reference counting in the generated assembly; one runtime for every list type | NASM x86-64 |
 | **7** | Self-hosting: rewrite the compiler in Messer | | |
 
 ### 9.1 Phase 1: what was built (2026-11-13)
@@ -616,8 +616,17 @@ the feature and the line.
   as doing nothing, `return none` didn't compile in a `-> T?!` function,
   `d[k] = f() except ...` looked the key up instead of inserting it, and
   `Error == Error` produced invalid C.
-- **Next slices:** tuples and the rest of the
-  language. Then an optimizer pass (bounds checks once per loop, common
+- **Eighth slice (2026-11-15): tuples.** Tuple values of every supported
+  type, `t[0]`, `return a, b`, unpacking and swaps, `==`, printing, tuples
+  inside lists, dicts, fields and optionals, `enumerate`, `zip` and
+  `d.items()`. A tuple is a struct-registry entry whose fields are its
+  elements (decision 87), so only building, unpacking and the three list
+  builders were new code. `native_tuples.msr` (text and lists inside, swaps
+  and rotations of managed values, unpacking from variables, tuples of
+  enums and structs, `T!` tuple results) matches the C backend with no
+  leaks, debug and release.
+- **Next slices:** `defer`, lambdas, interfaces, the sized number types and
+  the rest of the language. Then an optimizer pass (bounds checks once per loop, common
   subexpressions, inlining small functions, keeping struct fields of locals
   in registers), a Linux (System V) variant, and linking without gcc.
 
@@ -728,3 +737,4 @@ the feature and the line.
 | 84 | Native dicts: one runtime dict for every key and value kind | The native dict is the C backend's design (insertion-ordered entries, open-addressing index, copy on write, SipHash under attack) written once in the runtime, parameterized by the key and value kinds stored in the buffer | Generating a specialized table per dict type in assembly | Same reasoning as lists (decision 82): one implementation, nested values for free. The cost is a switch on the kind per hash and compare (wordfreq 1.5× the C backend); specializing the common key types can come with the optimizer |
 | 85 | Native enums and optionals: struct-registry values with a tag word | An enum is its variant's number (8 bytes) followed by that variant's fields; `T?` is a has-value word followed by the `T`; both get descriptors (a form field added to decision 83's) that the runtime follows to the live variant or value. All zero is a valid value of each, so `none` is an empty temporary. A `T` stored where a `T?` is wanted is wrapped by the code generator where the value meets its destination | A 4-byte tag like the C backend's; optionals as nullable pointers; an AST pass that inserts explicit wrap nodes | Riding on the struct machinery made every container, copy, comparison and print work with no per-type code. An 8-byte tag keeps every field 8-aligned with no special cases. Wrapping in the generator keeps the shared tree untouched for the C backend |
 | 86 | Native errors: a pending-error slot and a flag | A function that can fail returns its value exactly like one that can't; on failure it leaves the error (an owned txt) in the runtime's `msrn_err`, sets the byte `msrn_failing` and leaves by the normal return path. Every call of such a function is followed by one compare-and-jump: to the except block handling it, or to a stub that releases the live temporaries and returns (or, where nothing can fail, prints the error and exits) | A result struct `{ok, value, err}` like the C backend's; returning the flag in a register; stack unwinding | One slot is enough because nothing but releases runs between a failure and its handler. Values keep their usual registers and result temporaries, so `try` costs a compare and a never-taken jump, and failing reuses the `return` path's cleanup instead of a second one |
+| 87 | Native tuples: struct-registry values | A tuple is laid out like a struct whose fields are its elements, with a descriptor form of its own (printed `(a, b)`); `t[i]`, whose index is always a constant, is a field access; `enumerate` / `zip` / `items` are one runtime function that reads the tuple's descriptor | Tuples as a separate kind with their own runtime support; passing tuples in registers | Like enums and optionals (decision 85), riding on the struct code made copies, comparisons, printing and containers work at once. Register passing can come with the optimizer |

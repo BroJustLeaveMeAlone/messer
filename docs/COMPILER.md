@@ -31,7 +31,7 @@ executable that depends only on the C standard library.
 | `src/check.c` | Names, types, inference, mutability, exhaustiveness. Annotates the tree. |
 | `src/consteval.c` | Runs every `const` at compile time (a small interpreter) and stores the result. |
 | `src/codegen.c` | Checked tree → C, including every memory retain/release. |
-| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors so far). |
+| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors, tuples so far). |
 | `src/process.c` | Running gcc and programs (Windows and POSIX), temp files. |
 | `src/common.c` | Arena allocator, growable arrays, string builder, interning, diagnostics. |
 | `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics. |
@@ -670,6 +670,23 @@ releases, so one slot is enough, like `errno`.
   place is found again for that store, so a target whose indices call a
   function is refused.
 
+**Tuples** are one more registry form (`FORM_TUPLE`): laid out like a struct
+whose fields are the elements, with a descriptor of their own that prints as
+`(a, b)`. So `t[1]` with its constant index is a field access
+(`is_tuple_part` in `is_field` / `field_root`), and copying, comparing and
+storing tuples anywhere is the struct code.
+- **`(a, b)`** (`gen_tuple`) fills a new temporary element by element, left
+  to right.
+- **`a, b = v`** (`gen_unpack`) computes `v`, copies it into a temporary of
+  its own when it is a variable (the names may be parts of it), then stores
+  each element into its name: numbers are loaded, anything else replaces the
+  old value (release, copy, retain). `a, b = b, a` works because the tuple
+  on the right is complete before the first store.
+- **`enumerate`, `zip`, `d.items()`** are one runtime function,
+  `msrn_tuple_list`, that builds the list of 2-tuples from the tuple's
+  descriptor. `for a, b in ...` needs nothing: the checker already turned it
+  into a loop over a hidden tuple variable followed by an unpacking.
+
 **Compound assignment to an element or field** (`xs[i] += v`) reads the
 target again for the old value; when `v` contains a call, it is computed
 first into a short-lived home (`g->extra`), so its output comes before a
@@ -686,8 +703,8 @@ the C backend's.
 **Testing.** `messer test tests/programs --native` (`make test-native`, part
 of `make test`) runs every test it can compile and skips the rest.
 `tests/programs/native_scalars.msr`, `native_text.msr`, `native_lists.msr`,
-`native_structs.msr`, `native_dicts.msr`, `native_enums.msr`, `native_errors.msr`
-and `native_error_main.msr` exercise the corners and give the same output with
+`native_structs.msr`, `native_dicts.msr`, `native_enums.msr`, `native_errors.msr`,
+`native_error_main.msr` and `native_tuples.msr` exercise the corners and give the same output with
 both backends, in debug and release.
 
 ---
