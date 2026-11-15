@@ -5,6 +5,18 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, fifth slice: dicts with `int`, `bool` or `txt` keys and
+  any supported value (numbers, text, lists, structs, dicts). Literals and
+  comprehensions, `d[k]`, `d[k] = v`, compound updates, nested places
+  (`d[k][i] = v`, `d[k].x += 1`, `rows[i][k] = v`), `in`, `==`, `len`,
+  `keys`/`values`/`remove`/`clear`/`contains`, `for k in d`, and
+  `d.get(k) ?? default` (the first optional the backend compiles). One
+  runtime dict serves every key and value kind, with the C backend's layout:
+  insertion order, an open-addressing index, copy on write, SipHash when
+  keys collide on purpose. Evaluation order matches C (`d[k] = v`: value,
+  key, dict; `d[k] += f()`: `f` before the lookup that may panic, for list
+  elements and fields too). wordfreq compiles natively (284 ms vs 190 ms).
+  New test `native_dicts.msr`
 - Native backend, fourth slice: structs. Constructors (positional, keyword,
   defaults; fields evaluated in declaration order), field reads and
   assignments at any depth (`bag.items[0].qty += 1`, `self.pos.x = 0.0`,

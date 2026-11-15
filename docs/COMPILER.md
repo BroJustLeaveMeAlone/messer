@@ -576,6 +576,36 @@ handle yet (`u8`, an optional...) makes the whole struct unsupported.
   receiver is computed into a temporary first. As in the C backend, a
   receiver that names a place is found after the arguments.
 
+**Dicts.** A dict variable holds a pointer to a runtime buffer (NULL when
+empty) with `rc` and `len` at the same offsets as a list's, so `len()` and
+the ownership rules are shared (`MK_DICT`, element kind `EK_DICT`). The
+buffer is the C backend's design, written once for every key and value
+kind in `runtime/native_rt.c`: entries `{hash, alive, key, value}` in
+insertion order, an open-addressing index whose slots carry the top half of
+the hash, the last-found entry cached, copy on write, and a switch to SipHash
+when a probe runs past `MSR_PROBE_LIMIT`. Keys (`int`, `bool`, `txt`) go to
+the runtime by address (`key_src`: a txt where it is, a number in a stack
+slot).
+- `d[k]` calls `msrn_dict_at`, which returns the value's address or panics
+  with the key (`key not found: "bob"`). As a step inside a target
+  (`d[k][i] = v`, `d[k].x += 1`), `lvalue_indices` computes the key with the
+  list indices and `lvalue_walk` calls `msrn_dict_at_mut`, which makes the
+  dict unshared. `is_elem_index` covers list and dict elements alike, so
+  field chains and places rooted at either work the same way.
+- `d[k] = v` computes the value, then the key, then finds the dict, as the C
+  backend does; `msrn_dict_put` releases an old value or copies in a new key
+  and returns the slot to fill. Dict literals compute each key, then its
+  value. Dict comprehensions put into the checker's hidden local.
+- `for k in d` loops over a snapshot; `msrn_dict_next` skips removed entries
+  and hands back the key's address.
+- `d.get(k) ?? x` is compiled as one lookup (`msrn_dict_find`, NULL when
+  missing) and `x` only when needed; other optionals aren't supported yet.
+
+**Compound assignment to an element or field** (`xs[i] += v`) reads the
+target again for the old value; when `v` contains a call, it is computed
+first into a short-lived home (`g->extra`), so its output comes before a
+missing-key or bounds panic, as with the C backend.
+
 **Checks.** `jo` after `add`/`sub`/`imul`/`neg` (unless `--release` or
 `unsafe`), division and shift checks, and `range step can't be 0` jump to
 stubs at the end of the function (`panic_label`) that call `msrn_panic` with
@@ -586,8 +616,8 @@ the C backend's.
 
 **Testing.** `messer test tests/programs --native` (`make test-native`, part
 of `make test`) runs every test it can compile and skips the rest.
-`tests/programs/native_scalars.msr`, `native_text.msr`, `native_lists.msr`
-and `native_structs.msr` exercise the corners and give the same output with
+`tests/programs/native_scalars.msr`, `native_text.msr`, `native_lists.msr`,
+`native_structs.msr` and `native_dicts.msr` exercise the corners and give the same output with
 both backends, in debug and release.
 
 ---

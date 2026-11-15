@@ -126,8 +126,11 @@ Same output in each case. Here the C backend's layout work shows: it stores
 native code finds and bounds-checks the element again for every field it
 reads or writes (`ps[i].x += ps[i].vx * 0.01` checks `ps[i]` twice).
 binarytrees spends its time making and freeing small lists of structs
-through the generic runtime. wordfreq (dicts) and strbuild (the `text`
-module) don't compile natively yet.
+through the generic runtime. With dicts (fifth slice), wordfreq takes
+284 ms native vs 190 ms with C: the native runtime has one dict for every
+key type, so each lookup hashes and compares through a switch on the key's
+kind, where C gets a table specialized per type. strbuild (the `text`
+module) doesn't compile natively yet.
 
 ## Speed round (what helped, measured A/B)
 

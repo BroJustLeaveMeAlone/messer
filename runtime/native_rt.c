@@ -106,7 +106,7 @@ int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
    before the first change. Generated code passes the address of the list
    variable (NL **) and reads elements in place at data + i * size. */
 
-enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST };
+enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT };
 
 /* A kind is one of the numbers above, or the address of a struct's
    descriptor (made by the compiler in read-only data): the struct's size,
@@ -131,16 +131,23 @@ typedef struct NL {
 } NL;
 
 static int64_t ek_size(int64_t k) { return IS_SD(k) ? SD_OF(k)->size : k == EK_BOOL ? 1 : k == EK_TXT ? 24 : 8; }
-static bool ek_rc(int64_t k) { return k == EK_TXT || k == EK_LIST || (IS_SD(k) && SD_OF(k)->managed); }
+static bool ek_rc(int64_t k) { return k == EK_TXT || k == EK_LIST || k == EK_DICT || (IS_SD(k) && SD_OF(k)->managed); }
 #define NL_AT(b, i) ((b)->data + (i) * ek_size((b)->kind))
 
 void msrn_list_release(NL **l);
+typedef struct ND ND;
+void msrn_dict_release(ND **d);
+static void nd_retain(ND *d);
+static bool nd_eq(ND *x, ND *y);
+static void nd_repr(msr_sb *sb, ND *b);
 
 static void ev_retain(int64_t k, void *p) {
     if (k == EK_TXT) {
         msr_txt_retain(*(T *)p);
     } else if (k == EK_LIST) {
         if (*(NL **)p) (*(NL **)p)->rc++;
+    } else if (k == EK_DICT) {
+        nd_retain(*(ND **)p);
     } else if (IS_SD(k) && SD_OF(k)->managed) {
         const SDesc *d = SD_OF(k);
         for (int64_t i = 0; i < d->nfields; i++) ev_retain(d->f[i].kind, (char *)p + d->f[i].off);
@@ -151,6 +158,8 @@ static void ev_release(int64_t k, void *p) {
         msr_txt_release(*(T *)p);
     } else if (k == EK_LIST) {
         msrn_list_release((NL **)p);
+    } else if (k == EK_DICT) {
+        msrn_dict_release((ND **)p);
     } else if (IS_SD(k) && SD_OF(k)->managed) {
         const SDesc *d = SD_OF(k);
         for (int64_t i = 0; i < d->nfields; i++) ev_release(d->f[i].kind, (char *)p + d->f[i].off);
@@ -353,6 +362,7 @@ static bool ev_eq(int64_t k, const void *a, const void *b) {
     case EK_FLOAT: return *(const double *)a == *(const double *)b;
     case EK_BOOL: return *(const bool *)a == *(const bool *)b;
     case EK_TXT: return msr_txt_eq(*(const T *)a, *(const T *)b);
+    case EK_DICT: return nd_eq(*(ND *const *)a, *(ND *const *)b);
     default: return msrn_list_eq((NL **)a, (NL **)b);
     }
 }
@@ -397,6 +407,7 @@ static void ev_repr(msr_sb *sb, int64_t k, const void *p) {
     case EK_FLOAT: msr_sb_f64(sb, *(const double *)p); break;
     case EK_BOOL: msr_sb_bool(sb, *(const bool *)p); break;
     case EK_TXT: msr_sb_txt_repr(sb, *(const T *)p); break;
+    case EK_DICT: nd_repr(sb, *(ND *const *)p); break;
     default: nl_repr(sb, *(NL *const *)p); break;
     }
 }
@@ -425,3 +436,283 @@ double msrn_list_sum_f64(NL **l) {
     for (int64_t i = 0; b && i < b->len; i++) s += ((double *)b->data)[i];
     return s;
 }
+/* ---- dicts ----
+   Like the C backend's: entries in insertion order in one array, and an
+   open-addressing index (a slot is 0 empty, 1 removed, or the top half of
+   the key's hash with the entry's position + 2). One implementation for
+   every key and value kind; a dict is a pointer to its buffer (NULL when
+   empty), copied on write like a list. An entry is {hash, alive, key, value},
+   key and value each rounded up to 8 bytes. */
+
+struct ND {
+    int64_t rc, len; /* same places as a list's, so len() is the same code */
+    int64_t n, cap, icap, last, strong, kk, vk, ksz, vsz, esz;
+    uint64_t *index;
+    _Alignas(8) char e[];
+};
+#define ND_E(b, i) ((b)->e + (i) * (b)->esz)
+#define ND_KEY(b, i) (ND_E(b, i) + 16)
+#define ND_VAL(b, i) (ND_E(b, i) + 16 + (b)->ksz)
+#define ND_ALIVE(b, i) (*(int64_t *)(ND_E(b, i) + 8))
+#define ND_HASH(b, i) (*(uint64_t *)ND_E(b, i))
+
+static int64_t round8(int64_t n) { return (n + 7) & ~(int64_t)7; }
+
+static uint64_t nd_hash(const ND *b, const void *k) {
+    if (b->kk == EK_TXT) return b->strong ? msr_hash_txt_strong(*(const T *)k) : msr_hash_txt(*(const T *)k);
+    uint64_t x = b->kk == EK_BOOL ? (uint64_t) * (const bool *)k : *(const uint64_t *)k;
+    return b->strong ? msr_hash_u64_strong(x) : msr_hash_u64(x);
+}
+
+static ND *nd_alloc(int64_t kk, int64_t vk, int64_t cap) {
+    if (cap < 4) cap = 4;
+    if (!msr_hash_ready) msr_hash_init();
+    int64_t ksz = round8(ek_size(kk)), vsz = round8(ek_size(vk)), esz = 16 + ksz + vsz;
+    ND *b = msr_alloc(sizeof(ND) + (size_t)(cap * esz));
+    b->rc = 1;
+    b->len = b->n = 0;
+    b->cap = cap;
+    b->last = -1;
+    b->strong = 0;
+    b->kk = kk;
+    b->vk = vk;
+    b->ksz = ksz;
+    b->vsz = vsz;
+    b->esz = esz;
+    b->icap = 8;
+    while (b->icap < cap * 2) b->icap *= 2;
+    b->index = msr_alloc((size_t)b->icap * sizeof(uint64_t));
+    memset(b->index, 0, (size_t)b->icap * sizeof(uint64_t));
+    msr_live_bufs++;
+    return b;
+}
+
+static void nd_retain(ND *d) {
+    if (d) d->rc++;
+}
+void msrn_dict_retain(ND **d) { nd_retain(*d); }
+void msrn_dict_release(ND **d) {
+    ND *b = *d;
+    if (!b || --b->rc > 0) return;
+    for (int64_t i = 0; i < b->n; i++) {
+        if (!ND_ALIVE(b, i)) continue;
+        ev_release(b->kk, ND_KEY(b, i));
+        ev_release(b->vk, ND_VAL(b, i));
+    }
+    msr_free(b->index);
+    msr_free(b);
+    msr_live_bufs--;
+}
+
+static int64_t nd_find_h(ND *b, const void *k, uint64_t h) {
+    uint64_t mask = (uint64_t)b->icap - 1, tag = h & 0xFFFFFFFF00000000ull;
+    for (uint64_t i = h & mask;; i = (i + 1) & mask) {
+        uint64_t s = b->index[i];
+        if (s == 0) return -1;
+        if ((s & 0xFFFFFFFF00000000ull) == tag && (uint32_t)s >= 2) {
+            int64_t x = (int64_t)(uint32_t)s - 2;
+            if (ev_eq(b->kk, ND_KEY(b, x), k)) return b->last = x;
+        }
+    }
+}
+
+static int64_t nd_find(ND *b, const void *k) {
+    if (!b) return -1;
+    if (b->last >= 0 && b->last < b->n && ND_ALIVE(b, b->last) && ev_eq(b->kk, ND_KEY(b, b->last), k)) return b->last;
+    return nd_find_h(b, k, nd_hash(b, k));
+}
+
+static int64_t nd_index_put(ND *b, int64_t x) {
+    uint64_t mask = (uint64_t)b->icap - 1, h = ND_HASH(b, x);
+    uint64_t i = h & mask;
+    int64_t steps = 0;
+    while (b->index[i] >= 2) {
+        i = (i + 1) & mask;
+        steps++;
+    }
+    b->index[i] = (h & 0xFFFFFFFF00000000ull) | (uint64_t)(x + 2);
+    return steps;
+}
+
+static void nd_rebuild(ND *b) {
+    int64_t j = 0;
+    for (int64_t i = 0; i < b->n; i++)
+        if (ND_ALIVE(b, i)) {
+            if (i != j) memcpy(ND_E(b, j), ND_E(b, i), (size_t)b->esz);
+            j++;
+        }
+    b->n = j;
+    b->last = -1;
+    int64_t icap = 8;
+    while (icap < b->cap * 2) icap *= 2;
+    if (icap != b->icap) {
+        msr_free(b->index);
+        b->index = msr_alloc((size_t)icap * sizeof(uint64_t));
+        b->icap = icap;
+    }
+    memset(b->index, 0, (size_t)b->icap * sizeof(uint64_t));
+    for (int64_t i = 0; i < b->n; i++) nd_index_put(b, i);
+}
+
+/* Under attack (keys that collide on purpose): SipHash from now on. */
+static void nd_harden(ND *b) {
+    b->strong = 1;
+    for (int64_t i = 0; i < b->n; i++)
+        if (ND_ALIVE(b, i)) ND_HASH(b, i) = nd_hash(b, ND_KEY(b, i));
+    nd_rebuild(b);
+}
+
+static void nd_unique(ND **d) {
+    ND *b = *d;
+    if (!b || b->rc == 1) return;
+    ND *c = nd_alloc(b->kk, b->vk, b->cap);
+    c->strong = b->strong; /* the copied hashes were made with it */
+    for (int64_t i = 0; i < b->n; i++) {
+        if (!ND_ALIVE(b, i)) continue;
+        memcpy(ND_E(c, c->n), ND_E(b, i), (size_t)b->esz);
+        ev_retain(c->kk, ND_KEY(c, c->n));
+        ev_retain(c->vk, ND_VAL(c, c->n));
+        nd_index_put(c, c->n++);
+    }
+    c->len = b->len;
+    b->rc--;
+    *d = c;
+}
+
+/* d[k] = v: the value's slot, for the caller to fill (owned). An existing
+   value is released first; a new key is copied in (+1). */
+void *msrn_dict_put(ND **d, const void *k, int64_t kk, int64_t vk) {
+    nd_unique(d);
+    if (!*d) *d = nd_alloc(kk, vk, 4);
+    ND *b = *d;
+    int64_t x = nd_find(b, k);
+    if (x >= 0) {
+        ev_release(b->vk, ND_VAL(b, x));
+        return ND_VAL(b, x);
+    }
+    if (b->n == b->cap) {
+        if (b->len < b->cap / 2) {
+            nd_rebuild(b);
+        } else {
+            int64_t cap = b->cap * 2;
+            b = msr_realloc(b, sizeof(ND) + (size_t)(cap * b->esz));
+            b->cap = cap;
+            *d = b;
+            nd_rebuild(b);
+        }
+    }
+    int64_t n = b->n++;
+    memset(ND_E(b, n), 0, (size_t)b->esz);
+    memcpy(ND_KEY(b, n), k, (size_t)ek_size(kk));
+    ev_retain(kk, ND_KEY(b, n));
+    ND_HASH(b, n) = nd_hash(b, k);
+    ND_ALIVE(b, n) = 1;
+    b->len++;
+    if (nd_index_put(b, n) > MSR_PROBE_LIMIT && !b->strong) nd_harden(b);
+    return ND_VAL(b, n);
+}
+
+static void nd_missing(int64_t kk, const void *k, int64_t line) {
+    msr_sb sb = msr_sb_new();
+    ev_repr(&sb, kk, k);
+    msr_sb_putc(&sb, '\0');
+    msr_panicf((int)line, "key not found: %s", sb.b->data);
+}
+
+/* d[k] for reading */
+void *msrn_dict_at(ND **d, const void *k, int64_t kk, int64_t line) {
+    int64_t x = nd_find(*d, k);
+    if (x < 0) nd_missing(kk, k, line);
+    return ND_VAL(*d, x);
+}
+
+/* d[k] for changing (the key must be there): the dict is made unshared first */
+void *msrn_dict_at_mut(ND **d, const void *k, int64_t kk, int64_t line) {
+    if (nd_find(*d, k) < 0) nd_missing(kk, k, line);
+    nd_unique(d);
+    return ND_VAL(*d, nd_find(*d, k));
+}
+
+int64_t msrn_dict_contains(ND **d, const void *k) { return nd_find(*d, k) >= 0; }
+
+/* d.get(k) ?? x: the value's address, or NULL */
+void *msrn_dict_find(ND **d, const void *k) {
+    int64_t x = nd_find(*d, k);
+    return x < 0 ? NULL : ND_VAL(*d, x);
+}
+
+int64_t msrn_dict_remove(ND **d, const void *k) {
+    if (nd_find(*d, k) < 0) return 0;
+    nd_unique(d);
+    ND *b = *d;
+    int64_t x = nd_find(b, k);
+    uint64_t mask = (uint64_t)b->icap - 1;
+    for (uint64_t i = ND_HASH(b, x) & mask;; i = (i + 1) & mask)
+        if ((uint32_t)b->index[i] == (uint32_t)(x + 2)) {
+            b->index[i] = 1;
+            break;
+        }
+    ev_release(b->kk, ND_KEY(b, x));
+    ev_release(b->vk, ND_VAL(b, x));
+    ND_ALIVE(b, x) = 0;
+    b->len--;
+    return 1;
+}
+
+void msrn_dict_clear(ND **d) {
+    msrn_dict_release(d);
+    *d = NULL;
+}
+
+/* d.keys() / d.values(): new lists, insertion order */
+void msrn_dict_list(NL **out, ND **d, int64_t values) {
+    ND *b = *d;
+    *out = NULL;
+    if (!b || !b->len) return;
+    int64_t k = values ? b->vk : b->kk, sz = ek_size(k);
+    NL *l = nl_alloc(k, b->len);
+    for (int64_t i = 0; i < b->n; i++) {
+        if (!ND_ALIVE(b, i)) continue;
+        memcpy(NL_AT(l, l->len), values ? ND_VAL(b, i) : ND_KEY(b, i), (size_t)sz);
+        ev_retain(k, NL_AT(l, l->len));
+        l->len++;
+    }
+    *out = l;
+}
+
+/* for k in d: the next live entry at or after pos (-1: done); *key = its key */
+int64_t msrn_dict_next(ND **d, int64_t pos, void **key) {
+    ND *b = *d;
+    for (; b && pos < b->n; pos++)
+        if (ND_ALIVE(b, pos)) {
+            *key = ND_KEY(b, pos);
+            return pos;
+        }
+    return -1;
+}
+
+static bool nd_eq(ND *x, ND *y) {
+    if ((x ? x->len : 0) != (y ? y->len : 0)) return false;
+    for (int64_t i = 0; x && i < x->n; i++) {
+        if (!ND_ALIVE(x, i)) continue;
+        int64_t j = nd_find(y, ND_KEY(x, i));
+        if (j < 0 || !ev_eq(x->vk, ND_VAL(x, i), ND_VAL(y, j))) return false;
+    }
+    return true;
+}
+int64_t msrn_dict_eq(ND **x, ND **y) { return nd_eq(*x, *y); }
+
+static void nd_repr(msr_sb *sb, ND *b) {
+    msr_sb_putc(sb, '{');
+    bool first = true;
+    for (int64_t i = 0; b && i < b->n; i++) {
+        if (!ND_ALIVE(b, i)) continue;
+        if (!first) msr_sb_cstr(sb, ", ");
+        first = false;
+        ev_repr(sb, b->kk, ND_KEY(b, i));
+        msr_sb_cstr(sb, ": ");
+        ev_repr(sb, b->vk, ND_VAL(b, i));
+    }
+    msr_sb_putc(sb, '}');
+}
+void msrn_put_dict(ND **d) { nd_repr(&msrn_line, *d); }

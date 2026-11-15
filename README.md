@@ -41,7 +41,7 @@ build/messer build examples/fib.msr --release    # -> examples/fib.exe
 |---|---|
 | `messer run file.msr [args]` | compile and run |
 | `messer build file.msr [-o out] [--release] [--emit-c]` | build an executable (and optionally keep the generated C) |
-| `messer build file.msr --native [--emit-asm]` | generate x86-64 assembly directly (NASM) instead of C; numbers, bools, text, lists, structs, functions and loops so far |
+| `messer build file.msr --native [--emit-asm]` | generate x86-64 assembly directly (NASM) instead of C; numbers, bools, text, lists, structs, dicts, functions and loops so far |
 | `messer check file.msr` | report errors only |
 | `messer test dir` | run test programs (see [Testing](#testing)) |
 | `messer lex` / `messer parse` | show tokens / the syntax tree |
@@ -119,8 +119,8 @@ Naive recursive `fib(35)` on the development machine:
 Phase 5 (struct-of-arrays layout, field reordering, SIMD) is complete.
 **In progress, phase 6:** a native x86-64 backend (`--native`): Messer writes
 the machine code itself and NASM assembles it. It compiles `int`, `float`,
-`bool`, `txt`, lists and structs so far, with output identical to the C
-backend; dicts, enums and optionals are next. Then phase 7: the compiler rewritten in Messer (see
+`bool`, `txt`, lists, structs and dicts so far, with output identical to
+the C backend; enums, optionals and errors are next. Then phase 7: the compiler rewritten in Messer (see
 [DESIGN.md](DESIGN.md) §9).
 
 ## How fast

@@ -9,7 +9,8 @@
  * indexing and element assignment, slices, +, ==, in, append / insert / pop /
  * clear / reverse / sort / sum, for x in xs, var list parameters); structs
  * of those (constructors, fields at any depth, methods with a hidden self,
- * ==, printing, lists of structs; one runtime descriptor per struct);
+ * ==, printing, lists of structs; one runtime descriptor per struct); dicts
+ * with int, bool or txt keys (one runtime dict for every kind, d.get(k) ?? x);
  * functions (recursion, extern C math, txt, list and struct parameters and results);
  * if / while / for, break / continue / return, constants, unsafe blocks, and
  * print with format specs. Anything else stops the build with a
@@ -59,7 +60,7 @@ typedef struct {
 
 /* Managed values: txt, lists and structs (MK_STRUCT + the struct's number).
    They live in memory and are passed by address. */
-enum { MK_NONE, MK_TXT, MK_LIST, MK_STRUCT };
+enum { MK_NONE, MK_TXT, MK_LIST, MK_DICT, MK_STRUCT };
 
 /* Where a managed value is. Owned temporaries are released at the end of the
    statement unless something takes them over (moved). */
@@ -111,6 +112,8 @@ typedef struct {
     int out_off;            /* txt-returning function: slot with the caller's result address */
     int save_off;           /* slot that keeps rax/xmm0 while txt locals are released */
     Vec(int) tslits;        /* strings that need a static txt {ptr, len, NULL} (label TS<n>) */
+    Home extra[4];          /* short-lived homes for values computed ahead (fixed: pointers stay valid) */
+    int nextra;
 } N;
 
 /* ------------------------------------------------------------------ */
@@ -168,7 +171,7 @@ static bool is_txt(const Type *t) { return t && t->kind == TY_TXT; }
 /* Value kinds, as the runtime numbers list elements (runtime/native_rt.c):
    EK_STRUCT + i is the struct with registry number i (the runtime gets the
    address of its descriptor SD<i> instead). -1: not handled yet. */
-enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_STRUCT };
+enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_STRUCT };
 
 /* Structs live in memory: fields in declaration order, each at a multiple
    of 8 (a bool uses the first byte of its 8). The registry is per program. */
@@ -222,6 +225,7 @@ static int elem_kind(const Type *t) {
     if (is_bool(t)) return EK_BOOL;
     if (is_txt(t)) return EK_TXT;
     if (t && t->kind == TY_LIST && elem_kind(t->elem) >= 0) return EK_LIST;
+    if (t && t->kind == TY_DICT && (is_int(t->key) || is_bool(t->key) || is_txt(t->key)) && elem_kind(t->elem) >= 0) return EK_DICT;
     if (t && t->kind == TY_STRUCT) {
         int id = struct_id((Type *)t);
         return id < 0 ? -1 : EK_STRUCT + id;
@@ -230,19 +234,25 @@ static int elem_kind(const Type *t) {
 }
 static int elem_size(int ek) { return ek == EK_BOOL ? 1 : ek == EK_TXT ? 24 : ek >= EK_STRUCT ? sts.items[ek - EK_STRUCT].size : 8; }
 static bool is_list(const Type *t) { return t && t->kind == TY_LIST && elem_kind(t->elem) >= 0; }
+static bool is_dict(const Type *t) { return t && t->kind == TY_DICT && elem_kind(t) == EK_DICT; }
 
 /* Managed kinds: MK_STRUCT + i for struct i. */
 static int ek_mk(int ek) {
-    return ek == EK_TXT ? MK_TXT : ek == EK_LIST ? MK_LIST : ek >= EK_STRUCT ? MK_STRUCT + (ek - EK_STRUCT) : MK_NONE;
+    return ek == EK_TXT    ? MK_TXT
+           : ek == EK_LIST ? MK_LIST
+           : ek == EK_DICT ? MK_DICT
+           : ek >= EK_STRUCT ? MK_STRUCT + (ek - EK_STRUCT)
+                             : MK_NONE;
 }
 static int mkind(const Type *t) {
     if (is_txt(t)) return MK_TXT;
     if (is_list(t)) return MK_LIST;
+    if (is_dict(t)) return MK_DICT;
     if (is_struct(t)) return MK_STRUCT + struct_id((Type *)t);
     return MK_NONE;
 }
-static int mk_size(int mk) { return mk == MK_TXT ? 24 : mk == MK_LIST ? 8 : sts.items[mk - MK_STRUCT].size; }
-static bool mk_rc(int mk) { return mk == MK_TXT || mk == MK_LIST || (mk >= MK_STRUCT && sts.items[mk - MK_STRUCT].managed); }
+static int mk_size(int mk) { return mk == MK_TXT ? 24 : mk < MK_STRUCT ? 8 : sts.items[mk - MK_STRUCT].size; }
+static bool mk_rc(int mk) { return (mk > MK_NONE && mk < MK_STRUCT) || (mk >= MK_STRUCT && sts.items[mk - MK_STRUCT].managed); }
 static bool ek_rc(int ek) { return mk_rc(ek_mk(ek)); }
 static bool is_value(const Type *t) { return is_scalar(t) || mkind(t); } /* what this backend handles */
 static bool is_mem(const char *op) { return op && op[0] == 'q'; }
@@ -319,6 +329,8 @@ static bool fits32(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
 static Home *home_of(N *g, const void *key) {
     for (int i = 0; i < g->homes.len; i++)
         if (g->homes.items[i].key == key) return &g->homes.items[i];
+    for (int i = 0; i < g->nextra; i++)
+        if (g->extra[i].key == key) return &g->extra[i];
     return NULL;
 }
 
@@ -433,23 +445,25 @@ static TV txt_lit(N *g, const char *s, int n) {
     return v;
 }
 
+static const char *release_name(N *g, int mk) {
+    if (mk >= MK_STRUCT) return F(g, "SX%d", mk - MK_STRUCT);
+    return mk == MK_LIST ? "msrn_list_release" : mk == MK_DICT ? "msrn_dict_release" : "msrn_txt_release";
+}
+
 /* Retaining and releasing a managed value whose address is in rcx. Structs
    go through two small stubs per struct (SR<i> / SX<i>) that hand the
    runtime the struct's descriptor; structs of plain numbers need neither. */
 static void call_retain(N *g, int mk) {
     if (!mk_rc(mk)) return;
     if (mk >= MK_STRUCT) emit(g, "call SR%d", mk - MK_STRUCT);
-    else emit(g, "call %s", mk == MK_LIST ? "msrn_list_retain" : "msrn_txt_retain");
+    else emit(g, "call %s", mk == MK_LIST ? "msrn_list_retain" : mk == MK_DICT ? "msrn_dict_retain" : "msrn_txt_retain");
 }
 static void call_release(N *g, int mk) {
     if (!mk_rc(mk)) return;
     if (mk >= MK_STRUCT) emit(g, "call SX%d", mk - MK_STRUCT);
-    else emit(g, "call %s", mk == MK_LIST ? "msrn_list_release" : "msrn_txt_release");
+    else emit(g, "call %s", release_name(g, mk));
 }
-static const char *release_name(N *g, int mk) {
-    if (mk >= MK_STRUCT) return F(g, "SX%d", mk - MK_STRUCT);
-    return mk == MK_LIST ? "msrn_list_release" : "msrn_txt_release";
-}
+
 
 /* Put a value kind where the runtime expects one (an element kind number, or
    a struct's descriptor address). */
@@ -609,10 +623,13 @@ static TV gen_managed_call(N *g, Expr *e);
 static TV gen_struct(N *g, Expr *e);
 static TV gen_construct(N *g, Expr *e);
 static void struct_compare(N *g, TokenKind op, Expr *l, Expr *r);
+static void dict_compare(N *g, TokenKind op, Expr *l, Expr *r);
+static bool gen_dict_builtin(N *g, Expr *e);
+static TV gen_dict(N *g, Expr *e);
 static void field_load(N *g, Expr *e);
 static TV field_tv(N *g, Expr *e);
 static void elem_read_addr(N *g, Expr *e);
-static bool is_list_index(Expr *e);
+static bool is_elem_index(Expr *e);
 static bool lvalue_addr(N *g, Expr *t);
 static TV elem_to_temp(N *g, int mk);
 static bool gen_list_builtin(N *g, Expr *e);
@@ -888,9 +905,10 @@ static void cond_jump(N *g, Expr *e, int label, bool when) {
                 emit(g, "j%s L%d", cc_of(op, when), label);
             } else if (is_flt(ot)) {
                 cmp_flt_jump(g, op, l, r, label, when);
-            } else if (is_txt(ot) || is_list(ot) || (is_struct(ot) && (op == TOK_EQEQ || op == TOK_BANGEQ))) {
+            } else if (is_txt(ot) || is_list(ot) || ((is_struct(ot) || is_dict(ot)) && (op == TOK_EQEQ || op == TOK_BANGEQ))) {
                 if (is_txt(ot)) txt_compare(g, op, l, r);
                 else if (is_list(ot)) list_compare(g, op, l, r);
+                else if (is_dict(ot)) dict_compare(g, op, l, r);
                 else struct_compare(g, op, l, r);
                 emit(g, "test rax, rax");
                 emit(g, "j%s L%d", when ? "nz" : "z", label);
@@ -958,8 +976,16 @@ static void int_div(N *g, Expr *e) {
     put_label(g, done);
 }
 
+static bool is_get_or(Expr *e);
+static void gen_get_or_scalar(N *g, Expr *e);
+static TV gen_get_or(N *g, Expr *e);
+
 static void gen_int_binary(N *g, Expr *e) {
     TokenKind op = e->as.binary.op;
+    if (is_get_or(e)) {
+        gen_get_or_scalar(g, e);
+        return;
+    }
     Expr *l = e->as.binary.left, *r = e->as.binary.right;
     Type *ot = e->as.binary.operand_type;
     if ((is_cmp(op) && is_txt(ot)) || (op == TOK_IN && is_txt(r->type))) {
@@ -972,6 +998,10 @@ static void gen_int_binary(N *g, Expr *e) {
     }
     if ((op == TOK_EQEQ || op == TOK_BANGEQ) && is_struct(ot)) {
         struct_compare(g, op, l, r);
+        return;
+    }
+    if (((op == TOK_EQEQ || op == TOK_BANGEQ) && is_dict(ot)) || (op == TOK_IN && is_dict(r->type))) {
+        dict_compare(g, op, l, r);
         return;
     }
     if (op == TOK_IN) {
@@ -1097,7 +1127,7 @@ static void gen_int(N *g, Expr *e) {
     }
     case EX_BINARY: gen_int_binary(g, e); return;
     case EX_INDEX:
-        if (is_list_index(e)) { /* xs[i] */
+        if (is_elem_index(e)) { /* xs[i] */
             elem_read_addr(g, e);
             if (is_bool(e->type)) emit(g, "movzx eax, byte [rax]");
             else emit(g, "mov rax, qword [rax]");
@@ -1160,6 +1190,10 @@ static void gen_flt(N *g, Expr *e) {
         TokenKind op2 = e->as.binary.op;
         Expr *l = e->as.binary.left, *r = e->as.binary.right;
         Type *ot = e->as.binary.operand_type;
+        if (is_get_or(e)) {
+            gen_get_or_scalar(g, e);
+            return;
+        }
         if (is_int(ot) && op2 == TOK_SLASH) { /* int / int is a float */
             load2(g, l, r);
             emit(g, "test rcx, rcx");
@@ -1209,7 +1243,7 @@ static void gen_flt(N *g, Expr *e) {
         }
     }
     case EX_INDEX:
-        if (is_list_index(e)) {
+        if (is_elem_index(e)) {
             elem_read_addr(g, e);
             emit(g, "movsd xmm0, qword [rax]");
             return;
@@ -1378,7 +1412,7 @@ static bool is_root_name(Expr *t);
 static bool is_place(Expr *e) {
     if (is_root_name(e)) return true;
     if (e->kind == EX_FIELD && is_field(e)) return is_place(e->as.field.object);
-    if (is_list_index(e)) return is_place(e->as.index.object);
+    if (is_elem_index(e)) return is_place(e->as.index.object);
     return false;
 }
 
@@ -1569,7 +1603,7 @@ static void emit_pieces(N *g, Pieces *ps, int *pushed) {
                 kind_to(g, "rdx", EK_STRUCT + (p->tv.mk - MK_STRUCT));
                 emit(g, "call msrn_put_val");
             } else {
-                emit(g, "call %s", p->tv.mk == MK_LIST ? "msrn_put_list" : "msrn_put_txt");
+                emit(g, "call %s", p->tv.mk == MK_LIST ? "msrn_put_list" : p->tv.mk == MK_DICT ? "msrn_put_dict" : "msrn_put_txt");
             }
         } else if (is_flt(t)) {
             emit(g, "movsd xmm0, %s", p->src);
@@ -1639,7 +1673,7 @@ static void gen_builtin(N *g, Expr *e) {
     Expr *recv = e->as.call.receiver;
     Expr *a0 = n > 0 ? e->as.call.args.items[0].value : NULL;
     Expr *a1 = n > 1 ? e->as.call.args.items[1].value : NULL;
-    if (gen_list_builtin(g, e)) return;
+    if (gen_list_builtin(g, e) || gen_dict_builtin(g, e)) return;
     switch (e->as.call.builtin) {
     case BI_PRINT: gen_print(g, e); return;
     case BI_LEN:
@@ -1788,6 +1822,15 @@ static TV gen_managed_call(N *g, Expr *e) {
         g->tmp -= pushed;
         return t;
     }
+    if ((e->as.call.builtin == BI_KEYS || e->as.call.builtin == BI_VALUES) && recv && is_dict(recv->type)) {
+        TV d = gen_dict(g, recv);
+        TV t = new_temp(g, MK_LIST);
+        tv_addr(g, t, "rcx");
+        tv_addr(g, d, "rdx");
+        emit(g, "mov r8d, %d", e->as.call.builtin == BI_VALUES);
+        emit(g, "call msrn_dict_list");
+        return t;
+    }
     switch (e->as.call.builtin) {
     case BI_UPPER:
     case BI_LOWER:
@@ -1864,6 +1907,7 @@ static TV gen_txt(N *g, Expr *e) {
         break;
     case EX_INTERP: return gen_built_txt(g, x);
     case EX_BINARY: {
+        if (is_get_or(x)) return gen_get_or(g, x);
         if (x->as.binary.op != TOK_PLUS) break;
         TV a = stable(g, gen_txt(g, x->as.binary.left), x->as.binary.right), b = gen_txt(g, x->as.binary.right);
         TV t = new_temp(g, MK_TXT);
@@ -1888,7 +1932,7 @@ static TV gen_txt(N *g, Expr *e) {
     }
     case EX_INDEX: {
         Expr *obj = x->as.index.object, *ix = x->as.index.index;
-        if (is_list_index(x)) { /* names[i] */
+        if (is_elem_index(x)) { /* names[i] */
             elem_read_addr(g, x);
             return elem_to_temp(g, MK_TXT);
         }
@@ -1935,8 +1979,11 @@ static TV gen_txt(N *g, Expr *e) {
 /* C backend's message.                                                */
 /* ------------------------------------------------------------------ */
 
+static TV gen_dict(N *g, Expr *e);
+
 static TV gen_managed(N *g, Expr *e) {
     if (is_list(e->type)) return gen_list(g, e);
+    if (is_dict(e->type)) return gen_dict(g, e);
     if (is_struct(e->type)) return gen_struct(g, e);
     return gen_txt(g, e);
 }
@@ -1974,15 +2021,63 @@ static void elem_at(N *g, const char *idx, int size, bool mut, int line) {
               mut ? "msrn_list_at_mut" : "msrn_list_at", done);
 }
 
-static bool is_list_index(Expr *e) {
-    return e->kind == EX_INDEX && is_list(e->as.index.object->type) && e->as.index.index->kind != EX_RANGE;
+static bool is_dict_index(Expr *e) { return e->kind == EX_INDEX && is_dict(e->as.index.object->type); }
+
+/* xs[i] or d[k]: an element (not a slice) */
+static bool is_elem_index(Expr *e) {
+    return is_dict_index(e) || (e->kind == EX_INDEX && is_list(e->as.index.object->type) && e->as.index.index->kind != EX_RANGE);
 }
 
-/* The indices of an lvalue like grid[i][j], computed in order (innermost
-   first, as the C backend does) before anything else touches the lists. */
+/* A dict key, computed now and kept where the runtime can be given its
+   address: a txt where it is, a number or bool in a stack slot. */
+typedef struct {
+    bool is_tv;
+    TV tv;
+    const char *mem; /* "qword [...]" */
+} KeySrc;
+
+static KeySrc key_src(N *g, Expr *k, int *pushed) {
+    KeySrc r = {false, {0}, NULL};
+    if (is_txt(k->type)) {
+        r.is_tv = true;
+        r.tv = gen_txt(g, k);
+        return r;
+    }
+    const char *op = iop(g, k, false);
+    if (op && is_mem(op)) {
+        r.mem = op;
+        return r;
+    }
+    gen_int(g, k);
+    int t = push_tmp(g);
+    (*pushed)++;
+    r.mem = tmp_op(g, t);
+    emit(g, "mov %s, rax", r.mem);
+    return r;
+}
+
+static void key_to(N *g, KeySrc *k, const char *reg) {
+    if (k->is_tv) tv_addr(g, k->tv, reg);
+    else emit(g, "lea %s, %s", reg, k->mem + 6); /* "qword [..]" -> "[..]" */
+}
+
+/* rcx = the dict variable's address (from rax), rdx = the key, then a
+   runtime call that gives the value's address in rax. */
+static void dict_call(N *g, const char *fn, KeySrc *k, Type *dt, int line) {
+    emit(g, "mov rcx, rax");
+    key_to(g, k, "rdx");
+    kind_to(g, "r8", elem_kind(dt->key));
+    emit(g, "mov r9d, %d", line);
+    emit(g, "call %s", fn);
+}
+
+/* The indices of an lvalue like grid[i][j] (and the keys of d[k][i]),
+   computed in order (innermost first, as the C backend does) before
+   anything else touches the lists. */
 #define MAX_DEPTH 16
 typedef struct {
     const char *src[MAX_DEPTH];
+    KeySrc ks[MAX_DEPTH];
     int n, pos, pushed;
 } Indices;
 
@@ -1993,9 +2088,10 @@ static bool is_root_name(Expr *t) {
 static bool lvalue_indices(N *g, Expr *t, Indices *ix) {
     if (is_root_name(t)) return true;
     if (t->kind == EX_FIELD && is_field(t)) return lvalue_indices(g, t->as.field.object, ix);
-    if (is_list_index(t) && ix->n < MAX_DEPTH) {
+    if (is_elem_index(t) && ix->n < MAX_DEPTH) {
         if (!lvalue_indices(g, t->as.index.object, ix)) return false;
-        ix->src[ix->n++] = int_src(g, t->as.index.index, &ix->pushed);
+        if (is_dict_index(t)) ix->ks[ix->n++] = key_src(g, t->as.index.index, &ix->pushed);
+        else ix->src[ix->n++] = int_src(g, t->as.index.index, &ix->pushed);
         return true;
     }
     unsupported(g, t->line, t->kind == EX_FIELD ? "assigning to fields" : "changing this");
@@ -2025,6 +2121,10 @@ static bool lvalue_walk(N *g, Expr *t, Indices *ix) {
         return true;
     }
     if (!lvalue_walk(g, t->as.index.object, ix)) return false;
+    if (is_dict_index(t)) { /* the key must be there; the dict is made unshared */
+        dict_call(g, "msrn_dict_at_mut", &ix->ks[ix->pos++], t->as.index.object->type, t->line);
+        return true;
+    }
     emit(g, "mov r9, rax");
     elem_at(g, ix->src[ix->pos++], elem_size(elem_kind(t->type)), true, t->line);
     return true;
@@ -2035,14 +2135,23 @@ static void indices_done(N *g, Indices *ix) { g->tmp -= ix->pushed; }
 /* Both steps at once: xs, a var parameter, xs[i][j]... Returns false if
    target isn't something this backend can change. */
 static bool lvalue_addr(N *g, Expr *t) {
-    Indices ix = {{0}, 0, 0, 0};
+    Indices ix = {0};
     bool ok = lvalue_indices(g, t, &ix) && lvalue_walk(g, t, &ix);
     indices_done(g, &ix);
     return ok;
 }
 
-/* rax = the address of element e (an index into a list), for reading. */
+/* rax = the address of element e (an index into a list or dict), for reading. */
 static void elem_read_addr(N *g, Expr *e) {
+    if (is_dict_index(e)) {
+        TV o = gen_managed(g, e->as.index.object);
+        int pushed = 0;
+        KeySrc k = key_src(g, e->as.index.index, &pushed);
+        tv_addr(g, o, "rax");
+        dict_call(g, "msrn_dict_at", &k, e->as.index.object->type, e->line);
+        g->tmp -= pushed;
+        return;
+    }
     TV o = gen_list(g, e->as.index.object);
     int pushed = 0;
     const char *i = int_src(g, e->as.index.index, &pushed);
@@ -2154,8 +2263,8 @@ static bool gen_list_builtin(N *g, Expr *e) {
     Expr *a0 = n > 0 ? e->as.call.args.items[0].value : NULL;
     Expr *a1 = n > 1 ? e->as.call.args.items[1].value : NULL;
     Builtin b = e->as.call.builtin;
-    if (b == BI_LEN && a0 && is_list(a0->type)) {
-        TV o = gen_list(g, a0);
+    if (b == BI_LEN && a0 && (is_list(a0->type) || is_dict(a0->type))) { /* both keep len at +8 */
+        TV o = gen_managed(g, a0);
         int z = new_label(g);
         tv_addr(g, o, "rcx");
         emit(g, "mov rax, qword [rcx]");
@@ -2319,6 +2428,7 @@ static TV gen_list(N *g, Expr *e) {
         return t;
     }
     case EX_BINARY: {
+        if (is_get_or(x)) return gen_get_or(g, x);
         if (x->as.binary.op != TOK_PLUS) break;
         TV a = stable(g, gen_list(g, x->as.binary.left), x->as.binary.right), b = gen_list(g, x->as.binary.right);
         TV t = new_temp(g, MK_LIST);
@@ -2343,6 +2453,10 @@ static TV gen_list(N *g, Expr *e) {
     }
     case EX_INDEX: {
         Expr *obj = x->as.index.object, *ix = x->as.index.index;
+        if (is_dict_index(x)) {
+            elem_read_addr(g, x);
+            return elem_to_temp(g, MK_LIST);
+        }
         if (!is_list(obj->type)) break;
         if (ix->kind == EX_RANGE) { /* xs[a..b]: a copy */
             TV s = gen_list(g, obj);
@@ -2369,6 +2483,223 @@ static TV gen_list(N *g, Expr *e) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Dicts                                                               */
+/*                                                                     */
+/* A dict variable holds a pointer to a runtime buffer (NULL when      */
+/* empty) like a list: rc and len at the same places, so len() is the */
+/* same code. Keys go to the runtime by address; every lookup is a     */
+/* runtime call that returns the value's address.                      */
+/* ------------------------------------------------------------------ */
+
+/* d[k] = v with the value already computed: the slot is found (or made)
+   after it, as in the C backend (value, key, then the dict). */
+static void dict_put(N *g, Expr *dict_lvalue, Local *dict_local, Expr *key, ElemVal *ev, Type *dt) {
+    int pushed = 0;
+    KeySrc k = key_src(g, key, &pushed);
+    if (dict_lvalue) {
+        if (!lvalue_addr(g, dict_lvalue)) return;
+        emit(g, "mov rcx, rax");
+    } else {
+        home_addr(g, home_of(g, dict_local), "rcx");
+    }
+    key_to(g, &k, "rdx");
+    kind_to(g, "r8", elem_kind(dt->key));
+    kind_to(g, "r9", elem_kind(dt->elem));
+    emit(g, "call msrn_dict_put");
+    put_elem(g, ev);
+    g->tmp -= pushed;
+}
+
+/* Builtins on a dict with an int or bool result (or none). */
+static bool gen_dict_builtin(N *g, Expr *e) {
+    Expr *recv = e->as.call.receiver;
+    Expr *a0 = e->as.call.args.len ? e->as.call.args.items[0].value : NULL;
+    if (!recv || !is_dict(recv->type)) return false;
+    switch (e->as.call.builtin) {
+    case BI_CONTAINS: {
+        TV o = gen_dict(g, recv);
+        int pushed = 0;
+        KeySrc k = key_src(g, a0, &pushed);
+        tv_addr(g, o, "rcx");
+        key_to(g, &k, "rdx");
+        emit(g, "call msrn_dict_contains");
+        g->tmp -= pushed;
+        return true;
+    }
+    case BI_REMOVE: {
+        int pushed = 0;
+        KeySrc k = key_src(g, a0, &pushed);
+        if (!lvalue_addr(g, recv)) return true;
+        emit(g, "mov rcx, rax");
+        key_to(g, &k, "rdx");
+        emit(g, "call msrn_dict_remove");
+        g->tmp -= pushed;
+        return true;
+    }
+    case BI_CLEAR:
+        if (!lvalue_addr(g, recv)) return true;
+        emit(g, "mov rcx, rax");
+        emit(g, "call msrn_dict_clear");
+        return true;
+    default: return false;
+    }
+}
+
+/* d.get(k) ?? x: the one use of an optional this backend compiles so far */
+static bool is_get_or(Expr *e) {
+    if (e->kind != EX_BINARY || e->as.binary.op != TOK_QQ) return false;
+    Expr *c = e->as.binary.left;
+    return c->kind == EX_CALL && c->as.call.kind == CALL_BUILTIN && c->as.call.builtin == BI_GET && c->as.call.receiver &&
+           is_dict(c->as.call.receiver->type) && c->as.call.args.len == 1;
+}
+
+/* rax = the value's address, or 0 when the key is missing */
+static void dict_find(N *g, Expr *get) {
+    TV o = gen_dict(g, get->as.call.receiver);
+    int pushed = 0;
+    KeySrc k = key_src(g, get->as.call.args.items[0].value, &pushed);
+    tv_addr(g, o, "rcx");
+    key_to(g, &k, "rdx");
+    emit(g, "call msrn_dict_find");
+    g->tmp -= pushed;
+}
+
+/* d.get(k) ?? x with an int, float or bool result: into rax / xmm0 */
+static void gen_get_or_scalar(N *g, Expr *e) {
+    int other = new_label(g), end = new_label(g);
+    dict_find(g, e->as.binary.left);
+    emit(g, "test rax, rax");
+    emit(g, "jz L%d", other);
+    if (is_flt(e->type)) emit(g, "movsd xmm0, qword [rax]");
+    else if (is_bool(e->type)) emit(g, "movzx eax, byte [rax]");
+    else emit(g, "mov rax, qword [rax]");
+    emit(g, "jmp L%d", end);
+    put_label(g, other);
+    gen_as(g, e->as.binary.right, e->type);
+    put_label(g, end);
+}
+
+/* ... with a managed result: a new temporary */
+static TV gen_get_or(N *g, Expr *e) {
+    int mk = mkind(e->type);
+    TV t = new_temp(g, mk);
+    int other = new_label(g), end = new_label(g);
+    dict_find(g, e->as.binary.left);
+    emit(g, "test rax, rax");
+    emit(g, "jz L%d", other);
+    emit(g, "mov r10, rax");
+    emit(g, "lea r11, %s", temp_addr(g, t.k));
+    copy_bytes(g, mk_size(mk));
+    if (mk_rc(mk)) {
+        tv_addr(g, t, "rcx");
+        call_retain(g, mk);
+    }
+    emit(g, "jmp L%d", end);
+    put_label(g, other);
+    TV b = gen_managed(g, e->as.binary.right);
+    give(g, b, F(g, "lea r11, %s", temp_addr(g, t.k)));
+    put_label(g, end);
+    return t;
+}
+
+/* `k in d`, d == e, d != e: rax = 0 or 1 */
+static void dict_compare(N *g, TokenKind op, Expr *l, Expr *r) {
+    if (op == TOK_IN) {
+        TV o = gen_dict(g, r);
+        int pushed = 0;
+        KeySrc k = key_src(g, l, &pushed);
+        tv_addr(g, o, "rcx");
+        key_to(g, &k, "rdx");
+        emit(g, "call msrn_dict_contains");
+        g->tmp -= pushed;
+        return;
+    }
+    TV a = stable(g, gen_dict(g, l), r), b = gen_dict(g, r);
+    tv_addr(g, a, "rcx");
+    tv_addr(g, b, "rdx");
+    emit(g, "call msrn_dict_eq");
+    if (op == TOK_BANGEQ) emit(g, "xor eax, 1");
+}
+
+static TV gen_dict(N *g, Expr *e) {
+    TV none = {TV_STATIC, 0, 0, false, MK_TXT, 0};
+    if (g->why) return none;
+    if (!is_dict(e->type)) {
+        unsupported_expr(g, e);
+        return none;
+    }
+    switch (e->kind) {
+    case EX_NAME: {
+        if (e->as.name.ref == REF_FIELD) return field_tv(g, e);
+        Home *h = root_home(g, e);
+        if (h) return home_tv(h);
+        break;
+    }
+    case EX_FIELD:
+        if (is_field(e)) return field_tv(g, e);
+        break;
+    case EX_DICT: { /* {k: v, ...}: each key, then its value */
+        TV t = new_temp(g, MK_DICT);
+        for (int i = 0; i < e->as.dict.keys.len && !g->why; i++) {
+            Expr *k = e->as.dict.keys.items[i], *v = e->as.dict.values.items[i];
+            int pushed = 0;
+            KeySrc ks = key_src(g, k, &pushed);
+            if (ks.is_tv) ks.tv = stable(g, ks.tv, v);
+            ElemVal ev = elem_value(g, v, e->type->elem);
+            tv_addr(g, t, "rcx");
+            key_to(g, &ks, "rdx");
+            kind_to(g, "r8", elem_kind(e->type->key));
+            kind_to(g, "r9", elem_kind(e->type->elem));
+            emit(g, "call msrn_dict_put");
+            put_elem(g, &ev);
+            g->tmp -= pushed;
+        }
+        return t;
+    }
+    case EX_COMP: { /* the checker made the loop; it puts into the hidden result */
+        if (!e->as.comp.is_dict) break;
+        Home *r = home_of(g, e->as.comp.result);
+        if (!r) break;
+        home_addr(g, r, "rcx");
+        emit(g, "call msrn_dict_release");
+        emit(g, "mov qword [rbp-%d], 0", r->off);
+        gen_block(g, e->as.comp.loop);
+        TV t = new_temp(g, MK_DICT);
+        emit(g, "mov rax, qword [rbp-%d]", r->off);
+        emit(g, "mov qword %s, rax", temp_addr(g, t.k));
+        emit(g, "mov qword [rbp-%d], 0", r->off);
+        return t;
+    }
+    case EX_INDEX:
+        if (is_elem_index(e)) { /* a dict inside a list or dict: a reference of its own */
+            elem_read_addr(g, e);
+            return elem_to_temp(g, MK_DICT);
+        }
+        break;
+    case EX_COND: {
+        TV t = new_temp(g, MK_DICT);
+        int f = new_label(g), end = new_label(g);
+        cond_jump(g, e->as.cond.cond, f, false);
+        TV a = gen_dict(g, e->as.cond.then);
+        give(g, a, F(g, "lea r11, %s", temp_addr(g, t.k)));
+        emit(g, "jmp L%d", end);
+        put_label(g, f);
+        TV b = gen_dict(g, e->as.cond.els);
+        give(g, b, F(g, "lea r11, %s", temp_addr(g, t.k)));
+        put_label(g, end);
+        return t;
+    }
+    case EX_BINARY:
+        if (is_get_or(e)) return gen_get_or(g, e);
+        break;
+    case EX_CALL: return gen_managed_call(g, e);
+    default: break;
+    }
+    unsupported_expr(g, e);
+    return none;
+}
+
+/* ------------------------------------------------------------------ */
 /* Structs                                                             */
 /*                                                                     */
 /* A struct value is its fields in memory, like a txt's three words.   */
@@ -2390,7 +2721,7 @@ static TV root_value(N *g, Expr *r) {
 static int place_base(N *g, Expr *e) {
     int disp;
     Expr *r = field_root(g, e, &disp);
-    if (is_list_index(r)) {
+    if (is_elem_index(r)) {
         elem_read_addr(g, r);
     } else {
         TV t = root_value(g, r);
@@ -2421,7 +2752,7 @@ static void field_load(N *g, Expr *e) {
 static TV field_tv(N *g, Expr *e) {
     int disp, mk = mkind(e->type);
     Expr *r = field_root(g, e, &disp);
-    if (is_list_index(r)) {
+    if (is_elem_index(r)) {
         elem_read_addr(g, r);
         if (disp) emit(g, "add rax, %d", disp);
         return elem_to_temp(g, mk);
@@ -2470,7 +2801,7 @@ static TV gen_struct(N *g, Expr *e) {
         if (is_field(e)) return field_tv(g, e);
         break;
     case EX_INDEX:
-        if (is_list_index(e)) { /* ps[i]: a copy */
+        if (is_elem_index(e)) { /* ps[i]: a copy */
             elem_read_addr(g, e);
             return elem_to_temp(g, mkind(e->type));
         }
@@ -2488,6 +2819,9 @@ static TV gen_struct(N *g, Expr *e) {
         put_label(g, end);
         return t;
     }
+    case EX_BINARY:
+        if (is_get_or(e)) return gen_get_or(g, e);
+        break;
     case EX_CALL: return gen_managed_call(g, e);
     default: break;
     }
@@ -2576,11 +2910,35 @@ static TokenKind compound_op(TokenKind op) {
     }
 }
 
-/* Does evaluating e twice do anything different (calls, prints)? */
+/* Does e contain a call (something that can print or change variables)?
+   Reading names, fields and elements twice is harmless. */
+static bool has_call(Expr *e) {
+    if (!e) return false;
+    switch (e->kind) {
+    case EX_INT:
+    case EX_FLOAT:
+    case EX_BOOL:
+    case EX_STRING:
+    case EX_NAME: return false;
+    case EX_UNARY: return has_call(e->as.unary.operand);
+    case EX_BINARY: return has_call(e->as.binary.left) || has_call(e->as.binary.right);
+    case EX_COND: return has_call(e->as.cond.cond) || has_call(e->as.cond.then) || has_call(e->as.cond.els);
+    case EX_INDEX: return has_call(e->as.index.object) || has_call(e->as.index.index);
+    case EX_FIELD: return has_call(e->as.field.object);
+    case EX_RANGE: return has_call(e->as.range.lo) || has_call(e->as.range.hi);
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++)
+            if (has_call(e->as.interp.parts.items[i].expr)) return true;
+        return false;
+    default: return true;
+    }
+}
+
+/* Does evaluating the target's indices twice do anything different? */
 static bool index_chain_calls(Expr *t) {
     for (;;) {
-        if (is_list_index(t)) {
-            if (calls(t->as.index.index)) return true;
+        if (is_elem_index(t)) {
+            if (has_call(t->as.index.index)) return true;
             t = t->as.index.object;
         } else if (t->kind == EX_FIELD) {
             t = t->as.field.object;
@@ -2600,12 +2958,39 @@ static void gen_assign(N *g, Stmt *s) {
         h = &fake;
         goto scalar;
     }
-    if (is_list_index(t) || is_field(t)) { /* xs[i] = v, grid[i][j] += v, p.name = v, ps[i].x += v */
+    if (is_dict_index(t) && s->as.assign.op == TOK_EQ) { /* d[k] = v inserts or replaces: value, key, then the dict */
+        ElemVal ev = elem_value(g, v, t->type);
+        dict_put(g, t->as.index.object, NULL, t->as.index.index, &ev, t->as.index.object->type);
+        return;
+    }
+    if (is_elem_index(t) || is_field(t)) { /* xs[i] = v, grid[i][j] += v, p.name = v, ps[i].x += v */
         Expr *value = v;
+        int ahead = 0;
         if (s->as.assign.op != TOK_EQ) { /* xs[i] op= v  ->  xs[i] = xs[i] op v */
             if (index_chain_calls(t)) {
                 unsupported(g, s->line, "a compound assignment whose index calls a function");
                 return;
+            }
+            if (has_call(v) && is_scalar(v->type) && g->nextra < 4) {
+                /* like C: a value that calls is computed before the target is
+                   read (so its output comes before a missing-key panic) */
+                Local *l = arena_new(g->arena, Local);
+                l->name = "<value>";
+                l->type = v->type;
+                Expr *nm = arena_new(g->arena, Expr);
+                nm->kind = EX_NAME;
+                nm->line = v->line;
+                nm->type = v->type;
+                nm->as.name.name = l->name;
+                nm->as.name.ref = REF_LOCAL;
+                nm->as.name.local = l;
+                gen_as(g, v, v->type);
+                int slot = push_tmp(g);
+                ahead = 1;
+                emit(g, is_flt(v->type) ? "movsd %s, xmm0" : "mov %s, rax", tmp_op(g, slot));
+                Home hx = {l, is_flt(v->type), MK_NONE, false, 0, -1, g->locals_top + 8 * slot};
+                g->extra[g->nextra++] = hx;
+                v = nm;
             }
             Expr *x = arena_new(g->arena, Expr);
             x->kind = EX_BINARY;
@@ -2618,11 +3003,16 @@ static void gen_assign(N *g, Stmt *s) {
             x->as.binary.operand_type = s->as.assign.operand_type ? s->as.assign.operand_type : t->type;
             value = x;
         }
-        Indices ix = {{0}, 0, 0, 0};
-        if (!lvalue_indices(g, t, &ix)) return;
-        ElemVal ev = elem_value(g, value, t->type);
-        if (lvalue_walk(g, t, &ix)) replace_elem(g, &ev);
+        Indices ix = {0};
+        if (lvalue_indices(g, t, &ix)) {
+            ElemVal ev = elem_value(g, value, t->type);
+            if (lvalue_walk(g, t, &ix)) replace_elem(g, &ev);
+        }
         indices_done(g, &ix);
+        if (ahead) {
+            g->nextra--;
+            g->tmp--;
+        }
         return;
     }
     if (t->kind != EX_NAME || t->as.name.ref != REF_LOCAL) {
@@ -2794,9 +3184,11 @@ static void gen_for_txt(N *g, Stmt *s) {
     put_label(g, end);
 }
 
-/* for x in xs: over a snapshot (the loop's own reference), so changing xs
-   inside the loop copies it instead of disturbing the iteration. */
+/* for x in xs / for k in d: over a snapshot (the loop's own reference), so
+   changing xs or d inside the loop copies it instead of disturbing the
+   iteration. A dict loop asks the runtime for the next live entry. */
 static void gen_for_list(N *g, Stmt *s) {
+    bool dict = s->as.for_.iter_kind == FOR_DICT;
     Local *l = s->as.for_.local;
     Home *v = home_of(g, l), *snap = home_of(g, &s->as.for_.iter), *ix = home_of(g, &s->as.for_.step);
     if (!v || !snap || !ix) {
@@ -2810,13 +3202,26 @@ static void gen_for_list(N *g, Stmt *s) {
     emit(g, "mov %s, 0", home_op(g, ix));
     int cond = new_label(g), cont = new_label(g), end = new_label(g);
     put_label(g, cond);
-    emit(g, "mov rdx, qword [rbp-%d]", snap->off);
-    emit(g, "test rdx, rdx");
-    emit(g, "jz L%d", end);
-    emit(g, "mov r8, %s", home_op(g, ix));
-    emit(g, "cmp r8, qword [rdx+8]");
-    emit(g, "jge L%d", end);
-    elem_addr(g, size);
+    if (dict) { /* rax = the next key's address; ix = its entry */
+        int k = push_tmp(g);
+        emit(g, "lea rcx, [rbp-%d]", snap->off);
+        emit(g, "mov rdx, %s", home_op(g, ix));
+        emit(g, "lea r8, %s", tmp_op(g, k) + 6);
+        emit(g, "call msrn_dict_next");
+        emit(g, "test rax, rax");
+        emit(g, "js L%d", end);
+        emit(g, "mov %s, rax", home_op(g, ix));
+        emit(g, "mov rax, %s", tmp_op(g, k));
+        g->tmp--;
+    } else {
+        emit(g, "mov rdx, qword [rbp-%d]", snap->off);
+        emit(g, "test rdx, rdx");
+        emit(g, "jz L%d", end);
+        emit(g, "mov r8, %s", home_op(g, ix));
+        emit(g, "cmp r8, qword [rdx+8]");
+        emit(g, "jge L%d", end);
+        elem_addr(g, size);
+    }
     if (ek_mk(ek)) { /* the variable gets its own copy (references +1) */
         int mk = ek_mk(ek);
         int t = push_tmp(g);
@@ -2855,12 +3260,8 @@ static void gen_for(N *g, Stmt *s) {
         gen_for_txt(g, s);
         return;
     }
-    if (s->as.for_.iter_kind == FOR_LIST) {
+    if (s->as.for_.iter_kind == FOR_LIST || s->as.for_.iter_kind == FOR_DICT) {
         gen_for_list(g, s);
-        return;
-    }
-    if (s->as.for_.iter_kind != FOR_RANGE) {
-        unsupported(g, s->line, "for loops over dicts");
         return;
     }
     Local *l = s->as.for_.local;
@@ -3019,8 +3420,14 @@ static void gen_stmt_inner(N *g, Stmt *s) {
     case ST_UNPACK: unsupported(g, s->line, "unpacking"); return;
     case ST_DEFER: unsupported(g, s->line, "defer"); return;
     case ST_COMP_PUSH:
-        if (s->as.push.key || !home_of(g, s->as.push.target)) {
-            unsupported(g, s->line, "dict comprehensions");
+        if (!home_of(g, s->as.push.target)) {
+            unsupported(g, s->line, "this comprehension");
+            return;
+        }
+        if (s->as.push.key) { /* {k: v for ...} */
+            Type *dt = s->as.push.target->type;
+            ElemVal ev = elem_value(g, s->as.push.value, dt->elem);
+            dict_put(g, NULL, s->as.push.target, s->as.push.key, &ev, dt);
             return;
         }
         list_push(g, NULL, s->as.push.target, s->as.push.value, s->as.push.target->type->elem);
@@ -3085,6 +3492,12 @@ static void scan_expr(N *g, Expr *e) {
     case EX_LIST:
         for (int i = 0; i < e->as.list.items.len; i++) scan_expr(g, e->as.list.items.items[i]);
         return;
+    case EX_DICT:
+        for (int i = 0; i < e->as.dict.keys.len; i++) {
+            scan_expr(g, e->as.dict.keys.items[i]);
+            scan_expr(g, e->as.dict.values.items[i]);
+        }
+        return;
     case EX_COMP: {
         double w = g->weight;
         if (e->as.comp.result) add_home(g, e->as.comp.result, e->as.comp.result->type);
@@ -3132,7 +3545,7 @@ static void scan_stmt(N *g, Stmt *s) {
             scan_expr(g, s->as.for_.hi);
             scan_expr(g, s->as.for_.step);
         } else {
-            if (s->as.for_.iter_kind == FOR_TXT || s->as.for_.iter_kind == FOR_LIST) {
+            if (s->as.for_.iter_kind == FOR_TXT || s->as.for_.iter_kind == FOR_LIST || s->as.for_.iter_kind == FOR_DICT) {
                 /* the element, the loop's own reference to the text or list, the position */
                 add_home(g, s->as.for_.local, s->as.for_.local->type);
                 add_home(g, &s->as.for_.iter, s->as.for_.iter->type);
@@ -3147,7 +3560,10 @@ static void scan_stmt(N *g, Stmt *s) {
         scan_block(g, &s->as.for_.body);
         break;
     case ST_RETURN: scan_expr(g, s->as.ret.value); break;
-    case ST_COMP_PUSH: scan_expr(g, s->as.push.value); break;
+    case ST_COMP_PUSH:
+        scan_expr(g, s->as.push.key);
+        scan_expr(g, s->as.push.value);
+        break;
     case ST_ARENA: scan_block(g, &s->as.arena.body); break;
     case ST_UNSAFE: scan_block(g, &s->as.unsafe.body); break;
     default: break;
@@ -3328,6 +3744,9 @@ static const char *RUNTIME_FNS[] = {
     "msrn_list_at", "msrn_list_at_mut", "msrn_list_pop", "msrn_list_insert", "msrn_list_clear", "msrn_list_reverse",
     "msrn_list_sort", "msrn_list_slice", "msrn_list_concat", "msrn_list_eq", "msrn_list_contains", "msrn_put_list",
     "msrn_list_sum_i64", "msrn_list_sum_f64", "msrn_val_retain", "msrn_val_release", "msrn_val_eq", "msrn_put_val",
+    "msrn_dict_retain", "msrn_dict_release", "msrn_dict_put", "msrn_dict_at", "msrn_dict_at_mut", "msrn_dict_contains",
+    "msrn_dict_remove", "msrn_dict_clear", "msrn_dict_list", "msrn_dict_next", "msrn_dict_eq", "msrn_put_dict",
+    "msrn_dict_find",
 };
 
 char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **why) {
