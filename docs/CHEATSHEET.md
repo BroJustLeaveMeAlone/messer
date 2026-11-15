@@ -1013,14 +1013,15 @@ printing, tuples in lists, dicts, fields and optionals, `for i, x in
 enumerate(xs)`, `zip(xs, ys)`, `d.items()`); lambdas and function values
 (closures that copy the variables they use, named functions as values,
 functions in fields, lists, dicts and tuples, functions returning
-functions, `map`/`filter`/`any`/`all`); functions (recursion, text and list parameters and results,
+functions, `map`/`filter`/`any`/`all`); `defer` (run when the block is left by
+falling off its end, `break`, `continue`, `return` or an error); functions (recursion, text and list parameters and results,
 default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
 `assert`, `int()`/`float()`, and the `math` functions.
 
-**Not yet:** `defer`, interfaces,
+**Not yet:** interfaces,
 `i8`-`u64`/`f32` (also as struct fields), `var` number parameters, the `text`
 module. Using one
 stops the build with a clear message (`the native backend can't compile values

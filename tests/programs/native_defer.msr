@@ -1,0 +1,189 @@
+# defer, written to stress the native backend (phase 6): deferred blocks
+# leaving every kind of block (falling off the end, break, continue, return
+# from nested loops, errors passing through several frames), reading text
+# and lists changed after the defer, results computed before the deferred
+# blocks run, and calls that can fail inside a deferred block while another
+# error is on its way out. Every line must print the same with and without
+# --native, and nothing may leak.
+
+struct Res:
+    name: txt
+    var_log: list[txt]
+
+    fn use_it(n: int) -> int!:
+        defer print("  {self.name} done with {n}")
+        if n < 0:
+            raise "negative: {n}"
+        return n * 2
+
+fn parse(s: txt) -> int!:
+    if s == "bad":
+        raise "can't parse '{s}'"
+    return len(s)
+
+fn inner(s: txt) -> int!:
+    tag = "inner(" + s + ")"
+    defer print("  leave {tag}")
+    v = try parse(s)
+    defer print("  parsed {v}")
+    return v + 1
+
+fn outer(s: txt) -> int!:
+    var trail: list[int] = [0]
+    defer print("  leave outer, trail {trail}")
+    trail.append(1)
+    r = try inner(s)
+    trail.append(r)
+    return r * 10
+
+fn grow() -> txt:
+    var log = "start"
+    defer:
+        log += "!"
+        print("  defer sees {log}")
+    log += "-mid"
+    return log
+
+fn find(grid: list[list[int]], want: int) -> (int, int):
+    defer print("  search over")
+    for r in 0..len(grid):
+        defer print("  row {r} checked")
+        for c in 0..len(grid[r]):
+            defer print("    cell {r},{c}")
+            if grid[r][c] == want:
+                return r, c
+    return -1, -1
+
+fn cleanup_safely(n: int) -> int!:
+    defer:
+        x = parse("bad") except e:
+            print("  in defer: {e}")
+            0
+        y = parse("fine") except: -1
+        print("  defer got {x} {y}")
+    if n > 0:
+        raise "failed with {n}"
+    return 5
+
+fn loops() -> int:
+    var total = 0
+    for i in 0..5:
+        defer total += 100
+        if i == 1:
+            continue
+        var j = 0
+        while true:
+            defer print("    j={j} i={i}")
+            j += 1
+            if j == 2:
+                break
+        if i == 3:
+            break
+        total += i
+    return total
+
+fn early(flag: bool) -> list[txt]:
+    var out = ["a"]
+    defer out.append("never seen by the caller")
+    if flag:
+        defer print("  flag block ends")
+        out.append("b")
+    out.append("c")
+    return out
+
+fn sum_or(xs: list[txt]) -> int:
+    var s = 0
+    for x in xs:
+        defer print("  saw {x}")
+        n = parse(x) except:
+            print("  skipping {x}")
+            continue
+        s += n
+    return s
+
+print("nested failure:")
+a = outer("abc") except e: -1
+print(a)
+b = outer("bad") except e:
+    print("caught: {e}")
+    -1
+print(b)
+print("result before defer:")
+print(grow())
+print("return from nested loops:")
+print(find([[1, 2], [3, 4]], 3), find([[5]], 9))
+print("errors inside a defer while failing:")
+c = cleanup_safely(0) except: -1
+d = cleanup_safely(7) except e:
+    print("caught: {e}")
+    -1
+print(c, d)
+print("loops:")
+print(loops())
+print(early(true), early(false))
+print(sum_or(["ab", "bad", "xyz"]))
+res = Res("disk", [])
+u = res.use_it(4) except: -1
+print(u)
+w = res.use_it(-3) except e:
+    print("caught: {e}")
+    0
+print(w)
+if w == 0:
+    defer print("if block over")
+    print("in if")
+print("end")
+
+# expect: nested failure:
+# expect:   parsed 3
+# expect:   leave inner(abc)
+# expect:   leave outer, trail [0, 1, 4]
+# expect: 40
+# expect:   leave inner(bad)
+# expect:   leave outer, trail [0, 1]
+# expect: caught: can't parse 'bad'
+# expect: -1
+# expect: result before defer:
+# expect:   defer sees start-mid!
+# expect: start-mid
+# expect: return from nested loops:
+# expect:     cell 0,0
+# expect:     cell 0,1
+# expect:   row 0 checked
+# expect:     cell 1,0
+# expect:   row 1 checked
+# expect:   search over
+# expect:     cell 0,0
+# expect:   row 0 checked
+# expect:   search over
+# expect: (1, 0) (-1, -1)
+# expect: errors inside a defer while failing:
+# expect:   in defer: can't parse 'bad'
+# expect:   defer got 0 4
+# expect:   in defer: can't parse 'bad'
+# expect:   defer got 0 4
+# expect: caught: failed with 7
+# expect: 5 -1
+# expect: loops:
+# expect:     j=1 i=0
+# expect:     j=2 i=0
+# expect:     j=1 i=2
+# expect:     j=2 i=2
+# expect:     j=1 i=3
+# expect:     j=2 i=3
+# expect: 402
+# expect:   flag block ends
+# expect: ["a", "b", "c"] ["a", "c"]
+# expect:   saw ab
+# expect:   skipping bad
+# expect:   saw bad
+# expect:   saw xyz
+# expect: 5
+# expect:   disk done with 4
+# expect: 8
+# expect:   disk done with -3
+# expect: caught: negative: -3
+# expect: 0
+# expect: in if
+# expect: if block over
+# expect: end

@@ -109,6 +109,18 @@ void msrn_err_clear(void) {
     msrn_failing = 0;
 }
 /* an error nobody handles: "error: ..." on stderr, exit code 1 */
+/* A failure leaving a function runs its deferred blocks first; the pending
+   error waits in the frame meanwhile, so calls in them start clean. */
+void msrn_err_stash(T *slot) {
+    *slot = msrn_err;
+    msrn_err = (T){0};
+    msrn_failing = 0;
+}
+void msrn_err_unstash(T *slot) {
+    msrn_err = *slot;
+    *slot = (T){0};
+    msrn_failing = 1;
+}
 void msrn_fail_exit(void) { msr_fail_exit(msrn_err, 0); }
 
 /* for c in s: the next character after byte offset `off` goes to *c (the old

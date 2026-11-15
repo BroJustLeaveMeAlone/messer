@@ -5,6 +5,14 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, tenth slice: `defer`. Deferred blocks run when their
+  block is left by falling off its end, `break`, `continue`, `return` (after
+  the result is computed) or an error passing through (also at the top
+  level, before the program exits), newest first; calls with `except`
+  inside a deferred block work while an error is on its way out. New tests
+  `native_defer.msr` and `native_defer_exit.msr`; `defer.msr` and
+  `arena.msr` now also run natively
+
 - Native backend, ninth slice: lambdas and function values. Closures that
   copy the variables they use (of every supported type, other closures
   included), curried and nested lambdas, named functions as values (also

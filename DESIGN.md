@@ -419,7 +419,7 @@ Every phase produces a working language.
 | **3** ✅ | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` ✅ | `with arena` regions ✅ (inferred regions moved to phase 4) | C |
 | **4** ✅ | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` ✅ | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis), inferred regions for loops ✅ | C |
 | **5** ✅ | Loops checked once + SIMD through the C compiler ✅, field reordering ✅, automatic SoA layout ✅ | | C |
-| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print), text ✅, lists ✅, structs ✅, dicts ✅, enums and optionals ✅, errors ✅, tuples ✅, lambdas ✅; defer, interfaces, ... next | Text and lists: compiler-inserted reference counting in the generated assembly; one runtime for every list type | NASM x86-64 |
+| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print), text ✅, lists ✅, structs ✅, dicts ✅, enums and optionals ✅, errors ✅, tuples ✅, lambdas ✅, defer ✅; interfaces, ... next | Text and lists: compiler-inserted reference counting in the generated assembly; one runtime for every list type | NASM x86-64 |
 | **7** | Self-hosting: rewrite the compiler in Messer | | |
 
 ### 9.1 Phase 1: what was built (2026-11-13)
@@ -638,7 +638,19 @@ the feature and the line.
   backend bug, fixed: a function type whose parameters or result were a
   list, an optional, a result or a dict was declared before those types, so
   the generated C didn't compile.
-- **Next slices:** `defer`, interfaces, the sized number types and
+- **Tenth slice (2026-11-15): defer.** Deferred blocks run when their block
+  is left by falling off its end, `break`, `continue`, `return` (after the
+  result is computed) or an error passing through, newest first. Each exit
+  generates the pending blocks in place (decision 89); a failure with
+  deferred blocks pending gets an inline fail stub that sets the error
+  aside while they run, so `except` inside a deferred block still works.
+  `native_defer.msr` (errors through three frames, returns from nested
+  loops, results computed before the deferred blocks change their
+  variables, failing calls inside a deferred block while failing) and
+  `native_defer_exit.msr` (an unhandled error at the top level) match the C
+  backend with no leaks, debug and release; `defer.msr` and `arena.msr` now
+  also run natively.
+- **Next slices:** interfaces, the sized number types and
   the rest of the language. Then an optimizer pass (bounds checks once per loop, common
   subexpressions, inlining small functions, keeping struct fields of locals
   in registers), a Linux (System V) variant, and linking without gcc.
@@ -752,3 +764,4 @@ the feature and the line.
 | 86 | Native errors: a pending-error slot and a flag | A function that can fail returns its value exactly like one that can't; on failure it leaves the error (an owned txt) in the runtime's `msrn_err`, sets the byte `msrn_failing` and leaves by the normal return path. Every call of such a function is followed by one compare-and-jump: to the except block handling it, or to a stub that releases the live temporaries and returns (or, where nothing can fail, prints the error and exits) | A result struct `{ok, value, err}` like the C backend's; returning the flag in a register; stack unwinding | One slot is enough because nothing but releases runs between a failure and its handler. Values keep their usual registers and result temporaries, so `try` costs a compare and a never-taken jump, and failing reuses the `return` path's cleanup instead of a second one |
 | 87 | Native tuples: struct-registry values | A tuple is laid out like a struct whose fields are its elements, with a descriptor form of its own (printed `(a, b)`); `t[i]`, whose index is always a constant, is a field access; `enumerate` / `zip` / `items` are one runtime function that reads the tuple's descriptor | Tuples as a separate kind with their own runtime support; passing tuples in registers | Like enums and optionals (decision 85), riding on the struct code made copies, comparisons, printing and containers work at once. Register passing can come with the optimizer |
 | 88 | Native function values: counted closures, called with the closure in r10 | A function value is a pointer to a runtime closure `{rc, captures descriptor, code, captured values}`; the code is called with the normal convention plus the closure in r10. Named functions and lambdas that capture nothing are static closures that are never counted; a capturing lambda copies its variables into a new closure, laid out as a tuple whose descriptor the runtime uses to release them | The C backend's `{fn, env}` pair (16 bytes, two words to copy and pass); passing the environment as a hidden first argument, with a thunk per named function used as a value | One word is one more managed kind like a list, so every container, field and copy handled it at once. r10 is free in the Windows x64 convention (it is also the static-chain register of other compilers), so no thunks: a named function is its own closure code |
+| 89 | Native defer: generated at every exit, error set aside | Each way out of a block (its end, `break`/`continue`, `return`, a failure leaving the function) generates the pending deferred blocks in place, newest first; on a failure the pending error is moved to a frame slot while they run and put back after | A runtime stack of deferred closures; one shared cleanup block per function reached by jumps with a "where to next" variable | Like the C backend, the cost is only code size: no runtime bookkeeping, and every deferred block is ordinary straight-line code the register allocator already understands. Setting the error aside keeps the one-slot error design (decision 86) correct when a deferred block calls something that can fail |

@@ -1,0 +1,32 @@
+# An error nothing handles, in code that can't fail (the top level): the
+# deferred blocks of every block being left still run, newest first, and
+# then the program ends with the error (exit 1), with both backends.
+
+fn boom(n: int) -> int!:
+    defer print("boom cleanup {n}")
+    if n > 1:
+        raise "too big: {n}"
+    return n
+
+note = "top"
+defer print("program defer, note={note}")
+for i in 0..5:
+    defer print("loop defer {i}")
+    label = "item {i}"
+    if i == 0:
+        defer print("first round")
+    v = try boom(i)
+    print(label + " ok " + txt(v))
+
+# expect: first round
+# expect: boom cleanup 0
+# expect: item 0 ok 0
+# expect: loop defer 0
+# expect: boom cleanup 1
+# expect: item 1 ok 1
+# expect: loop defer 1
+# expect: boom cleanup 2
+# expect: loop defer 2
+# expect: program defer, note=top
+# expect-exit: 1
+# expect-stderr: error: too big: 2

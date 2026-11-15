@@ -16,7 +16,8 @@
  * in a runtime slot and callers test a flag after the call); tuples (laid
  * out like structs; unpacking, enumerate / zip / items); lambdas and
  * function values (a pointer to a counted closure, called with the closure
- * in r10; map / filter / any / all);
+ * in r10; map / filter / any / all); defer (each way out of a block
+ * generates the pending deferred blocks, newest first);
  * functions (recursion, extern C math, txt, list and struct parameters and results);
  * if / while / for, break / continue / return, constants, unsafe blocks, and
  * print with format specs. Anything else stops the build with a
@@ -133,6 +134,11 @@ typedef struct {
     Vec(Expr *) lams; /* lambdas whose code is (or will be) generated as a function */
     Vec(int) fvs;     /* functions (by number) that need a static closure FV<n> */
     Expr *lam;        /* the lambda being generated (its captured values come from r10) */
+
+    /* defer: the blocks registered so far in the enclosing blocks (newest
+       last), and where each loop's body started in that list */
+    Vec(struct NDefer { Block *body; bool unsafe; }) defers;
+    Vec(int) loop_defers;
 } N;
 
 /* ------------------------------------------------------------------ */
@@ -1552,8 +1558,29 @@ static bool is_place(Expr *e) {
    a reference right now, then takes the normal way out (the epilogue
    releases the locals). In a function that can't fail (top-level code,
    main without !) the error ends the program instead, as in C. */
+static void run_defers(N *g, int from, bool keep);
 static int fail_stub(N *g) {
     int l = new_label(g);
+    if (g->defers.len) { /* deferred blocks run on the way out: generated here, jumped over */
+        int over = new_label(g);
+        emit(g, "jmp L%d", over);
+        put_label(g, l);
+        for (int k = g->tt - 1; k >= 0; k--)
+            if (g->tlive.items[k] && mk_rc(g->tkind.items[k])) {
+                emit(g, "lea rcx, %s", temp_addr(g, k));
+                call_release(g, g->tkind.items[k]);
+            }
+        TV slot = new_temp(g, MK_TXT); /* the pending error, while they run */
+        tv_addr(g, slot, "rcx");
+        emit(g, "call msrn_err_stash");
+        run_defers(g, 0, false);
+        tv_addr(g, slot, "rcx");
+        emit(g, "call msrn_err_unstash");
+        if (can_fail(g->fn)) emit(g, "jmp L%d", g->ret_label);
+        else emit(g, "call msrn_fail_exit");
+        put_label(g, over);
+        return l;
+    }
     sb_printf(&g->cold, "L%d:\n", l);
     if (!can_fail(g->fn)) {
         sb_puts(&g->cold, "    call msrn_fail_exit\n");
@@ -1569,11 +1596,13 @@ static int fail_stub(N *g) {
 /* Right after calling a function that can fail: on failure, go to the
    except block handling this call, or pass the error up (try). */
 static void fail_check(N *g, Expr *call) {
-    emit(g, "cmp byte [rel msrn_failing], 0");
     if (call != g->except_call) {
-        emit(g, "jne L%d", fail_stub(g));
+        int l = fail_stub(g);
+        emit(g, "cmp byte [rel msrn_failing], 0");
+        emit(g, "jne L%d", l);
         return;
     }
+    emit(g, "cmp byte [rel msrn_failing], 0");
     emit(g, "jne L%d", g->except_label);
     g->except_live.len = 0; /* what the except block must release first */
     for (int k = g->except_tt; k < g->tt; k++)
@@ -3884,9 +3913,11 @@ static void cmp_homes(N *g, Home *a, Home *b) {
 static void gen_loop_body(N *g, Block *b, int brk, int cont) {
     vec_push(&g->brk, brk);
     vec_push(&g->cont, cont);
+    vec_push(&g->loop_defers, g->defers.len);
     gen_block(g, b);
     g->brk.len--;
     g->cont.len--;
+    g->loop_defers.len--;
 }
 
 /* for c in s: the loop keeps its own reference to s; each round the runtime
@@ -4088,6 +4119,7 @@ static void gen_return(N *g, Stmt *s) {
         gen_as(g, v, rt);
     }
     release_all_for_return(g);
+    run_defers(g, 0, true); /* after the value is computed, as in C */
     emit(g, "jmp L%d", g->ret_label);
 }
 
@@ -4237,8 +4269,11 @@ static void gen_stmt_inner(N *g, Stmt *s) {
         return;
     }
     case ST_FOR: gen_for(g, s); return;
-    case ST_BREAK: emit(g, "jmp L%d", vec_last(&g->brk)); return;
-    case ST_CONTINUE: emit(g, "jmp L%d", vec_last(&g->cont)); return;
+    case ST_BREAK:
+    case ST_CONTINUE: /* the loop body's deferred blocks run first */
+        run_defers(g, vec_last(&g->loop_defers), false);
+        emit(g, "jmp L%d", s->kind == ST_BREAK ? vec_last(&g->brk) : vec_last(&g->cont));
+        return;
     case ST_RETURN: gen_return(g, s); return;
     case ST_PASS: return;
     case ST_ARENA: gen_block(g, &s->as.arena.body); return; /* reference counting frees the same values */
@@ -4254,11 +4289,16 @@ static void gen_stmt_inner(N *g, Stmt *s) {
         TV r = gen_as_mk(g, s->as.raise.value, MK_TXT);
         give(g, r, "lea r11, [rel msrn_err]");
         emit(g, "mov byte [rel msrn_failing], 1");
-        emit(g, "jmp L%d", fail_stub(g));
+        int l = fail_stub(g);
+        emit(g, "jmp L%d", l);
         return;
     }
     case ST_UNPACK: gen_unpack(g, s); return;
-    case ST_DEFER: unsupported(g, s->line, "defer"); return;
+    case ST_DEFER: { /* nothing now: each way out of the enclosing blocks runs it */
+        struct NDefer d = {&s->as.defer.body, g->unsafe};
+        vec_push(&g->defers, d);
+        return;
+    }
     case ST_COMP_PUSH:
         if (!home_of(g, s->as.push.target)) {
             unsupported(g, s->line, "this comprehension");
@@ -4370,8 +4410,49 @@ static void gen_stmt(N *g, Stmt *s) {
     if (!g->why) release_temps(g, mark);
 }
 
+/* Leaving blocks: the deferred blocks registered from position `from` on,
+   newest first (keep: rax / xmm0 hold a result to keep). While one is
+   generated only the older ones are pending, so nothing in it can run it
+   again; the state of an enclosing except is put back afterwards. */
+static void run_defers(N *g, int from, bool keep) {
+    int n = g->defers.len;
+    if (n <= from || g->why) return;
+    if (keep) {
+        emit(g, "mov qword [rbp-%d], rax", g->save_off);
+        emit(g, "movsd qword [rbp-%d], xmm0", g->save_off - 8);
+    }
+    Expr *call = g->except_call;
+    int label = g->except_label, tt = g->except_tt, nlive = g->except_live.len;
+    int *live = xmalloc(sizeof(int) * (size_t)(nlive + 1));
+    for (int i = 0; i < nlive; i++) live[i] = g->except_live.items[i];
+    g->except_call = NULL;
+    bool was = g->unsafe;
+    for (int i = n - 1; i >= from && !g->why; i--) {
+        struct NDefer d = g->defers.items[i];
+        g->defers.len = i;
+        g->unsafe = d.unsafe;
+        gen_block(g, d.body);
+    }
+    g->defers.len = n;
+    g->unsafe = was;
+    g->except_call = call;
+    g->except_label = label;
+    g->except_tt = tt;
+    g->except_live.len = 0;
+    for (int i = 0; i < nlive; i++) vec_push(&g->except_live, live[i]);
+    free(live);
+    if (keep) {
+        emit(g, "mov rax, qword [rbp-%d]", g->save_off);
+        emit(g, "movsd xmm0, qword [rbp-%d]", g->save_off - 8);
+    }
+}
+
+/* A block: its statements, then (falling off its end) its deferred blocks. */
 static void gen_block(N *g, Block *b) {
+    int mark = g->defers.len;
     for (int i = 0; i < b->len && !g->why; i++) gen_stmt(g, b->items[i]);
+    run_defers(g, mark, false);
+    g->defers.len = mark;
 }
 
 /* ------------------------------------------------------------------ */
@@ -4528,6 +4609,7 @@ static void scan_stmt(N *g, Stmt *s) {
         scan_expr(g, s->as.push.value);
         break;
     case ST_ARENA: scan_block(g, &s->as.arena.body); break;
+    case ST_DEFER: scan_block(g, &s->as.defer.body); break;
     case ST_UNSAFE: scan_block(g, &s->as.unsafe.body); break;
     default: break;
     }
@@ -4561,6 +4643,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     g->tstride = 24;
     g->iscratch = g->fscratch = 0;
     g->brk.len = g->cont.len = 0;
+    g->defers.len = g->loop_defers.len = 0;
     g->body.len = 0;
     g->cold.len = 0;
     if (g->body.data) g->body.data[0] = '\0';
@@ -4745,7 +4828,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_dict_retain", "msrn_dict_release", "msrn_dict_put", "msrn_dict_at", "msrn_dict_at_mut", "msrn_dict_contains",
     "msrn_dict_remove", "msrn_dict_clear", "msrn_dict_list", "msrn_dict_next", "msrn_dict_eq", "msrn_put_dict",
     "msrn_dict_find", "msrn_err", "msrn_failing", "msrn_err_take", "msrn_err_clear", "msrn_fail_exit",
-    "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release",
+    "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release", "msrn_err_stash", "msrn_err_unstash",
 };
 
 static void sd_field(N *g, StrBuf *sd, int off, int ek, const char *name) {
@@ -4895,5 +4978,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     vec_free(&g->except_live);
     vec_free(&g->lams);
     vec_free(&g->fvs);
+    vec_free(&g->defers);
+    vec_free(&g->loop_defers);
     return a.data;
 }

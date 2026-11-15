@@ -31,7 +31,7 @@ executable that depends only on the C standard library.
 | `src/check.c` | Names, types, inference, mutability, exhaustiveness. Annotates the tree. |
 | `src/consteval.c` | Runs every `const` at compile time (a small interpreter) and stores the result. |
 | `src/codegen.c` | Checked tree → C, including every memory retain/release. |
-| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors, tuples, lambdas so far). |
+| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors, tuples, lambdas, defer so far). |
 | `src/process.c` | Running gcc and programs (Windows and POSIX), temp files. |
 | `src/common.c` | Arena allocator, growable arrays, string builder, interning, diagnostics. |
 | `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics. |
@@ -709,6 +709,27 @@ captured values...}`, retained and released like a list.
 - **`map`, `filter`, `any`, `all`** (`gen_map`) are a loop in the generated
   code that reads each element in place and calls the function value.
 
+**`defer`** generates nothing where it stands: it adds its block to a list
+of pending deferred blocks (`g->defers`), and every way out of the
+enclosing blocks generates the pending ones, newest first (`run_defers`).
+Locals live for the whole native function (they are released in the
+epilogue), so a deferred block always sees its variables' latest values.
+- **The end of a block** (`gen_block`) runs the ones registered inside it,
+  then forgets them.
+- **`break` / `continue`** run the ones registered since the loop body began
+  (`g->loop_defers`).
+- **`return`** computes the result (into rax / xmm0, kept in the save slot
+  meanwhile, or into the caller's result temporary), releases the
+  statement's temporaries, then runs all of them.
+- **A failure leaving the function**: when deferred blocks are pending, the
+  fail stub is generated inline (jumped over) instead of in the cold
+  section. It releases the live temporaries, moves the pending error into a
+  temporary (`msrn_err_stash`), runs the deferred blocks, which may call
+  failing functions with `except`, puts the error back
+  (`msrn_err_unstash`), and leaves (or exits, where nothing can fail).
+While a deferred block is generated, only older ones are pending, and an
+enclosing `except`'s state is put back afterwards.
+
 **Compound assignment to an element or field** (`xs[i] += v`) reads the
 target again for the old value; when `v` contains a call, it is computed
 first into a short-lived home (`g->extra`), so its output comes before a
@@ -726,7 +747,7 @@ the C backend's.
 of `make test`) runs every test it can compile and skips the rest.
 `tests/programs/native_scalars.msr`, `native_text.msr`, `native_lists.msr`,
 `native_structs.msr`, `native_dicts.msr`, `native_enums.msr`, `native_errors.msr`,
-`native_error_main.msr`, `native_tuples.msr` and `native_lambdas.msr` exercise the corners and give the same output with
+`native_error_main.msr`, `native_tuples.msr`, `native_lambdas.msr`, `native_defer.msr` and `native_defer_exit.msr` exercise the corners and give the same output with
 both backends, in debug and release.
 
 ---
