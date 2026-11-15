@@ -1,0 +1,9 @@
+# A u8 shifts by 0 to 7 bits; anything else is out of range.
+x: u8 = 1
+var by = 6
+for i in 0..3:
+    print(x << by)
+    by += 1
+# expect: 64
+# expect: 128
+# expect-panic: shift amount out of range

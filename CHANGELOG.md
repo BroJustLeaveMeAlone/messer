@@ -5,6 +5,16 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, twelfth slice: the sized numbers `i8`-`u64` and `f32`.
+  Arithmetic is checked against each type's range with the same messages as
+  the C backend (and wraps in `--release` and `unsafe:`), `u64` divides,
+  compares and prints unsigned, `<<` and `~` wrap, conversions check their
+  range, and sized values work in lists (stored at their own width), struct
+  fields, dicts, optionals, tuples, enums, parameters, results and closures.
+  New tests `native_sized.msr`, `panic_u64_underflow.msr`,
+  `panic_shift_u8.msr` and `panic_f32_to_i8.msr`; seven more existing tests
+  now run natively
+
 - Native backend, eleventh slice: interfaces. Structs boxed as interface
   values (implicitly or with `Shape(c)`), method calls through them with
   any result and argument kind (also methods that can fail), and interface

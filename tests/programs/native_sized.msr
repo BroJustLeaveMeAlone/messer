@@ -1,0 +1,165 @@
+# Sized numbers (i8-i32, u8-u64, f32), written to stress the native backend
+# (phase 6): arithmetic at each type's limits, shifts and ~ that wrap,
+# unsigned 64-bit division and comparisons, f32 rounding after every
+# operation, conversions both ways, sized values in lists (their own
+# width), structs, dicts, optionals, tuples, enums, parameters, results and
+# closures, and unsafe: blocks where arithmetic wraps. Every line must print
+# the same with and without --native, and nothing may leak.
+
+struct Pixel:
+    r: u8
+    g: u8
+    b: u8
+    alpha: f32 = 1.0
+    depth: i16 = -1
+
+enum Sample:
+    Quiet
+    Loud(level: i8, gain: f32)
+
+fn blend(a: u8, b: u8) -> u8:
+    return (a // 2) + (b // 2)
+
+fn scale(xs: list[f32], k: f32) -> list[f32]:
+    return [x * k for x in xs]
+
+fn checksum(data: list[u8]) -> u32:
+    var h: u32 = 7
+    for d in data:
+        h = (h * 31 + u32(d)) % 1000003
+    return h
+
+fn halves(n: u64) -> (u64, u64):
+    return n // 2, n % 2
+
+# ---- limits and wrapping ----
+a: u8 = 250
+b: i8 = -128
+c: i16 = 32767
+w: i32 = -2147483648
+u: u32 = 4294967295
+big: u64 = 18446744073709551615
+print(a + 5, b + 127, c - 32767, w + 1, u - 1, big - 1)
+print(-(b + 1), -c, abs(i8(-127)), abs(w + 1), min(big, u64(3)), max(big, u64(0)))
+print(u8(200) << 1, u8(1) << 7, i8(64) << 1, i8(-64) >> 2, u8(255) >> 4, u32(1) << 31)
+print(~u8(0), ~u8(15), ~i8(0), ~u16(1), ~u64(0), u8(12) & 10, u8(12) | 3, i16(-1) ^ 255)
+print(big // 3, big % 10, big // big, u64(9223372036854775808) > u64(9223372036854775807), big >= 1)
+print(i8(-7) // 2, i8(-7) % 2, u8(7) // 2, u16(65535) % 256, i32(7) / 2, big / 2)
+print(u8(3) ** 5, i16(-2) ** 15, u64(2) ** 63, i8(-128) // 1)
+unsafe:
+    var x: u8 = 250
+    x += 10
+    var y: i8 = 127
+    y += 1
+    var z: u64 = 0
+    z -= 1
+    var m: i32 = 2147483647
+    m *= 2
+    print(x, y, z, m)
+
+# ---- conversions ----
+n = 300
+print(u16(n), i8(n - 400), u64(n), int(big // 2), float(big), float(u), f32(n) / 7)
+print(int(f32(2.75)), u8(3.99), i8(-3.99), i32(1e9), f32(0.1) + f32(0.2), 0.1 + 0.2)
+small: u8 = 7
+wide: int = small
+grow: u32 = small
+print(wide * 1000, grow * 1000, i64(c) * 10, txt(a) + "!", "{a:>5}|{b:<5}|{big}")
+
+# ---- f32 ----
+h: f32 = 0.1
+var acc: f32 = 0.0
+var acc64 = 0.0
+for i in 0..10:
+    acc += h
+    acc64 += 0.1
+print(acc, acc64, acc == 1.0, h * 3, h / 3, f32(1) / 3)
+print(f32(7.5) // 2, f32(-7.5) % 2, f32(2) ** 0.5, -h, abs(-h), min(h, f32(0.05)))
+print("{h:.3} {acc:8.4}|", float(h), float(h) == 0.1)
+
+# ---- in lists, structs, dicts, optionals, tuples, enums ----
+var bytes: list[u8] = [3, 255, 0, 128]
+bytes.append(17)
+bytes[0] = bytes[0] + 1
+bytes.sort()
+print(bytes, sum([u8(100), 100, 55]), 255 in bytes, bytes.pop(), bytes, checksum(bytes))
+var deltas: list[i16] = [-300, 300, -1]
+deltas.insert(1, 32000)
+deltas.reverse()
+print(deltas, deltas[1] + deltas[0], [d * 2 for d in deltas if d < 0], deltas == [-1, 300, 32000, -300])
+fs: list[f32] = [1.5, 0.1, -2.25]
+print(scale(fs, 3), sum(fs), sorted_copy(fs), fs[1] * 10)
+ws: list[u64] = [big, 1, 9223372036854775808]
+var total: u64 = 0
+for v in ws:
+    total = total // 2 + v // 4
+print(ws, total, ws[0] - ws[2], [v // 1000000000000 for v in ws])
+var p = Pixel(10, 200, 255)
+p.r += 100
+p.alpha = p.alpha / 3
+p.depth -= 32767
+print(p, blend(p.r, p.g), p == Pixel(110, 200, 255, alpha=p.alpha, depth=-32768))
+var pixels = [p, Pixel(1, 2, 3, alpha=0.5)]
+pixels[1].b = pixels[1].b * 50
+print(pixels[1], [q.alpha * 2 for q in pixels])
+var counts: dict[txt, u16] = {"a": 65535}
+counts["b"] = 7
+counts["b"] += 1
+print(counts, counts["a"] - counts["b"], counts.get("z") ?? 42)
+var maybe: u8? = none
+print(maybe, maybe ?? 9)
+maybe = 200
+if maybe:
+    print(maybe + 55)
+t = (u8(1), f32(0.3), i64(-5))
+x1, y1, z1 = t
+print(t, x1 + 1, y1 * 2, z1)
+print(halves(big), halves(u64(7)))
+s1 = Sample.Loud(-100, 0.7)
+match s1:
+    Sample.Loud(level, gain):
+        print(level - 28, gain * 2, s1)
+    Sample.Quiet:
+        print("quiet")
+amp = fn(x: u8) => x * 2
+fade = fn(v: f32) => v * h
+print(amp(100), [amp(i) for i in bytes[0..2]], fade(3), bytes.map(fn(v) => u16(v) * 300))
+for k in u8(250)..=255:
+    if k % 2 == 1:
+        print("odd", k)
+
+fn sorted_copy(xs: list[f32]) -> list[f32]:
+    var c = xs
+    c.sort()
+    return c
+
+# expect: 255 -1 0 -2147483647 4294967294 18446744073709551614
+# expect: 127 -32767 127 2147483647 3 18446744073709551615
+# expect: 144 128 -128 -16 15 2147483648
+# expect: 255 240 -1 65534 18446744073709551615 8 15 -256
+# expect: 6148914691236517205 5 1 true true
+# expect: -4 1 3 255 3.5 9.223372036854776e+18
+# expect: 243 -32768 9223372036854775808 -128
+# expect: 4 -128 18446744073709551615 -2
+# expect: 300 -100 300 9223372036854775807 1.8446744073709552e+19 4294967295.0 42.857143
+# expect: 2 3 -3 1000000000 0.3 0.30000000000000004
+# expect: 7000 7000 327670 250!   250|-128 |18446744073709551615
+# expect: 1.0000001 0.9999999999999999 false 0.3 0.033333335 0.33333334
+# expect: 3.0 0.5 1.4142135 -0.1 0.1 0.05
+# expect: 0.100   1.0000| 0.10000000149011612 false
+# expect: [0, 4, 17, 128, 255] 255 true 255 [0, 4, 17, 128] 469128
+# expect: [-1, 300, 32000, -300] 299 [-2, -600] true
+# expect: [4.5, 0.3, -6.75] -0.65 [-2.25, 0.1, 1.5] 1.0
+# expect: [18446744073709551615, 1, 9223372036854775808] 3458764513820540927 9223372036854775807 [18446744, 0, 9223372]
+# expect: Pixel(r=110, g=200, b=255, alpha=0.33333334, depth=-32768) 155 true
+# expect: Pixel(r=1, g=2, b=150, alpha=0.5, depth=-1) [0.6666667, 1.0]
+# expect: {"a": 65535, "b": 8} 65527 42
+# expect: none 9
+# expect: 255
+# expect: (1, 0.3, -5) 2 0.6 -5
+# expect: (9223372036854775807, 1) (3, 1)
+# expect: -128 1.4 Sample.Loud(level=-100, gain=0.7)
+# expect: 200 [0, 8] 0.3 [0, 1200, 5100, 38400]
+# expect: odd 251
+# expect: odd 253
+# expect: odd 255

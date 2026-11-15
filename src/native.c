@@ -19,7 +19,9 @@
  * in r10; map / filter / any / all); defer (each way out of a block
  * generates the pending deferred blocks, newest first); interfaces (a
  * pointer to a counted box holding the struct; vtables of the struct's own
- * methods);
+ * methods); i8-u64 and f32 (integers held extended to 64 bits and fitted
+ * after each operation, f32 as an exactly-f32 double; their own width in
+ * lists);
  * functions (recursion, extern C math, txt, list and struct parameters and results);
  * if / while / for, break / continue / return, constants, unsafe blocks, and
  * print with format specs. Anything else stops the build with a
@@ -192,8 +194,15 @@ static bool checks(N *g) { return g->o->overflow_checks && !g->unsafe; }
 /* Types and constants                                                 */
 /* ------------------------------------------------------------------ */
 
-static bool is_int(const Type *t) { return t && t->kind == TY_INT && t->bits == 64 && t->is_signed; }
-static bool is_flt(const Type *t) { return t && t->kind == TY_FLOAT && t->bits == 64; }
+/* Every integer type is held sign- or zero-extended to 64 bits (u64 as its
+   bits); an f32 is held as the double with the same value, rounded to f32
+   after each operation (for + - * / that gives exactly f32 arithmetic). */
+static bool is_int(const Type *t) { return t && t->kind == TY_INT; }
+static bool is_i64(const Type *t) { return t && t->kind == TY_INT && t->bits == 64 && t->is_signed; }
+static bool is_u64(const Type *t) { return t && t->kind == TY_INT && t->bits == 64 && !t->is_signed; }
+static bool is_narrow(const Type *t) { return t && t->kind == TY_INT && t->bits < 64; } /* results must be fitted */
+static bool is_flt(const Type *t) { return t && t->kind == TY_FLOAT; }
+static bool is_f32(const Type *t) { return t && t->kind == TY_FLOAT && t->bits == 32; }
 static bool is_bool(const Type *t) { return t && t->kind == TY_BOOL; }
 static bool is_intlike(const Type *t) { return is_int(t) || is_bool(t); }
 static bool is_scalar(const Type *t) { return is_int(t) || is_flt(t) || is_bool(t); }
@@ -208,7 +217,8 @@ static bool can_fail(const FnDecl *fn) { return fn->ret && fn->ret->kind == TY_R
 /* Value kinds, as the runtime numbers list elements (runtime/native_rt.c):
    EK_STRUCT + i is the struct with registry number i (the runtime gets the
    address of its descriptor SD<i> instead). -1: not handled yet. */
-enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN, EK_BOX, EK_STRUCT };
+enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN, EK_BOX,
+       EK_I8, EK_I16, EK_I32, EK_U8, EK_U16, EK_U32, EK_U64, EK_F32, EK_STRUCT };
 
 /* Structs, enums and optionals live in memory, laid out by the registry
    (per program). A struct: its fields in declaration order, each at a
@@ -243,7 +253,7 @@ static bool lay_types(Type **ts, int n, int *off, int *size, bool *managed) {
         int ek = elem_kind(ts[f]); /* a struct inside is laid out first (it can't contain this one) */
         if (ek < 0) return false;
         off[f] = *size;
-        *size += ek == EK_BOOL ? 8 : elem_size(ek);
+        *size += ek < EK_TXT || (ek >= EK_I8 && ek <= EK_F32) ? 8 : elem_size(ek);
         *managed |= ek_rc(ek);
     }
     return true;
@@ -254,7 +264,7 @@ static bool lay_fields(FieldList *fl, int *off, int *size, bool *managed) {
         int ek = elem_kind(fl->items[f].type); /* a struct inside is laid out first (it can't contain this one) */
         if (ek < 0) return false;
         off[f] = *size;
-        *size += ek == EK_BOOL ? 8 : elem_size(ek);
+        *size += ek < EK_TXT || (ek >= EK_I8 && ek <= EK_F32) ? 8 : elem_size(ek);
         *managed |= ek_rc(ek);
     }
     return true;
@@ -296,7 +306,7 @@ static int struct_id(Type *t) {
         int ek = elem_kind(t->elem);
         if (ek < 0) ok = false;
         else {
-            size = 8 + (ek == EK_BOOL ? 8 : elem_size(ek));
+            size = 8 + (ek < EK_TXT || (ek >= EK_I8 && ek <= EK_F32) ? 8 : elem_size(ek));
             managed = ek_rc(ek);
         }
     }
@@ -320,21 +330,35 @@ static SInfo *sinfo(const Type *t) { return &sts.items[struct_id((Type *)t)]; }
 static int field_off(const Type *t, int field) { return sinfo(t)->off[field]; }
 
 static int elem_kind(const Type *t) {
-    if (is_int(t)) return EK_INT;
-    if (is_flt(t)) return EK_FLOAT;
+    if (is_int(t)) {
+        if (t->bits == 64) return t->is_signed ? EK_INT : EK_U64;
+        int w = t->bits == 8 ? 0 : t->bits == 16 ? 1 : 2;
+        return (t->is_signed ? EK_I8 : EK_U8) + w;
+    }
+    if (is_flt(t)) return t->bits == 32 ? EK_F32 : EK_FLOAT;
     if (is_bool(t)) return EK_BOOL;
     if (is_txt(t)) return EK_TXT;
     if (is_fnv(t)) return EK_FN;
     if (is_iface(t)) return EK_BOX;
     if (t && t->kind == TY_LIST && elem_kind(t->elem) >= 0) return EK_LIST;
-    if (t && t->kind == TY_DICT && (is_int(t->key) || is_bool(t->key) || is_txt(t->key)) && elem_kind(t->elem) >= 0) return EK_DICT;
+    if (t && t->kind == TY_DICT && (is_i64(t->key) || is_bool(t->key) || is_txt(t->key)) && elem_kind(t->elem) >= 0) return EK_DICT;
     if (t && (t->kind == TY_STRUCT || t->kind == TY_ENUM || t->kind == TY_OPTIONAL || t->kind == TY_TUPLE)) {
         int id = struct_id((Type *)t);
         return id < 0 ? -1 : EK_STRUCT + id;
     }
     return -1;
 }
-static int elem_size(int ek) { return ek == EK_BOOL ? 1 : ek == EK_TXT ? 24 : ek >= EK_STRUCT ? sts.items[ek - EK_STRUCT].size : 8; }
+static int elem_size(int ek) {
+    if (ek >= EK_STRUCT) return sts.items[ek - EK_STRUCT].size;
+    switch (ek) {
+    case EK_BOOL: case EK_I8: case EK_U8: return 1;
+    case EK_I16: case EK_U16: return 2;
+    case EK_I32: case EK_U32: case EK_F32: return 4;
+    case EK_TXT: return 24;
+    default: return 8;
+    }
+}
+static bool ek_flt(int ek) { return ek == EK_FLOAT || ek == EK_F32; }
 static bool is_list(const Type *t) { return t && t->kind == TY_LIST && elem_kind(t->elem) >= 0; }
 static bool is_dict(const Type *t) { return t && t->kind == TY_DICT && elem_kind(t) == EK_DICT; }
 
@@ -424,6 +448,7 @@ static bool lit_flt(Expr *e, double *v) {
     else if (x->kind == EX_INT) *v = (double)x->as.int_lit.value;
     else return false;
     if (neg) *v = -*v;
+    if (is_f32(e->type)) *v = (double)(float)*v;
     return true;
 }
 
@@ -531,7 +556,7 @@ static const char *iop(N *g, Expr *e, bool alu) {
         Home *h = home_of(g, e->as.name.local);
         if (h) return home_op(g, h);
     }
-    if (is_int(e->type)) return local_field_op(g, e);
+    if (is_i64(e->type) || is_u64(e->type)) return local_field_op(g, e); /* narrower fields: load_ek */
     return NULL;
 }
 
@@ -544,7 +569,7 @@ static const char *fop(N *g, Expr *e) {
         Home *h = home_of(g, e->as.name.local);
         if (h) return home_op(g, h);
     }
-    if (is_flt(e->type)) return local_field_op(g, e);
+    if (is_flt(e->type) && !is_f32(e->type)) return local_field_op(g, e);
     return NULL;
 }
 
@@ -728,6 +753,66 @@ static int panic_label(N *g, const char *msg, int line) {
     return l;
 }
 
+/* A scalar of kind ek at mem ("[rax+8]"): into rax (integers, bools,
+   extended to 64 bits) or xmm0 (floats, as a double). */
+static void load_ek(N *g, int ek, const char *mem) {
+    switch (ek) {
+    case EK_FLOAT: emit(g, "movsd xmm0, qword %s", mem); return;
+    case EK_F32: emit(g, "cvtss2sd xmm0, dword %s", mem); return;
+    case EK_BOOL:
+    case EK_U8: emit(g, "movzx eax, byte %s", mem); return;
+    case EK_I8: emit(g, "movsx rax, byte %s", mem); return;
+    case EK_U16: emit(g, "movzx eax, word %s", mem); return;
+    case EK_I16: emit(g, "movsx rax, word %s", mem); return;
+    case EK_U32: emit(g, "mov eax, dword %s", mem); return;
+    case EK_I32: emit(g, "movsxd rax, dword %s", mem); return;
+    default: emit(g, "mov rax, qword %s", mem); return;
+    }
+}
+
+/* Store rcx (integers, bools) or xmm0 (floats) as kind ek at mem. */
+static void store_ek(N *g, int ek, const char *mem) {
+    switch (ek) {
+    case EK_FLOAT: emit(g, "movsd qword %s, xmm0", mem); return;
+    case EK_F32:
+        emit(g, "cvtsd2ss xmm0, xmm0");
+        emit(g, "movss dword %s, xmm0", mem);
+        return;
+    case EK_BOOL:
+    case EK_U8:
+    case EK_I8: emit(g, "mov byte %s, cl", mem); return;
+    case EK_U16:
+    case EK_I16: emit(g, "mov word %s, cx", mem); return;
+    case EK_U32:
+    case EK_I32: emit(g, "mov dword %s, ecx", mem); return;
+    default: emit(g, "mov qword %s, rcx", mem); return;
+    }
+}
+
+/* rax holds the 64-bit result of an operation on integer type t: make it a
+   value of t. With check (checks(g), or overflow_checks for //), a result that doesn't fit panics
+   with msg; otherwise it wraps around, like the C backend's. */
+static void fit(N *g, Type *t, bool check, const char *msg, int line) {
+    if (!is_narrow(t)) return;
+    int b = t->bits;
+    bool s = t->is_signed;
+    if (check) {
+        emit(g, s ? (b == 8 ? "movsx rcx, al" : b == 16 ? "movsx rcx, ax" : "movsxd rcx, eax")
+                  : (b == 8 ? "movzx ecx, al" : b == 16 ? "movzx ecx, ax" : "mov ecx, eax"));
+        emit(g, "cmp rcx, rax");
+        emit(g, "jne L%d", panic_label(g, msg, line));
+        return;
+    }
+    emit(g, s ? (b == 8 ? "movsx rax, al" : b == 16 ? "movsx rax, ax" : "movsxd rax, eax")
+              : (b == 8 ? "movzx eax, al" : b == 16 ? "movzx eax, ax" : "mov eax, eax"));
+}
+
+/* xmm0 holds a double: round it to the nearest f32 (kept as a double). */
+static void round32(N *g) {
+    emit(g, "cvtsd2ss xmm0, xmm0");
+    emit(g, "cvtss2sd xmm0, xmm0");
+}
+
 /* ------------------------------------------------------------------ */
 /* Expressions                                                         */
 /* ------------------------------------------------------------------ */
@@ -819,6 +904,7 @@ static void unsupported_expr(N *g, Expr *e) {
 
 /* Can evaluating e call a function (which changes rcx-r11 and xmm0-xmm5)?
    If not, a temporary can wait in a scratch register instead of memory. */
+static bool widening(const Type *from, const Type *to);
 static bool calls(Expr *e) {
     if (!e) return false;
     if (mkind(e->type)) return true; /* txt and list work goes through the runtime */
@@ -834,8 +920,10 @@ static bool calls(Expr *e) {
     }
     case EX_CALL: {
         bool inline_call = false;
-        if (e->as.call.kind == CALL_CONVERT)
-            inline_call = !(is_int(e->as.call.conv) && e->as.call.args.len && is_flt(e->as.call.args.items[0].value->type));
+        if (e->as.call.kind == CALL_CONVERT && e->as.call.args.len) {
+            Type *to = e->as.call.conv, *from = e->as.call.args.items[0].value->type;
+            inline_call = is_flt(to) ? !is_u64(from) : is_int(to) && (is_bool(from) || (is_int(from) && widening(from, to)));
+        }
         else if (e->as.call.kind == CALL_BUILTIN)
             inline_call = e->as.call.builtin == BI_ABS || e->as.call.builtin == BI_MIN || e->as.call.builtin == BI_MAX;
         else if (e->as.call.kind == CALL_FN && e->as.call.fn && e->as.call.fn->is_extern) {
@@ -927,6 +1015,20 @@ static void load2_flt(N *g, Expr *l, Expr *r) {
 static bool is_cmp(TokenKind op) {
     return op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE || op == TOK_EQEQ || op == TOK_BANGEQ;
 }
+
+/* The same for u64 (unsigned) comparisons. */
+static const char *cc_u(TokenKind op, bool when) {
+    switch (op) {
+    case TOK_LT: return when ? "b" : "ae";
+    case TOK_LE: return when ? "be" : "a";
+    case TOK_GT: return when ? "a" : "be";
+    case TOK_GE: return when ? "ae" : "b";
+    case TOK_EQEQ: return when ? "e" : "ne";
+    default: return when ? "ne" : "e";
+    }
+}
+static const char *cc_of(TokenKind op, bool when);
+static const char *cc_t(Type *ot, TokenKind op, bool when) { return is_u64(ot) ? cc_u(op, when) : cc_of(op, when); }
 
 static const char *cc_of(TokenKind op, bool when) {
     switch (op) {
@@ -1030,7 +1132,7 @@ static void cond_jump(N *g, Expr *e, int label, bool when) {
             Type *ot = e->as.binary.operand_type;
             if (is_intlike(ot)) {
                 cmp_int(g, l, r);
-                emit(g, "j%s L%d", cc_of(op, when), label);
+                emit(g, "j%s L%d", cc_t(ot, op, when), label);
             } else if (is_flt(ot)) {
                 cmp_flt_jump(g, op, l, r, label, when);
             } else if (is_txt(ot) || is_list(ot) || ((is_agg(ot) || is_dict(ot)) && (op == TOK_EQEQ || op == TOK_BANGEQ))) {
@@ -1055,6 +1157,15 @@ static void int_div(N *g, Expr *e) {
     TokenKind op = e->as.binary.op;
     Expr *l = e->as.binary.left, *r = e->as.binary.right;
     bool mod = op == TOK_PERCENT;
+    if (is_u64(e->as.binary.operand_type)) { /* unsigned: div, no sign fix-ups */
+        load2(g, l, r);
+        emit(g, "test rcx, rcx");
+        emit(g, "jz L%d", panic_label(g, mod ? "modulo by zero" : "division by zero", e->line));
+        emit(g, "xor edx, edx");
+        emit(g, "div rcx");
+        if (mod) emit(g, "mov rax, rdx");
+        return;
+    }
     int64_t c;
     bool positive = lit_int(r, &c) && c > 0; /* no zero / -1 / sign checks needed */
     load2(g, l, r);
@@ -1152,7 +1263,7 @@ static void gen_int_binary(N *g, Expr *e) {
     }
     if (is_cmp(op)) {
         cmp_int(g, l, r);
-        emit(g, "set%s al", cc_of(op, true));
+        emit(g, "set%s al", cc_t(ot, op, true));
         emit(g, "movzx eax, al");
         return;
     }
@@ -1178,12 +1289,25 @@ static void gen_int_binary(N *g, Expr *e) {
             load2(g, l, r);
             emit(g, "%s rax, rcx", ins);
         }
-        if ((op == TOK_PLUS || op == TOK_MINUS) && checks(g))
-            emit(g, "jo L%d", panic_label(g, op == TOK_PLUS ? "integer overflow in +" : "integer overflow in -", e->line));
+        if (op != TOK_PLUS && op != TOK_MINUS) return; /* & | ^ keep values in their type's range */
+        const char *msg = op == TOK_PLUS ? "integer overflow in +" : "integer overflow in -";
+        if (is_u64(ot)) {
+            if (checks(g)) emit(g, "jc L%d", panic_label(g, msg, e->line));
+        } else if (is_narrow(ot)) {
+            fit(g, ot, checks(g), msg, e->line); /* can't overflow 64 bits: only the type's range */
+        } else if (checks(g)) {
+            emit(g, "jo L%d", panic_label(g, msg, e->line));
+        }
         return;
     }
     case TOK_STAR: {
         const char *rop = iop(g, r, true);
+        if (is_u64(ot) && checks(g)) { /* unsigned: mul sets OF when the high half isn't 0 */
+            load2(g, l, r);
+            emit(g, "mul rcx");
+            emit(g, "jo L%d", panic_label(g, "integer overflow in *", e->line));
+            return;
+        }
         if (rop && is_imm(rop)) {
             gen_int(g, l);
             emit(g, "imul rax, rax, %s", rop);
@@ -1194,28 +1318,34 @@ static void gen_int_binary(N *g, Expr *e) {
             load2(g, l, r);
             emit(g, "imul rax, rcx");
         }
-        if (checks(g)) emit(g, "jo L%d", panic_label(g, "integer overflow in *", e->line));
+        if (is_narrow(ot)) fit(g, ot, checks(g), "integer overflow in *", e->line); /* a 64-bit overflow is out of range too */
+        else if (checks(g) && !is_u64(ot)) emit(g, "jo L%d", panic_label(g, "integer overflow in *", e->line));
         return;
     }
     case TOK_SLASHSLASH:
-    case TOK_PERCENT: int_div(g, e); return;
+    case TOK_PERCENT:
+        int_div(g, e);
+        if (op == TOK_SLASHSLASH) fit(g, ot, g->o->overflow_checks, "integer overflow in //", e->line); /* i8: -128 // -1 */
+        return;
     case TOK_SHL:
     case TOK_SHR: {
-        const char *ins = op == TOK_SHL ? "shl" : "sar";
+        const char *ins = op == TOK_SHL ? "shl" : e->type->is_signed ? "sar" : "shr";
+        int bits = e->type->bits;
         int64_t c;
         if (!is_int(r->type)) {
             unsupported(g, r->line, "shifting by a %s", r->type->name);
             return;
         }
-        if (lit_int(r, &c) && c >= 0 && c < 64) {
+        if (lit_int(r, &c) && c >= 0 && c < bits) {
             gen_int(g, l);
             emit(g, "%s rax, %lld", ins, (long long)c);
-            return;
+        } else {
+            load2(g, l, r);
+            emit(g, "cmp rcx, %d", bits - 1);
+            emit(g, "ja L%d", panic_label(g, "shift amount out of range", e->line));
+            emit(g, "%s rax, cl", ins);
         }
-        load2(g, l, r);
-        emit(g, "cmp rcx, 63");
-        emit(g, "ja L%d", panic_label(g, "shift amount out of range", e->line));
-        emit(g, "%s rax, cl", ins);
+        if (op == TOK_SHL) fit(g, e->type, false, NULL, e->line); /* << wraps around, unchecked as in C */
         return;
     }
     case TOK_STARSTAR:
@@ -1223,7 +1353,12 @@ static void gen_int_binary(N *g, Expr *e) {
         emit(g, "mov rdx, rcx");
         emit(g, "mov rcx, rax");
         emit(g, "mov r8d, %d", e->line);
-        emit(g, "call msrn_pow_i64");
+        if (is_i64(ot)) {
+            emit(g, "call msrn_pow_i64");
+        } else {
+            emit(g, "mov r9d, %d", elem_kind(ot));
+            emit(g, "call msrn_pow_int");
+        }
         return;
     default: unsupported(g, e->line, "this operator"); return;
     }
@@ -1248,11 +1383,24 @@ static void gen_int(N *g, Expr *e) {
         gen_int(g, x);
         switch (e->as.unary.op) {
         case TOK_MINUS:
+            if (!e->type->is_signed) { /* -x of an unsigned x: only 0 fits */
+                if (checks(g)) {
+                    emit(g, "test rax, rax");
+                    emit(g, "jnz L%d", panic_label(g, "integer overflow in -", e->line));
+                }
+                emit(g, "neg rax");
+                fit(g, e->type, false, NULL, e->line);
+                break;
+            }
             emit(g, "neg rax");
-            if (checks(g)) emit(g, "jo L%d", panic_label(g, "integer overflow in -", e->line));
+            if (is_narrow(e->type)) fit(g, e->type, checks(g), "integer overflow in -", e->line);
+            else if (checks(g)) emit(g, "jo L%d", panic_label(g, "integer overflow in -", e->line));
             break;
         case TOK_NOT: emit(g, "xor eax, 1"); break;
-        case TOK_TILDE: emit(g, "not rax"); break;
+        case TOK_TILDE:
+            emit(g, "not rax");
+            if (!e->type->is_signed) fit(g, e->type, false, NULL, e->line);
+            break;
         default: break;
         }
         return;
@@ -1265,8 +1413,7 @@ static void gen_int(N *g, Expr *e) {
         }
         if (is_elem_index(e)) { /* xs[i] */
             elem_read_addr(g, e);
-            if (is_bool(e->type)) emit(g, "movzx eax, byte [rax]");
-            else emit(g, "mov rax, qword [rax]");
+            load_ek(g, elem_kind(e->type), "[rax]");
             return;
         }
         unsupported_expr(g, e);
@@ -1297,7 +1444,13 @@ static void gen_flt(N *g, Expr *e) {
     if (is_intlike(e->type)) { /* an int where a float is needed: convert */
         int64_t v;
         if (lit_int(e, &v)) {
-            emit(g, "movsd xmm0, %s", fconst(g, (double)v));
+            emit(g, "movsd xmm0, %s", fconst(g, is_u64(e->type) ? (double)(uint64_t)v : (double)v));
+            return;
+        }
+        if (is_u64(e->type)) {
+            gen_int(g, e);
+            emit(g, "mov rcx, rax");
+            emit(g, "call msrn_u64_to_f64");
             return;
         }
         const char *op = iop(g, e, false);
@@ -1335,6 +1488,14 @@ static void gen_flt(N *g, Expr *e) {
             gen_coalesce_scalar(g, e);
             return;
         }
+        if (is_u64(ot) && op2 == TOK_SLASH) {
+            load2(g, l, r);
+            emit(g, "mov rdx, rcx");
+            emit(g, "mov rcx, rax");
+            emit(g, "mov r8d, %d", e->line);
+            emit(g, "call msrn_div_u64");
+            return;
+        }
         if (is_int(ot) && op2 == TOK_SLASH) { /* int / int is a float */
             load2(g, l, r);
             emit(g, "test rcx, rcx");
@@ -1365,18 +1526,23 @@ static void gen_flt(N *g, Expr *e) {
                 load2_flt(g, l, r);
                 emit(g, "%s xmm0, xmm1", ins);
             }
+            if (is_f32(ot)) round32(g);
             return;
         }
         case TOK_SLASHSLASH:
             load2_flt(g, l, r);
-            emit(g, "call msrn_floordiv_f64");
+            emit(g, "call %s", is_f32(ot) ? "msrn_floordiv_f32" : "msrn_floordiv_f64");
             return;
         case TOK_PERCENT:
             load2_flt(g, l, r);
-            emit(g, "call msrn_mod_f64");
+            emit(g, "call %s", is_f32(ot) ? "msrn_mod_f32" : "msrn_mod_f64");
             return;
         case TOK_STARSTAR:
             load2_flt(g, l, r);
+            if (is_f32(ot)) {
+                emit(g, "call msrn_pow_f32");
+                return;
+            }
             need_extern(g, "pow");
             emit(g, "call $pow");
             return;
@@ -1390,7 +1556,7 @@ static void gen_flt(N *g, Expr *e) {
         }
         if (is_elem_index(e)) {
             elem_read_addr(g, e);
-            emit(g, "movsd xmm0, qword [rax]");
+            load_ek(g, elem_kind(e->type), "[rax]");
             return;
         }
         unsupported_expr(g, e);
@@ -1418,8 +1584,23 @@ static void gen_flt(N *g, Expr *e) {
 
 /* Evaluate e as a value of type t (into rax or xmm0). */
 static void gen_as(N *g, Expr *e, Type *t) {
-    if (is_flt(t)) gen_flt(g, e);
-    else gen_int(g, e);
+    if (!is_flt(t)) {
+        gen_int(g, e);
+        return;
+    }
+    if (is_f32(t) && is_int(e->type) && !lit_int(e, &(int64_t){0})) { /* rounded once, straight from the integer */
+        gen_int(g, e);
+        if (is_u64(e->type)) {
+            emit(g, "mov rcx, rax");
+            emit(g, "call msrn_u64_to_f32");
+        } else {
+            emit(g, "cvtsi2ss xmm0, rax");
+            emit(g, "cvtss2sd xmm0, xmm0");
+        }
+        return;
+    }
+    gen_flt(g, e);
+    if (is_f32(t) && !is_f32(e->type)) round32(g);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1709,6 +1890,8 @@ static TV gen_fn_call(N *g, Expr *e) {
         need_extern(g, c);
         emit(g, "call $%s", c);
         if (is_bool(fn->ret)) emit(g, "movzx eax, al");
+        if (is_narrow(fn->ret)) fit(g, fn->ret, false, NULL, e->line);
+        if (is_f32(fn->ret)) emit(g, "cvtss2sd xmm0, xmm0");
         return none;
     }
     const char *sym = fn_symbol(g, fn);
@@ -1917,16 +2100,19 @@ static TV gen_map(N *g, Expr *e) {
     emit(g, "imul rcx, rcx, %d", size);
     emit(g, "lea rax, [rax+rcx+32]");
     int shift = managed_r ? 1 : 0;
-    if (ek_mk(ek)) emit(g, "mov %s, rax", ARG_I[shift]);
-    else if (ek == EK_FLOAT) emit(g, "movsd xmm%d, qword [rax]", shift);
-    else if (ek == EK_BOOL) emit(g, "movzx %s, byte [rax]", shift ? "edx" : "ecx");
-    else emit(g, "mov %s, qword [rax]", ARG_I[shift]);
+    if (ek_mk(ek)) {
+        emit(g, "mov %s, rax", ARG_I[shift]);
+    } else {
+        load_ek(g, ek, "[rax]");
+        if (ek_flt(ek)) emit(g, "movsd xmm%d, xmm0", shift);
+        else emit(g, "mov %s, rax", ARG_I[shift]);
+    }
     if (managed_r) tv_addr(g, r, "rcx");
     tv_addr(g, fv, "r10");
     emit(g, "mov r10, qword [r10]");
     emit(g, "call qword [r10+16]");
     if (b == BI_MAP) {
-        if (!managed_r) emit(g, rek == EK_FLOAT ? "movsd %s, xmm0" : "mov %s, rax", sav);
+        if (!managed_r) emit(g, ek_flt(rek) ? "movsd %s, xmm0" : "mov %s, rax", sav);
         tv_addr(g, out, "rcx");
         kind_to(g, "rdx", rek);
         emit(g, "call msrn_list_push");
@@ -1934,15 +2120,12 @@ static TV gen_map(N *g, Expr *e) {
             emit(g, "mov r11, rax");
             copy_to_r11(g, r);
             empty_slot(g, r.k); /* moved into the list */
-        } else if (rek == EK_FLOAT) {
+        } else if (ek_flt(rek)) {
             emit(g, "movsd xmm0, %s", sav);
-            emit(g, "movsd qword [rax], xmm0");
-        } else if (rek == EK_BOOL) {
-            emit(g, "mov rcx, %s", sav);
-            emit(g, "mov byte [rax], cl");
+            store_ek(g, rek, "[rax]");
         } else {
             emit(g, "mov rcx, %s", sav);
-            emit(g, "mov qword [rax], rcx");
+            store_ek(g, rek, "[rax]");
         }
     } else if (b == BI_FILTER) {
         emit(g, "test al, al");
@@ -2165,11 +2348,11 @@ static void emit_pieces(N *g, Pieces *ps, int *pushed) {
                 emit(g, "mov edx, %d", fs.precision);
                 emit(g, "call msrn_put_fixed");
             } else {
-                emit(g, "call msrn_put_f64");
+                emit(g, "call %s", is_f32(t) ? "msrn_put_f32" : "msrn_put_f64");
             }
         } else {
             emit(g, "mov rcx, %s", p->src);
-            emit(g, "call %s", is_bool(t) ? "msrn_put_bool" : "msrn_put_i64");
+            emit(g, "call %s", is_bool(t) ? "msrn_put_bool" : is_u64(t) ? "msrn_put_u64" : "msrn_put_i64");
         }
         if (start) {
             if (g->stack_args < 5) g->stack_args = 5;
@@ -2257,10 +2440,12 @@ static void gen_builtin(N *g, Expr *e) {
         if (is_int(e->type)) {
             int ok = new_label(g);
             gen_int(g, a0);
+            if (!e->type->is_signed) return; /* already >= 0 */
             emit(g, "test rax, rax");
             emit(g, "jns L%d", ok);
             emit(g, "neg rax");
-            if (g->o->overflow_checks) emit(g, "jo L%d", panic_label(g, "integer overflow in -", e->line));
+            if (is_narrow(e->type)) fit(g, e->type, g->o->overflow_checks, "integer overflow in -", e->line);
+            else if (g->o->overflow_checks) emit(g, "jo L%d", panic_label(g, "integer overflow in -", e->line));
             put_label(g, ok);
             return;
         }
@@ -2277,7 +2462,8 @@ static void gen_builtin(N *g, Expr *e) {
         if (is_int(e->type)) {
             load2(g, a0, a1);
             emit(g, "cmp rax, rcx");
-            emit(g, "%s rax, rcx", mn ? "cmovg" : "cmovl");
+            if (is_u64(e->type)) emit(g, "%s rax, rcx", mn ? "cmova" : "cmovb");
+            else emit(g, "%s rax, rcx", mn ? "cmovg" : "cmovl");
             return;
         }
         break;
@@ -2304,21 +2490,36 @@ static void gen_builtin(N *g, Expr *e) {
     unsupported(g, e->line, "%s(...)", call_name(e));
 }
 
+/* Can every value of integer type from be held by to? (no check needed) */
+static bool widening(const Type *from, const Type *to) {
+    return (from->is_signed == to->is_signed && to->bits >= from->bits) || (!from->is_signed && to->is_signed && to->bits > from->bits);
+}
+
 static void gen_convert(N *g, Expr *e) {
     Type *to = e->as.call.conv;
     Expr *a = e->as.call.args.items[0].value;
-    if (is_flt(to) && is_scalar(a->type)) {
-        gen_flt(g, a);
+    if (is_flt(to) && is_scalar(a->type)) { /* as C converts: rounds, never fails */
+        gen_as(g, a, to);
         return;
     }
     if (is_int(to) && is_flt(a->type)) { /* truncates; panics on nan and out-of-range values */
         gen_flt(g, a);
         emit(g, "mov edx, %d", e->line);
-        emit(g, "call msrn_i64_from_f64");
+        if (is_i64(to)) {
+            emit(g, "call msrn_i64_from_f64");
+        } else {
+            emit(g, "mov r8d, %d", elem_kind(to));
+            emit(g, "call msrn_int_from_f64");
+        }
         return;
     }
     if (is_int(to) && is_intlike(a->type)) {
         gen_int(g, a);
+        if (is_bool(a->type) || widening(a->type, to)) return;
+        emit(g, "mov rcx, rax"); /* "300 doesn't fit in u8" */
+        emit(g, "mov edx, %d", e->line);
+        emit(g, "mov r8d, %d", elem_kind(to));
+        emit(g, "call %s", a->type->is_signed ? "msrn_int_from_i64" : "msrn_int_from_u64");
         return;
     }
     unsupported(g, e->line, "converting %s to %s", a->type->name, to->name);
@@ -2783,14 +2984,14 @@ static ElemVal elem_value(N *g, Expr *v, Type *et) {
         own(g, r.tv);
         return r;
     }
-    if (r.ek == EK_FLOAT) r.src = is_flt(v->type) ? fop(g, v) : NULL;
-    else r.src = iop(g, v, false);
+    if (ek_flt(r.ek)) r.src = v->type == et ? fop(g, v) : NULL;
+    else r.src = v->type == et || is_i64(et) ? iop(g, v, false) : NULL;
     if (!r.src) {
         gen_as(g, v, et);
         int t = push_tmp(g);
         r.pushed++;
         r.src = tmp_op(g, t);
-        emit(g, r.ek == EK_FLOAT ? "movsd %s, xmm0" : "mov %s, rax", r.src);
+        emit(g, ek_flt(r.ek) ? "movsd %s, xmm0" : "mov %s, rax", r.src);
     }
     return r;
 }
@@ -2799,16 +3000,13 @@ static ElemVal elem_value(N *g, Expr *v, Type *et) {
 static void put_elem(N *g, ElemVal *v) {
     switch (v->ek) {
     case EK_FLOAT:
+    case EK_F32:
         emit(g, "movsd xmm0, %s", v->src);
-        emit(g, "movsd qword [rax], xmm0");
+        store_ek(g, v->ek, "[rax]");
         break;
-    case EK_BOOL:
+    case EK_INT: case EK_BOOL: case EK_I8: case EK_I16: case EK_I32: case EK_U8: case EK_U16: case EK_U32: case EK_U64:
         emit(g, "mov rcx, %s", v->src);
-        emit(g, "mov byte [rax], cl");
-        break;
-    case EK_INT:
-        emit(g, "mov rcx, %s", v->src);
-        emit(g, "mov qword [rax], rcx");
+        store_ek(g, v->ek, "[rax]");
         break;
     default:
         emit(g, "mov r11, rax");
@@ -2849,9 +3047,10 @@ static TV gen_as_mk(N *g, Expr *e, int mk) {
 
 /* Copy one value of kind ek from [r10] to [r11] (uses rax), then retain it. */
 static void copy_val(N *g, int ek) {
-    if (ek == EK_BOOL) {
-        emit(g, "movzx eax, byte [r10]");
-        emit(g, "mov byte [r11], al");
+    if (ek == EK_BOOL || (ek >= EK_I8 && ek <= EK_F32)) {
+        load_ek(g, ek, "[r10]");
+        if (!ek_flt(ek)) emit(g, "mov rcx, rax");
+        store_ek(g, ek, "[r11]");
         return;
     }
     copy_bytes(g, elem_size(ek));
@@ -2915,8 +3114,14 @@ static bool gen_list_builtin(N *g, Expr *e) {
     if (b == BI_SUM && a0 && is_list(a0->type)) {
         TV o = gen_list(g, a0);
         tv_addr(g, o, "rcx");
-        if (is_flt(a0->type->elem)) {
+        if (is_f32(a0->type->elem)) {
+            emit(g, "call msrn_list_sum_f32");
+        } else if (is_flt(a0->type->elem)) {
             emit(g, "call msrn_list_sum_f64");
+        } else if (!is_i64(a0->type->elem)) {
+            emit(g, "mov edx, %d", e->line);
+            emit(g, "mov r8d, %d", elem_kind(a0->type->elem));
+            emit(g, "call msrn_list_sum_int");
         } else {
             emit(g, "mov edx, %d", e->line);
             emit(g, "call msrn_list_sum_i64");
@@ -2962,9 +3167,7 @@ static bool gen_list_builtin(N *g, Expr *e) {
         emit(g, "lea rax, %s", tmp_op(g, out));
         emit(g, "mov qword [rsp+32], rax");
         emit(g, "call msrn_list_pop");
-        if (ek == EK_FLOAT) emit(g, "movsd xmm0, %s", tmp_op(g, out));
-        else if (ek == EK_BOOL) emit(g, "movzx eax, byte %s", tmp_op(g, out) + 6); /* "qword [..]" -> "[..]" */
-        else emit(g, "mov rax, %s", tmp_op(g, out));
+        load_ek(g, ek, tmp_op(g, out) + 6); /* "qword [..]" -> "[..]" */
         g->tmp -= 1 + pushed;
         return true;
     }
@@ -2979,7 +3182,8 @@ static bool gen_list_builtin(N *g, Expr *e) {
             gen_as(g, a0, et);
             int t = push_tmp(g);
             pushed++;
-            emit(g, ek == EK_FLOAT ? "movsd %s, xmm0" : "mov %s, rax", tmp_op(g, t));
+            if (!ek_flt(ek)) emit(g, "mov rcx, rax");
+            store_ek(g, ek, tmp_op(g, t) + 6);
             tv_addr(g, o, "rcx");
             emit(g, "lea rdx, %s", tmp_op(g, t) + 6);
         }
@@ -3211,9 +3415,7 @@ static void gen_get_or_scalar(N *g, Expr *e) {
     dict_find(g, e->as.binary.left);
     emit(g, "test rax, rax");
     emit(g, "jz L%d", other);
-    if (is_flt(e->type)) emit(g, "movsd xmm0, qword [rax]");
-    else if (is_bool(e->type)) emit(g, "movzx eax, byte [rax]");
-    else emit(g, "mov rax, qword [rax]");
+    load_ek(g, elem_kind(e->type), "[rax]");
     emit(g, "jmp L%d", end);
     put_label(g, other);
     gen_as(g, e->as.binary.right, e->type);
@@ -3387,9 +3589,7 @@ static void place_read_addr(N *g, Expr *e) {
 /* An int, float or bool field: into rax / xmm0. */
 static void field_load(N *g, Expr *e) {
     int d = place_base(g, e);
-    if (is_flt(e->type)) emit(g, "movsd xmm0, qword [rax+%d]", d);
-    else if (is_bool(e->type)) emit(g, "movzx eax, byte [rax+%d]", d);
-    else emit(g, "mov rax, qword [rax+%d]", d);
+    load_ek(g, elem_kind(e->type), F(g, "[rax+%d]", d));
 }
 
 /* A txt, list or struct field. */
@@ -3550,9 +3750,7 @@ static void gen_coalesce_scalar(N *g, Expr *e) {
     tv_addr(g, a, "rax");
     emit(g, "cmp qword [rax], 0");
     emit(g, "je L%d", other);
-    if (is_flt(e->type)) emit(g, "movsd xmm0, qword [rax+8]");
-    else if (is_bool(e->type)) emit(g, "movzx eax, byte [rax+8]");
-    else emit(g, "mov rax, qword [rax+8]");
+    load_ek(g, elem_kind(e->type), "[rax+8]");
     emit(g, "jmp L%d", end);
     put_label(g, other);
     gen_as(g, e->as.binary.right, e->type);
@@ -3738,13 +3936,8 @@ static void gen_unpack(N *g, Stmt *s) {
             }
         } else {
             tv_addr(g, src, "r10");
-            if (ek == EK_FLOAT) {
-                emit(g, "movsd xmm0, qword [r10+%d]", off);
-                emit(g, "movsd %s, xmm0", home_op(g, h));
-            } else {
-                emit(g, ek == EK_BOOL ? "movzx eax, byte [r10+%d]" : "mov rax, qword [r10+%d]", off);
-                emit(g, "mov %s, rax", home_op(g, h));
-            }
+            load_ek(g, ek, F(g, "[r10+%d]", off));
+            emit(g, ek_flt(ek) ? "movsd %s, xmm0" : "mov %s, rax", home_op(g, h));
         }
     }
 }
@@ -3815,7 +4008,7 @@ static bool index_chain_calls(Expr *t) {
 static void gen_assign(N *g, Stmt *s) {
     Expr *t = s->as.assign.target, *v = s->as.assign.value;
     Home fake, *h;
-    int lfo = is_int(t->type) || is_flt(t->type) ? local_field_off(g, t) : 0;
+    int lfo = elem_kind(t->type) == EK_INT || elem_kind(t->type) == EK_U64 || elem_kind(t->type) == EK_FLOAT ? local_field_off(g, t) : 0;
     if (lfo) { /* p.x = v for a struct local: its slot works like a variable's */
         Home f = {t, is_flt(t->type), MK_NONE, false, 0, -1, lfo};
         fake = f;
@@ -3918,7 +4111,7 @@ scalar:
         emit(g, "call msrn_txt_append");
         return;
     }
-    if (!h->isf && (bin == TOK_PLUS || bin == TOK_MINUS) && is_int(t->type)) { /* x += 1: in place */
+    if (!h->isf && (bin == TOK_PLUS || bin == TOK_MINUS) && is_i64(t->type)) { /* x += 1: in place */
         const char *dst = home_op(g, h), *op = iop(g, v, true);
         if (op && !(is_mem(dst) && is_mem(op))) {
             emit(g, "%s %s, %s", bin == TOK_PLUS ? "add" : "sub", dst, op);
@@ -4108,15 +4301,9 @@ static void gen_for_list(N *g, Stmt *s) {
         home_addr(g, v, "r11");
         copy_bytes(g, size);
         g->tmp--;
-    } else if (ek == EK_FLOAT) {
-        emit(g, "movsd xmm0, qword [rax]");
-        emit(g, "movsd %s, xmm0", home_op(g, v));
-    } else if (ek == EK_BOOL) {
-        emit(g, "movzx ecx, byte [rax]");
-        emit(g, "mov %s, rcx", home_op(g, v));
     } else {
-        emit(g, "mov rcx, qword [rax]");
-        emit(g, "mov %s, rcx", home_op(g, v));
+        load_ek(g, ek, "[rax]");
+        emit(g, ek_flt(ek) ? "movsd %s, xmm0" : "mov %s, rax", home_op(g, v));
     }
     gen_loop_body(g, &s->as.for_.body, end, cont);
     put_label(g, cont);
@@ -4135,7 +4322,7 @@ static void gen_for(N *g, Stmt *s) {
         return;
     }
     Local *l = s->as.for_.local;
-    if (!is_int(l->type)) {
+    if (!is_int(l->type) || is_u64(l->type)) {
         unsupported(g, s->line, "ranges of %s", l->type->name);
         return;
     }
@@ -4238,15 +4425,9 @@ static void bind_value(N *g, Home *h, const char *base, int disp, int ek) {
     if (h->mk) {
         emit(g, "lea rax, [%s+%d]", base, disp);
         emit(g, "mov %s, rax", home_op(g, h));
-    } else if (ek == EK_FLOAT) {
-        emit(g, "movsd xmm0, qword [%s+%d]", base, disp);
-        emit(g, "movsd %s, xmm0", home_op(g, h));
-    } else if (ek == EK_BOOL) {
-        emit(g, "movzx eax, byte [%s+%d]", base, disp);
-        emit(g, "mov %s, rax", home_op(g, h));
     } else {
-        emit(g, "mov rax, qword [%s+%d]", base, disp);
-        emit(g, "mov %s, rax", home_op(g, h));
+        load_ek(g, ek, F(g, "[%s+%d]", base, disp));
+        emit(g, ek_flt(ek) ? "movsd %s, xmm0" : "mov %s, rax", home_op(g, h));
     }
 }
 
@@ -4937,7 +5118,9 @@ static const char *RUNTIME_FNS[] = {
     "msrn_dict_retain", "msrn_dict_release", "msrn_dict_put", "msrn_dict_at", "msrn_dict_at_mut", "msrn_dict_contains",
     "msrn_dict_remove", "msrn_dict_clear", "msrn_dict_list", "msrn_dict_next", "msrn_dict_eq", "msrn_put_dict",
     "msrn_dict_find", "msrn_err", "msrn_failing", "msrn_err_take", "msrn_err_clear", "msrn_fail_exit",
-    "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release", "msrn_err_stash", "msrn_err_unstash", "msrn_box_new",
+    "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release", "msrn_err_stash", "msrn_err_unstash", "msrn_box_new", "msrn_put_u64", "msrn_put_f32", "msrn_int_from_i64",
+    "msrn_int_from_u64", "msrn_int_from_f64", "msrn_pow_int", "msrn_div_u64", "msrn_u64_to_f64", "msrn_u64_to_f32",
+    "msrn_floordiv_f32", "msrn_mod_f32", "msrn_pow_f32", "msrn_list_sum_int", "msrn_list_sum_f32",
 };
 
 static void sd_field(N *g, StrBuf *sd, int off, int ek, const char *name) {

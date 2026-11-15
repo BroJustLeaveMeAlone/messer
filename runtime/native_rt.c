@@ -142,7 +142,8 @@ int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
    before the first change. Generated code passes the address of the list
    variable (NL **) and reads elements in place at data + i * size. */
 
-enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN, EK_BOX };
+enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN, EK_BOX,
+       EK_I8, EK_I16, EK_I32, EK_U8, EK_U16, EK_U32, EK_U64, EK_F32 }; /* the sized numbers: their own size in lists */
 
 /* A kind is one of the numbers above, or the address of a descriptor made by
    the compiler in read-only data: the value's size, its form, its fields,
@@ -176,7 +177,28 @@ typedef struct NL {
     _Alignas(8) char data[];
 } NL;
 
-static int64_t ek_size(int64_t k) { return IS_SD(k) ? SD_OF(k)->size : k == EK_BOOL ? 1 : k == EK_TXT ? 24 : 8; }
+static int64_t ek_size(int64_t k) {
+    if (IS_SD(k)) return SD_OF(k)->size;
+    switch (k) {
+    case EK_BOOL: case EK_I8: case EK_U8: return 1;
+    case EK_I16: case EK_U16: return 2;
+    case EK_I32: case EK_U32: case EK_F32: return 4;
+    case EK_TXT: return 24;
+    default: return 8;
+    }
+}
+/* A sized integer at p, as the generated code holds it: sign- or zero-extended to 64 bits. */
+static int64_t ek_int(int64_t k, const void *p) {
+    switch (k) {
+    case EK_I8: return *(const int8_t *)p;
+    case EK_I16: return *(const int16_t *)p;
+    case EK_I32: return *(const int32_t *)p;
+    case EK_U8: return *(const uint8_t *)p;
+    case EK_U16: return *(const uint16_t *)p;
+    case EK_U32: return *(const uint32_t *)p;
+    default: return *(const int64_t *)p;
+    }
+}
 static bool ek_rc(int64_t k) { return k == EK_TXT || k == EK_LIST || k == EK_DICT || k == EK_FN || k == EK_BOX || (IS_SD(k) && SD_OF(k)->managed); }
 #define NL_AT(b, i) ((b)->data + (i) * ek_size((b)->kind))
 
@@ -421,6 +443,17 @@ static int nl_cmp_bool(const void *a, const void *b) {
 }
 static int nl_cmp_txt(const void *a, const void *b) { return msr_txt_cmp(*(const T *)a, *(const T *)b); }
 
+#define NL_CMP(NAME, CT) \
+    static int nl_cmp_##NAME(const void *a, const void *b) { CT x = *(const CT *)a, y = *(const CT *)b; return (x > y) - (x < y); }
+NL_CMP(i8, int8_t)
+NL_CMP(i16, int16_t)
+NL_CMP(i32, int32_t)
+NL_CMP(u8, uint8_t)
+NL_CMP(u16, uint16_t)
+NL_CMP(u32, uint32_t)
+NL_CMP(u64, uint64_t)
+NL_CMP(f32, float)
+
 void msrn_list_sort(NL **l) {
     nl_unique(l);
     NL *b = *l;
@@ -428,6 +461,14 @@ void msrn_list_sort(NL **l) {
     int (*cmp)(const void *, const void *) = b->kind == EK_INT     ? nl_cmp_int
                                              : b->kind == EK_FLOAT ? nl_cmp_float
                                              : b->kind == EK_BOOL  ? nl_cmp_bool
+                                             : b->kind == EK_I8    ? nl_cmp_i8
+                                             : b->kind == EK_I16   ? nl_cmp_i16
+                                             : b->kind == EK_I32   ? nl_cmp_i32
+                                             : b->kind == EK_U8    ? nl_cmp_u8
+                                             : b->kind == EK_U16   ? nl_cmp_u16
+                                             : b->kind == EK_U32   ? nl_cmp_u32
+                                             : b->kind == EK_U64   ? nl_cmp_u64
+                                             : b->kind == EK_F32   ? nl_cmp_f32
                                                                    : nl_cmp_txt;
     qsort(b->data, (size_t)b->len, (size_t)ek_size(b->kind), cmp);
 }
@@ -475,6 +516,8 @@ static bool ev_eq(int64_t k, const void *a, const void *b) {
     case EK_DICT: return nd_eq(*(ND *const *)a, *(ND *const *)b);
     case EK_FN:
     case EK_BOX: return *(NF *const *)a == *(NF *const *)b;
+    case EK_F32: return *(const float *)a == *(const float *)b;
+    case EK_I8: case EK_I16: case EK_I32: case EK_U8: case EK_U16: case EK_U32: case EK_U64: return ek_int(k, a) == ek_int(k, b);
     default: return msrn_list_eq((NL **)a, (NL **)b);
     }
 }
@@ -540,6 +583,9 @@ static void ev_repr(msr_sb *sb, int64_t k, const void *p) {
     case EK_TXT: msr_sb_txt_repr(sb, *(const T *)p); break;
     case EK_DICT: nd_repr(sb, *(ND *const *)p); break;
     case EK_FN: msr_sb_cstr(sb, "<fn>"); break;
+    case EK_F32: msr_sb_f32(sb, *(const float *)p); break;
+    case EK_U64: msr_sb_u64(sb, *(const uint64_t *)p); break;
+    case EK_I8: case EK_I16: case EK_I32: case EK_U8: case EK_U16: case EK_U32: msr_sb_i64(sb, ek_int(k, p)); break;
     case EK_BOX: ev_repr(sb, (int64_t)(intptr_t)(*(NF *const *)p)->caps, (*(NF *const *)p)->data); break;
     default: nl_repr(sb, *(NL *const *)p); break;
     }
@@ -901,3 +947,58 @@ static void nd_repr(msr_sb *sb, ND *b) {
     msr_sb_putc(sb, '}');
 }
 void msrn_put_dict(ND **d) { nd_repr(&msrn_line, *d); }
+/* ---- sized numbers ----
+   The generated code keeps every integer sign- or zero-extended to 64 bits
+   and an f32 as the double with the same value; the rare operations go
+   through the C runtime's own functions, so results and panic messages
+   are the same. */
+void msrn_put_u64(uint64_t v) { msr_sb_u64(&msrn_line, v); }
+void msrn_put_f32(double v) { msr_sb_f32(&msrn_line, (float)v); }
+#define MSRN_EACH_INT(X) X(EK_I8, i8) X(EK_I16, i16) X(EK_I32, i32) X(EK_INT, i64) X(EK_U8, u8) X(EK_U16, u16) X(EK_U32, u32) X(EK_U64, u64)
+int64_t msrn_int_from_i64(int64_t v, int64_t line, int64_t k) {
+#define X(K, T) if (k == K) return (int64_t)msr_##T##_from_i64(v, (int)line);
+    MSRN_EACH_INT(X)
+#undef X
+    return v;
+}
+int64_t msrn_int_from_u64(uint64_t v, int64_t line, int64_t k) {
+#define X(K, T) if (k == K) return (int64_t)msr_##T##_from_u64(v, (int)line);
+    MSRN_EACH_INT(X)
+#undef X
+    return (int64_t)v;
+}
+int64_t msrn_int_from_f64(double v, int64_t line, int64_t k) {
+#define X(K, T) if (k == K) return (int64_t)msr_##T##_from_f64(v, (int)line);
+    MSRN_EACH_INT(X)
+#undef X
+    return (int64_t)v;
+}
+int64_t msrn_pow_int(int64_t a, int64_t b, int64_t line, int64_t k) {
+#define X(K, T) if (k == K) return (int64_t)msr_pow_##T(a, b, (int)line);
+    MSRN_EACH_INT(X)
+#undef X
+    return 0;
+}
+double msrn_div_u64(uint64_t a, uint64_t b, int64_t line) { return msr_div_u64(a, b, (int)line); }
+double msrn_u64_to_f64(uint64_t v) { return (double)v; }
+double msrn_u64_to_f32(uint64_t v) { return (double)(float)v; }
+double msrn_floordiv_f32(double a, double b) { return (double)msr_floordiv_f32((float)a, (float)b); }
+double msrn_mod_f32(double a, double b) { return (double)msr_mod_f32((float)a, (float)b); }
+double msrn_pow_f32(double a, double b) { return (double)powf((float)a, (float)b); }
+int64_t msrn_list_sum_int(NL **l, int64_t line, int64_t k) {
+    NL *b = *l;
+    int64_t s = 0;
+    for (int64_t i = 0; b && i < b->len; i++) {
+        int64_t v = ek_int(k, NL_AT(b, i));
+#define X(K, T) if (k == K) s = (int64_t)msr_add_##T(s, v, (int)line);
+        MSRN_EACH_INT(X)
+#undef X
+    }
+    return s;
+}
+double msrn_list_sum_f32(NL **l) {
+    NL *b = *l;
+    float s = 0;
+    for (int64_t i = 0; b && i < b->len; i++) s += *(const float *)NL_AT(b, i);
+    return s;
+}

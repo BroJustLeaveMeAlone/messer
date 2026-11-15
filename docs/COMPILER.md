@@ -31,7 +31,7 @@ executable that depends only on the C standard library.
 | `src/check.c` | Names, types, inference, mutability, exhaustiveness. Annotates the tree. |
 | `src/consteval.c` | Runs every `const` at compile time (a small interpreter) and stores the result. |
 | `src/codegen.c` | Checked tree → C, including every memory retain/release. |
-| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors, tuples, lambdas, defer, interfaces so far). |
+| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors, tuples, lambdas, defer, interfaces, sized numbers so far). |
 | `src/process.c` | Running gcc and programs (Windows and POSIX), temp files. |
 | `src/common.c` | Arena allocator, growable arrays, string builder, interning, diagnostics. |
 | `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics. |
@@ -747,6 +747,30 @@ vtable, a copy of the struct}`, so retain and release are the closure's.
 - **Printing** goes through the descriptor in the box, so it prints the
   struct (`Circle(r=1.0)`), as in C.
 
+**Sized numbers.** Every integer type is held in a 64-bit register,
+sign-extended (`i8`-`i32`) or zero-extended (`u8`-`u32`); `u64` is its bits.
+- **After an operation** on a narrower type (`fit`), the result is extended
+  again from its low bits; with checks on, a value that changed panics
+  (`integer overflow in +`, as in C), otherwise it wraps. Narrow operands
+  can't overflow 64 bits (`u32 * u32` past 2^63 is out of range too), so `jo`
+  is only needed for `int`. `u64` uses the unsigned forms: `jc` after
+  `add`/`sub`, `mul`, `div`, unsigned condition codes and `cmova`/`cmovb`.
+- **Shifts** check the amount against the type's width; `<<` wraps, `>>` is
+  `shr` for unsigned types.
+- **The rare operations** (`**`, conversions that can fail such as
+  `u8(300)`, `u64` to float, sums of sized lists) call runtime wrappers
+  around the C runtime's own `msr_*_T` functions, so results and messages
+  are the C backend's.
+- **`f32`** is held as the double with the same value and rounded to `f32`
+  after `+ - * /` (`round32`), which gives exactly `f32` arithmetic;
+  `//`, `%` and `**` go through runtime functions doing the `f32` operation.
+  Converting an integer to `f32` rounds once (`cvtsi2ss`).
+- **In memory** a sized value has its own width in lists (element kinds
+  `EK_I8`...`EK_F32`, which the runtime prints, compares and sorts) and a
+  word of its own in structs; every read and write goes through `load_ek` /
+  `store_ek` at the value's width. Only 8-byte fields are used in place as
+  operands.
+
 **Compound assignment to an element or field** (`xs[i] += v`) reads the
 target again for the old value; when `v` contains a call, it is computed
 first into a short-lived home (`g->extra`), so its output comes before a
@@ -764,7 +788,7 @@ the C backend's.
 of `make test`) runs every test it can compile and skips the rest.
 `tests/programs/native_scalars.msr`, `native_text.msr`, `native_lists.msr`,
 `native_structs.msr`, `native_dicts.msr`, `native_enums.msr`, `native_errors.msr`,
-`native_error_main.msr`, `native_tuples.msr`, `native_lambdas.msr`, `native_defer.msr`, `native_defer_exit.msr` and `native_interfaces.msr` exercise the corners and give the same output with
+`native_error_main.msr`, `native_tuples.msr`, `native_lambdas.msr`, `native_defer.msr`, `native_defer_exit.msr`, `native_interfaces.msr` and `native_sized.msr` exercise the corners and give the same output with
 both backends, in debug and release.
 
 ---

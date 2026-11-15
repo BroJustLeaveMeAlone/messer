@@ -1,0 +1,6 @@
+# Converting a float to a sized integer checks the range after truncating.
+h: f32 = 127.9
+print(i8(h))
+print(i8(h * 2))
+# expect: 127
+# expect-panic: 255.8 doesn't fit in i8

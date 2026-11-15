@@ -986,7 +986,7 @@ assembles it with NASM and links it with the prebuilt runtime. Programs behave
 exactly as with the C backend: same output, same panic messages and lines,
 same overflow checks.
 
-**What it compiles so far:** `int`, `float`, `bool` and `txt` (concatenation,
+**What it compiles so far:** `int`, `float`, `bool`, the sized numbers `i8`-`u64` and `f32` (checked the same way, wrapping in `--release` and `unsafe:`), and `txt` (concatenation,
 `+=`, comparisons, `in`, `len`, `s[i]`, `s[a..b]`, the text methods, f-strings,
 `txt(x)`, `for c in s`); lists of numbers, bools, text or lists (literals,
 comprehensions, `xs[i]`, `xs[i] = v`, `xs[a..b]`, `+`, `==`, `in`,
@@ -1023,8 +1023,7 @@ every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
 `assert`, `int()`/`float()`, and the `math` functions.
 
-**Not yet:**
-`i8`-`u64`/`f32` (also as struct fields), `var` number parameters, the `text`
+**Not yet:** `ptr[T]` (unsafe pointers), `var` number parameters, the `text`
 module. Using one
 stops the build with a clear message (`the native backend can't compile values
 of type dict[txt, int] yet (app.msr:3)`).

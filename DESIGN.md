@@ -419,7 +419,7 @@ Every phase produces a working language.
 | **3** ✅ | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` ✅ | `with arena` regions ✅ (inferred regions moved to phase 4) | C |
 | **4** ✅ | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` ✅ | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis), inferred regions for loops ✅ | C |
 | **5** ✅ | Loops checked once + SIMD through the C compiler ✅, field reordering ✅, automatic SoA layout ✅ | | C |
-| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print), text ✅, lists ✅, structs ✅, dicts ✅, enums and optionals ✅, errors ✅, tuples ✅, lambdas ✅, defer ✅, interfaces ✅; sized number types, ... next | Text and lists: compiler-inserted reference counting in the generated assembly; one runtime for every list type | NASM x86-64 |
+| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print), text ✅, lists ✅, structs ✅, dicts ✅, enums and optionals ✅, errors ✅, tuples ✅, lambdas ✅, defer ✅, interfaces ✅, sized numbers ✅; `ptr[T]`, ... next | Text and lists: compiler-inserted reference counting in the generated assembly; one runtime for every list type | NASM x86-64 |
 | **7** | Self-hosting: rewrite the compiler in Messer | | |
 
 ### 9.1 Phase 1: what was built (2026-11-13)
@@ -658,7 +658,19 @@ the feature and the line.
   own methods (decision 90). `native_interfaces.msr` matches the C backend
   with no leaks, debug and release; `interfaces.msr`, `modules.msr` and
   `edge_memory.msr` now also run natively.
-- **Next slices:** the sized number types and
+- **Twelfth slice (2026-11-15): sized numbers.** `i8`-`u64` and `f32`
+  everywhere numbers go: arithmetic checked against each type's range with
+  the C backend's messages (wrapping in `--release` and `unsafe:`), `u64`
+  with unsigned instructions, shifts and `~` that wrap, conversions, and
+  sized values in lists (at their own width), structs, dicts, optionals,
+  tuples, enums and closures. Integers stay extended to 64 bits and are
+  fitted after each operation; an `f32` is a double rounded to `f32` after
+  each operation (decision 91). `native_sized.msr` and three panic tests
+  match the C backend with no leaks, debug and release; `ints.msr`,
+  `edge_numbers.msr`, `edge_gotchas.msr`, `const_eval.msr`,
+  `consts_and_main.msr`, `panic_u8_overflow.msr` and `panic_convert.msr` now
+  also run natively.
+- **Next slices:** `ptr[T]` and
   the rest of the language. Then an optimizer pass (bounds checks once per loop, common
   subexpressions, inlining small functions, keeping struct fields of locals
   in registers), a Linux (System V) variant, and linking without gcc.
@@ -774,3 +786,4 @@ the feature and the line.
 | 88 | Native function values: counted closures, called with the closure in r10 | A function value is a pointer to a runtime closure `{rc, captures descriptor, code, captured values}`; the code is called with the normal convention plus the closure in r10. Named functions and lambdas that capture nothing are static closures that are never counted; a capturing lambda copies its variables into a new closure, laid out as a tuple whose descriptor the runtime uses to release them | The C backend's `{fn, env}` pair (16 bytes, two words to copy and pass); passing the environment as a hidden first argument, with a thunk per named function used as a value | One word is one more managed kind like a list, so every container, field and copy handled it at once. r10 is free in the Windows x64 convention (it is also the static-chain register of other compilers), so no thunks: a named function is its own closure code |
 | 89 | Native defer: generated at every exit, error set aside | Each way out of a block (its end, `break`/`continue`, `return`, a failure leaving the function) generates the pending deferred blocks in place, newest first; on a failure the pending error is moved to a frame slot while they run and put back after | A runtime stack of deferred closures; one shared cleanup block per function reached by jumps with a "where to next" variable | Like the C backend, the cost is only code size: no runtime bookkeeping, and every deferred block is ordinary straight-line code the register allocator already understands. Setting the error aside keeps the one-slot error design (decision 86) correct when a deferred block calls something that can fail |
 | 90 | Native interfaces: one pointer to a counted box, vtables of the struct's own methods | An interface value points at `{rc, struct descriptor, vtable, struct copy}`, the closure header (decision 88), so the runtime retains, releases and prints boxes with the code it has. The vtable holds the struct's method symbols directly; a call passes box + 24 as `self` and finds the vtable at `[self - 8]` | The C backend's `{box, vtable}` pair with a thunk per method; a separate box layout | Native methods already take `self` by address, so the thunks the C backend needs (to turn `void *` into the struct pointer) would only add a jump. Sharing the closure header kept the runtime change to one constructor |
+| 91 | Native sized numbers: 64-bit registers, fitted after each operation | Every integer type is held sign- or zero-extended to 64 bits and re-extended from its low bits after each operation (a change means overflow); `u64` uses unsigned instructions; `f32` is held as a double and rounded to `f32` after each operation. In lists a sized value keeps its own width; in structs it gets a word | 8-, 16- and 32-bit registers and instructions per type; `f32` in single-precision SSE instructions | One code path for every width: only `fit` and the loads and stores know the width. Rounding a double result to `f32` is exact for `+ - * /`, so the float code only needed a rounding step. Overflow checks cost a compare instead of a flag test |

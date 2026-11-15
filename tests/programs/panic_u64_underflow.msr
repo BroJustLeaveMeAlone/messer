@@ -1,0 +1,9 @@
+# u64 arithmetic is checked like every integer type: 0 - 1 doesn't fit.
+var total: u64 = 3
+for i in 0..4:
+    total -= 1
+    print(total)
+# expect: 2
+# expect: 1
+# expect: 0
+# expect-panic: integer overflow in -
