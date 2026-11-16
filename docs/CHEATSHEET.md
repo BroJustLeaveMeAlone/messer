@@ -991,7 +991,7 @@ same overflow checks.
 `txt(x)`, `for c in s`); lists of numbers, bools, text or lists (literals,
 comprehensions, `xs[i]`, `xs[i] = v`, `xs[a..b]`, `+`, `==`, `in`,
 `append`/`insert`/`pop`/`clear`/`reverse`/`sort`/`sum`, `for x in xs`,
-`var` list parameters); structs whose fields are any of these or other
+`var` list parameters); `var` parameters of every type, numbers included; `unsafe:` raw memory (`alloc[T](n)`, `free(p)`, `p[i]` for numbers, bools and structs of them, pointers passed to C functions); structs whose fields are any of these or other
 structs (constructors with defaults and keyword arguments, fields read and
 assigned at any depth like `bag.items[0].qty += 1`, methods that change the
 struct or not, `==`/`!=`, printing, lists of structs, structs holding lists
@@ -1023,8 +1023,8 @@ every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
 `assert`, `int()`/`float()`, and the `math` functions.
 
-**Not yet:** `ptr[T]` (unsafe pointers), `var` number parameters, the `text`
-module. Using one
+**Not yet:** the library functions written in C (the `text` module, `fs.exists`), and
+passing a `ptr[S]` to C when `S` has fields narrower than 8 bytes (C would lay them out differently). Using one
 stops the build with a clear message (`the native backend can't compile values
 of type dict[txt, int] yet (app.msr:3)`).
 Build without `--native` for those programs.

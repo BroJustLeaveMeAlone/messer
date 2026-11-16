@@ -31,7 +31,7 @@ executable that depends only on the C standard library.
 | `src/check.c` | Names, types, inference, mutability, exhaustiveness. Annotates the tree. |
 | `src/consteval.c` | Runs every `const` at compile time (a small interpreter) and stores the result. |
 | `src/codegen.c` | Checked tree → C, including every memory retain/release. |
-| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors, tuples, lambdas, defer, interfaces, sized numbers so far). |
+| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors, tuples, lambdas, defer, interfaces, sized numbers, var numbers, raw pointers so far). |
 | `src/process.c` | Running gcc and programs (Windows and POSIX), temp files. |
 | `src/common.c` | Arena allocator, growable arrays, string builder, interning, diagnostics. |
 | `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics. |
@@ -771,6 +771,29 @@ sign-extended (`i8`-`i32`) or zero-extended (`u8`-`u32`); `u64` is its bits.
   `store_ek` at the value's width. Only 8-byte fields are used in place as
   operands.
 
+**`var` numbers.** A number, bool or float passed to a `var` parameter
+goes as the address of a word slot (`pass_args` reserves two temporaries
+per such argument before the others: the slot and, for a field or element,
+the place's address; `VarWB` in `g->wbs` remembers them).
+- **The callee** copies the number into its home on entry and keeps the
+  address in a frame slot; the epilogue at `ret_label` writes the home back
+  through it. Every way out (`return`, falling off the end, a failure)
+  passes there, so changes made before a `raise` reach the caller, as in C.
+- **The caller** (`write_back`, right after the call, before `fail_check`)
+  stores the slot back: into the local's home, or with `store_ek` at the
+  place's own width. `rax` and `xmm0` (the result) are kept.
+
+**Raw pointers.** A `ptr[T]` is held like an int (an address).
+`alloc[T](n)` and `free(p)` call `msrn_raw_alloc` / `msrn_raw_free`
+(around the C runtime's, so a negative count panics with its message).
+`p[i]` is one more kind of element (`is_ptr_index`): its address is the
+pointer plus `i` times the element's size (`ptr_scale`), with no checks, and
+reading, assigning, `+=`, fields of struct elements and `var` arguments go
+through the same element code as lists. An element has its list width
+(a struct is laid out as everywhere in this backend: a word per field), so a
+`ptr[S]` passed to or returned by a C function is refused unless every
+field is a word (`c_layout`), where C's layout is the same.
+
 **Compound assignment to an element or field** (`xs[i] += v`) reads the
 target again for the old value; when `v` contains a call, it is computed
 first into a short-lived home (`g->extra`), so its output comes before a
@@ -788,7 +811,7 @@ the C backend's.
 of `make test`) runs every test it can compile and skips the rest.
 `tests/programs/native_scalars.msr`, `native_text.msr`, `native_lists.msr`,
 `native_structs.msr`, `native_dicts.msr`, `native_enums.msr`, `native_errors.msr`,
-`native_error_main.msr`, `native_tuples.msr`, `native_lambdas.msr`, `native_defer.msr`, `native_defer_exit.msr`, `native_interfaces.msr` and `native_sized.msr` exercise the corners and give the same output with
+`native_error_main.msr`, `native_tuples.msr`, `native_lambdas.msr`, `native_defer.msr`, `native_defer_exit.msr`, `native_interfaces.msr`, `native_sized.msr`, `native_var_params.msr` and `native_pointers.msr` exercise the corners and give the same output with
 both backends, in debug and release.
 
 ---

@@ -123,6 +123,10 @@ void msrn_err_unstash(T *slot) {
 }
 void msrn_fail_exit(void) { msr_fail_exit(msrn_err, 0); }
 
+/* unsafe: alloc[T](n) and free(p), raw memory as in C */
+void *msrn_raw_alloc(int64_t n, int64_t size, int64_t line) { return msr_raw_alloc(n, (size_t)size, (int)line); }
+void msrn_raw_free(void *p) { msr_raw_free(p); }
+
 /* for c in s: the next character after byte offset `off` goes to *c (the old
    one is released); returns the next offset, or -1 at the end */
 int64_t msrn_txt_next(T *c, const T *s, int64_t off) {

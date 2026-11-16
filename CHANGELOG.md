@@ -5,6 +5,16 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, thirteenth slice: `var` number parameters and raw
+  pointers. Numbers, floats and bools can be passed as `var` from
+  variables, struct fields, and list, dict and pointer elements (written
+  back at the element's own width, and kept when the function fails).
+  `unsafe:` blocks compile `alloc[T](n)`, `free(p)` and `p[i]` for every
+  number width, bools and structs of them, and pass pointers to C functions.
+  Fixed `s += x` on a `var txt` parameter, which wrote to the wrong address.
+  New tests `native_var_params.msr` and `native_pointers.msr`;
+  `functions.msr` now runs natively
+
 - Native backend, twelfth slice: the sized numbers `i8`-`u64` and `f32`.
   Arithmetic is checked against each type's range with the same messages as
   the C backend (and wraps in `--release` and `unsafe:`), `u64` divides,

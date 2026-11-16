@@ -1,0 +1,201 @@
+# var parameters of every number type, written to stress the native backend
+# (phase 6): locals, fields, list and dict elements of every width passed as
+# var, var parameters passed on to other var parameters, more arguments than
+# registers, results returned while var numbers go back, changes kept when
+# the function fails, deferred blocks changing them on the way out, methods
+# and recursion. Every line must print the same with and without --native,
+# and nothing may leak.
+
+struct Acc:
+    total: int
+    scale: f32
+    on: bool
+    small: u8
+
+    fn add(var by: int) -> int:
+        by *= 2
+        total += by
+        return total
+
+    fn feed(n: int):
+        bump(total, n)
+        bump8(small)
+
+fn bump(var x: int, n: int):
+    x += n
+
+fn bump8(var b: u8):
+    b += 1
+
+fn flip(var b: bool) -> bool:
+    b = not b
+    return b
+
+fn halve(var f: float) -> float:
+    f /= 2
+    return f * 10
+
+fn grow32(var f: f32):
+    f = f * 3 + f32(0.1)
+
+fn narrow(var a: i8, var b: u16, var c: i32, var d: u64):
+    a = -a - 1
+    b = b * 2
+    c -= 1
+    d = d // 3
+
+fn many(a: int, var b: int, c: float, var d: float, e: txt, var f: int, var g: bool):
+    b += a
+    d += c
+    f = len(e) + f
+    g = b > 10
+
+fn pass_on(var x: int, var y: float):
+    bump(x, 100)
+    halve(y)
+    x += 1
+
+fn count_down(var n: int, var steps: int):
+    if n <= 0:
+        return
+    n -= 1
+    steps += 1
+    count_down(n, steps)
+
+fn risky(var n: int) -> int!:
+    n += 5
+    if n > 10:
+        raise "too big: {n}"
+    n += 1
+    return n
+
+fn with_defer(var n: int) -> int:
+    defer n *= 100
+    n += 1
+    return n
+
+fn swap(var a: float, var b: float):
+    t = a
+    a = b
+    b = t
+
+fn neg16(var x: i16):
+    x = -x * 2
+
+fn both(var s: txt, var n: int):
+    s += "!" if n > 0 else "?"
+    n = len(s)
+
+var i = 1
+bump(i, 41)
+var on = true
+r = flip(on)
+var h = 5.0
+hr = halve(h)
+print(i, on, r, h, hr)
+
+var q: f32 = 0.5
+grow32(q)
+var a: i8 = 127
+var b: u16 = 30000
+var c: i32 = -2147483647
+var d: u64 = 18446744073709551615
+narrow(a, b, c, d)
+print(q, a, b, c, d)
+
+var mb = 1
+var md = 0.25
+var mf = 3
+var mg = false
+many(10, mb, 1.5, md, "four", mf, mg)
+print(mb, md, mf, mg)
+
+var px = 1
+var py = 9.0
+pass_on(px, py)
+print(px, py)
+
+var n = 4
+var steps = 0
+count_down(n, steps)
+print(n, steps)
+
+var k = 2
+r0 = risky(k) except: -1
+print(r0, k)
+k = 9
+rk = risky(k) except e:
+    print("caught: {e}")
+    -1
+print(rk, k)
+var w = 3
+print(with_defer(w), w)
+var s1 = 1.5
+var s2 = -2.5
+swap(s1, s2)
+print(s1, s2)
+var t = "hi"
+var tn = 1
+both(t, tn)
+print(t, tn)
+
+# ---- places: fields, elements, dict values ----
+var acc = Acc(1, 2.0, false, 253)
+bump(acc.total, 10)
+grow32(acc.scale)
+flip(acc.on)
+bump8(acc.small)
+print(acc)
+var by = 5
+print(acc.add(by), by, acc.total)
+acc.feed(7)
+print(acc)
+var ints = [1, 2, 3]
+bump(ints[1], 40)
+var bytes: list[u8] = [250, 7, 9]
+bump8(bytes[0])
+bump8(bytes[2])
+var flags = [true, false]
+flip(flags[1])
+var fl: list[f32] = [1.0, 2.0]
+grow32(fl[0])
+var fs = [0.5, 8.0]
+halve(fs[1])
+var shorts: list[i16] = [-5, 6]
+neg16(shorts[0])
+var grid = [[1, 2], [3, 4]]
+bump(grid[1][0], 30)
+print(ints, bytes, flags, fl, fs, shorts, grid)
+var accs = [Acc(0, 1.0, true, 0), Acc(5, 0.5, false, 9)]
+bump(accs[1].total, 95)
+bump8(accs[0].small)
+print(accs[1].total, accs[0].small, len(accs))
+var counts: dict[txt, int] = {"a": 1}
+bump(counts["a"], 6)
+print(counts)
+var copy = ints
+bump(copy[0], 1000)
+print(ints, copy)
+for j in 0..3:
+    bump(ints[j], j)
+print(ints)
+
+# expect: 42 false false 2.5 25.0
+# expect: 1.6 -128 60000 -2147483648 6148914691236517205
+# expect: 11 1.75 7 true
+# expect: 102 4.5
+# expect: 0 4
+# expect: 8 8
+# expect: caught: too big: 14
+# expect: -1 14
+# expect: 4 400
+# expect: -2.5 1.5
+# expect: hi! 3
+# expect: Acc(total=11, scale=6.1, on=true, small=254)
+# expect: 21 10 21
+# expect: Acc(total=28, scale=6.1, on=true, small=255)
+# expect: [1, 42, 3] [251, 7, 10] [true, true] [3.1, 2.0] [0.5, 4.0] [10, 6] [[1, 2], [33, 4]]
+# expect: 100 1 2
+# expect: {"a": 7}
+# expect: [1, 42, 3] [1001, 42, 3]
+# expect: [1, 43, 5]

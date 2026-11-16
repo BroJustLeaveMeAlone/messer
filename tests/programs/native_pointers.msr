@@ -1,0 +1,145 @@
+# Raw pointers (unsafe), written to stress the native backend (phase 6):
+# alloc of every number width, bools and structs (zeroed), elements read,
+# assigned and changed in place, nested struct fields through a pointer,
+# whole structs copied out and compared, indices that are calls or other
+# elements, pointer elements passed as var, pointers handed to C functions
+# (memset, memcpy, memcmp) and returned by them, and free in a deferred
+# block. Every line must print the same with and without --native, and
+# nothing may leak.
+
+extern "memset" fn c_memset(p: ptr[u8], value: i32, n: u64) -> ptr[u8]
+extern "memcpy" fn c_memcpy(dst: ptr[u8], src: ptr[u8], n: u64) -> ptr[u8]
+extern "memcmp" fn c_memcmp(a: ptr[u8], b: ptr[u8], n: u64) -> i32
+extern "memset" fn c_zero_ints(p: ptr[int], value: i32, n: u64) -> ptr[int]
+
+struct Vec2:
+    x: float
+    y: float
+
+struct Body:
+    pos: Vec2
+    mass: int
+    alive: bool
+    tag: u8
+
+fn pick(n: int) -> int:
+    print("pick {n}")
+    return n
+
+fn bump(var x: int, by: int):
+    x += by
+
+fn nudge(var b: u8):
+    b += 1
+
+fn total(n: int) -> int:
+    var t = 0
+    unsafe:
+        xs = alloc[int](n)
+        defer free(xs)
+        for i in 0..n:
+            xs[i] = i * i
+        for i in 0..n:
+            t += xs[i]
+    return t
+
+print(total(10), total(0))
+
+unsafe:
+    bytes = alloc[u8](6)
+    defer free(bytes)
+    c_memset(bytes, 255, 3)
+    bytes[3] = 128
+    bytes[4] += 7
+    bytes[5] = bytes[0] + 1                # wraps in unsafe
+    nudge(bytes[4])
+    var s = 0
+    for i in 0..6:
+        s += int(bytes[i])
+    print(s, bytes[0], bytes[3], bytes[4], bytes[5])
+    copy = alloc[u8](6)
+    back = c_memcpy(copy, bytes, 6)
+    print(c_memcmp(copy, bytes, 6), copy[3], back[0])
+    copy[2] = 1
+    print(c_memcmp(copy, bytes, 6) < 0, bytes[2])
+    free(copy)
+
+unsafe:
+    shorts = alloc[i16](4)
+    words = alloc[u32](3)
+    halves = alloc[f32](3)
+    doubles = alloc[float](2)
+    flags = alloc[bool](3)
+    bigs = alloc[u64](2)
+    shorts[0] = -32768
+    shorts[1] = shorts[0] - 1
+    words[2] = 4294967295
+    words[1] = words[2] * 2
+    halves[0] = 0.1
+    halves[1] = halves[0] * 3
+    halves[2] += 1.5
+    doubles[1] = 0.1 + 0.2
+    flags[1] = true
+    flags[2] = not flags[1]
+    bigs[0] = 18446744073709551615
+    bigs[1] = bigs[0] // 2
+    print(shorts[0], shorts[1], shorts[3], words[0], words[1], words[2])
+    print(halves[0], halves[1], halves[2], doubles[0], doubles[1])
+    print(flags[0], flags[1], flags[2], bigs[0], bigs[1])
+    ints = alloc[int](4)
+    for i in 0..4:
+        ints[i] = 100 + i
+    c_zero_ints(ints, 0, 32)
+    ints[pick(3)] = ints[pick(2)] + 5
+    bump(ints[ints[3] - 4], 40)
+    print(ints[0], ints[1], ints[2], ints[3])
+    free(shorts)
+    free(words)
+    free(halves)
+    free(doubles)
+    free(flags)
+    free(bigs)
+    free(ints)
+
+unsafe:
+    bodies = alloc[Body](3)
+    print(bodies[0])
+    bodies[1] = Body(Vec2(1.5, -2.0), 10, true, 7)
+    bodies[2].pos.x = 4.0
+    bodies[2].pos.y += 0.5
+    bodies[2].mass = bodies[1].mass * 3
+    bodies[2].alive = bodies[1].alive
+    bodies[2].tag = bodies[1].tag + 1
+    var b = bodies[1]
+    b.mass = 99
+    bump(bodies[1].mass, 5)
+    nudge(bodies[0].tag)
+    print(bodies[1], b.mass)
+    print(bodies[2], bodies[2].pos.y)
+    print(bodies[1] == bodies[2], bodies[1].pos == Vec2(1.5, -2.0), bodies[0].tag)
+    var heavy = 0
+    for i in 0..3:
+        if bodies[i].mass > heavy:
+            heavy = bodies[i].mass
+    pts = alloc[Vec2](2)
+    pts[0] = bodies[2].pos
+    pts[1] = Vec2(pts[0].y, pts[0].x)
+    print(heavy, pts[0], pts[1])
+    free(pts)
+    free(bodies)
+
+# expect: 285 0
+# expect: 901 255 128 8 0
+# expect: 0 128 255
+# expect: true 255
+# expect: -32768 32767 0 0 4294967294 4294967295
+# expect: 0.1 0.3 1.5 0.0 0.30000000000000004
+# expect: false true false 18446744073709551615 9223372036854775807
+# expect: pick 3
+# expect: pick 2
+# expect: 0 40 0 5
+# expect: Body(pos=Vec2(x=0.0, y=0.0), mass=0, alive=false, tag=0)
+# expect: Body(pos=Vec2(x=1.5, y=-2.0), mass=15, alive=true, tag=7) 99
+# expect: Body(pos=Vec2(x=4.0, y=0.5), mass=30, alive=true, tag=8) 0.5
+# expect: false true 1
+# expect: 30 Vec2(x=4.0, y=0.5) Vec2(x=0.5, y=4.0)
