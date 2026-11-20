@@ -124,16 +124,33 @@ has one dict for every key type.
 ## Reference counts
 
 Programs built from `--emit-c` output with `-DMSR_COUNT_RC` print how many
-reference count changes they made. The ownership pass (`src/own.c`:
-borrowing, moves, kept parameters, take and put back) brought them down to
-what is really shared:
+reference count changes they made (a retain, or a release that leaves the
+value alive), and, separately, how many values they freed that nobody else
+held (what C's `free` does too). The ownership pass (`src/own.c`: borrowing,
+moves, kept parameters, take and put back, text on the stack, constant lists)
+and `text.split` counting its pieces once brought the changes down to what is
+really shared:
 
-| Program | Before | After |
+| Program | Before the pass | First pass | Count changes now | Frees now |
+|---|---:|---:|---:|---:|
+| binarytrees | 22,347,786 | 7,449,262 | **0** | 7,449,262 |
+| wordfreq | 12,002,004 | 6,002 | 4,000 | 2,002 |
+| strbuild | 2,000,006 | 2,000,004 | **6** | 2 |
+| the test programs that run to the end (55) | 1,021,930 | 822,522 | 173,122 | 245,287 |
+
+The first two columns counted frees as changes too, so binarytrees' 7.4 M
+were all frees, and wordfreq's 6,002 are now 4,000 changes and 2,002 frees.
+
+Where it shows in time (release builds, best of 5, old = before these steps):
+
+| Program | C backend | `--native` |
 |---|---:|---:|
-| binarytrees | 22,347,786 | 7,449,262 (freeing the trees) |
-| wordfreq | 12,002,004 | 6,002 |
-| strbuild | 2,000,006 | 2,000,004 (one per piece `text.split` shares) |
-| the test programs that run to the end (55) | 1,021,930 | 822,522 |
+| 3 M lookups `"{x},{y}" in d` in a loop that also appends to a list (no region) | 645 → 501 ms | 2,101 → 574 ms |
+| 5 M passes of `for d in [-1, 0, 1, 2]` | 102 → 26 ms | 374 → 74 ms |
+
+Loops whose iterations keep nothing already allocate from a region (a pointer
+bump), so text built there costs about the same either way; the benchmarks
+above (strbuild, wordfreq, binarytrees) didn't change in time.
 
 The others make almost none. Grouping 300,000 numbers into 100 lists with
 `var l = d.get(k) ?? []; l.append(x); d[k] = l` went from 231 ms to 100 ms

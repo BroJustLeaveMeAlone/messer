@@ -115,6 +115,7 @@ struct Local {
     bool borrowed; /* x = <part of another variable>: reads it in place, no reference of its own */
     bool sink;     /* a parameter the function keeps (stores or returns): callers pass it owned */
     bool take;     /* var x = place ... place = x: x takes the value out (leaving it empty) and puts it back */
+    bool reads_only; /* a txt parameter the function only reads (prints, compares, looks up): stack text may be passed */
 };
 
 /* ------------------------------------------------------------------ */
@@ -267,6 +268,8 @@ struct Expr {
         } str;
         struct {
             Vec(InterpPart) parts;
+            bool stack; /* own.c: only read, never kept: built on the stack (heap only when long) */
+            int slot;   /* native: which of the function's stack text areas */
         } interp;
         struct {
             const char *name; /* interned */

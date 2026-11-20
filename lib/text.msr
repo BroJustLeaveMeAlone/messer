@@ -10,6 +10,9 @@ extern "msr_native_error" fn _error() -> txt
 extern "msr_txt_find_byte" fn _find_byte(s: txt, sub: txt, start: int) -> int
 extern "msr_txt_byte_len" fn _byte_len(s: txt) -> int
 extern "msr_txt_bytes" fn _bytes(s: txt, start: int, end: int) -> txt
+# split's pieces: views of s counted all at once by _share (one change, not one per piece)
+extern "msr_txt_view" fn _view(s: txt, start: int, end: int) -> txt
+extern "msr_txt_share" fn _share(s: txt, n: int)
 
 # where sub first appears in s (a character position), or none
 fn find(s: txt, sub: txt) -> int?:
@@ -39,10 +42,11 @@ fn split(s: txt, sep: txt) -> list[txt]:
     var start = 0
     var i = _find_byte(s, sep, 0)
     while i >= 0:
-        parts.append(_bytes(s, start, i))
+        parts.append(_view(s, start, i))
         start = i + step
         i = _find_byte(s, sep, start)
-    parts.append(_bytes(s, start, _byte_len(s)))
+    parts.append(_view(s, start, _byte_len(s)))
+    _share(s, len(parts))
     return parts
 
 # split on runs of spaces, tabs and newlines; no empty pieces

@@ -157,6 +157,7 @@ typedef struct {
     FnDecl *fn;
     Vec(Home) homes;
     int locals_top; /* bytes below rbp for saved registers and local slots */
+    int stk_base;   /* stack text areas (own.c): area k ends at rbp-(stk_base + (k+1)*OWN_STACK_TXT) */
     int tmp, tmp_max;
     int stack_args;
     bool unsafe;
@@ -204,6 +205,8 @@ typedef struct {
     /* interfaces: vtables made so far (one per struct and interface) */
     Vec(const void *) vt_keys; /* pairs: the struct's type, the interface */
     StrBuf vts;
+    StrBuf kls; /* constant lists (own.c): static buffers in .data, labels KL<n> */
+    int nkl;
 } N;
 
 /* ------------------------------------------------------------------ */
@@ -2076,7 +2079,7 @@ static bool lib_fn(const char *c) {
     static const char *names[] = {
         "msr_fs_read", "msr_fs_write", "msr_fs_remove", "msr_fs_exists", "msr_native_ok", "msr_native_error",
         "msr_random_seed", "msr_random_float", "msr_random_between", "msr_arg_count", "msr_arg", "msr_getenv",
-        "msr_exit", "msr_txt_find", "msr_txt_find_byte", "msr_txt_byte_len", "msr_txt_bytes", "msr_parse_int",
+        "msr_exit", "msr_txt_find", "msr_txt_find_byte", "msr_txt_byte_len", "msr_txt_bytes", "msr_txt_view", "msr_txt_share", "msr_parse_int",
         "msr_parse_float", "msr_time_now", "msr_time_sleep"};
     for (size_t i = 0; i < sizeof names / sizeof *names; i++)
         if (!strcmp(c, names[i])) return true;
@@ -2191,7 +2194,7 @@ static TV gen_fn_call(N *g, Expr *e) {
     }
     const char *sym = fn_symbol(g, fn);
     bool *sink = NULL; /* own.c: kept parameters take their argument over */
-    for (int i = 0; i < n && e->as.call.kind == CALL_FN; i++) {
+    for (int i = 0; i < n && (e->as.call.kind == CALL_FN || e->as.call.kind == CALL_METHOD); i++) {
         Local *pl = fn->params.items[i].local;
         if (pl && pl->sink) {
             if (!sink) sink = arena_alloc(g->arena, sizeof(bool) * (size_t)(n + 1));
@@ -2707,7 +2710,13 @@ static TV gen_built_txt(N *g, Expr *x) {
         emit_pieces(g, &ps, &pushed);
         t = new_temp(g, MK_TXT);
         tv_addr(g, t, "rcx");
-        emit(g, "call msrn_finish");
+        if (x->kind == EX_INTERP && x->as.interp.stack) { /* own.c: only read, so copied into a stack area */
+            emit(g, "lea rdx, [rbp-%d]", g->stk_base + (x->as.interp.slot + 1) * OWN_STACK_TXT);
+            emit(g, "mov r8d, %d", OWN_STACK_TXT);
+            emit(g, "call msrn_finish_on");
+        } else {
+            emit(g, "call msrn_finish");
+        }
     }
     g->tmp -= pushed;
     vec_free(&ps);
@@ -3772,6 +3781,28 @@ static TV gen_list(N *g, Expr *e) {
     case EX_LIST: { /* [a, b, c] */
         TV t = new_temp(g, MK_LIST);
         int n = x->as.list.items.len;
+        if (own_const_list(x) && (ek == EK_INT || ek == EK_FLOAT || ek == EK_BOOL || ek == EK_TXT)) {
+            int k = g->nkl++; /* built once: {rc, len, cap, kind} then the items, never freed */
+            sb_printf(&g->kls, "align 8\nKL%d: dq %s, %d, %d, %d\n", k, OWN_STATIC_RC, n, n, ek);
+            for (int i = 0; i < n; i++) {
+                Expr *it = x->as.list.items.items[i];
+                int64_t iv = 0;
+                double fv = 0;
+                own_const_item(it, x->type->elem, &iv, &fv);
+                if (ek == EK_TXT) {
+                    sb_printf(&g->kls, "    dq S%d, %d, 0\n", str_index(g, it->as.str.bytes, it->as.str.len), it->as.str.len);
+                } else if (ek == EK_FLOAT) {
+                    uint64_t bits;
+                    memcpy(&bits, &fv, 8);
+                    sb_printf(&g->kls, "    dq 0x%016llx\n", (unsigned long long)bits);
+                } else if (ek == EK_BOOL) sb_printf(&g->kls, "    db %d\n", iv ? 1 : 0);
+                else sb_printf(&g->kls, "    dq 0x%016llx\n", (unsigned long long)iv);
+            }
+            emit(g, "lea rax, [rel KL%d]", k);
+            emit(g, "inc qword [rax]"); /* the temporary's own reference */
+            emit(g, "mov qword %s, rax", temp_addr(g, t.k));
+            return t;
+        }
         if (n) { /* exactly n slots, filled in order: each counts once it's there */
             tv_addr(g, t, "rcx");
             kind_to(g, "rdx", ek);
@@ -6120,6 +6151,8 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     bool ret_txt = mkind(ret_of(fn)) != MK_NONE;
     if (ret_txt) g->out_off = off += 8;
     g->save_off = off += 16;
+    g->stk_base = off;
+    off += own_stack_slots(fn) * OWN_STACK_TXT;
     g->locals_top = off;
     g->fn_id = g->label + 1;
 
@@ -6261,7 +6294,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_dict_find", "msrn_err", "msrn_failing", "msrn_err_take", "msrn_err_clear", "msrn_fail_exit",
     "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release", "msrn_err_stash", "msrn_err_unstash", "msrn_box_new", "msrn_put_u64", "msrn_put_f32", "msrn_int_from_i64",
     "msrn_int_from_u64", "msrn_int_from_f64", "msrn_pow_int", "msrn_div_u64", "msrn_u64_to_f64", "msrn_u64_to_f32",
-    "msrn_floordiv_f32", "msrn_mod_f32", "msrn_pow_f32", "msrn_list_sum_int", "msrn_list_sum_f32", "msrn_region_begin", "msrn_region_end", "msrn_list_new", "msrn_dict_take_at",
+    "msrn_floordiv_f32", "msrn_mod_f32", "msrn_pow_f32", "msrn_list_sum_int", "msrn_list_sum_f32", "msrn_region_begin", "msrn_region_end", "msrn_list_new", "msrn_dict_take_at", "msrn_finish_on",
 };
 
 static void sd_field(N *g, StrBuf *sd, int off, int ek, const char *name) {
@@ -6430,6 +6463,11 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
             sb_printf(&a, "FV%d: dq -1, 0, %s\n", g->fvs.items[i], fn_symbol(g, g->fns.items[g->fvs.items[i]]));
     }
     sb_free(&sd);
+    if (g->kls.len) { /* written to: their counts change */
+        sb_puts(&a, "\nsection .data data align=8\n");
+        sb_puts(&a, sb_cstr(&g->kls));
+    }
+    sb_free(&g->kls);
 
     sb_free(&g->out);
     sb_free(&g->body);

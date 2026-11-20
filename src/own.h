@@ -37,4 +37,17 @@ const char *own_no_move(Local *l, Expr *e);
 /* How many times e reads local l (a lambda capturing it counts twice). */
 int own_count_uses(Local *l, Expr *e);
 
+/* [1, 2, 3]: a list literal made only of constants of its element type
+   (int, float, bool, txt), built once as static data. */
+bool own_const_list(Expr *e);
+/* One of its items: the value of an int / bool (iv) or float (fv). */
+bool own_const_item(Expr *x, Type *t, int64_t *iv, double *fv);
+/* Numbers the function's stack text (Expr.as.interp.slot, lambdas
+   excluded); returns how many. */
+int own_stack_slots(FnDecl *fn);
+/* Bytes of a stack text area: longer text goes to the heap. */
+#define OWN_STACK_TXT 120
+/* The count a static list starts with: it never comes down to 1. */
+#define OWN_STATIC_RC "4611686018427387904"
+
 #endif

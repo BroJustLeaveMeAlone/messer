@@ -447,6 +447,10 @@ static void collect_bad(Own *o, Block *b) {
     }
 }
 
+static void stack_text(FnDecl *fn);
+typedef Vec(FnDecl *) FnList;
+static void reads_only_params(FnList *all);
+
 void own_fn(FnDecl *fn) {
     if (!fn || fn->is_extern) return;
     Own o = {fn, {0}};
@@ -454,6 +458,7 @@ void own_fn(FnDecl *fn) {
     collect_bad(&o, &fn->body);
     own_block(&o, &fn->body);
     take_block(&fn->body);
+    stack_text(fn);
     vec_free(&o.bad_roots);
 }
 
@@ -759,7 +764,10 @@ static void each_expr(Expr *e, ExprFn f, void *ctx) {
     }
 }
 
+static void (*stmt_hook)(Stmt *s, void *ctx); /* when set: called for every statement each_block reaches */
+
 static void each_stmt(Stmt *s, ExprFn f, void *ctx) {
+    if (stmt_hook) stmt_hook(s, ctx);
     switch (s->kind) {
     case ST_EXPR: each_expr(s->as.expr.expr, f, ctx); break;
     case ST_LET: each_expr(s->as.let.init, f, ctx); break;
@@ -815,8 +823,21 @@ static void mark_value(Expr *e, void *ctx) {
 
 /* A function whose parameters may be passed owned: called only directly,
    by name, with one calling convention. */
+static IfaceList *own_ifaces; /* methods an interface names may be called through a vtable */
+
+static bool iface_method(FnDecl *fn) {
+    if (!own_ifaces) return true;
+    for (int i = 0; i < own_ifaces->len; i++) {
+        IfaceDecl *d = own_ifaces->items[i];
+        for (int k = 0; k < d->methods.len; k++)
+            if (!strcmp(d->methods.items[k]->name, fn->name)) return true;
+    }
+    return false;
+}
+
 static bool plain_fn(FnDecl *fn) {
-    return fn && !fn->is_extern && !fn->is_lambda && !fn->owner && !fn->as_value && !fn->is_generic && !fn->is_script;
+    return fn && !fn->is_extern && !fn->is_lambda && !fn->as_value && !fn->is_generic && !fn->is_script &&
+           (!fn->owner || !iface_method(fn));
 }
 
 /* Is e, read at p's last use, stored there (so an owned p would move)? */
@@ -850,7 +871,7 @@ static void kept_expr(Expr *e, void *ctx) {
             Expr *a = e->as.call.args.items[i].value;
             if (ck == CALL_CONSTRUCT || ck == CALL_VARIANT || (ck == CALL_BUILTIN && (b == BI_APPEND || b == BI_INSERT)))
                 kept_at(k, a);
-            else if (ck == CALL_FN && plain_fn(fn) && i < fn->params.len && fn->params.items[i].local &&
+            else if ((ck == CALL_FN || ck == CALL_METHOD) && plain_fn(fn) && i < fn->params.len && fn->params.items[i].local &&
                      fn->params.items[i].local->sink)
                 kept_at(k, a);
         }
@@ -899,14 +920,13 @@ static bool param_kept(FnDecl *fn, Local *p) {
     return k.found;
 }
 
-typedef Vec(FnDecl *) FnList;
-
 static void own_module_fn(FnDecl *fn, FnList *all) {
     if (fn) vec_push(all, fn);
 }
 
 void own_module(Module *m) {
     FnList all = {0};
+    own_ifaces = &m->ifaces;
     for (int i = 0; i < m->fns.len; i++) own_module_fn(m->fns.items[i], &all);
     for (int i = 0; i < m->instances.len; i++) own_module_fn(m->instances.items[i], &all);
     for (int i = 0; i < m->structs.len; i++)
@@ -938,6 +958,7 @@ void own_module(Module *m) {
             }
         }
     }
+    reads_only_params(&all);
     vec_free(&all);
 }
 /* ---- take a value out, change it, put it back ----
@@ -1123,4 +1144,351 @@ static void take_block(Block *b) {
         else if (s->kind == ST_ASSIGN && s->as.assign.declares && s->as.assign.op == TOK_EQ)
             try_take(b, i, s->as.assign.declares, s->as.assign.value);
     }
+}
+
+/* ---- constant list literals ----
+   [1, 2, 3] or ["a", "b"] made only of literals of the element's own type is
+   built once, as static data both backends emit: a list buffer whose count
+   starts so high it never reaches 1 (so it's never freed, and changing a
+   variable that holds it copies it first, as for any shared list). */
+
+static bool same_scalar(Type *a, Type *b) {
+    return a && b && a->kind == b->kind && a->bits == b->bits && a->is_signed == b->is_signed;
+}
+
+bool own_const_item(Expr *x, Type *t, int64_t *iv, double *fv) {
+    bool neg = false;
+    if (x->kind == EX_UNARY && x->as.unary.op == TOK_MINUS) {
+        neg = true;
+        x = x->as.unary.operand;
+    }
+    switch (t->kind) {
+    case TY_INT:
+        if (t->bits != 64 || !t->is_signed || x->kind != EX_INT || !same_scalar(x->type, t)) return false;
+        if (iv) *iv = neg ? (int64_t)(0 - x->as.int_lit.value) : (int64_t)x->as.int_lit.value;
+        return true;
+    case TY_FLOAT:
+        if (t->bits != 64 || x->kind != EX_FLOAT || !same_scalar(x->type, t)) return false;
+        if (fv) *fv = neg ? -x->as.float_lit.value : x->as.float_lit.value;
+        return true;
+    case TY_BOOL:
+        if (neg || x->kind != EX_BOOL) return false;
+        if (iv) *iv = x->as.bool_lit;
+        return true;
+    case TY_TXT: return !neg && x->kind == EX_STRING;
+    default: return false;
+    }
+}
+
+bool own_const_list(Expr *e) {
+    if (e->kind != EX_LIST || !e->type || e->type->kind != TY_LIST || e->as.list.items.len == 0) return false;
+    for (int i = 0; i < e->as.list.items.len; i++)
+        if (!own_const_item(e->as.list.items.items[i], e->type->elem, NULL, NULL)) return false;
+    return true;
+}
+
+/* ---- text kept on the stack ----
+   Text built by interpolation that is only read, never kept, needs no buffer
+   of its own: "{x},{y}" used as a dict key to look up, printed, compared, or
+   passed to a parameter the function only reads is built in a buffer on the
+   stack (a long one still goes to the heap). Its txt has no counted buffer,
+   so nothing counts it either. Reading: an argument of print / len /
+   contains / starts_with / ends_with, d.get(k), d[k] (not d[k] = v), a side
+   of == != < <= > >= in, a part of another interpolation, or a reads_only
+   parameter. A variable k = "..." qualifies when every use of it reads it
+   (not in a defer, not captured). */
+
+typedef Vec(Expr *) ExprVec;
+typedef Vec(Stmt *) StmtVec;
+
+typedef struct {
+    Local *l;        /* counting: uses of l, and how many of them read */
+    int uses, reads;
+    ExprVec targets; /* assignment targets: d[k] = v keeps k */
+    StmtVec lets;    /* k = "..." */
+    StmtVec defers;
+    bool captured;
+} Stk;
+
+static bool callee_reads(Expr *call, int i) {
+    CallKind ck = call->as.call.kind;
+    FnDecl *fn = call->as.call.fn;
+    if ((ck != CALL_FN && ck != CALL_METHOD) || !fn || fn->is_extern || fn->is_generic || fn->is_script) return false;
+    return i < fn->params.len && fn->params.items[i].local && fn->params.items[i].local->reads_only &&
+           !fn->params.items[i].is_var;
+}
+
+static bool is_target(Stk *st, Expr *e) {
+    for (int i = 0; i < st->targets.len; i++)
+        if (st->targets.items[i] == e) return true;
+    return false;
+}
+
+/* Does p only read its operand c (never keep it, never hand out a view)? */
+static bool reads_child(Stk *st, Expr *p, Expr *c) {
+    switch (p->kind) {
+    case EX_CALL: {
+        Builtin b = p->as.call.builtin;
+        if (p->as.call.kind == CALL_BUILTIN) {
+            if (b == BI_PRINT || b == BI_LEN) return true;
+            if (b == BI_CONTAINS || b == BI_STARTS_WITH || b == BI_ENDS_WITH) return true;
+            if (b == BI_GET) return p->as.call.args.len > 0 && c == p->as.call.args.items[0].value;
+            return false;
+        }
+        for (int i = 0; i < p->as.call.args.len; i++)
+            if (p->as.call.args.items[i].value == c) return callee_reads(p, i);
+        return false;
+    }
+    case EX_BINARY:
+        switch (p->as.binary.op) {
+        case TOK_EQEQ: case TOK_BANGEQ: case TOK_LT: case TOK_LE: case TOK_GT: case TOK_GE: case TOK_IN: return true;
+        default: return false;
+        }
+    case EX_INDEX:
+        return c == p->as.index.index && p->as.index.object->type && p->as.index.object->type->kind == TY_DICT && !is_target(st, p);
+    case EX_INTERP: return true;
+    default: return false;
+    }
+}
+
+typedef void (*ChildFn)(Stk *st, Expr *p, Expr *c);
+
+static void each_child(Stk *st, Expr *p, ChildFn f) {
+    switch (p->kind) {
+    case EX_CALL: {
+        Expr *r = p->as.call.receiver, *callee = p->as.call.callee;
+        if (r) f(st, p, r);
+        if (r && callee && callee->kind == EX_FIELD && callee->as.field.object == r) f(st, p, r); /* each_expr reaches it twice */
+        for (int i = 0; i < p->as.call.args.len; i++) f(st, p, p->as.call.args.items[i].value);
+        break;
+    }
+    case EX_BINARY:
+        f(st, p, p->as.binary.left);
+        f(st, p, p->as.binary.right);
+        break;
+    case EX_INDEX: f(st, p, p->as.index.index); break;
+    case EX_INTERP:
+        for (int i = 0; i < p->as.interp.parts.len; i++)
+            if (p->as.interp.parts.items[i].expr) f(st, p, p->as.interp.parts.items[i].expr);
+        break;
+    default: break;
+    }
+}
+
+static bool is_txt_type(Type *t) { return t && t->kind == TY_TXT; }
+
+static void stk_collect(Stmt *s, void *ctx) {
+    Stk *st = ctx;
+    if (s->kind == ST_ASSIGN) {
+        vec_push(&st->targets, s->as.assign.target);
+        if (s->as.assign.declares && s->as.assign.op == TOK_EQ && s->as.assign.value->kind == EX_INTERP) vec_push(&st->lets, s);
+    } else if (s->kind == ST_DEFER) vec_push(&st->defers, s);
+    else if (s->kind == ST_LET && s->as.let.local && s->as.let.init && s->as.let.init->kind == EX_INTERP) vec_push(&st->lets, s);
+}
+
+static void stk_none(Expr *e, void *ctx) { (void)e, (void)ctx; }
+
+static void mark_tmp_child(Stk *st, Expr *p, Expr *c) {
+    if (c && c->kind == EX_INTERP && is_txt_type(c->type) && reads_child(st, p, c)) c->as.interp.stack = true;
+}
+
+static void mark_tmp(Expr *e, void *ctx) { each_child(ctx, e, mark_tmp_child); }
+
+static void count_child(Stk *st, Expr *p, Expr *c) {
+    if (c && c->kind == EX_NAME && c->as.name.ref == REF_LOCAL && c->as.name.local == st->l && reads_child(st, p, c)) st->reads++;
+}
+
+static void count_uses(Expr *e, void *ctx) {
+    Stk *st = ctx;
+    if (e->kind == EX_NAME && e->as.name.ref == REF_LOCAL && e->as.name.local == st->l) st->uses++;
+    if (e->kind == EX_LAMBDA)
+        for (int i = 0; i < e->as.lambda.captures.len; i++)
+            if (e->as.lambda.captures.items[i] == st->l) st->captured = true;
+    each_child(st, e, count_child);
+}
+
+/* Does every use of l (in body) only read it? */
+static bool only_read(Stk *st, Local *l, Block *body, bool defers_ok, int decls) {
+    st->l = l;
+    st->uses = st->reads = 0;
+    st->captured = false;
+    each_block(body, count_uses, st);
+    bool ok = !st->captured && st->uses - decls == st->reads; /* x = "..." names x once to declare it */
+    if (ok && !defers_ok) {
+        st->uses = 0;
+        for (int i = 0; i < st->defers.len; i++) each_block(&st->defers.items[i]->as.defer.body, count_uses, st);
+        ok = st->uses == 0;
+    }
+    st->l = NULL;
+    return ok;
+}
+
+static void stk_free(Stk *st) {
+    vec_free(&st->targets);
+    vec_free(&st->lets);
+    vec_free(&st->defers);
+}
+
+static void stk_scan(Stk *st, Block *body) {
+    stmt_hook = stk_collect;
+    each_block(body, stk_none, st);
+    stmt_hook = NULL;
+}
+
+/* own_module: txt parameters a function only reads (repeated until nothing
+   changes, as passing one on to another reads_only parameter reads it). */
+static void reads_only_params(FnList *all) {
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (int i = 0; i < all->len; i++) {
+            FnDecl *fn = all->items[i];
+            if (fn->is_extern || fn->is_generic || fn->is_script) continue;
+            Stk st = {0};
+            bool scanned = false;
+            for (int k = 0; k < fn->params.len; k++) {
+                Local *p = fn->params.items[k].local;
+                if (!p || p->reads_only || p->sink || p->is_var || fn->params.items[k].is_var || !is_txt_type(p->type)) continue;
+                if (!scanned) {
+                    stk_scan(&st, &fn->body);
+                    scanned = true;
+                }
+                if (only_read(&st, p, &fn->body, true, 0)) {
+                    p->reads_only = true;
+                    changed = true;
+                }
+            }
+            stk_free(&st);
+        }
+    }
+}
+
+static void stack_text(FnDecl *fn) {
+    Stk st = {0};
+    stk_scan(&st, &fn->body);
+    each_block(&fn->body, mark_tmp, &st);
+    for (int i = 0; i < st.lets.len; i++) {
+        Stmt *s = st.lets.items[i];
+        bool decl = s->kind == ST_ASSIGN;
+        Local *l = decl ? s->as.assign.declares : s->as.let.local;
+        Expr *init = decl ? s->as.assign.value : s->as.let.init;
+        if (l->is_var || !is_txt_type(l->type) || !is_txt_type(init->type)) continue;
+        if (only_read(&st, l, &fn->body, false, decl ? 1 : 0)) init->as.interp.stack = true;
+    }
+    stk_free(&st);
+}
+
+/* Number the stack text of one function (not its lambdas, which have their
+   own frames): native code gives each its own area. */
+static void slot_expr(Expr *e, int *n);
+
+static void slot_block(Block *b, int *n);
+
+static void slot_kids(Expr *e, int *n) {
+    switch (e->kind) {
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++) slot_expr(e->as.interp.parts.items[i].expr, n);
+        break;
+    case EX_UNARY: slot_expr(e->as.unary.operand, n); break;
+    case EX_BINARY:
+        slot_expr(e->as.binary.left, n);
+        slot_expr(e->as.binary.right, n);
+        break;
+    case EX_COND:
+        slot_expr(e->as.cond.cond, n);
+        slot_expr(e->as.cond.then, n);
+        slot_expr(e->as.cond.els, n);
+        break;
+    case EX_CALL:
+        slot_expr(e->as.call.callee, n);
+        slot_expr(e->as.call.receiver, n);
+        for (int i = 0; i < e->as.call.args.len; i++) slot_expr(e->as.call.args.items[i].value, n);
+        break;
+    case EX_FIELD:
+    case EX_SAFE_FIELD: slot_expr(e->as.field.object, n); break;
+    case EX_INDEX:
+        slot_expr(e->as.index.object, n);
+        slot_expr(e->as.index.index, n);
+        break;
+    case EX_RANGE:
+        slot_expr(e->as.range.lo, n);
+        slot_expr(e->as.range.hi, n);
+        break;
+    case EX_LIST:
+    case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++) slot_expr(e->as.list.items.items[i], n);
+        break;
+    case EX_DICT:
+        for (int i = 0; i < e->as.dict.keys.len; i++) {
+            slot_expr(e->as.dict.keys.items[i], n);
+            slot_expr(e->as.dict.values.items[i], n);
+        }
+        break;
+    case EX_TRY: slot_expr(e->as.try_.operand, n); break;
+    case EX_BOX: slot_expr(e->as.box.operand, n); break;
+    case EX_COMP:
+        if (e->as.comp.loop) slot_block(e->as.comp.loop, n);
+        break;
+    default: break; /* lambdas: their own function */
+    }
+}
+
+static void slot_expr(Expr *e, int *n) {
+    if (!e) return;
+    if (e->kind == EX_INTERP && e->as.interp.stack) e->as.interp.slot = (*n)++;
+    slot_kids(e, n);
+}
+
+static void slot_stmt(Stmt *s, int *n) {
+    switch (s->kind) {
+    case ST_EXPR: slot_expr(s->as.expr.expr, n); break;
+    case ST_LET: slot_expr(s->as.let.init, n); break;
+    case ST_ASSIGN:
+        slot_expr(s->as.assign.target, n);
+        slot_expr(s->as.assign.value, n);
+        break;
+    case ST_IF:
+        for (int i = 0; i < s->as.if_.conds.len; i++) {
+            slot_expr(s->as.if_.conds.items[i], n);
+            slot_block(&s->as.if_.blocks.items[i], n);
+        }
+        if (s->as.if_.has_else) slot_block(&s->as.if_.else_block, n);
+        break;
+    case ST_WHILE:
+        slot_expr(s->as.while_.cond, n);
+        slot_block(&s->as.while_.body, n);
+        break;
+    case ST_FOR:
+        slot_expr(s->as.for_.iter, n);
+        slot_expr(s->as.for_.lo, n);
+        slot_expr(s->as.for_.hi, n);
+        slot_expr(s->as.for_.step, n);
+        slot_block(&s->as.for_.body, n);
+        break;
+    case ST_RETURN: slot_expr(s->as.ret.value, n); break;
+    case ST_MATCH:
+        slot_expr(s->as.match.subject, n);
+        for (int i = 0; i < s->as.match.arms.len; i++) slot_block(&s->as.match.arms.items[i].body, n);
+        break;
+    case ST_RAISE: slot_expr(s->as.raise.value, n); break;
+    case ST_COMP_PUSH:
+        slot_expr(s->as.push.key, n);
+        slot_expr(s->as.push.value, n);
+        break;
+    case ST_UNPACK: slot_expr(s->as.unpack.value, n); break;
+    case ST_DEFER: slot_block(&s->as.defer.body, n); break;
+    case ST_ARENA: slot_block(&s->as.arena.body, n); break;
+    case ST_UNSAFE: slot_block(&s->as.unsafe.body, n); break;
+    default: break;
+    }
+    if (s->except) slot_block(&s->except->body, n);
+}
+
+static void slot_block(Block *b, int *n) {
+    for (int i = 0; i < b->len; i++) slot_stmt(b->items[i], n);
+}
+
+int own_stack_slots(FnDecl *fn) {
+    int n = 0;
+    slot_block(&fn->body, &n);
+    return n;
 }

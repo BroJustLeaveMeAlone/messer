@@ -144,11 +144,16 @@ at the end of their block, and `return`/`break`/`continue` free everything
 they leave. Nothing is left for a garbage collector. The test suite checks that
 every program ends with zero live allocations.
 
-The compiler avoids most of that work: a variable's last use moves its value
-(no counting at all), `s += x` grows text in place, lists and dicts copy only
-when a shared one is changed, loops whose iterations keep nothing get a
-memory region per iteration automatically, and `with arena` does the same for
-any block you choose. `messer explain` shows which of
+The compiler avoids most of that work, from the program text alone, with no
+annotations: a variable's last use moves its value (no counting at all), a
+variable that reads part of another one borrows it, a function that keeps a
+parameter gets it handed over, text that is only read (printed, compared,
+looked up) is built on the stack, constant lists are built once, `s += x`
+grows text in place, lists and dicts copy only when a shared one is changed,
+loops whose iterations keep nothing get a memory region per iteration
+automatically, and `with arena` does the same for any block you choose. What
+is still counted is what is really shared: binarytrees changes no reference
+count at all (it only frees, as C does). `messer explain` shows which of
 these happened where.
 
 ## Project layout

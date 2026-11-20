@@ -859,8 +859,24 @@ A test also fails if the program leaks memory.
 - **Functions that keep a parameter** (store it in a struct or list, or
   return it) get it handed over: a temporary or a variable at its last use
   moves straight in (`make(name, tags)` then `Person(name, tags)` inside costs
-  nothing), and the function frees it if it doesn't keep it after all. Other
-  parameters are borrowed, as before. `messer explain` lists kept parameters.
+  nothing), and the function frees it if it doesn't keep it after all. Methods
+  too (`bag.add(item)`), except the ones an interface names, which are called
+  one fixed way. Other parameters are borrowed, as before. `messer explain`
+  lists kept parameters.
+- **Text that's only read lives on the stack:** an f-string you only look at
+  (print it, compare it, check `len`/`contains`/`starts_with`, look it up with
+  `d[k]`, `d.get(k)` or `k in d`, or pass it to a function that only does those
+  things with it) is built in a buffer on the stack: no allocation, no
+  counting. `key = "{x},{y}"` then `if key in seen:` costs nothing on the heap.
+  Text longer than 120 bytes, or text that's stored, returned, captured or used
+  in a `defer`, is built on the heap as before.
+- **Constant lists are built once:** `[1, 2, 3]` or `["n", "e", "s", "w"]` made
+  only of literals is static data in the program, so a loop that uses one
+  doesn't build it again on every pass. Changing a variable that holds it
+  copies it first, like any shared list.
+- **`text.split` pieces** share the original text's memory (no copying); all
+  the pieces are counted at once, and freeing the list of pieces releases the
+  original once, not once per piece.
 - **Take, change, put back:** `var l = d.get(k) ?? []`, then changes to `l`,
   then `d[k] = l` (also with `d[k]`, `xs[i]` or `p.field`) changes the list in
   place instead of copying it, when nothing between reads `d` or leaves early

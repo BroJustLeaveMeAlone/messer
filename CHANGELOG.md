@@ -5,6 +5,21 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Reference counting only where values are really shared. Text that is only
+  read (printed, compared, measured, looked up with `d[k]`, `d.get(k)` or
+  `k in d`, or passed to a function that only reads it) is built on the stack:
+  no allocation, no counting; `key = "{x},{y}"; if key in seen:` allocates
+  nothing. Constant list literals (`[1, 2, 3]`, `["n", "s"]`) are built once,
+  as static data. Methods hand over the parameters they keep, like functions
+  (except methods an interface declares). `text.split` counts its pieces at
+  once and a list of them is released with one change per run, so strbuild
+  went from 2,000,004 reference count changes to 6. The counting build
+  (`-DMSR_COUNT_RC`) now reports frees of unshared values apart from count
+  changes: binarytrees makes no count changes at all (7.4 M frees, as C).
+  `messer explain` lists text built on the stack and constant lists.
+  3 M text lookups in a loop: native 2,101 → 574 ms; a constant list in a hot
+  loop: 102 → 26 ms (C), 374 → 74 ms (native). New sections in
+  `ownership.msr`.
 - Fewer reference counts, in both backends: a new ownership pass (`own.c`).
   A variable that reads part of another one (`w = words[i]`, `n = p.name`)
   borrows it in place while nothing changes that other variable; `for x in xs`

@@ -385,8 +385,9 @@ or an argument is rooted at y; `self` in a method that changes it).
 3. **Loops without a snapshot**: `for x in place` gets `borrow_iter` when the
    body never writes the place's variable.
 4. **Kept parameters** (`own_module`, once per program): a parameter of a
-   plain function (not a method, lambda, generic template, or a function
-   used as a value anywhere: `as_value`) is `sink` when its last use is at
+   plain function (not a lambda, generic template, a function used as a value
+   anywhere: `as_value`, or a method whose name an interface declares, since
+   a vtable call can't pass owned: `iface_method`) is `sink` when its last use is at
    the function's top loop level, alone in its statement, and stores it:
    `return p`, `x = p`, a list, tuple or dict literal, a constructor or
    variant, `append`/`insert`, or a call passing it to another kept
@@ -408,10 +409,52 @@ or an argument is rooted at y; `self` in a method that changes it).
    `get`, `D__unique` then `D__find`, the default when missing); native's
    `store_taken` does the same through `lvalue_addr` or
    `msrn_dict_take_at`. Changing l then finds it unshared.
+6. **Text on the stack** (`stack_text`; `reads_only_params` in
+   `own_module`): an interpolation whose value is only read gets
+   `interp.stack`. Reading (`reads_child`) means: an argument of `print` or
+   `len`, either side of `contains`/`starts_with`/`ends_with`, the key of
+   `d.get(k)` or of `d[k]` when that isn't an assignment target, a side of
+   `== != < <= > >= in`, a part of another interpolation, or an argument for
+   a `reads_only` parameter. A temporary in such a place qualifies directly; a
+   variable `k = "..."` (immutable, a declaring assignment or a `let`)
+   qualifies when every use of it reads (`only_read`: uses counted by
+   `count_uses` equal the reading ones, not captured, not in a `defer`). A
+   txt parameter is `reads_only` by the same test (defers allowed: the
+   caller's frame outlives them), repeated until nothing changes. The C
+   backend builds such text with `msr_sb_on` in a `char[sizeof(msr_strbuf) +
+   OWN_STACK_TXT]` declared where the text is made (same C block as the
+   variable) and finishes it with `msr_sb_finish_on`; native numbers the
+   sites per function (`own_stack_slots`, lambdas excluded), reserves
+   `OWN_STACK_TXT` bytes each below the saved registers (`stk_base`) and calls
+   `msrn_finish_on`, which copies the shared text buffer into the area and
+   keeps the buffer's memory. Either way the txt has `buf == NULL`, so
+   retain and release do nothing; text that doesn't fit goes to the heap as
+   usual. Soundness rests on `reads_child`: nothing listed there keeps its
+   operand or returns a view of it.
+7. **Constant lists** (`own_const_list`): a non-empty list literal whose
+   items are literals of the element type itself (`int`, `float`, `bool`,
+   `txt`; a leading minus allowed) is emitted once as static data with a
+   count of `OWN_STATIC_RC` (2^62), which never comes down to 1: it's never
+   freed, and changing a holder copies it (`__unique` sees it shared). C: a
+   block-scope `static struct { rc, len, cap, data[n] }` cast to the list's
+   buffer type; native: a `KL<n>` buffer in `.data` (writable: its count
+   moves). The temporary takes its reference with one uncounted increment,
+   like a fresh list's count of 1.
+
+Two runtime changes go with these. `text.split` makes its pieces with
+`msr_txt_view` (a view not yet counted) and counts all of them at the end
+with `msr_txt_share(s, len(parts))`. Lists of txt retain and release their
+items with `msr_txt_retain_n` / `msr_txt_release_n`, which change each run
+of items sharing a buffer (split's pieces) once. And releases are written
+`if (rc > 1) { rc--; } else free`, so freeing a value nobody else holds
+doesn't write its count first.
 
 Measured with `-DMSR_COUNT_RC` (§8): binarytrees 22.3 M reference count
 changes → 7.4 M, wordfreq 12.0 M → 6 thousand; over the test programs that
-run to the end, 1.02 M → 0.82 M, with no program doing more.
+run to the end, 1.02 M → 0.82 M, with no program doing more. With steps 6 and 7, split
+counting once, and frees counted apart (§8): binarytrees 0 changes (7.4 M
+frees), strbuild 6, the test programs 173 thousand changes and 245 thousand
+frees.
 
 ## 7a0. Regions for loops (inferred)
 
@@ -964,9 +1007,14 @@ both backends, in debug and release.
 - Measuring reference counting: compiled with `-DMSR_COUNT_RC` (keep the C
   with `--emit-c` and compile it by hand), a program counts every change of a
   reference count (`MSR_RC_TICK`, in the txt, list, dict and closure retain
-  and release code) and prints `rc ops: N` to stderr at exit. Normal builds
-  compile the counter away.
+  and release code) and prints `rc ops: N` to stderr at exit, then `frees: M`:
+  releases that freed a value nobody else held (`MSR_FREE_TICK`; what C's
+  `free` does too, so not counted as reference counting). Normal builds
+  compile the counters away.
 - `msr_sb`: the text builder behind `print`, interpolation and `txt(x)`.
+  `msr_sb_on(area, size)` starts it in a stack area (`stack`): it moves to
+  the heap if the text outgrows the area, and `msr_sb_finish_on` returns a
+  txt pointing into the area, with no counted buffer, when it didn't.
 - Checked arithmetic per integer type (`msr_add_i64`...), Python-style `//` and `%`.
 - Shortest round-trip float printing, format-spec padding.
 - `msr_panicf` (exit 101), `msr_fail_exit` (unhandled error, exit 1),

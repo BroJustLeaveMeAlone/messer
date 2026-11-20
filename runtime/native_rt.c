@@ -55,10 +55,28 @@ void msrn_txt_release(T *s) { msr_txt_release(*s); }
 void msrn_put_txt(const T *s) { msr_sb_txt(&msrn_line, *s); }
 /* s += "{...}" / s += txt(x): the buffer takes over s's memory when nobody
    else holds it, and msrn_finish(&s) hands it back: no copy */
-void msrn_take(T *s) { msrn_line = msr_sb_take(s); }
+void msrn_take(T *s) {
+    msr_free(msrn_line.b); /* scratch memory kept by msrn_finish_on */
+    msrn_line = msr_sb_take(s);
+}
 void msrn_finish(T *out) {
     *out = msr_sb_finish(&msrn_line);
     msrn_line = msr_sb_new();
+}
+/* Text that's only read (own.c): copied into the function's stack area of
+   cap bytes, as a txt with no counted buffer; the buffer keeps its memory
+   for the next text. Longer text finishes on the heap as usual. */
+void msrn_finish_on(T *out, char *area, int64_t cap) {
+    int64_t n = msrn_line.len;
+    if (n >= cap) {
+        msrn_finish(out);
+        return;
+    }
+    if (n) memcpy(area, msrn_line.b->data, (size_t)n);
+    area[n] = '\0';
+    T t = {area, n, NULL};
+    *out = t;
+    msrn_line.len = 0;
 }
 
 void msrn_txt_concat(T *out, const T *a, const T *b) { *out = msr_txt_concat(*a, *b); }
@@ -325,7 +343,8 @@ static NL *nl_copy(int64_t kind, const char *src, int64_t n, int64_t cap) {
     int64_t sz = ek_size(kind);
     if (n) memcpy(r->data, src, (size_t)(n * sz));
     r->len = n;
-    if (ek_rc(kind))
+    if (kind == EK_TXT) msr_txt_retain_n((const T *)r->data, n); /* pieces of one text: one change per run */
+    else if (ek_rc(kind))
         for (int64_t i = 0; i < n; i++) ev_retain(kind, r->data + i * sz);
     return r;
 }
@@ -336,7 +355,8 @@ void msrn_list_retain(NL **l) {
 void msrn_list_release(NL **l) {
     NL *b = *l;
     if (!b || --b->rc > 0) return;
-    if (ek_rc(b->kind))
+    if (b->kind == EK_TXT) msr_txt_release_n((const T *)b->data, b->len);
+    else if (ek_rc(b->kind))
         for (int64_t i = 0; i < b->len; i++) ev_release(b->kind, NL_AT(b, i));
     msr_free(b);
     msr_live_bufs--;
@@ -1061,6 +1081,8 @@ int64_t msrn_lib_txt_find(const T *s, const T *sub, int64_t from) { return msr_t
 int64_t msrn_lib_txt_find_byte(const T *s, const T *sub, int64_t from) { return msr_txt_find_byte(*s, *sub, from); }
 int64_t msrn_lib_txt_byte_len(const T *s) { return msr_txt_byte_len(*s); }
 TXT_OUT(txt_bytes, (T *out, const T *s, int64_t a, int64_t b)) { *out = msr_txt_bytes(*s, a, b); }
+TXT_OUT(txt_view, (T *out, const T *s, int64_t a, int64_t b)) { *out = msr_txt_view(*s, a, b); }
+void msrn_lib_txt_share(const T *s, int64_t n) { msr_txt_share(*s, n); }
 int64_t msrn_lib_parse_int(const T *s) { return msr_parse_int(*s); }
 double msrn_lib_parse_float(const T *s) { return msr_parse_float(*s); }
 double msrn_lib_time_now(void) { return msr_time_now(); }

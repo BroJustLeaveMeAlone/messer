@@ -1,3 +1,4 @@
+import text
 # Borrowed variables and loops without snapshots (the ownership pass): a
 # variable that reads part of another one borrows it only while nothing
 # changes that other variable, so every line here must print the old value
@@ -206,6 +207,76 @@ print(early(dd, "a", true))
 print(dd)
 print(early(dd, "a", false))
 print(dd)
+# 8. methods that keep a parameter, and an interface method that must not
+struct Bag:
+    items: list[txt]
+    fn add(s: txt):
+        self.items.append(s)
+    fn tagged(s: txt) -> list[txt]:
+        return [s, "tag"]
+interface Named:
+    fn name() -> txt
+struct Dog:
+    nm: txt
+    fn name() -> txt:
+        return self.nm
+var bag = Bag([])
+for i in 0..3:
+    it = "i{i}"
+    bag.add(it)
+keepme = "kept"
+bag.add(keepme)
+print(bag.items, keepme, bag.tagged("t" + "1"))
+dogs: list[Named] = [Dog("rex")]
+print(dogs[0].name())
+# 9. text only read lives on the stack; text kept, returned, captured or used
+# in a defer does not (each must still print the right value)
+fn shows(s: txt) -> int:
+    print("shown", s)
+    return len(s)
+fn passes(s: txt) -> int:
+    return shows(s)
+fn stores(s: txt) -> list[txt]:
+    return [s]
+fn stack_text(n: int) -> int:
+    var seen: dict[txt, int] = {}
+    var hits = 0
+    for i in 0..n:
+        key = "{i % 3},{i % 2}"
+        if key in seen:
+            hits += 1
+        else:
+            seen[key] = i
+        if seen.get("{i % 2},{i % 3}") ?? -1 >= 0 and "{i}" != "x":
+            hits += 1
+    long = "{"abcdefghij".repeat(15)}|{n}"
+    print(len(long), long.ends_with("|{n}"), passes("p{n}"), stores("s{n}"))
+    d = "deferred {n}"
+    defer print(d)
+    c = "captured {n}"
+    f = fn() => c + "!"
+    print(f(), hits, len(seen))
+    return hits
+print(stack_text(12))
+# 10. constant lists: built once, copied when a holder changes
+fn compass() -> list[txt]:
+    return ["n", "e", "s", "w"]
+var dirs = compass()
+dirs.append("up")
+dirs[0] = "N"
+var steps = 0
+for rr in 0..3:
+    for dx in [-1, 0, 1]:
+        steps += dx + 2
+print(dirs, compass(), steps, [0.5, -2.0], [true])
+# 11. split pieces: counted once, freed once, and still right after the text dies
+fn pieces() -> list[txt]:
+    s = "a,b,,c" + ",d"
+    return text.split(s, ",")
+ps = pieces()
+var qs = ps
+qs.append("e")
+print(ps, qs, text.split("x", ","), text.split("", ","))
 # expect: a ["z", "b", "c"]
 # expect: b 4
 # expect: c changed
@@ -245,3 +316,12 @@ print(dd)
 # expect: {"a": [5]}
 # expect: 0
 # expect: {"a": [5, 1]}
+# expect: ["i0", "i1", "i2", "kept"] kept ["t1", "tag"]
+# expect: rex
+# expect: shown p12
+# expect: 153 true 3 ["s12"]
+# expect: captured 12! 13 6
+# expect: deferred 12
+# expect: 13
+# expect: ["N", "e", "s", "w", "up"] ["n", "e", "s", "w"] 18 [0.5, -2.0] [true]
+# expect: ["a", "b", "", "c", "d"] ["a", "b", "", "c", "d", "e"] ["x"] [""]

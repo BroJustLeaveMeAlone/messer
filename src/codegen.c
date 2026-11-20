@@ -69,7 +69,7 @@ typedef struct {
 
 struct NoteList {
     Vec(Note) items;
-    int moves, shares, borrows, boxes, closures, vcalls, regions;
+    int moves, shares, borrows, boxes, closures, vcalls, regions, stack_txts;
 };
 
 static CVal gen_expr(Gen *g, Expr *e);
@@ -912,7 +912,7 @@ static CVal gen_user_call(Gen *g, Expr *e) {
     bool *owned = arena_alloc(g->arena, sizeof(bool) * (size_t)(n + 1));
     for (int i = 0; i < n; i++) {
         exprs[i] = fn->params.items[i].is_var ? NULL : e->as.call.args.items[i].value;
-        owned[i] = e->as.call.kind == CALL_FN && fn->params.items[i].local && fn->params.items[i].local->sink &&
+        owned[i] = (e->as.call.kind == CALL_FN || e->as.call.kind == CALL_METHOD) && fn->params.items[i].local && fn->params.items[i].local->sink &&
                    e->as.call.args.items[i].value->type == fn->params.items[i].local->type;
     }
     gen_args(g, exprs, n, vals, e->as.call.has_var_arg, owned);
@@ -1511,7 +1511,18 @@ static CVal gen_interp(Gen *g, Expr *e) {
     for (int i = 0; i < n; i++) exprs[i] = e->as.interp.parts.items[i].expr;
     gen_args(g, exprs, n, vals, false, NULL);
     const char *sb = new_tmp(g);
-    emit(g, "msr_sb %s = msr_sb_new();", sb);
+    bool stack = e->as.interp.stack;
+    if (stack) { /* own.c: only read, so built in a stack area (the heap only when it's long) */
+        const char *area = new_tmp(g);
+        emit(g, "_Alignas(8) char %s[sizeof(msr_strbuf) + %d];", area, OWN_STACK_TXT);
+        emit(g, "msr_sb %s = msr_sb_on(%s, sizeof %s);", sb, area, area);
+        if (explaining(g)) {
+            g->notes->stack_txts++;
+            note(g, e->line, "text only read here: built on the stack, no allocation");
+        }
+    } else {
+        emit(g, "msr_sb %s = msr_sb_new();", sb);
+    }
     for (int i = 0; i < n; i++) {
         InterpPart *p = &e->as.interp.parts.items[i];
         if (p->expr)
@@ -1519,7 +1530,7 @@ static CVal gen_interp(Gen *g, Expr *e) {
         else if (p->len > 0)
             emit(g, "msr_sb_putn(&%s, %s, %d);", sb, c_string(g, p->text, p->len), p->len);
     }
-    return hoist(g, &type_txt, F("msr_sb_finish(&%s)", sb), true);
+    return hoist(g, &type_txt, F(stack ? "msr_sb_finish_on(&%s)" : "msr_sb_finish(&%s)", sb), true);
 }
 
 static CVal gen_expr(Gen *g, Expr *e) {
@@ -1775,6 +1786,34 @@ static CVal gen_expr(Gen *g, Expr *e) {
         if (n == 0) return val(F("((%s){NULL})", list_name(g, lt)), true);
         const char *ln = list_name(g, lt);
         const char *t = new_tmp(g);
+        if (own_const_list(e)) { /* own.c: built once, as static data that's never freed */
+            StrBuf init = {0};
+            for (int i = 0; i < n; i++) {
+                Expr *it = e->as.list.items.items[i];
+                int64_t iv = 0;
+                double fv = 0;
+                own_const_item(it, lt->elem, &iv, &fv);
+                if (i) sb_puts(&init, ", ");
+                if (lt->elem->kind == TY_TXT) {
+                    Expr *x = it;
+                    sb_printf(&init, "{%s, %d, NULL}", c_string(g, x->as.str.bytes, x->as.str.len), x->as.str.len);
+                } else if (lt->elem->kind == TY_FLOAT) sb_printf(&init, "%.17g", fv);
+                else if (lt->elem->kind == TY_BOOL) sb_puts(&init, iv ? "true" : "false");
+                else if (iv == INT64_MIN) sb_puts(&init, "INT64_MIN");
+                else sb_printf(&init, "INT64_C(%lld)", (long long)iv);
+            }
+            const char *k = new_tmp(g);
+            emit(g, "static struct { int64_t rc, len, cap; %s data[%d]; } %s = { %s, %d, %d, { %s } };", ctype(g, lt->elem), n, k,
+                 OWN_STATIC_RC, n, n, sb_cstr(&init));
+            sb_free(&init);
+            emit(g, "%s %s = { (struct %s_buf *)&%s };", ln, t, ln, k);
+            emit(g, "%s.b->rc++;", t); /* the temporary's own reference, like a fresh list's */
+            if (explaining(g)) note(g, e->line, "constant list: built once, as static data (changing a copy of it copies it first)");
+            Owned o = {t, lt};
+            vec_push(&g->temps, o);
+            CVal r = {t, true, true};
+            return r;
+        }
         emit(g, "%s %s = %s__alloc(%d);", ln, t, ln, n);
         for (int i = 0; i < n; i++) {
             Expr *it = e->as.list.items.items[i];
@@ -3666,7 +3705,7 @@ static void emit_soa_helpers(Gen *g, Type *lt) {
     emit(g, "static inline int64_t %s__len(%s l) { return l.b ? l.b->len : 0; }", L, L);
     emit(g, "static void %s__retain(%s *l) { if (l->b) { MSR_RC_TICK(); l->b->rc++; } }", L, L);
     emit(g, "static void %s__release(%s *l) {", L, L);
-    emit(g, "    if (!l->b) return; MSR_RC_TICK(); if (--l->b->rc > 0) return;");
+    emit(g, "    if (!l->b) return; if (l->b->rc > 1) { MSR_RC_TICK(); l->b->rc--; return; } MSR_FREE_TICK();");
     emit(g, "    msr_free(l->b);");
     emit(g, "    msr_live_bufs--;");
     emit(g, "}");
@@ -3834,8 +3873,10 @@ static void emit_list_helpers(Gen *g, Type *lt) {
 
     emit(g, "static void %s__release(%s *l) {", L, L);
     g->indent++;
-    emit(g, "if (!l->b) return; MSR_RC_TICK(); if (--l->b->rc > 0) return;");
-    if (managed) {
+    emit(g, "if (!l->b) return; if (l->b->rc > 1) { MSR_RC_TICK(); l->b->rc--; return; } MSR_FREE_TICK();");
+    if (et->kind == TY_TXT) {
+        emit(g, "msr_txt_release_n(l->b->data, l->b->len);"); /* a run of pieces of one text: one change */
+    } else if (managed) {
         emit(g, "for (int64_t i = 0; i < l->b->len; i++) {");
         g->indent++;
         emit_release(g, et, "l->b->data[i]");
@@ -3853,7 +3894,9 @@ static void emit_list_helpers(Gen *g, Type *lt) {
     emit(g, "%s r = %s__alloc(cap > n ? cap : n);", L, L);
     emit(g, "if (n) memcpy(r.b->data, src, (size_t)n * sizeof(%s));", E);
     emit(g, "r.b->len = n;");
-    if (managed) {
+    if (et->kind == TY_TXT) {
+        emit(g, "msr_txt_retain_n(r.b->data, n);");
+    } else if (managed) {
         emit(g, "for (int64_t i = 0; i < n; i++) {");
         g->indent++;
         emit_retain(g, et, "r.b->data[i]");
@@ -4042,7 +4085,7 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "static void %s__retain(%s *d) { if (d->b) { MSR_RC_TICK(); d->b->rc++; } }", D, D);
     emit(g, "static void %s__release(%s *d) {", D, D);
     g->indent++;
-    emit(g, "if (!d->b) return; MSR_RC_TICK(); if (--d->b->rc > 0) return;");
+    emit(g, "if (!d->b) return; if (d->b->rc > 1) { MSR_RC_TICK(); d->b->rc--; return; } MSR_FREE_TICK();");
     if (type_is_managed(kt) || type_is_managed(vt)) {
         emit(g, "for (int64_t i = 0; i < d->b->n; i++) {");
         g->indent++;
@@ -4441,8 +4484,8 @@ static void write_report(struct NoteList *nl, const CodegenOptions *opts) {
     StrBuf *r = opts->explain;
     qsort(nl->items.items, (size_t)nl->items.len, sizeof(Note), cmp_note);
     for (int i = 0; i < nl->items.len; i++) sb_printf(r, "%s\n", nl->items.items[i].text);
-    sb_printf(r, "\nsummary: %d moved, %d borrowed, %d shared, %d boxed, %d closures, %d vtable calls, %d loops with regions; integer overflow checks %s\n",
-              nl->moves, nl->borrows, nl->shares, nl->boxes, nl->closures, nl->vcalls, nl->regions,
+    sb_printf(r, "\nsummary: %d moved, %d borrowed, %d shared, %d texts on the stack, %d boxed, %d closures, %d vtable calls, %d loops with regions; integer overflow checks %s\n",
+              nl->moves, nl->borrows, nl->shares, nl->stack_txts, nl->boxes, nl->closures, nl->vcalls, nl->regions,
               opts->overflow_checks ? "on (use --release to turn them off)" : "off (--release)");
 }
 

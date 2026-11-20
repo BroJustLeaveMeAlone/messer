@@ -43,10 +43,12 @@ static int64_t msr_live_bufs; /* live text buffers, for the leak check */
 /* Compiled with -DMSR_COUNT_RC, programs count the reference count changes
    they make and print the total at exit (for measuring the compiler). */
 #ifdef MSR_COUNT_RC
-static uint64_t msr_rc_ops;
+static uint64_t msr_rc_ops, msr_frees;
 #define MSR_RC_TICK() (msr_rc_ops++)
+#define MSR_FREE_TICK() (msr_frees++) /* a release that frees a value nobody else holds: not counting */
 #else
 #define MSR_RC_TICK() ((void)0)
+#define MSR_FREE_TICK() ((void)0)
 #endif
 
 /* ------------------------------------------------------------------ */
@@ -223,10 +225,15 @@ MSR_FN void msr_txt_retain(msr_txt s) {
 }
 
 MSR_FN void msr_txt_release(msr_txt s) {
-    if (s.buf && (MSR_RC_TICK(), --s.buf->rc == 0)) {
-        msr_free(s.buf);
-        msr_live_bufs--;
+    if (!s.buf) return;
+    if (s.buf->rc > 1) { /* shared: one holder fewer */
+        MSR_RC_TICK();
+        s.buf->rc--;
+        return;
     }
+    MSR_FREE_TICK();
+    msr_free(s.buf);
+    msr_live_bufs--;
 }
 
 /* New buffer of `len` bytes (plus NUL); write the bytes through *out. */
@@ -240,6 +247,40 @@ MSR_FN msr_txt msr_txt_new(int64_t len, char **out) {
     *out = b->data;
     msr_txt t = {b->data, len, b};
     return t;
+}
+
+/* Retain / release n texts in a row (a list's items): pieces of the same
+   text (text.split's) sit next to each other, so each run of them changes
+   its buffer's count once. */
+MSR_FN void msr_txt_retain_n(const msr_txt *v, int64_t n) {
+    for (int64_t i = 0; i < n;) {
+        msr_strbuf *b = v[i].buf;
+        int64_t j = i + 1;
+        while (j < n && v[j].buf == b) j++;
+        if (b) {
+            MSR_RC_TICK();
+            b->rc += j - i;
+        }
+        i = j;
+    }
+}
+MSR_FN void msr_txt_release_n(const msr_txt *v, int64_t n) {
+    for (int64_t i = 0; i < n;) {
+        msr_strbuf *b = v[i].buf;
+        int64_t j = i + 1;
+        while (j < n && v[j].buf == b) j++;
+        if (b) {
+            if (b->rc == j - i) {
+                MSR_FREE_TICK();
+                msr_free(b);
+                msr_live_bufs--;
+            } else {
+                MSR_RC_TICK();
+                b->rc -= j - i;
+            }
+        }
+        i = j;
+    }
 }
 
 /* An error nobody handled reached the top of the program. */
@@ -418,7 +459,14 @@ MSR_FN void msr_env_retain(msr_env *e) {
     if (e) { MSR_RC_TICK(); e->rc++; }
 }
 MSR_FN void msr_env_release(msr_env *e) {
-    if (e && (MSR_RC_TICK(), --e->rc == 0)) e->drop(e);
+    if (!e) return;
+    if (e->rc > 1) {
+        MSR_RC_TICK();
+        e->rc--;
+        return;
+    }
+    MSR_FREE_TICK();
+    e->drop(e);
 }
 
 /* Hashing for dict keys. */
@@ -615,6 +663,7 @@ MSR_FN msr_txt msr_txt_slice(msr_txt s, int64_t a, int64_t b) {
 typedef struct {
     msr_strbuf *b; /* the builder's memory becomes the final txt buffer */
     int64_t len, cap;
+    bool stack;    /* b is a stack area (msr_sb_on): moves to the heap if it fills up */
 } msr_sb;
 
 MSR_FN msr_sb msr_sb_new(void) {
@@ -626,6 +675,14 @@ static void msr_sb_reserve(msr_sb *sb, int64_t extra) {
     if (sb->len + extra + 1 <= sb->cap) return;
     int64_t cap = sb->cap ? sb->cap * 2 : 64;
     while (cap < sb->len + extra + 1) cap *= 2;
+    if (sb->stack) { /* too long for its stack area: continue on the heap */
+        msr_strbuf *h = msr_alloc(sizeof(msr_strbuf) + (size_t)cap);
+        memcpy(h->data, sb->b->data, (size_t)sb->len);
+        sb->b = h;
+        sb->cap = cap;
+        sb->stack = false;
+        return;
+    }
     msr_strbuf *b = msr_realloc(sb->b, sizeof(msr_strbuf) + (size_t)cap);
     if (!b) msr_panic("out of memory", 0);
     sb->b = b;
@@ -724,6 +781,22 @@ MSR_FN msr_txt msr_sb_finish(msr_sb *sb) {
     sb->b->data[sb->len] = '\0';
     msr_live_bufs++;
     msr_txt t = {sb->b->data, sb->len, sb->b};
+    return t;
+}
+
+/* Text that's only read (own.c): built in a stack area of `size` bytes
+   (msr_strbuf header included), and finished as a txt with no counted
+   buffer, so retaining and releasing it do nothing. Text too long for the
+   area finishes on the heap as usual. */
+MSR_FN msr_sb msr_sb_on(void *area, int64_t size) {
+    msr_sb sb = {(msr_strbuf *)area, 0, size - (int64_t)sizeof(msr_strbuf), true};
+    return sb;
+}
+
+MSR_FN msr_txt msr_sb_finish_on(msr_sb *sb) {
+    if (!sb->stack) return msr_sb_finish(sb);
+    sb->b->data[sb->len] = '\0';
+    msr_txt t = {sb->b->data, sb->len, NULL};
     return t;
 }
 
@@ -975,6 +1048,22 @@ MSR_FN msr_txt msr_txt_bytes(msr_txt s, int64_t a, int64_t b) { /* a view: +1 fo
     return t;
 }
 
+/* text.split's pieces: a view of s that isn't counted yet; msr_txt_share
+   then counts all of them at once (one change instead of one per piece). */
+MSR_FN msr_txt msr_txt_view(msr_txt s, int64_t a, int64_t b) {
+    if (a < 0) a = 0;
+    if (b > s.len) b = s.len;
+    if (b < a) b = a;
+    msr_txt t = {s.ptr + a, b - a, s.buf};
+    return t;
+}
+MSR_FN void msr_txt_share(msr_txt s, int64_t n) {
+    if (s.buf && n > 0) {
+        MSR_RC_TICK();
+        s.buf->rc += n;
+    }
+}
+
 /* Character position of sub in s, searching from character `from`; -1 if absent. */
 MSR_FN int64_t msr_txt_find(msr_txt s, msr_txt sub, int64_t from) {
     if (from < 0) from = 0;
@@ -1217,7 +1306,7 @@ MSR_FN void msr_rt_init(int argc, char **argv) {
 MSR_FN int msr_rt_exit(int code) {
     fflush(stdout);
 #ifdef MSR_COUNT_RC
-    fprintf(stderr, "rc ops: %llu\n", (unsigned long long)msr_rc_ops);
+    fprintf(stderr, "rc ops: %llu\nfrees: %llu\n", (unsigned long long)msr_rc_ops, (unsigned long long)msr_frees);
 #endif
     if (getenv("MESSER_CHECK_LEAKS") && msr_live_bufs != 0) {
         fprintf(stderr, "leak check: %" PRId64 " text buffer(s) still alive at exit\n", msr_live_bufs);
