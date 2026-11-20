@@ -17,6 +17,7 @@
  */
 
 #include "codegen.h"
+#include "own.h"
 
 #include <math.h>
 #include <string.h>
@@ -68,7 +69,7 @@ typedef struct {
 
 struct NoteList {
     Vec(Note) items;
-    int moves, shares, boxes, closures, vcalls, regions;
+    int moves, shares, borrows, boxes, closures, vcalls, regions;
 };
 
 static CVal gen_expr(Gen *g, Expr *e);
@@ -399,235 +400,67 @@ static CVal materialize(Gen *g, CVal v, Type *t) {
     return hoist(g, t, v.code, false);
 }
 
-/* ------------------------------------------------------------------ */
-/* Last-use scan: storing a variable's value at its last use moves it  */
-/* (no retain now, no release later) instead of sharing it.            */
-/*                                                                     */
-/* The scan walks a function body in source order and remembers, per  */
-/* variable, its last use. Without loops, source order is execution    */
-/* order, so a use is the last one to run when it's the last in the    */
-/* text and the loops around it are the loops around the declaration.  */
-/* Variables used in a defer (runs later) or captured by a lambda are  */
-/* never moved, and the last use must be the only one in its statement */
-/* (f(x, x) reads x twice).                                            */
-/* ------------------------------------------------------------------ */
-
-typedef struct {
-    int loops;
-    int in_defer;
-    Stmt *stmt;
-    Local *counting; /* counting mode: only count the uses of this variable */
-    int count;
-    Expr *found;
-} Scan;
-
-static void scan_block(Scan *s, Block *b);
-
-static void scan_decl(Scan *s, Local *l) {
-    if (!l || s->counting) return;
-    l->movable = true;
-    l->decl_loops = s->loops;
-    l->last_use = NULL;
-    l->last_stmt = NULL;
-}
-
-static void scan_use(Scan *s, Expr *e) {
-    Local *l = e->as.name.local;
-    if (s->counting) {
-        if (l == s->counting) {
-            s->count++;
-            s->found = e;
-        }
-        return;
-    }
-    if (!l || l->last_use == e) return; /* the same expression reached twice */
-    if (s->in_defer) l->no_move = true;
-    if (l->last_stmt == s->stmt) l->last_stmt_uses++;
-    else {
-        l->last_stmt = s->stmt;
-        l->last_stmt_uses = 1;
-    }
-    l->last_use = e;
-    l->last_loops = s->loops;
-}
-
-static void scan_expr(Scan *s, Expr *e) {
-    if (!e) return;
-    switch (e->kind) {
-    case EX_NAME:
-        if (e->as.name.ref == REF_LOCAL) scan_use(s, e);
-        break;
-    case EX_INTERP:
-        for (int i = 0; i < e->as.interp.parts.len; i++) scan_expr(s, e->as.interp.parts.items[i].expr);
-        break;
-    case EX_UNARY: scan_expr(s, e->as.unary.operand); break;
-    case EX_BINARY:
-        scan_expr(s, e->as.binary.left);
-        scan_expr(s, e->as.binary.right);
-        break;
-    case EX_COND:
-        scan_expr(s, e->as.cond.cond);
-        scan_expr(s, e->as.cond.then);
-        scan_expr(s, e->as.cond.els);
-        break;
-    case EX_CALL: {
-        Expr *callee = e->as.call.callee, *recv = e->as.call.receiver;
-        scan_expr(s, callee);
-        if (recv && !(callee && callee->kind == EX_FIELD && callee->as.field.object == recv)) scan_expr(s, recv);
-        for (int i = 0; i < e->as.call.args.len; i++) scan_expr(s, e->as.call.args.items[i].value);
-        break;
-    }
-    case EX_FIELD:
-    case EX_SAFE_FIELD: scan_expr(s, e->as.field.object); break;
-    case EX_INDEX:
-        scan_expr(s, e->as.index.object);
-        scan_expr(s, e->as.index.index);
-        break;
-    case EX_RANGE:
-        scan_expr(s, e->as.range.lo);
-        scan_expr(s, e->as.range.hi);
-        break;
-    case EX_LIST:
-    case EX_TUPLE:
-        for (int i = 0; i < e->as.list.items.len; i++) scan_expr(s, e->as.list.items.items[i]);
-        break;
-    case EX_DICT:
-        for (int i = 0; i < e->as.dict.keys.len; i++) {
-            scan_expr(s, e->as.dict.keys.items[i]);
-            scan_expr(s, e->as.dict.values.items[i]);
-        }
-        break;
-    case EX_TRY: scan_expr(s, e->as.try_.operand); break;
-    case EX_BOX: scan_expr(s, e->as.box.operand); break;
-    case EX_COMP: {
-        int before = s->count;
-        if (e->as.comp.loop) scan_block(s, e->as.comp.loop);
-        if (s->counting && s->count > before) s->count += 2; /* used in a loop: never a single use */
-        break;
-    }
-    case EX_LAMBDA: /* copies the captured variables when it's made */
-        for (int i = 0; i < e->as.lambda.captures.len; i++) {
-            Local *l = e->as.lambda.captures.items[i];
-            if (s->counting) s->count += l == s->counting ? 2 : 0;
-            else l->no_move = true;
-        }
-        break;
-    default: break;
-    }
-}
-
-static void scan_stmt(Scan *s, Stmt *st) {
-    Stmt *outer = s->stmt;
-    s->stmt = st;
-    switch (st->kind) {
-    case ST_EXPR: scan_expr(s, st->as.expr.expr); break;
-    case ST_LET:
-        scan_expr(s, st->as.let.init);
-        break;
-    case ST_ASSIGN: {
-        Expr *t = st->as.assign.target;
-        scan_expr(s, st->as.assign.value);
-        if (!(st->as.assign.op == TOK_EQ && t->kind == EX_NAME)) scan_expr(s, t); /* x = ... only writes x */
-        break;
-    }
-    case ST_IF:
-        for (int i = 0; i < st->as.if_.conds.len; i++) {
-            scan_expr(s, st->as.if_.conds.items[i]);
-            if (!s->counting && i < st->as.if_.narrowed.len && st->as.if_.narrowed.items[i]) {
-                Local *n = st->as.if_.narrowed.items[i];
-                if (n->narrowed_from) n->narrowed_from->no_move = true; /* the unwrapped copy borrows it */
-            }
-            scan_block(s, &st->as.if_.blocks.items[i]);
-        }
-        if (st->as.if_.has_else) scan_block(s, &st->as.if_.else_block);
-        break;
-    case ST_WHILE:
-        s->loops++;
-        scan_expr(s, st->as.while_.cond);
-        scan_block(s, &st->as.while_.body);
-        s->loops--;
-        break;
-    case ST_FOR:
-        scan_expr(s, st->as.for_.iter);
-        s->loops++;
-        scan_block(s, &st->as.for_.body);
-        s->loops--;
-        break;
-    case ST_RETURN: scan_expr(s, st->as.ret.value); break;
-    case ST_MATCH:
-        scan_expr(s, st->as.match.subject);
-        for (int i = 0; i < st->as.match.arms.len; i++) scan_block(s, &st->as.match.arms.items[i].body);
-        break;
-    case ST_RAISE: scan_expr(s, st->as.raise.value); break;
-    case ST_COMP_PUSH:
-        scan_expr(s, st->as.push.key);
-        scan_expr(s, st->as.push.value);
-        break;
-    case ST_UNPACK: scan_expr(s, st->as.unpack.value); break;
-    case ST_DEFER:
-        s->in_defer++;
-        scan_block(s, &st->as.defer.body);
-        s->in_defer--;
-        break;
-    case ST_ARENA: scan_block(s, &st->as.arena.body); break;
-    case ST_UNSAFE: scan_block(s, &st->as.unsafe.body); break;
-    default: break;
-    }
-    if (st->except) scan_block(s, &st->except->body);
-    s->stmt = outer;
-    /* declarations take effect after their statement */
-    if (st->kind == ST_LET) scan_decl(s, st->as.let.local);
-    if (st->kind == ST_ASSIGN) scan_decl(s, st->as.assign.declares);
-    if (st->kind == ST_UNPACK && st->as.unpack.locals)
-        for (int i = 0; i < st->as.unpack.names.len; i++)
-            if (st->as.unpack.declares[i]) scan_decl(s, st->as.unpack.locals[i]);
-}
-
-/* use(x) followed by x = <something without x>: the value x had is never
-   read again, so the one use of x in the first statement may move it, even
-   in a loop (the flush in parts.append(cur) + cur = ""). */
-static void mark_overwrite(Stmt *st, Stmt *next) {
-    if (next->kind != ST_ASSIGN || next->as.assign.op != TOK_EQ || next->as.assign.declares || next->except) return;
-    Expr *t = next->as.assign.target;
-    if (t->kind != EX_NAME || t->as.name.ref != REF_LOCAL || !t->as.name.local) return;
-    if (st->except || !(st->kind == ST_EXPR || st->kind == ST_LET || st->kind == ST_ASSIGN || st->kind == ST_COMP_PUSH)) return;
-    Local *l = t->as.name.local;
-    Scan c = {0, 0, NULL, l, 0, NULL};
-    scan_expr(&c, next->as.assign.value);
-    if (c.count) return;
-    scan_stmt(&c, st);
-    if (st->kind == ST_ASSIGN && st->as.assign.target->kind == EX_NAME && st->as.assign.target->as.name.local == l) return;
-    if (c.count == 1) c.found->as.name.overwritten_next = true;
-}
-
-static void scan_block(Scan *s, Block *b) {
-    for (int i = 0; i < b->len; i++) {
-        scan_stmt(s, b->items[i]);
-        if (!s->counting && i + 1 < b->len) mark_overwrite(b->items[i], b->items[i + 1]);
-    }
-}
-
-static void scan_fn(FnDecl *fn) {
-    Scan s = {0};
-    scan_block(&s, &fn->body);
-}
 
 /* Why storing local l (read by e) can't be a move, or NULL if it can. */
 static const char *no_move_reason(Gen *g, Local *l, Expr *e) {
-    if (l->is_param || l->by_ref) return "a parameter: borrowed from the caller";
     for (int i = 0; i < g->captures.len; i++)
         if (g->captures.items[i] == l) return "captured by this lambda";
-    if (l->narrowed_from || !l->movable) return "a loop or pattern variable";
-    if (l->no_move) return "used by a defer or a lambda";
-    if (!e->as.name.overwritten_next) {
-        if (l->last_use != e) return "used again later";
-        if (l->last_loops != l->decl_loops) return "inside a loop";
-        if (l->last_stmt_uses != 1) return "used twice in this statement";
-    }
+    const char *why = own_no_move(l, e);
+    if (why) return why;
     const char *name = local_name(g, l);
     for (int i = 0; i < g->locals.len; i++)
         if (strcmp(g->locals.items[i].name, name) == 0) return NULL;
     return "not owned here";
+}
+
+/* The value a new variable l starts with. Normally +1 (owned, released at the
+   end of l's block); a borrowed l (own.c) reads the place in place instead,
+   with nothing to release. *owns says which it became. */
+static const char *gen_owned(Gen *g, Expr *e);
+/* var l = place, taken out (own.c: l->take): l gets the value and the place
+   is left empty until l is put back, so changing l doesn't copy it. For
+   d.get(k) ?? <empty>, a missing key gives the default. */
+static const char *gen_lvalue(Gen *g, Expr *e);
+static const char *gen_take(Gen *g, Local *l, Expr *init) {
+    const char *T = ctype(g, l->type), *v = new_tmp(g);
+    if (init->kind == EX_BINARY) { /* d.get(k) ?? dflt */
+        Expr *get = init->as.binary.left, *dict = get->as.call.receiver, *key = get->as.call.args.items[0].value;
+        const char *D = ctype(g, dict->type), *d = new_tmp(g), *x = new_tmp(g);
+        CVal k = gen_expr(g, key);
+        emit(g, "%s *%s = &%s;", D, d, gen_lvalue(g, dict));
+        emit(g, "%s__unique(%s);", D, d);
+        emit(g, "int64_t %s = %s->b ? %s__find(*%s, %s) : -1;", x, d, D, d, cast(g, k.code, key->type, dict->type->key));
+        emit(g, "%s %s = %s >= 0 ? %s->b->e[%s].val : %s;", T, v, x, d, x, gen_expr(g, init->as.binary.right).code);
+        emit(g, "if (%s >= 0) %s->b->e[%s].val = (%s){0};", x, d, x, T);
+    } else {
+        const char *p = new_tmp(g);
+        emit(g, "%s *%s = &%s;", T, p, gen_lvalue(g, init));
+        emit(g, "%s %s = *%s;", T, v, p);
+        emit(g, "*%s = (%s){0};", p, T);
+    }
+    if (explaining(g))
+        note(g, init->line, "'%s' takes the value out and puts it back: changed in place, no copy", l->name);
+    return v;
+}
+
+static const char *gen_init(Gen *g, Local *l, Expr *init, bool *owns) {
+    *owns = type_is_managed(l->type);
+    if (!*owns) return gen_expr(g, init).code;
+    if (l->take) return gen_take(g, l, init);
+    if (!l->borrowed) return gen_owned(g, init);
+    CVal v = gen_expr(g, init);
+    if (!v.owned) {
+        *owns = false;
+        if (explaining(g)) {
+            g->notes->borrows++;
+            note(g, init->line, "'%s' borrowed: reads its value in place (nothing changes it meanwhile), no reference count", l->name);
+        }
+        return v.code;
+    }
+    if (take_temp(g, v.code)) return v.code;
+    CVal r = hoist(g, init->type, v.code, false);
+    emit_retain(g, init->type, r.code);
+    return r.code;
 }
 
 /* Evaluate e to a +1 value that the caller will store. */
@@ -1020,12 +853,19 @@ static void gen_append(Gen *g, const char *sbp, const char *code, Type *t, const
 
 /* Evaluate argument expressions left to right; values that later calls could
    change are copied first. */
-static void gen_args(Gen *g, Expr **exprs, int n, CVal *out, bool retain_managed) {
+static const char *gen_owned(Gen *g, Expr *e);
+/* owned[i] (may be NULL): argument i is passed owned (a kept parameter,
+   own.c), so it is moved or retained here and nobody releases it after. */
+static void gen_args(Gen *g, Expr **exprs, int n, CVal *out, bool retain_managed, const bool *owned) {
     for (int i = 0; i < n; i++) {
         bool later_calls = false;
         for (int j = i + 1; j < n; j++)
             if (exprs[j] && has_call(exprs[j])) later_calls = true;
         if (!exprs[i]) continue;
+        if (owned && owned[i]) {
+            out[i] = val(gen_owned(g, exprs[i]), true);
+            continue;
+        }
         CVal v = gen_expr(g, exprs[i]);
         if (later_calls || (retain_managed && type_is_managed(exprs[i]->type) && !v.owned))
             v = materialize(g, v, exprs[i]->type);
@@ -1069,8 +909,13 @@ static CVal gen_user_call(Gen *g, Expr *e) {
 
     Expr **exprs = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
     CVal *vals = arena_alloc(g->arena, sizeof(CVal) * (size_t)(n + 1));
-    for (int i = 0; i < n; i++) exprs[i] = fn->params.items[i].is_var ? NULL : e->as.call.args.items[i].value;
-    gen_args(g, exprs, n, vals, e->as.call.has_var_arg);
+    bool *owned = arena_alloc(g->arena, sizeof(bool) * (size_t)(n + 1));
+    for (int i = 0; i < n; i++) {
+        exprs[i] = fn->params.items[i].is_var ? NULL : e->as.call.args.items[i].value;
+        owned[i] = e->as.call.kind == CALL_FN && fn->params.items[i].local && fn->params.items[i].local->sink &&
+                   e->as.call.args.items[i].value->type == fn->params.items[i].local->type;
+    }
+    gen_args(g, exprs, n, vals, e->as.call.has_var_arg, owned);
 
     for (int i = 0; i < n; i++) {
         Param *p = &fn->params.items[i];
@@ -1193,7 +1038,7 @@ static CVal gen_builtin(Gen *g, Expr *e) {
         Expr **exprs = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
         CVal *vals = arena_alloc(g->arena, sizeof(CVal) * (size_t)(n + 1));
         for (int i = 0; i < n; i++) exprs[i] = e->as.call.args.items[i].value;
-        gen_args(g, exprs, n, vals, false);
+        gen_args(g, exprs, n, vals, false, NULL);
         const char *sb = new_tmp(g);
         emit(g, "msr_sb %s = msr_sb_new();", sb);
         for (int i = 0; i < n; i++) {
@@ -1318,7 +1163,7 @@ static CVal gen_builtin(Gen *g, Expr *e) {
         if (b == BI_GET) {
             Expr *exprs[2] = {recv, a0};
             CVal vals[2];
-            gen_args(g, exprs, 2, vals, false);
+            gen_args(g, exprs, 2, vals, false, NULL);
             return hoist(g, e->type, F("%s__get(%s, %s)", dn, vals[0].code, cast(g, vals[1].code, a0->type, dt->key)), false);
         }
         CVal d = gen_expr(g, recv);
@@ -1372,7 +1217,7 @@ static CVal gen_builtin(Gen *g, Expr *e) {
     case BI_MAX: {
         Expr *exprs[2] = {a0, e->as.call.args.items[1].value};
         CVal vals[2];
-        gen_args(g, exprs, 2, vals, false);
+        gen_args(g, exprs, 2, vals, false, NULL);
         Type *t = e->type;
         return val(F("msr_%s_%s(%s, %s)", e->as.call.builtin == BI_MIN ? "min" : "max", tsuffix(g, t),
                      cast(g, vals[0].code, exprs[0]->type, t), cast(g, vals[1].code, exprs[1]->type, t)),
@@ -1406,7 +1251,7 @@ static CVal gen_builtin(Gen *g, Expr *e) {
     /* txt methods */
     Expr *exprs[3] = {recv, n > 0 ? e->as.call.args.items[0].value : NULL, n > 1 ? e->as.call.args.items[1].value : NULL};
     CVal vals[3];
-    gen_args(g, exprs, 1 + n, vals, false);
+    gen_args(g, exprs, 1 + n, vals, false, NULL);
     const char *s = vals[0].code;
     switch (e->as.call.builtin) {
     case BI_UPPER: return hoist(g, &type_txt, F("msr_txt_upper(%s)", s), true);
@@ -1448,7 +1293,7 @@ static CVal gen_call(Gen *g, Expr *e) {
         Expr **exprs = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
         CVal *vals = arena_alloc(g->arena, sizeof(CVal) * (size_t)(n + 1));
         for (int i = 0; i < n; i++) exprs[i] = e->as.call.args.items[i].value;
-        gen_args(g, exprs, n, vals, false);
+        gen_args(g, exprs, n, vals, false, NULL);
         StrBuf args = {0};
         sb_printf(&args, "(%s).env", f.code);
         for (int i = 0; i < n; i++) {
@@ -1575,7 +1420,7 @@ static void gen_lambda_fn(Gen *g, Expr *e) {
     FnDecl *fn = e->as.lambda.fn;
     int id = e->as.lambda.id;
     if (!fn->mod && g->fn) fn->mod = g->fn->mod;
-    scan_fn(fn);
+    own_fn(fn);
     Gen saved = *g;
     StrBuf buf = {0};
     g->out = &buf;
@@ -1664,7 +1509,7 @@ static CVal gen_interp(Gen *g, Expr *e) {
     Expr **exprs = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
     CVal *vals = arena_alloc(g->arena, sizeof(CVal) * (size_t)(n + 1));
     for (int i = 0; i < n; i++) exprs[i] = e->as.interp.parts.items[i].expr;
-    gen_args(g, exprs, n, vals, false);
+    gen_args(g, exprs, n, vals, false, NULL);
     const char *sb = new_tmp(g);
     emit(g, "msr_sb %s = msr_sb_new();", sb);
     for (int i = 0; i < n; i++) {
@@ -1884,7 +1729,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
             Expr *bounds[2] = {ix->as.range.lo, ix->as.range.hi};
             CVal bv[2];
             if (has_call(ix)) o = materialize(g, o, obj->type);
-            gen_args(g, bounds, 2, bv, false);
+            gen_args(g, bounds, 2, bv, false, NULL);
             const char *a = bounds[0] ? cast(g, bv[0].code, bounds[0]->type, &type_i64) : "INT64_C(0)";
             const char *b = bounds[1] ? cast(g, bv[1].code, bounds[1]->type, &type_i64) : "INT64_MAX";
             if (is_list) return hoist(g, obj->type, F("%s__slice(%s, %s, %s)", list_name(g, obj->type), o.code, a, b), true);
@@ -2531,11 +2376,28 @@ static void gen_for_each(Gen *g, Stmt *s) {
     g->indent++;
     scope_push(g);
     int m = stmt_begin(g);
-    const char *src = gen_owned(g, it);
+    const char *src;
+    bool owns = true;
+    if (s->as.for_.borrow_iter) { /* own.c: the body never changes it, so no snapshot */
+        CVal v = gen_expr(g, it);
+        src = v.code;
+        if (!v.owned) owns = false;
+        else if (!take_temp(g, v.code)) {
+            src = hoist(g, it->type, v.code, false).code;
+            emit_retain(g, it->type, src);
+        }
+        if (!owns && explaining(g)) {
+            g->notes->borrows++;
+            note(g, it->line, "loop reads its %s in place (the body doesn't change it): no snapshot, no reference count",
+                 s->as.for_.iter_kind == FOR_DICT ? "dict" : s->as.for_.iter_kind == FOR_TXT ? "text" : "list");
+        }
+    } else {
+        src = gen_owned(g, it);
+    }
     const char *snap = new_tmp(g), *i = new_tmp(g);
     emit(g, "%s %s = %s;", ctype(g, it->type), snap, src);
     stmt_end(g, m);
-    add_local(g, snap, it->type);
+    if (owns) add_local(g, snap, it->type);
     const char *var = local_name(g, l);
     if (s->as.for_.iter_kind == FOR_DICT) { /* keys, in insertion order */
         emit(g, "for (int64_t %s = 0; %s < (%s.b ? %s.b->n : 0); %s++) {", i, i, snap, snap, i);
@@ -2623,16 +2485,13 @@ static bool gen_append_into(Gen *g, Stmt *s, const char *lv) {
     bool interp = value->kind == EX_INTERP;
     bool conv = value->kind == EX_CALL && value->as.call.kind == CALL_CONVERT && value->as.call.conv->kind == TY_TXT;
     if (!interp && !conv) return false;
-    Scan c = {0};
-    c.counting = target->as.name.local;
-    scan_expr(&c, value);
-    if (c.count) return false;
+    if (own_count_uses(target->as.name.local, value)) return false;
     if (interp) {
         int n = value->as.interp.parts.len;
         Expr **exprs = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
         CVal *vals = arena_alloc(g->arena, sizeof(CVal) * (size_t)(n + 1));
         for (int i = 0; i < n; i++) exprs[i] = value->as.interp.parts.items[i].expr;
-        gen_args(g, exprs, n, vals, false);
+        gen_args(g, exprs, n, vals, false, NULL);
         const char *sb = new_tmp(g);
         emit(g, "msr_sb %s = msr_sb_take(&%s);", sb, lv);
         for (int i = 0; i < n; i++) {
@@ -2660,11 +2519,12 @@ static void gen_assign(Gen *g, Stmt *s) {
 
     if (s->as.assign.declares) {
         Local *l = s->as.assign.declares;
-        const char *v = type_is_managed(l->type) ? gen_owned(g, value) : gen_expr(g, value).code;
+        bool owns;
+        const char *v = gen_init(g, l, value, &owns);
         const char *name = local_name(g, l);
         emit(g, "%s %s = %s;", ctype(g, l->type), name, v);
         stmt_end(g, m);
-        add_local(g, name, l->type);
+        if (owns) add_local(g, name, l->type);
         return;
     }
 
@@ -2674,10 +2534,25 @@ static void gen_assign(Gen *g, Stmt *s) {
         Expr *ix = target->as.index.index;
         const char *v = cast(g, type_is_managed(value->type) ? gen_owned(g, value) : gen_expr(g, value).code, value->type, dt->elem);
         if (type_is_managed(dt->elem)) v = hoist(g, dt->elem, v, false).code;
-        const char *k = cast(g, type_is_managed(ix->type) ? gen_owned(g, ix) : gen_expr(g, ix).code, ix->type, dt->key);
+        /* a key that isn't a temporary or a variable at its last use is
+           borrowed: the dict takes a reference only when it's a new key */
+        bool borrow = false;
+        const char *k;
+        if (type_is_managed(ix->type) && ix->type == dt->key &&
+            !(ix->kind == EX_NAME && ix->as.name.ref == REF_LOCAL && !no_move_reason(g, ix->as.name.local, ix))) {
+            CVal kv = gen_expr(g, ix);
+            borrow = !kv.owned;
+            k = kv.code;
+            if (kv.owned && !take_temp(g, kv.code)) {
+                k = hoist(g, dt->key, kv.code, false).code;
+                emit_retain(g, dt->key, k);
+            }
+        } else {
+            k = cast(g, type_is_managed(ix->type) ? gen_owned(g, ix) : gen_expr(g, ix).code, ix->type, dt->key);
+        }
         if (type_is_managed(dt->key)) k = hoist(g, dt->key, k, false).code;
         const char *base = gen_lvalue(g, target->as.index.object);
-        emit(g, "%s__set(&%s, %s, %s);", ctype(g, dt), base, k, v);
+        emit(g, "%s__set%s(&%s, %s, %s);", ctype(g, dt), borrow ? "b" : "", base, k, v);
         stmt_end(g, m);
         return;
     }
@@ -2983,12 +2858,12 @@ static void gen_stmt(Gen *g, Stmt *s) {
     case ST_LET: {
         Local *l = s->as.let.local;
         int m = stmt_begin(g);
-        const char *v = cast(g, type_is_managed(l->type) ? gen_owned(g, s->as.let.init) : gen_expr(g, s->as.let.init).code,
-                             s->as.let.init->type, l->type);
+        bool owns;
+        const char *v = cast(g, gen_init(g, l, s->as.let.init, &owns), s->as.let.init->type, l->type);
         const char *name = local_name(g, l);
         emit(g, "%s %s = %s;", ctype(g, l->type), name, v);
         stmt_end(g, m);
-        add_local(g, name, l->type);
+        if (owns) add_local(g, name, l->type);
         break;
     }
     case ST_ASSIGN:
@@ -3083,7 +2958,7 @@ static void gen_fn(Gen *g, FnDecl *fn) {
     g->loops.len = 0;
     g->defers.len = 0;
     g->arena_scopes.len = 0;
-    scan_fn(fn);
+    own_fn(fn);
     if (fn->generic_of && explaining(g)) {
         StrBuf ts = {0};
         for (int i = 0; i < fn->params.len; i++) sb_printf(&ts, "%s%s", i ? ", " : "", fn->params.items[i].local->type->name);
@@ -3092,7 +2967,16 @@ static void gen_fn(Gen *g, FnDecl *fn) {
     }
     emit(g, "static %s {", fn_signature(g, fn));
     g->indent++;
-    gen_block_body(g, &fn->body);
+    scope_push(g); /* the body's scope, holding the kept parameters too */
+    for (int i = 0; i < fn->params.len; i++) {
+        Local *p = fn->params.items[i].local;
+        if (!p || !p->sink) continue;
+        add_local(g, local_name(g, p), p->type); /* passed owned (own.c): released here unless moved on */
+        if (explaining(g))
+            note(g, fn->params.items[i].line, "parameter '%s' is kept (stored or returned): callers pass it owned, so their last use or temporary moves in", p->name);
+    }
+    for (int i = 0; i < fn->body.len; i++) gen_stmt(g, fn->body.items[i]);
+    scope_pop(g, !ends_with_jump(&fn->body));
     if (fn->ret->kind == TY_RESULT && fn->ret->elem->kind == TY_VOID) {
         if (!ends_with_jump(&fn->body)) emit(g, "return (R_void){ .ok = true };");
     } else if (fn->ret->kind != TY_VOID && !ends_with_jump(&fn->body)) emit(g, "msr_panic(\"reached the end of %s without returning\", %d);", fn->name, fn->line);
@@ -4252,8 +4136,10 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     g->indent--;
     emit(g, "}");
 
-    /* takes ownership of k and v */
-    emit(g, "static void %s__set(%s *d, %s k, %s v) {", D, D, K, V);
+    /* __set takes ownership of k and v; __setb borrows k (a reference of
+       its own only when k is a new key) */
+    for (int borrow = 0; borrow < 2; borrow++) {
+    emit(g, "static void %s__set%s(%s *d, %s k, %s v) {", D, borrow ? "b" : "", D, K, V);
     g->indent++;
     emit(g, "%s__unique(d);", D);
     emit(g, "if (!d->b) *d = %s__alloc(4);", D);
@@ -4262,10 +4148,11 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     g->indent++;
     emit_release(g, vt, "d->b->e[x].val");
     emit(g, "d->b->e[x].val = v;");
-    emit_release(g, kt, "k");
+    if (!borrow) emit_release(g, kt, "k");
     emit(g, "return;");
     g->indent--;
     emit(g, "}");
+    if (borrow) emit_retain(g, kt, "k");
     emit(g, "if (d->b->n == d->b->cap) {");
     emit(g, "    if (d->b->len < d->b->cap / 2) {");
     emit(g, "        %s__rebuild(d->b);", D);
@@ -4287,6 +4174,7 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "if (__builtin_expect(%s__index_put(d->b, n) > MSR_PROBE_LIMIT, 0) && !d->b->strong) %s__harden(d->b);", D, D);
     g->indent--;
     emit(g, "}");
+    }
 
     emit(g, "static void %s__missing(%s k, int line) {", D, K);
     g->indent++;
@@ -4553,8 +4441,8 @@ static void write_report(struct NoteList *nl, const CodegenOptions *opts) {
     StrBuf *r = opts->explain;
     qsort(nl->items.items, (size_t)nl->items.len, sizeof(Note), cmp_note);
     for (int i = 0; i < nl->items.len; i++) sb_printf(r, "%s\n", nl->items.items[i].text);
-    sb_printf(r, "\nsummary: %d moved, %d shared, %d boxed, %d closures, %d vtable calls, %d loops with regions; integer overflow checks %s\n",
-              nl->moves, nl->shares, nl->boxes, nl->closures, nl->vcalls, nl->regions,
+    sb_printf(r, "\nsummary: %d moved, %d borrowed, %d shared, %d boxed, %d closures, %d vtable calls, %d loops with regions; integer overflow checks %s\n",
+              nl->moves, nl->borrows, nl->shares, nl->boxes, nl->closures, nl->vcalls, nl->regions,
               opts->overflow_checks ? "on (use --release to turn them off)" : "off (--release)");
 }
 
@@ -4568,6 +4456,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     g->mod = m;
     g->opts = opts;
     g->out = &out;
+    own_module(m); /* which parameters functions keep (passed owned) */
     choose_soa(g, m); /* before any type is emitted: it decides how lists are laid out */
 
     sb_printf(&out, "/* Generated by the Messer compiler from %s. */\n\n", opts->source_name);

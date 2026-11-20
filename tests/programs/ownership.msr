@@ -1,0 +1,247 @@
+# Borrowed variables and loops without snapshots (the ownership pass): a
+# variable that reads part of another one borrows it only while nothing
+# changes that other variable, so every line here must print the old value
+# where the source changed, and nothing may leak or be freed early.
+
+struct Person:
+    name: txt
+    tags: list[txt]
+
+    fn label() -> txt:
+        n = self.name
+        return n + "!"
+
+    fn rename(to: txt) -> txt:
+        old = self.name
+        self.name = to
+        return old
+
+fn first(xs: list[txt]) -> txt:
+    f = xs[0]
+    return f
+
+fn change(var xs: list[txt]):
+    xs[0] = "changed"
+
+fn keep(x: txt) -> list[txt]:
+    return [x, x]
+
+# 1. the source is written while the borrow is still used
+var xs = ["a", "b", "c"]
+x0 = xs[0]
+xs[0] = "z"
+print(x0, xs)
+x1 = xs[1]
+xs.append("d")
+print(x1, len(xs))
+x2 = xs[2]
+change(xs)
+print(x2, xs[0])
+x3 = xs[0]
+var ys = [xs.pop() for _ in 0..2]
+print(x3, ys, xs)
+
+# 2. the source is replaced, or moved into a variable that dies first
+var p = Person("ann", ["t1", "t2"])
+n = p.name
+p = Person("bob", [])
+print(n, p.name)
+q = Person("cy", ["k"])
+t = q.tags
+if len(t) > 0:
+    moved = q
+    print(moved.name)
+print(t)
+
+# 3. borrows stored, returned, captured, deferred
+words = ["kiwi", "fig"]
+w = words[1]
+var out: list[txt] = []
+out.append(w)
+print(out, first(words), keep(words[0]))
+c = words[0]
+f = fn() => c + "?"
+print(f())
+fn deferred(ws: list[txt]) -> int:
+    var n = 0
+    d = ws[0]
+    defer print("deferred", d)
+    n = len(d)
+    return n
+print(deferred(["plum"]))
+
+# 4. dicts, tuples, nested places, methods, optionals
+var ages = {"ann": 3, "bob": 4}
+var names = {1: "one", 2: "two"}
+one = names[1]
+names[1] = "uno"
+names[3] = "tres"
+print(one, names)
+pair = ("left", ["r1"])
+l = pair[0]
+r = pair[1]
+print(l, r)
+var people = [Person("dee", ["x"]), Person("eve", ["y", "z"])]
+tag = people[1].tags[0]
+people[1].tags[0] = "Y"
+print(tag, people[1].tags)
+var pe = Person("fay", [])
+print(pe.label(), pe.rename("gus"), pe.name)
+var maybe: Person? = Person("hal", ["h"])
+if maybe:
+    hn = maybe.name
+    print(hn)
+maybe = none
+print(maybe)
+
+# 5. loops over a value in place, or over a snapshot when the body changes it
+var nums = [1, 2, 3]
+var total = 0
+for v in nums:
+    total += v
+for v in nums:
+    if v == 2:
+        nums.append(10)
+    total += v
+print(total, nums)
+var counts: dict[txt, int] = {}
+vocab = ["a", "b", "a", "c", "a"]
+for i in 0..len(vocab):
+    key = vocab[i]
+    counts[key] = (counts.get(key) ?? 0) + 1
+for k in counts:
+    if counts[k] > 1:
+        print(k, counts[k])
+var grid = [["a", "b"], ["c"]]
+for row in grid:
+    for cell in row:
+        if cell == "c":
+            grid[1] = ["changed"]
+        print(cell)
+print(grid)
+
+# 6. parameters a function keeps: passed owned (moved in when the caller is
+# done with the value, copied when it isn't), released when not kept
+fn wrap(name: txt, tags: list[txt]) -> Person:
+    return Person(name, tags)
+
+fn both(xs: list[int]) -> list[list[int]]:
+    return [xs, xs]
+
+fn keep2(s: txt) -> list[txt]:
+    var out: list[txt] = []
+    out.append(s)
+    return out
+
+fn pass_on(s: txt) -> list[txt]:
+    return keep2(s)
+
+fn maybe_keep(s: txt, b: bool) -> txt:
+    if b:
+        return s
+    return "no"
+
+fn checked(s: txt) -> txt!:
+    if len(s) > 3:
+        raise "too long: {s}"
+    return s
+
+var made: list[Person] = []
+for i in 0..3:
+    nm = "p{i}"
+    tg = ["t{i}"]
+    made.append(wrap(nm, tg))
+    print(nm, tg)
+made.append(wrap("lit", []))
+last = "last"
+made.append(wrap(last, ["x"]))
+print(made)
+nums = [1, 2]
+print(both(nums), nums, pass_on("on"), pass_on(last))
+print(maybe_keep("yes", true), maybe_keep("drop" + "ped", false))
+for w2 in ["ok", "toolong"]:
+    r2 = checked(w2) except e: e.message
+    print(r2)
+# 7. values taken out, changed in place and put back, and the cases that
+# must still copy: the place read in between, a shared dict, an early return
+var groups: dict[int, list[int]] = {}
+for n2 in 0..10:
+    key2 = n2 % 3
+    var g2 = groups.get(key2) ?? []
+    g2.append(n2)
+    groups[key2] = g2
+print(groups)
+shared = groups
+key3 = 0
+var g3 = groups.get(key3) ?? []
+g3.append(99)
+groups[key3] = g3
+print(groups[0], shared[0])
+var rows = [["a"], ["b"]]
+var r0 = rows[0]
+r0.append("c")
+rows[0] = r0
+var names2 = {"x": "1"}
+var s2 = names2["x"]
+s2 += "2"
+names2["x"] = s2
+var pp = Person("ann", ["t"])
+var tl = pp.tags
+tl.append("u")
+pp.tags = tl
+print(rows, names2, pp)
+var q2 = rows[1]
+q2.append(rows[0][0])
+rows[1] = q2
+print(rows)
+fn early(var d: dict[txt, list[int]], k: txt, stop: bool) -> int:
+    var l = d.get(k) ?? []
+    l.append(1)
+    if stop:
+        return len(l)
+    d[k] = l
+    return 0
+var dd: dict[txt, list[int]] = {"a": [5]}
+print(early(dd, "a", true))
+print(dd)
+print(early(dd, "a", false))
+print(dd)
+# expect: a ["z", "b", "c"]
+# expect: b 4
+# expect: c changed
+# expect: changed ["d", "c"] ["changed", "b"]
+# expect: ann bob
+# expect: cy
+# expect: ["k"]
+# expect: ["fig"] kiwi ["kiwi", "kiwi"]
+# expect: kiwi?
+# expect: deferred plum
+# expect: 4
+# expect: one {1: "uno", 2: "two", 3: "tres"}
+# expect: left ["r1"]
+# expect: y ["Y", "z"]
+# expect: fay! fay gus
+# expect: hal
+# expect: none
+# expect: 12 [1, 2, 3, 10]
+# expect: a 3
+# expect: a
+# expect: b
+# expect: c
+# expect: [["a", "b"], ["changed"]]
+# expect: p0 ["t0"]
+# expect: p1 ["t1"]
+# expect: p2 ["t2"]
+# expect: [Person(name="p0", tags=["t0"]), Person(name="p1", tags=["t1"]), Person(name="p2", tags=["t2"]), Person(name="lit", tags=[]), Person(name="last", tags=["x"])]
+# expect: [[1, 2], [1, 2]] [1, 2] ["on"] ["last"]
+# expect: yes no
+# expect: ok
+# expect: too long: toolong
+# expect: {0: [0, 3, 6, 9], 1: [1, 4, 7], 2: [2, 5, 8]}
+# expect: [0, 3, 6, 9, 99] [0, 3, 6, 9]
+# expect: [["a", "c"], ["b"]] {"x": "12"} Person(name="ann", tags=["t", "u"])
+# expect: [["a", "c"], ["b", "a"]]
+# expect: 2
+# expect: {"a": [5]}
+# expect: 0
+# expect: {"a": [5, 1]}

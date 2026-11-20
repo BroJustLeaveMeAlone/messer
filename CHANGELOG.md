@@ -5,6 +5,20 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Fewer reference counts, in both backends: a new ownership pass (`own.c`).
+  A variable that reads part of another one (`w = words[i]`, `n = p.name`)
+  borrows it in place while nothing changes that other variable; `for x in xs`
+  reads `xs` in place when the loop body doesn't change it; `d[k] = v` copies
+  the key only when it is new; a function that keeps a parameter (stores or
+  returns it) gets it handed over, so a caller's temporary or last use moves
+  in; `var l = d.get(k) ?? []; l.append(x); d[k] = l` (and the same with list
+  elements and fields) changes the list in place instead of copying it; and
+  the native backend now moves variables at their last use like the C backend. binarytrees makes 7.4 M reference count
+  changes instead of 22.3 M, wordfreq 6 thousand instead of 12 M (native
+  binarytrees 520 → 477 ms). `messer explain` reports what was borrowed.
+  Programs compiled with `-DMSR_COUNT_RC` print how many changes they made.
+  New test `ownership.msr`
+
 - Native backend, sixteenth slice: the slow cases. Loops get a memory region
   per iteration natively too (binarytrees 1029 → 520 ms, now faster than
   plain C), `for x in xs` borrows its elements, list literals are allocated

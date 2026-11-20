@@ -189,7 +189,7 @@ value first if a later argument contains a call.
   at its last use is **moved** instead: `_tN = v_x; v_x = (T){0};` (no retain
   now; the release at the end of the block sees an empty value and does
   nothing).
-- **Last-use scan** (`scan_fn`, run per function before generating it): walks
+- **Last-use scan** (`scan_fn` in `own.c`, run by `own_fn` per function before generating it): walks
   the body in source order and records, per `Local`, the last use, the loops
   around it and around the declaration, and how many uses its statement has.
   A use may move when it is the last one, at the same loop depth as the
@@ -198,7 +198,15 @@ value first if a later argument contains a call.
   parameter, loop or pattern variable, not captured, not used by a `defer`, not
   unwrapped by `if p:`). `mark_overwrite` adds the other case: a use followed by
   a statement that assigns the variable (`parts.append(cur)` then `cur = ""`)
-  moves too, even in a loop. `no_move_reason` gives `--explain` its reasons.
+  moves too, even in a loop. `own_no_move` (shared with the native backend)
+  and `no_move_reason` give `--explain` its reasons.
+- **Borrowed variables and loops** (`own.c`, §6g): a variable marked
+  `borrowed` is declared from `gen_init` with the place's value as is (no
+  retain, not added to `locals`, so nothing releases it); storing it later
+  retains. A `for` loop marked `borrow_iter` uses the iterated value as is
+  instead of a retained snapshot. `d[k] = v` with a key that is neither a
+  temporary nor a variable at its last use calls `D__setb`, which takes a
+  reference to the key only when it inserts it.
 - `s += x` on txt calls `msr_txt_append`, which grows the buffer in place when
   its reference count is 1 (doubling the capacity, stored in the allocation
   header), and builds a new text otherwise.
@@ -353,6 +361,57 @@ unsafe code may hand it to C. `--explain` reports structs that got smaller
   code that vectorizes.
 - Fixed with it: the checked-once analysis now counts `has_var_arg` calls
   (methods that change `xs[i]`, `var` arguments) as writes.
+
+## 6g. The ownership pass (`own.c`)
+
+Decisions about reference counts that both backends share, made per
+function (and lambda) by `own_fn` before code is generated. Messer has no
+references, so a variable changes only through statements that name it:
+the pass answers "does anything write y here?" by walking the text
+(`Writes`: assignments to y or a part of it, unpacking into it, a
+comprehension pushing into it, and calls with `has_var_arg` whose receiver
+or an argument is rooted at y; `self` in a method that changes it).
+
+1. **Last uses** (`scan_fn`), as described in §7 "Memory: who frees what".
+2. **Borrowed locals** (`try_borrow`): `x = place` where x is immutable and
+   managed, the place is y, y.f, y[i], y.f[i].g... (struct and tuple fields,
+   list, dict and tuple elements, of the same type as x), y is not a match
+   binding or an except name, and x isn't used by a `defer` or captured by a
+   lambda. The range is from the declaration to the statement of x's block
+   holding x's last use. x is `borrowed` when nothing in the range writes y,
+   and no use of y there may move it (`Uses.moves`: y's last use or a use the
+   next statement overwrites; `q = p` at p's last use stays a move, which is
+   free). A borrowed x is never moved; storing it retains.
+3. **Loops without a snapshot**: `for x in place` gets `borrow_iter` when the
+   body never writes the place's variable.
+4. **Kept parameters** (`own_module`, once per program): a parameter of a
+   plain function (not a method, lambda, generic template, or a function
+   used as a value anywhere: `as_value`) is `sink` when its last use is at
+   the function's top loop level, alone in its statement, and stores it:
+   `return p`, `x = p`, a list, tuple or dict literal, a constructor or
+   variant, `append`/`insert`, or a call passing it to another kept
+   parameter (repeated until nothing changes). Callers pass it owned (C:
+   `gen_args` with `owned[i]` uses `gen_owned`; native: `pass_args` owns the
+   value and `gen_fn_call` empties it right after the call, before the
+   failure check). The callee owns it like a variable: C adds it to the
+   body's scope, native gives it a home of its own (copied in on entry, not
+   zeroed), so it moves on at its last use and is released on other paths.
+5. **Take and put back** (`take_block` / `try_take`): `var l = P` where P is
+   a changeable place (`changeable_place`: a `var` local or `var` parameter,
+   then struct fields and list or dict elements whose keys are literals or
+   variables), or `d.get(k) ?? <[], {} or a text literal>`, followed in the
+   same block by `P = l` at l's last use (a move), where no statement in
+   between mentions P's variable, writes a key's variable, or leaves early
+   (`Exits`: return, raise, try, except, break/continue of an outer loop).
+   l gets `take`: the C backend's `gen_take` copies the value out through
+   `gen_lvalue` (lists on the way made unshared) and zeroes the place (for
+   `get`, `D__unique` then `D__find`, the default when missing); native's
+   `store_taken` does the same through `lvalue_addr` or
+   `msrn_dict_take_at`. Changing l then finds it unshared.
+
+Measured with `-DMSR_COUNT_RC` (§8): binarytrees 22.3 M reference count
+changes → 7.4 M, wordfreq 12.0 M → 6 thousand; over the test programs that
+run to the end, 1.02 M → 0.82 M, with no program doing more.
 
 ## 7a0. Regions for loops (inferred)
 
@@ -841,6 +900,15 @@ each recorded home that is managed and owned, then calls `msrn_region_end`.
 leaves every open region, innermost first, after that loop's deferred
 blocks.
 
+**Ownership** (`own.c`, §6g, run first in `gen_function`). A variable at its
+last use (`own_no_move`) read by `gen_as_mk` gets `TV.mv`: `own` then adds no
+reference and `moved` empties its home, so `give`, `store_managed` and
+`put_elem` take it over. A borrowed local (`scan_borrow`, when
+`read_place_ok`) and a `borrow_iter` loop's value get `ptr` homes holding the
+place's address: `store_address` computes it with `read_indices` /
+`read_walk` (like `lvalue_walk`, but nothing is made unshared: `elem_at` for
+reading, `msrn_dict_at`), and every release already skips `ptr` homes.
+
 **Cheaper reference counts.** `call_retain` / `call_release` are inline for
 lists and text (`+16` for a txt's buffer): a null test and an `inc`, or a
 `dec` with the free on a cold path when the count is 1. Struct retain and
@@ -848,6 +916,7 @@ release stubs (`SR`/`SX`) of a struct with one counted field go straight to
 that field's code. A `for x in xs` variable of a managed type borrows its
 element (its home holds the element's address; the loop's snapshot keeps the
 list alive). A list literal calls `msrn_list_new` with its exact length.
+
 **The standard library.** Its functions written in C are `extern "msr_..."`
 declarations in `lib/`. `lib_fn` lists them; a call goes to the runtime's
 `msrn_lib_<name>` (runtime/native_rt.c), a one-line wrapper around the C

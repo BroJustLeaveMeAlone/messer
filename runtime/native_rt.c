@@ -827,6 +827,16 @@ void *msrn_dict_put(ND **d, const void *k, int64_t kk, int64_t vk) {
     return ND_VAL(b, n);
 }
 
+/* var l = d.get(k) ?? ... about to be put back (own.c's take): the value's
+   slot in the (now unshared) dict, for the caller to take out, or NULL when
+   k is missing. */
+void *msrn_dict_take_at(ND **d, const void *k) {
+    if (!*d) return NULL;
+    if ((*d)->rc != 1) nd_unique(d);
+    int64_t x = nd_find(*d, k);
+    return x >= 0 ? ND_VAL(*d, x) : NULL;
+}
+
 static void nd_missing(int64_t kk, const void *k, int64_t line) {
     msr_sb sb = msr_sb_new();
     ev_repr(&sb, kk, k);

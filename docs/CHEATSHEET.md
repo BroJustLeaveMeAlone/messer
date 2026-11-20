@@ -847,6 +847,25 @@ A test also fails if the program leaks memory.
   gets a new value, the value is moved: no copy, no reference counting. So
   `return out`, `Person(name, tags)` and `parts.append(cur)` followed by
   `cur = ""` cost nothing extra.
+- **Borrowing:** a variable that reads part of another one (`w = words[i]`,
+  `n = p.name`, `first = people[0]`) reads it in place, with no reference
+  count at all, as long as nothing changes that other variable while the new
+  one is still used. The same goes for `for x in xs` when the loop body never
+  changes `xs` (no snapshot of the list), and for `d[k] = v` (the dict keeps
+  its own copy of `k` only when `k` is a new key). `messer explain` lists
+  what was borrowed. Together with moves, a loop like
+  `w = vocab[i]; counts[w] = (counts.get(w) ?? 0) + 1` changes no reference
+  counts at all.
+- **Functions that keep a parameter** (store it in a struct or list, or
+  return it) get it handed over: a temporary or a variable at its last use
+  moves straight in (`make(name, tags)` then `Person(name, tags)` inside costs
+  nothing), and the function frees it if it doesn't keep it after all. Other
+  parameters are borrowed, as before. `messer explain` lists kept parameters.
+- **Take, change, put back:** `var l = d.get(k) ?? []`, then changes to `l`,
+  then `d[k] = l` (also with `d[k]`, `xs[i]` or `p.field`) changes the list in
+  place instead of copying it, when nothing between reads `d` or leaves early
+  (`return`, `raise`, `break`...): `l` takes the value out and puts it back.
+  Otherwise it is copied on the first change, as before.
 - **Text positions are characters, at byte speed for ASCII:** every text
   buffer remembers whether it's all ASCII, so `len`, `s[i]` and slices are
   O(1) for ASCII text; for other text they walk from the start. The `text`
@@ -957,14 +976,17 @@ decisions that affect speed and memory, line by line, then a summary
 ```
 explain_demo.msr:14: 'out' moved (its last use): no copy, no reference count change
 explain_demo.msr:16: const TABLE computed at compile time: a list of 256 items, filled in before main
+explain_demo.msr:20: loop reads its list in place (the body doesn't change it): no snapshot, no reference count
 explain_demo.msr:21: txt += in a loop: appends in place while the text isn't shared (no copy per step)
+explain_demo.msr:22: 's' moved (its last use): no copy, no reference count change
 explain_demo.msr:24: Circle boxed as Shape: one heap copy; its methods are called through a vtable
+explain_demo.msr:25: loop reads its list in place (the body doesn't change it): no snapshot, no reference count
 explain_demo.msr:25: loop: each iteration gets its own memory region (allocations are pointer bumps, freed together)
 explain_demo.msr:26: Shape.area(): dynamic call through a vtable (can't be inlined)
 explain_demo.msr:28: 'names' shared (+1 reference; used again later); a write to either side copies first
 explain_demo.msr:30: closure: copies 'rate' into a heap environment (one allocation)
 
-summary: 3 moved, 2 shared, 1 boxed, 1 closures, 1 vtable calls, 1 loops with regions; integer overflow checks on (use --release to turn them off)
+summary: 2 moved, 2 borrowed, 1 shared, 1 boxed, 1 closures, 1 vtable calls, 1 loops with regions; integer overflow checks on (use --release to turn them off)
 ```
 
 It reports moves and shares (with the reason a value couldn't be moved),

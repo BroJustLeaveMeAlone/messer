@@ -111,6 +111,10 @@ struct Local {
     int last_stmt_uses; /* uses inside the statement of the last use */
     Expr *last_use;
     Stmt *last_stmt;
+    /* set by the ownership pass (own.c) */
+    bool borrowed; /* x = <part of another variable>: reads it in place, no reference of its own */
+    bool sink;     /* a parameter the function keeps (stores or returns): callers pass it owned */
+    bool take;     /* var x = place ... place = x: x takes the value out (leaving it empty) and puts it back */
 };
 
 /* ------------------------------------------------------------------ */
@@ -459,6 +463,7 @@ struct Stmt {
             int iter_kind; /* FOR_RANGE, FOR_LIST, FOR_TXT */
             Expr *lo, *hi, *step;
             bool inclusive;
+            bool borrow_iter; /* set by own.c: the body never changes what it loops over, so no snapshot */
         } for_;
         struct {
             Expr *value;
@@ -527,6 +532,7 @@ struct FnDecl {
     bool writes_self;            /* assigns to a field of self directly */
     bool is_mutating;            /* writes_self, or calls a mutating method on self */
     Vec(FnDecl *) self_calls;    /* methods of the same struct called on self */
+    bool as_value;               /* set by own.c: used as a function value somewhere (its calling convention is fixed) */
     int local_count;
 };
 

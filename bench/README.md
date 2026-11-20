@@ -119,8 +119,26 @@ Before the sixteenth slice, binarytrees was 1.49× plain C (and 4× the C
 backend), sieve 1.83× and wordfreq 3.02×; before the fifteenth, arrays took
 459 ms, nbody 328, particles 610 and mandelbrot 330. What is left: gcc
 vectorizes the array loops and inlines `fib`'s recursion; the native runtime
-has one dict for every key type; and both backends still count references
-where an ownership analysis could prove them unneeded.
+has one dict for every key type.
+
+## Reference counts
+
+Programs built from `--emit-c` output with `-DMSR_COUNT_RC` print how many
+reference count changes they made. The ownership pass (`src/own.c`:
+borrowing, moves, kept parameters, take and put back) brought them down to
+what is really shared:
+
+| Program | Before | After |
+|---|---:|---:|
+| binarytrees | 22,347,786 | 7,449,262 (freeing the trees) |
+| wordfreq | 12,002,004 | 6,002 |
+| strbuild | 2,000,006 | 2,000,004 (one per piece `text.split` shares) |
+| the test programs that run to the end (55) | 1,021,930 | 822,522 |
+
+The others make almost none. Grouping 300,000 numbers into 100 lists with
+`var l = d.get(k) ?? []; l.append(x); d[k] = l` went from 231 ms to 100 ms
+(the list is changed in place instead of copied on each append).
+
 ## Speed round (what helped, measured A/B)
 
 | Change | Effect |
