@@ -1,0 +1,155 @@
+# Loops and values written to stress the native backend's second optimizer
+# pass (phase 6): memory regions per loop iteration left by break, continue
+# and return (with text locals, temporaries, deferred blocks, nested loops
+# and match), loops that only call functions that allocate nothing, for
+# loops that borrow their elements (while the list is changed or replaced),
+# while loops versioned like range loops (< and <=, literal and variable
+# steps, continue and break, starts below zero, ends past the list, shared
+# lists that are written), list literals of every kind, and dicts with text,
+# int and struct keys. Every line must print the same with and without
+# --native, and nothing may leak.
+
+struct Tag:
+    name: txt
+    n: int
+
+struct Node:
+    kids: list[Node]
+
+fn make(d: int) -> Node:
+    if d == 0:
+        return Node([])
+    return Node([make(d - 1), make(d - 1)])
+
+fn count(n: Node) -> int:
+    var c = 1
+    for k in n.kids:
+        c += count(k)
+    return c
+
+fn first_long(words: list[txt], min: int) -> int:
+    var i = 0
+    for w in words:
+        label = "{w}!"
+        defer i += 1
+        if len(label) > min:
+            return i
+    return -1
+
+fn depth_of(target: int) -> int:
+    for a in 0..10:
+        name = "a{a}"
+        for b in 0..10:
+            both = "{name}/b{b}"
+            if a * 10 + b == target:
+                return len(both)
+    return 0
+
+var total = 0
+for d in 0..6:
+    total += count(make(d))
+print(total)
+
+var seen = 0
+var n = 0
+while n < 20:
+    n += 1
+    label = "n={n}"
+    if label == "n=4":
+        continue
+    if label.ends_with("7"):
+        break
+    match n % 3:
+        0:
+            seen += 100
+        _:
+            seen += len(label)
+print(n, seen)
+print(first_long(["a", "bb", "ccc", "dddd"], 3), first_long(["x"], 5), depth_of(57), depth_of(3))
+
+var words = ["kiwi", "fig", "plum"]
+var lens = 0
+for w in words:
+    words.append(w.upper())
+    lens += len(w)
+print(lens, words)
+var tags = [Tag("a", 1), Tag("b", 2)]
+for t in tags:
+    tags = [Tag(t.name + t.name, t.n * 10)]
+    lens += t.n
+print(lens, tags)
+
+const LIMIT = 50
+var is_p = [true for _ in 0..LIMIT + 1]
+is_p[0] = false
+is_p[1] = false
+var i = 2
+while i * i <= LIMIT:
+    if is_p[i]:
+        var j = i * i
+        while j <= LIMIT:
+            is_p[j] = false
+            j += i
+    i += 1
+var primes: list[int] = []
+var k = 0
+while k < len(is_p):
+    if is_p[k]:
+        primes.append(k)
+    k += 1
+print(primes)
+
+var xs = [1, 2, 3, 4, 5, 6, 7, 8]
+var copy = xs
+var at = 1
+while at < 8:
+    xs[at] = xs[at] * 10
+    at += 2
+print(xs, copy)
+var s = 0
+var p = -2
+while p < 4:
+    if p >= 0:
+        s += xs[p]
+    p += 1
+var q = 0
+var step = 3
+while q <= 7:
+    if xs[q] == 40:
+        q += step
+        continue
+    s += xs[q]
+    q += step
+print(s, p, q)
+var steps = 0
+var r = 0
+while r < 100:
+    steps += 1
+    if xs[r % 8] > 70:
+        break
+    r += 1
+print(steps, r)
+
+var ys = [5, 6, 7]
+var y = 0
+var got = 0
+while y <= 3:
+    print("reading", y)
+    got += ys[y]
+    y += 1
+print(got)
+
+# expect: 120
+# expect: 7 209
+# expect: 2 -1 5 5
+# expect: 11 ["kiwi", "fig", "plum", "KIWI", "FIG", "PLUM"]
+# expect: 14 [Tag(name="bb", n=20)]
+# expect: [2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47]
+# expect: [1, 20, 3, 40, 5, 60, 7, 80] [1, 2, 3, 4, 5, 6, 7, 8]
+# expect: 72 4 9
+# expect: 8 7
+# expect: reading 0
+# expect: reading 1
+# expect: reading 2
+# expect: reading 3
+# expect-panic: index 3 is out of range (length 3)

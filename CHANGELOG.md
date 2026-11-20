@@ -5,6 +5,16 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, sixteenth slice: the slow cases. Loops get a memory region
+  per iteration natively too (binarytrees 1029 → 520 ms, now faster than
+  plain C), `for x in xs` borrows its elements, list literals are allocated
+  at their exact size, retain and release of text and lists are inline,
+  `while` loops of the shape `while v < hi: ...; v += step` are versioned
+  like range loops (sieve 1.8× → 1.3× plain C), and dicts compare text and
+  int keys inline (wordfreq 3× → 1.7×). Fixed a leak natively: `break` and
+  `continue` skipped the release of a condition's temporary text. New test
+  `native_slow_paths.msr`
+
 - Native backend, fifteenth slice: the first optimizations. Range loops over
   lists check them once before the loop and then index with one
   instruction (falling back to the ordinary loop when a check fails),

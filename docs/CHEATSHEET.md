@@ -1030,16 +1030,17 @@ stops the build with a clear message (`the native backend can't compile values
 of type dict[txt, int] yet (app.msr:3)`).
 Build without `--native` for those programs.
 
-**Speed:** 1.1× to 2× the time of plain C on the benchmarks (`bench/README.md`),
-3× on counting words in a dict. Locals live in registers, chosen by how often
-they are used inside loops. A `for i in a..b` loop whose lists are only
-indexed in its body (not resized, replaced or shared there) checks them once
-before the loop and then reads `xs[i]` and `ps[i].x` with a single
-instruction; if a check fails, the ordinary loop runs, with its checks and
-the same panics. Struct-heavy loops (nbody, particles) run at about 1.4 to
-1.5× C. Making and freeing many small lists (binarytrees) takes 1.5× C and
-4× the C backend, which gives each loop iteration a memory region. The dict is one generic table for every key type instead of one specialized
-per type. The C backend stays the default.
+**Speed:** 1.1× to 1.7× the time of plain C on the benchmarks
+(`bench/README.md`); making and freeing many small lists (binarytrees) is
+faster than plain C. Locals live in registers, chosen by how often they are
+used inside loops. A `for i in a..b` loop, or a `while i < n:` loop that ends
+with `i += step`, whose lists are only indexed in its body (not resized,
+replaced or shared there) checks them once before the loop and then reads
+`xs[i]` and `ps[i].x` with a single instruction; if a check fails, the
+ordinary loop runs, with its checks and the same panics. Loops get a memory
+region per iteration exactly as with the C backend (§20). The dict is one
+generic table for every key type (text and int keys are compared inline).
+The C backend stays the default.
 
 ---
 

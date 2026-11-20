@@ -40,6 +40,15 @@ __declspec(dllimport) int __stdcall SetConsoleOutputCP(unsigned int);
 
 static int64_t msr_live_bufs; /* live text buffers, for the leak check */
 
+/* Compiled with -DMSR_COUNT_RC, programs count the reference count changes
+   they make and print the total at exit (for measuring the compiler). */
+#ifdef MSR_COUNT_RC
+static uint64_t msr_rc_ops;
+#define MSR_RC_TICK() (msr_rc_ops++)
+#else
+#define MSR_RC_TICK() ((void)0)
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Panics                                                              */
 /* ------------------------------------------------------------------ */
@@ -210,11 +219,11 @@ typedef struct {
 #define MSR_LIT(s, n) ((msr_txt){(s), (n), NULL})
 
 MSR_FN void msr_txt_retain(msr_txt s) {
-    if (s.buf) s.buf->rc++;
+    if (s.buf) { MSR_RC_TICK(); s.buf->rc++; }
 }
 
 MSR_FN void msr_txt_release(msr_txt s) {
-    if (s.buf && --s.buf->rc == 0) {
+    if (s.buf && (MSR_RC_TICK(), --s.buf->rc == 0)) {
         msr_free(s.buf);
         msr_live_bufs--;
     }
@@ -406,10 +415,10 @@ typedef struct msr_env {
     void (*drop)(struct msr_env *);
 } msr_env;
 MSR_FN void msr_env_retain(msr_env *e) {
-    if (e) e->rc++;
+    if (e) { MSR_RC_TICK(); e->rc++; }
 }
 MSR_FN void msr_env_release(msr_env *e) {
-    if (e && --e->rc == 0) e->drop(e);
+    if (e && (MSR_RC_TICK(), --e->rc == 0)) e->drop(e);
 }
 
 /* Hashing for dict keys. */
@@ -1207,6 +1216,9 @@ MSR_FN void msr_rt_init(int argc, char **argv) {
 
 MSR_FN int msr_rt_exit(int code) {
     fflush(stdout);
+#ifdef MSR_COUNT_RC
+    fprintf(stderr, "rc ops: %llu\n", (unsigned long long)msr_rc_ops);
+#endif
     if (getenv("MESSER_CHECK_LEAKS") && msr_live_bufs != 0) {
         fprintf(stderr, "leak check: %" PRId64 " text buffer(s) still alive at exit\n", msr_live_bufs);
         return 102;

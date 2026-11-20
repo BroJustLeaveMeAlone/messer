@@ -120,8 +120,9 @@ Phase 5 (struct-of-arrays layout, field reordering, SIMD) is complete.
 **In progress, phase 6:** a native x86-64 backend (`--native`): Messer writes
 the machine code itself and NASM assembles it. It compiles `int`, `float`,
 `bool`, `txt`, lists, structs, dicts, enums (with `match`), optionals and
-errors and tuples so far, with output identical to the C backend; `defer`,
-lambdas and interfaces are next. Then phase 7: the compiler rewritten in Messer (see
+errors, tuples, lambdas, `defer`, interfaces and the standard library, with
+output identical to the C backend, at 1.1× to 1.7× the time of plain C (faster
+on binarytrees). Next: fewer reference counts through ownership inference. Then phase 7: the compiler rewritten in Messer (see
 [DESIGN.md](DESIGN.md) §9).
 
 ## How fast

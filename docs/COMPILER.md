@@ -815,6 +815,39 @@ the list is unshared and has room ({rc, len, cap, kind}), calling
 `msrn_list_push` otherwise. The last argument of a call, when it goes in a
 register and no receiver follows, stays in `rax` / `xmm0` and is moved first.
 
+**`while` versioning.** `plan_while` (from the scan, before the body is
+scanned) accepts `while v < hi:` / `<=` with `v` an `int` local, a body of at
+least two statements ending in `v += step` (no `except`), no top-level
+`defer` in the rest, a step that is a positive literal or a steady local, a
+steady `hi` (`steady`: an int literal or an `int` local that `unchanged_in`
+the body), and `v` unchanged in the rest. It then plans the lists like
+`plan_versions`. `gen_while_fast` (skipped for loops with a region) emits
+the checks (`v >= 0`, a variable step > 0, each list non-null, `hi` within
+its length, unshared if written), sets each pointer to `&xs[v]`, and runs
+the rest of the body with `fast_on`, then the increment and a pointer step
+of `step * size`; `continue` goes to the increment. A failed check falls
+into the ordinary loop.
+
+**Regions per iteration.** `scan_body` records, for a loop with
+`loop->region` whose body allocates (`block_allocates_with(b, fn_quiet)`:
+calls to functions that allocate nothing, memoized in `quiets` and optimistic
+for recursion, don't count), the homes its body declares (`NRegion`).
+`gen_loop_body` calls `msrn_region_begin` at the top of an iteration; at its
+end (after a `continue` label of its own) `region_leave` releases and zeroes
+each recorded home that is managed and owned, then calls `msrn_region_end`.
+`break` and `continue` first release the live temporaries of the loop body
+(`loop_tt` remembers where they start), then its deferred blocks, then (for
+`break`) the region. `gen_return` keeps the result in its save slot and
+leaves every open region, innermost first, after that loop's deferred
+blocks.
+
+**Cheaper reference counts.** `call_retain` / `call_release` are inline for
+lists and text (`+16` for a txt's buffer): a null test and an `inc`, or a
+`dec` with the free on a cold path when the count is 1. Struct retain and
+release stubs (`SR`/`SX`) of a struct with one counted field go straight to
+that field's code. A `for x in xs` variable of a managed type borrows its
+element (its home holds the element's address; the loop's snapshot keeps the
+list alive). A list literal calls `msrn_list_new` with its exact length.
 **The standard library.** Its functions written in C are `extern "msr_..."`
 declarations in `lib/`. `lib_fn` lists them; a call goes to the runtime's
 `msrn_lib_<name>` (runtime/native_rt.c), a one-line wrapper around the C
@@ -859,6 +892,11 @@ both backends, in debug and release.
   reserved stack on Windows, `sigaltstack` + `SIGSEGV`/`SIGBUS` elsewhere)
   turns a stack overflow or a bad pointer into a panic that first flushes
   stdout. Programs are linked with an 8 MB stack on Windows.
+- Measuring reference counting: compiled with `-DMSR_COUNT_RC` (keep the C
+  with `--emit-c` and compile it by hand), a program counts every change of a
+  reference count (`MSR_RC_TICK`, in the txt, list, dict and closure retain
+  and release code) and prints `rc ops: N` to stderr at exit. Normal builds
+  compile the counter away.
 - `msr_sb`: the text builder behind `print`, interpolation and `txt(x)`.
 - Checked arithmetic per integer type (`msr_add_i64`...), Python-style `//` and `%`.
 - Shortest round-trip float printing, format-spec padding.

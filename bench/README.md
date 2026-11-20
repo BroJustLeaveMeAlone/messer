@@ -92,33 +92,35 @@ results (`tests/programs/dict_stress.msr`).
 
 ## Native backend (phase 6)
 
-`--native` generates the machine code itself, with a few optimizations of its
-own (fifteenth slice): range loops over lists are versioned (the lists are
-checked once before the loop, then each `xs[i]` is a load from a pointer that
-moves with `i`), registers are copied with `movapd` so float code doesn't
-wait on stale values, and appends skip the runtime when the list has room.
-Release builds, best of 7, process start included (2026-11-20):
+`--native` generates the machine code itself, with optimizations of its own:
+range loops and counting `while` loops over lists are versioned (the lists
+are checked once before the loop, then each `xs[i]` is a load from a pointer
+that moves with the index), loops get a memory region per iteration like the
+C backend's, retain and release of text and lists are inline, registers are
+copied with `movapd` so float code doesn't wait on stale values, and appends
+skip the runtime when the list has room. Release builds, best of 5, process
+start included (2026-11-20, sixteenth slice; this machine was about 1.5×
+slower that day than for the fifteenth slice's table, so compare ratios):
 
 | Benchmark | `--native` | C backend (`-O3`) | plain C (`-O2`) | native / C |
 |---|---:|---:|---:|---:|
-| arrays | 160 ms | 110 ms | 93 ms | 1.72 |
-| binarytrees | 1029 ms | 258 ms | 689 ms | 1.49 |
-| fib | 58 ms | 28 ms | 29 ms | 2.00 |
-| mandelbrot | 144 ms | 114 ms | 107 ms | 1.35 |
-| nbody | 103 ms | 68 ms | 68 ms | 1.51 |
-| particles | 171 ms | 90 ms | 127 ms | 1.35 |
-| sieve | 150 ms | 102 ms | 82 ms | 1.83 |
-| sort | 425 ms | 396 ms | 388 ms | 1.10 |
-| strbuild | 137 ms | 124 ms | 125 ms | 1.10 |
-| wordfreq | 187 ms | 99 ms | 62 ms | 3.02 |
+| arrays | 250 ms | 195 ms | 183 ms | 1.37 |
+| binarytrees | 518 ms | 348 ms | 786 ms | 0.66 |
+| fib | 140 ms | 107 ms | 109 ms | 1.28 |
+| mandelbrot | 238 ms | 198 ms | 190 ms | 1.25 |
+| nbody | 207 ms | 153 ms | 158 ms | 1.31 |
+| particles | 326 ms | 175 ms | 212 ms | 1.54 |
+| sieve | 224 ms | 217 ms | 167 ms | 1.34 |
+| sort | 570 ms | 716 ms | 474 ms | 1.20 |
+| strbuild | 218 ms | 212 ms | 206 ms | 1.06 |
+| wordfreq | 254 ms | 187 ms | 151 ms | 1.68 |
 
-Before the optimizations, arrays took 459 ms, nbody 328, particles 610 and
-mandelbrot 330. What is left: gcc vectorizes the array loops and inlines
-`fib`'s recursion; `sieve`'s inner loop is a `while`, which isn't versioned;
-binarytrees makes and frees millions of small lists with `malloc`, where the
-C backend gives each loop iteration a memory region; and the native runtime
-has one dict for every key type, so each wordfreq lookup goes through a
-switch on the key's kind.
+Before the sixteenth slice, binarytrees was 1.49× plain C (and 4× the C
+backend), sieve 1.83× and wordfreq 3.02×; before the fifteenth, arrays took
+459 ms, nbody 328, particles 610 and mandelbrot 330. What is left: gcc
+vectorizes the array loops and inlines `fib`'s recursion; the native runtime
+has one dict for every key type; and both backends still count references
+where an ownership analysis could prove them unneeded.
 ## Speed round (what helped, measured A/B)
 
 | Change | Effect |

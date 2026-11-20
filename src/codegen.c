@@ -2012,11 +2012,19 @@ static void gen_if(Gen *g, Stmt *s, int i) {
     }
 }
 
-/* Could running this allocate managed memory? (Calls might, so they count.) */
+/* Could running this allocate managed memory? (Calls might, so they count,
+   except calls to functions that quiet_fn, when set, knows allocate nothing.) */
+static bool (*quiet_fn)(FnDecl *fn);
+
 static bool expr_allocates(Expr *e) {
     if (!e) return false;
     switch (e->kind) {
     case EX_CALL:
+        if ((e->as.call.kind == CALL_FN || e->as.call.kind == CALL_METHOD) && quiet_fn && e->as.call.fn && quiet_fn(e->as.call.fn)) {
+            for (int i = 0; i < e->as.call.args.len; i++)
+                if (expr_allocates(e->as.call.args.items[i].value)) return true;
+            return expr_allocates(e->as.call.receiver);
+        }
         if (e->as.call.kind == CALL_BUILTIN) {
             switch (e->as.call.builtin) { /* these never allocate */
             case BI_LEN: case BI_ABS: case BI_MIN: case BI_MAX: case BI_CONTAINS: case BI_STARTS_WITH:
@@ -2054,7 +2062,7 @@ static bool expr_allocates(Expr *e) {
     }
 }
 
-static bool block_allocates(Block *b);
+bool block_allocates(Block *b);
 
 static bool stmt_allocates(Stmt *s) {
     if (s->except) return true;
@@ -2087,10 +2095,18 @@ static bool stmt_allocates(Stmt *s) {
     }
 }
 
-static bool block_allocates(Block *b) {
+bool block_allocates(Block *b) {
     for (int i = 0; i < b->len; i++)
         if (stmt_allocates(b->items[i])) return true;
     return false;
+}
+
+bool block_allocates_with(Block *b, bool (*quiet)(FnDecl *fn)) {
+    bool (*saved)(FnDecl *) = quiet_fn;
+    quiet_fn = quiet;
+    bool r = block_allocates(b);
+    quiet_fn = saved;
+    return r;
 }
 
 /* ---- lists written in a loop: check for sharing once, before the loop ----
@@ -3764,9 +3780,9 @@ static void emit_soa_helpers(Gen *g, Type *lt) {
     g->indent--;
     emit(g, "}");
     emit(g, "static inline int64_t %s__len(%s l) { return l.b ? l.b->len : 0; }", L, L);
-    emit(g, "static void %s__retain(%s *l) { if (l->b) l->b->rc++; }", L, L);
+    emit(g, "static void %s__retain(%s *l) { if (l->b) { MSR_RC_TICK(); l->b->rc++; } }", L, L);
     emit(g, "static void %s__release(%s *l) {", L, L);
-    emit(g, "    if (!l->b || --l->b->rc > 0) return;");
+    emit(g, "    if (!l->b) return; MSR_RC_TICK(); if (--l->b->rc > 0) return;");
     emit(g, "    msr_free(l->b);");
     emit(g, "    msr_live_bufs--;");
     emit(g, "}");
@@ -3930,11 +3946,11 @@ static void emit_list_helpers(Gen *g, Type *lt) {
     emit(g, "    return l;");
     emit(g, "}");
     emit(g, "static inline int64_t %s__len(%s l) { return l.b ? l.b->len : 0; }", L, L);
-    emit(g, "static void %s__retain(%s *l) { if (l->b) l->b->rc++; }", L, L);
+    emit(g, "static void %s__retain(%s *l) { if (l->b) { MSR_RC_TICK(); l->b->rc++; } }", L, L);
 
     emit(g, "static void %s__release(%s *l) {", L, L);
     g->indent++;
-    emit(g, "if (!l->b || --l->b->rc > 0) return;");
+    emit(g, "if (!l->b) return; MSR_RC_TICK(); if (--l->b->rc > 0) return;");
     if (managed) {
         emit(g, "for (int64_t i = 0; i < l->b->len; i++) {");
         g->indent++;
@@ -4139,10 +4155,10 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "    return d;");
     emit(g, "}");
     emit(g, "static int64_t %s__len(%s d) { return d.b ? d.b->len : 0; }", D, D);
-    emit(g, "static void %s__retain(%s *d) { if (d->b) d->b->rc++; }", D, D);
+    emit(g, "static void %s__retain(%s *d) { if (d->b) { MSR_RC_TICK(); d->b->rc++; } }", D, D);
     emit(g, "static void %s__release(%s *d) {", D, D);
     g->indent++;
-    emit(g, "if (!d->b || --d->b->rc > 0) return;");
+    emit(g, "if (!d->b) return; MSR_RC_TICK(); if (--d->b->rc > 0) return;");
     if (type_is_managed(kt) || type_is_managed(vt)) {
         emit(g, "for (int64_t i = 0; i < d->b->n; i++) {");
         g->indent++;

@@ -127,6 +127,11 @@ void msrn_fail_exit(void) { msr_fail_exit(msrn_err, 0); }
 void *msrn_raw_alloc(int64_t n, int64_t size, int64_t line) { return msr_raw_alloc(n, (size_t)size, (int)line); }
 void msrn_raw_free(void *p) { msr_raw_free(p); }
 
+/* a loop iteration's region (see msr_region_begin_budget): the loop's
+   allocations are pointer bumps, freed together when the iteration ends */
+void msrn_region_begin(void) { msr_region_begin_budget(262144); }
+void msrn_region_end(void) { msr_region_end(); }
+
 /* for c in s: the next character after byte offset `off` goes to *c (the old
    one is released); returns the next offset, or -1 at the end */
 int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
@@ -362,6 +367,8 @@ static void nl_reserve(NL **l, int64_t kind, int64_t extra) {
 }
 
 void msrn_list_reserve(NL **l, int64_t kind, int64_t n) { nl_reserve(l, kind, n); }
+/* [a, b, c]: an empty buffer with room for exactly n (the caller fills it) */
+void msrn_list_new(NL **out, int64_t kind, int64_t n) { *out = nl_alloc(kind, n); }
 
 /* append: returns the new element's slot, for the caller to fill (owned) */
 void *msrn_list_push(NL **l, int64_t kind) {
@@ -696,21 +703,37 @@ void msrn_dict_release(ND **d) {
     msr_live_bufs--;
 }
 
+/* Keys compared: text and whole numbers (most dicts' keys) without going
+   through the generic comparison. */
+static inline bool nd_key_eq(int64_t kk, const void *a, const void *b) {
+    if (kk == EK_TXT) {
+        const T *x = a, *y = b;
+        if (x->len != y->len) return false;
+        if (x->ptr == y->ptr) return true;
+        for (int64_t i = 0; i < x->len; i++)
+            if (x->ptr[i] != y->ptr[i]) return false;
+        return true;
+    }
+    if (kk == EK_INT) return *(const int64_t *)a == *(const int64_t *)b;
+    return ev_eq(kk, a, b);
+}
+
 static int64_t nd_find_h(ND *b, const void *k, uint64_t h) {
     uint64_t mask = (uint64_t)b->icap - 1, tag = h & 0xFFFFFFFF00000000ull;
+    int64_t kk = b->kk;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint64_t s = b->index[i];
         if (s == 0) return -1;
         if ((s & 0xFFFFFFFF00000000ull) == tag && (uint32_t)s >= 2) {
             int64_t x = (int64_t)(uint32_t)s - 2;
-            if (ev_eq(b->kk, ND_KEY(b, x), k)) return b->last = x;
+            if (nd_key_eq(kk, ND_KEY(b, x), k)) return b->last = x;
         }
     }
 }
 
 static int64_t nd_find(ND *b, const void *k) {
     if (!b) return -1;
-    if (b->last >= 0 && b->last < b->n && ND_ALIVE(b, b->last) && ev_eq(b->kk, ND_KEY(b, b->last), k)) return b->last;
+    if (b->last >= 0 && b->last < b->n && ND_ALIVE(b, b->last) && nd_key_eq(b->kk, ND_KEY(b, b->last), k)) return b->last;
     return nd_find_h(b, k, nd_hash(b, k));
 }
 
@@ -774,12 +797,12 @@ static void nd_unique(ND **d) {
 /* d[k] = v: the value's slot, for the caller to fill (owned). An existing
    value is released first; a new key is copied in (+1). */
 void *msrn_dict_put(ND **d, const void *k, int64_t kk, int64_t vk) {
-    nd_unique(d);
+    if (*d && (*d)->rc != 1) nd_unique(d);
     if (!*d) *d = nd_alloc(kk, vk, 4);
     ND *b = *d;
     int64_t x = nd_find(b, k);
     if (x >= 0) {
-        ev_release(b->vk, ND_VAL(b, x));
+        if (ek_rc(vk)) ev_release(vk, ND_VAL(b, x));
         return ND_VAL(b, x);
     }
     if (b->n == b->cap) {
