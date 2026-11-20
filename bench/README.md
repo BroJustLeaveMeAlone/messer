@@ -147,6 +147,7 @@ Where it shows in time (release builds, best of 5, old = before these steps):
 |---|---:|---:|
 | 3 M lookups `"{x},{y}" in d` in a loop that also appends to a list (no region) | 645 → 501 ms | 2,101 → 574 ms |
 | 5 M passes of `for d in [-1, 0, 1, 2]` | 102 → 26 ms | 374 → 74 ms |
+| 3 M passes of `near = [i - 1, i, i + 1]`, a loop over it, and `txt(i % 100) + "x" == ...` (seventh step: lists of numbers, `+` and `txt(x)` on the stack) | 1,096 → 199 ms | 911 → 420 ms |
 
 Loops whose iterations keep nothing already allocate from a region (a pointer
 bump), so text built there costs about the same either way; the benchmarks

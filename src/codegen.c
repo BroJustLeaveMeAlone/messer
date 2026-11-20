@@ -463,9 +463,32 @@ static const char *gen_take(Gen *g, Local *l, Expr *init) {
     return v;
 }
 
+/* --explain: why the ownership pass (own.c) left l with a reference of its own. */
+static void explain_why(Gen *g, Local *l, int line) {
+    switch (l->why) {
+    case WHY_LAMBDA_DEFER:
+        note(g, line, "'%s' has its own reference: a defer or a lambda uses it", l->name);
+        break;
+    case WHY_SOURCE_WRITTEN:
+        note(g, line, "'%s' has its own reference instead of borrowing: '%s' changes at line %d while '%s' is in use", l->name, l->why_name,
+             l->why_line, l->name);
+        break;
+    case WHY_SOURCE_MOVED:
+        note(g, line, "'%s' has its own reference instead of borrowing: '%s' may be moved at line %d while '%s' is in use", l->name,
+             l->why_name, l->why_line, l->name);
+        break;
+    case WHY_KEPT_USE:
+        note(g, line, "'%s' is built on the heap, not the stack: line %d keeps it (stores, returns or passes it on)", l->name, l->why_line);
+        break;
+    case WHY_CAPTURED: note(g, line, "'%s' is built on the heap, not the stack: a lambda captures it", l->name); break;
+    case WHY_IN_DEFER: note(g, line, "'%s' is built on the heap, not the stack: a defer uses it", l->name); break;
+    default: break;
+    }
+}
 static const char *gen_init(Gen *g, Local *l, Expr *init, bool *owns) {
     *owns = type_is_managed(l->type);
     if (!*owns) return gen_expr(g, init).code;
+    if (explaining(g) && l->why && !l->borrowed && !init->stack) explain_why(g, l, init->line);
     if (l->take) return gen_take(g, l, init);
     if (!l->borrowed) return gen_owned(g, init);
     CVal v = gen_expr(g, init);
@@ -1006,6 +1029,29 @@ static CVal gen_variant(Gen *g, Expr *e) {
                  true);
 }
 
+/* A text builder in a stack area, for text own.c found is only read
+   (Expr.stack); finished with msr_sb_finish_on. */
+static const char *stack_sb(Gen *g, int line) {
+    const char *sb = new_tmp(g), *area = new_tmp(g);
+    emit(g, "_Alignas(8) char %s[sizeof(msr_strbuf) + %d];", area, OWN_STACK_TXT);
+    emit(g, "msr_sb %s = msr_sb_on(%s, sizeof %s);", sb, area, area);
+    if (explaining(g)) {
+        g->notes->stack_txts++;
+        note(g, line, "text only read here: built on the stack, no allocation");
+    }
+    return sb;
+}
+
+static CVal gen_to_txt(Gen *g, Expr *arg);
+
+static CVal gen_to_txt_on(Gen *g, Expr *e, Expr *arg) {
+    if (!e->stack || arg->type->kind == TY_TXT) return gen_to_txt(g, arg);
+    CVal v = gen_expr(g, arg);
+    const char *sb = stack_sb(g, e->line);
+    gen_append(g, F("&%s", sb), v.code, arg->type, NULL, false);
+    return hoist(g, &type_txt, F("msr_sb_finish_on(&%s)", sb), true);
+}
+
 static CVal gen_to_txt(Gen *g, Expr *arg) {
     CVal v = gen_expr(g, arg);
     if (arg->type->kind == TY_TXT) {
@@ -1026,7 +1072,7 @@ static CVal gen_to_txt(Gen *g, Expr *arg) {
 static CVal gen_convert(Gen *g, Expr *e) {
     Type *to = e->as.call.conv;
     Expr *arg = e->as.call.args.items[0].value;
-    if (to->kind == TY_TXT) return gen_to_txt(g, arg);
+    if (to->kind == TY_TXT) return gen_to_txt_on(g, e, arg);
     if (to->kind == TY_ERRVAL) return gen_expr(g, arg); /* Error("msg") holds the message */
     Type *from = arg->type;
     CVal v = gen_expr(g, arg);
@@ -1531,15 +1577,9 @@ static CVal gen_interp(Gen *g, Expr *e) {
     for (int i = 0; i < n; i++) exprs[i] = e->as.interp.parts.items[i].expr;
     gen_args(g, exprs, n, vals, false, NULL);
     const char *sb = new_tmp(g);
-    bool stack = e->as.interp.stack;
+    bool stack = e->stack;
     if (stack) { /* own.c: only read, so built in a stack area (the heap only when it's long) */
-        const char *area = new_tmp(g);
-        emit(g, "_Alignas(8) char %s[sizeof(msr_strbuf) + %d];", area, OWN_STACK_TXT);
-        emit(g, "msr_sb %s = msr_sb_on(%s, sizeof %s);", sb, area, area);
-        if (explaining(g)) {
-            g->notes->stack_txts++;
-            note(g, e->line, "text only read here: built on the stack, no allocation");
-        }
+        sb = stack_sb(g, e->line);
     } else {
         emit(g, "msr_sb %s = msr_sb_new();", sb);
     }
@@ -1723,6 +1763,12 @@ static CVal gen_expr(Gen *g, Expr *e) {
             return val(op == TOK_EQEQ ? eq : F("(!%s)", eq), false);
         }
         Type *rt = (op == TOK_SHL || op == TOK_SHR) ? r->type : ot;
+        if (ot->kind == TY_TXT && op == TOK_PLUS && e->stack && e->type->kind == TY_TXT) { /* own.c: only read */
+            const char *sb = stack_sb(g, e->line);
+            emit(g, "msr_sb_txt(&%s, %s);", sb, lv.code);
+            emit(g, "msr_sb_txt(&%s, %s);", sb, rv.code);
+            return hoist(g, &type_txt, F("msr_sb_finish_on(&%s)", sb), true);
+        }
         const char *code = binop(g, op, ot, cast(g, lv.code, l->type, ot), cast(g, rv.code, r->type, rt), e->line);
         if (ot->kind == TY_TXT && op == TOK_PLUS) return hoist(g, &type_txt, code, true);
         return val(code, false);
@@ -1806,6 +1852,22 @@ static CVal gen_expr(Gen *g, Expr *e) {
         if (n == 0) return val(F("((%s){NULL})", list_name(g, lt)), true);
         const char *ln = list_name(g, lt);
         const char *t = new_tmp(g);
+        if (e->stack) { /* own.c: numbers only read: the buffer is on the stack, with a count that never reaches 1 */
+            const char *k = new_tmp(g);
+            emit(g, "struct { int64_t rc, len, cap; %s data[%d]; } %s;", ctype(g, lt->elem), n, k);
+            emit(g, "%s.rc = %s; %s.len = %d; %s.cap = %d;", k, OWN_STATIC_RC, k, n, k, n);
+            Expr **items = e->as.list.items.items;
+            CVal *vals = arena_alloc(g->arena, sizeof(CVal) * (size_t)(n + 1));
+            gen_args(g, items, n, vals, false, NULL);
+            for (int i = 0; i < n; i++) emit(g, "%s.data[%d] = %s;", k, i, cast(g, vals[i].code, items[i]->type, lt->elem));
+            emit(g, "%s %s = { (struct %s_buf *)&%s };", ln, t, ln, k);
+            if (explaining(g)) {
+                g->notes->stack_txts++;
+                note(g, e->line, "list only read here: built on the stack, no allocation");
+            }
+            CVal r = {t, true, false};
+            return r;
+        }
         if (own_const_list(e)) { /* own.c: built once, as static data that's never freed */
             StrBuf init = {0};
             for (int i = 0; i < n; i++) {
@@ -4512,7 +4574,7 @@ static void write_report(struct NoteList *nl, const CodegenOptions *opts) {
     StrBuf *r = opts->explain;
     qsort(nl->items.items, (size_t)nl->items.len, sizeof(Note), cmp_note);
     for (int i = 0; i < nl->items.len; i++) sb_printf(r, "%s\n", nl->items.items[i].text);
-    sb_printf(r, "\nsummary: %d moved, %d borrowed, %d shared, %d texts on the stack, %d boxed, %d closures, %d vtable calls, %d loops with regions; integer overflow checks %s\n",
+    sb_printf(r, "\nsummary: %d moved, %d borrowed, %d shared, %d on the stack, %d boxed, %d closures, %d vtable calls, %d loops with regions; integer overflow checks %s\n",
               nl->moves, nl->borrows, nl->shares, nl->stack_txts, nl->boxes, nl->closures, nl->vcalls, nl->regions,
               opts->overflow_checks ? "on (use --release to turn them off)" : "off (--release)");
 }
@@ -4664,8 +4726,16 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
         FnDecl *fn = fn_value_at(i);
         StrBuf args = {0};
         for (int k = 0; k < fn->params.len; k++) sb_printf(&args, "%s%s", k ? ", " : "", local_name(g, fn->params.items[k].local));
-        emit(g, "static %s thunk__%s(%s) { (void)envp; %s%s(%s); }", ctype(g, fn->ret), fn_name(g, fn),
-             closure_params(g, &fn->params, true), fn->ret->kind == TY_VOID ? "" : "return ", fn_name(g, fn), sb_cstr(&args));
+        emit(g, "static %s thunk__%s(%s) {", ctype(g, fn->ret), fn_name(g, fn), closure_params(g, &fn->params, true));
+        g->indent++;
+        emit(g, "(void)envp;");
+        for (int k = 0; k < fn->params.len; k++) { /* a kept parameter (own.c) is passed owned: callers through a value lend it */
+            Local *p = fn->params.items[k].local;
+            if (p && p->sink) emit_retain(g, p->type, local_name(g, p));
+        }
+        emit(g, "%s%s(%s);", fn->ret->kind == TY_VOID ? "" : "return ", fn_name(g, fn), sb_cstr(&args));
+        g->indent--;
+        emit(g, "}");
         sb_free(&args);
     }
 

@@ -21,6 +21,8 @@ typedef struct EnumDecl EnumDecl;
 typedef struct IfaceDecl IfaceDecl;
 typedef struct ModuleInfo ModuleInfo;
 typedef struct Local Local;
+/* Local.why: why the ownership pass couldn't avoid a reference (--explain) */
+enum { WHY_NONE, WHY_LAMBDA_DEFER, WHY_SOURCE_WRITTEN, WHY_SOURCE_MOVED, WHY_KEPT_USE, WHY_CAPTURED, WHY_IN_DEFER };
 
 typedef Vec(Expr *) ExprList;
 typedef Vec(Stmt *) Block;
@@ -116,6 +118,11 @@ struct Local {
     bool sink;     /* a parameter the function keeps (stores or returns): callers pass it owned */
     bool take;     /* var x = place ... place = x: x takes the value out (leaving it empty) and puts it back */
     bool reads_only; /* a txt parameter the function only reads (prints, compares, looks up): stack text may be passed */
+    /* own.c, for --explain: why it holds a reference of its own (WHY_*), and
+       the variable and line responsible */
+    int why;
+    const char *why_name;
+    int why_line;
 };
 
 /* ------------------------------------------------------------------ */
@@ -254,6 +261,8 @@ struct Expr {
     ExprKind kind;
     int line, col;
     Type *type; /* set by the checker */
+    bool stack; /* own.c: a text or list only read, never kept: built on the stack */
+    int slot;   /* native: where in the frame (own_stack_layout: bytes below the areas' base) */
     union {
         struct {
             uint64_t value;
@@ -268,8 +277,6 @@ struct Expr {
         } str;
         struct {
             Vec(InterpPart) parts;
-            bool stack; /* own.c: only read, never kept: built on the stack (heap only when long) */
-            int slot;   /* native: which of the function's stack text areas */
         } interp;
         struct {
             const char *name; /* interned */

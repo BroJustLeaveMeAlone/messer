@@ -5,6 +5,20 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- `messer explain` says why a variable kept a reference of its own: which
+  variable changes (or may move) at which line while it's in use, or which
+  line keeps text that could otherwise be on the stack. Functions used as
+  values now hand over kept parameters too (calls through the value go
+  through a wrapper that lends).
+
+- More values on the stack: text made by `a + b` or `txt(x)` and lists of
+  numbers like `[i - 1, i, i + 1]` that are only read (looped over, indexed,
+  summed, compared, passed to a function that only reads them) no longer
+  use the heap. Native code gives each its own area in the frame. A loop
+  building such a list and text 3 M times: 1,096 → 199 ms (C), 911 → 420 ms
+  (native). Fixed natively: text built on the stack inside a loop with a
+  memory region could be overwritten after the region ended.
+
 - Fewer reference counts again, found by recording where each remaining one
   comes from (`-DMSR_COUNT_RC_SITES`). A variable's last use on its branch now
   moves it (`if key in d: ... else: d[key] = v` hands the key to the dict, and

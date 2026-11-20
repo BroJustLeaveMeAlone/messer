@@ -65,7 +65,7 @@ void msrn_finish(T *out) {
 }
 /* Text that's only read (own.c): copied into the function's stack area of
    cap bytes, as a txt with no counted buffer; the buffer keeps its memory
-   for the next text. Longer text finishes on the heap as usual. */
+   for the next text (heap memory only: a region frees its own). Longer text finishes on the heap as usual. */
 void msrn_finish_on(T *out, char *area, int64_t cap) {
     int64_t n = msrn_line.len;
     if (n >= cap) {
@@ -77,6 +77,7 @@ void msrn_finish_on(T *out, char *area, int64_t cap) {
     T t = {area, n, NULL};
     *out = t;
     msrn_line.len = 0;
+    if (msrn_line.b && ((msr_hdr *)msrn_line.b - 1)->in_region) msrn_line = msr_sb_new(); /* region memory: freed with its region, so not kept */
 }
 
 void msrn_txt_concat(T *out, const T *a, const T *b) { *out = msr_txt_concat(*a, *b); }

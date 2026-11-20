@@ -311,6 +311,65 @@ fn pick(flag: bool) -> list[txt]:
         out.append(s)
     return out
 print(pick(true), pick(false))
+# 13. more on the stack: a + b, txt(x), lists of numbers; inside loops that
+# get a region per pass (the text builder must not keep region memory)
+fn digit2(c: txt) -> int!:
+    for d in 0..10:
+        if txt(d) == c:
+            return d
+    raise "not a digit: " + c
+fn parse2(s: txt) -> int!:
+    var n = 0
+    for c in s:
+        n = n * 10 + (try digit2(c))
+    return n
+fn total2(xs: list[int]) -> int:
+    var s = 0
+    for x in xs:
+        s += x
+    return s
+fn keep2b(xs: list[int]) -> list[list[int]]:
+    return [xs]
+fn stacked(n: int) -> int:
+    var acc = 0
+    var seen: dict[txt, int] = {"a1": 1}
+    for i in 0..n:
+        for d in [i - 1, i, i + 1]:
+            acc += d
+        near = [i * 2, i * 3]
+        acc += near[0] + len(near) + sum(near) + total2(near)
+        if i in [n - 1, n - 2]:
+            acc += 1
+        if "a" + txt(i) in seen:
+            acc += 100
+        name = "n" + txt(i)
+        if name == "n3" or len(txt(i * 1.5)) > 3:
+            acc += 1000
+        print(txt(i) + "|" + name, [i, i + 1] + [0])
+    print(keep2b([n, n]), [n, n] == [n, n])
+    return acc
+p2 = parse2("88") except e: -1
+p3 = parse2("8x") except e: -2
+print("ok {p2} {p3}", stacked(4))
+# 14. functions with kept parameters used as values (a thunk lends them)
+struct Box:
+    items: list[txt]
+fn wrapb(name: txt, tags: list[txt]) -> Box:
+    return Box(tags + [name])
+fn labelb(s: txt, n: int, x: float, d: dict[txt, int], b: Box) -> txt:
+    return s
+fn manyb(a: int, b: int, c: int, d: int, s: txt) -> list[txt]:
+    return [s]
+fw = wrapb
+gl = labelb
+hm = manyb
+nmb = "n1"
+tg = ["t"]
+print(fw(nmb, tg), nmb, tg, wrapb("direct", []))
+print(gl("kept", 2, 1.5, {"a": 1}, Box(["z"])), hm(1, 2, 3, 4, "fifth"))
+fws = [wrapb, wrapb]
+for kk in 0..2:
+    print(fws[kk]("v{kk}", ["w"]).items)
 # expect: a ["z", "b", "c"]
 # expect: b 4
 # expect: c changed
@@ -363,3 +422,13 @@ print(pick(true), pick(false))
 # expect: 6 [1, 2, 3] [2, 4, 6]
 # expect: {} x
 # expect: ["vtrue"] ["vfalse?", "vfalse"]
+# expect: 0|n0 [0, 1, 0]
+# expect: 1|n1 [1, 2, 0]
+# expect: 2|n2 [2, 3, 0]
+# expect: 3|n3 [3, 4, 0]
+# expect: [[4, 4]] true
+# expect: ok 88 -2 1200
+# expect: Box(items=["t", "n1"]) n1 ["t"] Box(items=["direct"])
+# expect: kept ["fifth"]
+# expect: ["w", "v0"]
+# expect: ["w", "v1"]

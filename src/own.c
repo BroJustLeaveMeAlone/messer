@@ -351,23 +351,39 @@ static void try_borrow(Own *o, Block *b, int i, Local *l, Expr *init) {
     for (int k = i + 1; k < b->len; k++) {
         Uses u = {l, 0, 0, false, false};
         u_stmt(&u, b->items[k]);
-        if (u.bad) return;
+        if (u.bad) {
+            l->why = WHY_LAMBDA_DEFER;
+            return;
+        }
         if (u.count) last = k;
     }
     Writes w = {self ? NULL : r, self, false};
     w_expr(&w, init);
-    for (int k = i + 1; k <= last && !w.found; k++) w_stmt(&w, b->items[k]);
-    if (w.found) return;
+    int k = i + 1;
+    for (; k <= last && !w.found; k++) w_stmt(&w, b->items[k]);
+    if (w.found) {
+        l->why = WHY_SOURCE_WRITTEN;
+        l->why_name = self ? "self" : r->name;
+        l->why_line = k - 1 > i ? b->items[k - 1]->line : init->line;
+        return;
+    }
     /* r may not be moved while l is in use (into a variable that might die
        before l's last use); a move of r here, as in q = p at p's last use,
        is free anyway */
     if (r) {
         Uses ru = {r, 0, 0, false, false};
         u_expr(&ru, init);
-        for (int k = i + 1; k <= last && !ru.moves; k++) u_stmt(&ru, b->items[k]);
-        if (ru.moves) return;
+        int m = i + 1;
+        for (; m <= last && !ru.moves; m++) u_stmt(&ru, b->items[m]);
+        if (ru.moves) {
+            l->why = WHY_SOURCE_MOVED;
+            l->why_name = r->name;
+            l->why_line = m - 1 > i ? b->items[m - 1]->line : init->line;
+            return;
+        }
     }
     l->borrowed = true;
+    l->why = WHY_NONE;
 }
 
 static void own_block(Own *o, Block *b);
@@ -912,9 +928,8 @@ static bool iface_method(FnDecl *fn) {
     return false;
 }
 
-static bool plain_fn(FnDecl *fn) {
-    return fn && !fn->is_extern && !fn->is_lambda && !fn->as_value && !fn->is_generic && !fn->is_script &&
-           (!fn->owner || !iface_method(fn));
+static bool plain_fn(FnDecl *fn) { /* used as a value too: the value calls a thunk that lends (codegen, native) */
+    return fn && !fn->is_extern && !fn->is_lambda && !fn->is_generic && !fn->is_script && (!fn->owner || !iface_method(fn));
 }
 
 /* Is e, read at p's last use, stored there (so an owned p would move)? */
@@ -1284,8 +1299,31 @@ typedef struct {
     ExprVec targets; /* assignment targets: d[k] = v keeps k */
     StmtVec lets;    /* k = "..." */
     StmtVec defers;
+    StmtVec fors;    /* for x in <iter>: reading a list of numbers */
     bool captured;
+    ExprVec read;    /* uses of l found reading (for --explain: the first that doesn't) */
+    Expr *keeps;     /* the first use of l that doesn't only read it */
 } Stk;
+
+static bool scalar_type(Type *t) { return t && (t->kind == TY_INT || t->kind == TY_FLOAT || t->kind == TY_BOOL); }
+static bool num_list(Type *t) { return t && t->kind == TY_LIST && scalar_type(t->elem); }
+
+/* What can live on the stack when it's only read: text being built (an
+   interpolation, a + b, txt(x) of a non-text) and lists of numbers or bools
+   being built ([a, b, c] that isn't constant: those are static data). */
+static bool stack_candidate(Expr *e) {
+    if (!e || !e->type) return false;
+    switch (e->kind) {
+    case EX_INTERP: return e->type->kind == TY_TXT;
+    case EX_BINARY: return e->type->kind == TY_TXT && e->as.binary.op == TOK_PLUS;
+    case EX_CALL:
+        return e->type->kind == TY_TXT && e->as.call.kind == CALL_CONVERT && e->as.call.args.len == 1 &&
+               e->as.call.args.items[0].value->type && e->as.call.args.items[0].value->type->kind != TY_TXT &&
+               e->as.call.args.items[0].value->type->kind != TY_ERRVAL;
+    case EX_LIST: return num_list(e->type) && e->as.list.items.len > 0 && !own_const_list(e);
+    default: return false;
+    }
+}
 
 static bool callee_reads(Expr *call, int i) {
     CallKind ck = call->as.call.kind;
@@ -1310,6 +1348,7 @@ static bool reads_child(Stk *st, Expr *p, Expr *c) {
             if (b == BI_PRINT || b == BI_LEN) return true;
             if (b == BI_CONTAINS || b == BI_STARTS_WITH || b == BI_ENDS_WITH) return true;
             if (b == BI_GET) return p->as.call.args.len > 0 && c == p->as.call.args.items[0].value;
+            if (b == BI_SUM) return num_list(c->type);
             return false;
         }
         for (int i = 0; i < p->as.call.args.len; i++)
@@ -1319,10 +1358,14 @@ static bool reads_child(Stk *st, Expr *p, Expr *c) {
     case EX_BINARY:
         switch (p->as.binary.op) {
         case TOK_EQEQ: case TOK_BANGEQ: case TOK_LT: case TOK_LE: case TOK_GT: case TOK_GE: case TOK_IN: return true;
+        case TOK_PLUS: /* text built on the stack copies its parts; a + b of lists copies the numbers */
+            return (p->type && p->type->kind == TY_TXT && p->stack) || num_list(c->type);
         default: return false;
         }
     case EX_INDEX:
-        return c == p->as.index.index && p->as.index.object->type && p->as.index.object->type->kind == TY_DICT && !is_target(st, p);
+        if (is_target(st, p)) return false;
+        if (c == p->as.index.index) return p->as.index.object->type && p->as.index.object->type->kind == TY_DICT;
+        return c == p->as.index.object && num_list(c->type) && p->as.index.index->kind != EX_RANGE; /* xs[i]: a number */
     case EX_INTERP: return true;
     default: return false;
     }
@@ -1343,7 +1386,10 @@ static void each_child(Stk *st, Expr *p, ChildFn f) {
         f(st, p, p->as.binary.left);
         f(st, p, p->as.binary.right);
         break;
-    case EX_INDEX: f(st, p, p->as.index.index); break;
+    case EX_INDEX:
+        f(st, p, p->as.index.object);
+        f(st, p, p->as.index.index);
+        break;
     case EX_INTERP:
         for (int i = 0; i < p->as.interp.parts.len; i++)
             if (p->as.interp.parts.items[i].expr) f(st, p, p->as.interp.parts.items[i].expr);
@@ -1358,26 +1404,35 @@ static void stk_collect(Stmt *s, void *ctx) {
     Stk *st = ctx;
     if (s->kind == ST_ASSIGN) {
         vec_push(&st->targets, s->as.assign.target);
-        if (s->as.assign.declares && s->as.assign.op == TOK_EQ && s->as.assign.value->kind == EX_INTERP) vec_push(&st->lets, s);
+        if (s->as.assign.declares && s->as.assign.op == TOK_EQ && stack_candidate(s->as.assign.value)) vec_push(&st->lets, s);
     } else if (s->kind == ST_DEFER) vec_push(&st->defers, s);
-    else if (s->kind == ST_LET && s->as.let.local && s->as.let.init && s->as.let.init->kind == EX_INTERP) vec_push(&st->lets, s);
+    else if (s->kind == ST_FOR && s->as.for_.iter && num_list(s->as.for_.iter->type)) vec_push(&st->fors, s);
+    else if (s->kind == ST_LET && s->as.let.local && stack_candidate(s->as.let.init)) vec_push(&st->lets, s);
 }
 
 static void stk_none(Expr *e, void *ctx) { (void)e, (void)ctx; }
 
 static void mark_tmp_child(Stk *st, Expr *p, Expr *c) {
-    if (c && c->kind == EX_INTERP && is_txt_type(c->type) && reads_child(st, p, c)) c->as.interp.stack = true;
+    if (stack_candidate(c) && reads_child(st, p, c)) c->stack = true;
 }
 
 static void mark_tmp(Expr *e, void *ctx) { each_child(ctx, e, mark_tmp_child); }
 
 static void count_child(Stk *st, Expr *p, Expr *c) {
-    if (c && c->kind == EX_NAME && c->as.name.ref == REF_LOCAL && c->as.name.local == st->l && reads_child(st, p, c)) st->reads++;
+    if (c && c->kind == EX_NAME && c->as.name.ref == REF_LOCAL && c->as.name.local == st->l && reads_child(st, p, c)) {
+        st->reads++;
+        vec_push(&st->read, c);
+    }
 }
 
 static void count_uses(Expr *e, void *ctx) {
     Stk *st = ctx;
-    if (e->kind == EX_NAME && e->as.name.ref == REF_LOCAL && e->as.name.local == st->l) st->uses++;
+    if (e->kind == EX_NAME && e->as.name.ref == REF_LOCAL && e->as.name.local == st->l) {
+        st->uses++;
+        bool read = false;
+        for (int i = 0; i < st->read.len && !read; i++) read = st->read.items[i] == e;
+        if (!read && !st->keeps) st->keeps = e;
+    }
     if (e->kind == EX_LAMBDA)
         for (int i = 0; i < e->as.lambda.captures.len; i++)
             if (e->as.lambda.captures.items[i] == st->l) st->captured = true;
@@ -1385,16 +1440,28 @@ static void count_uses(Expr *e, void *ctx) {
 }
 
 /* Does every use of l (in body) only read it? */
-static bool only_read(Stk *st, Local *l, Block *body, bool defers_ok, int decls) {
+static bool only_read(Stk *st, Local *l, Block *body, bool defers_ok, int decls, Expr *decl) {
     st->l = l;
     st->uses = st->reads = 0;
     st->captured = false;
+    st->keeps = NULL;
+    st->read.len = 0;
+    if (decl) vec_push(&st->read, decl); /* x = ... names x to declare it */
+    for (int i = 0; i < st->fors.len; i++) vec_push(&st->read, st->fors.items[i]->as.for_.iter);
     each_block(body, count_uses, st);
+    for (int i = 0; i < st->fors.len; i++) { /* for x in l: reads a list of numbers */
+        Expr *it = st->fors.items[i]->as.for_.iter;
+        if (it->kind == EX_NAME && it->as.name.ref == REF_LOCAL && it->as.name.local == l) st->reads++;
+    }
     bool ok = !st->captured && st->uses - decls == st->reads; /* x = "..." names x once to declare it */
     if (ok && !defers_ok) {
         st->uses = 0;
         for (int i = 0; i < st->defers.len; i++) each_block(&st->defers.items[i]->as.defer.body, count_uses, st);
         ok = st->uses == 0;
+        if (!ok) l->why = WHY_IN_DEFER;
+    } else if (!ok) {
+        l->why = st->captured ? WHY_CAPTURED : st->keeps ? WHY_KEPT_USE : WHY_NONE;
+        l->why_line = st->keeps ? st->keeps->line : 0;
     }
     st->l = NULL;
     return ok;
@@ -1404,6 +1471,8 @@ static void stk_free(Stk *st) {
     vec_free(&st->targets);
     vec_free(&st->lets);
     vec_free(&st->defers);
+    vec_free(&st->fors);
+    vec_free(&st->read);
 }
 
 static void stk_scan(Stk *st, Block *body) {
@@ -1424,12 +1493,12 @@ static void reads_only_params(FnList *all) {
             bool scanned = false;
             for (int k = 0; k < fn->params.len; k++) {
                 Local *p = fn->params.items[k].local;
-                if (!p || p->reads_only || p->sink || p->is_var || fn->params.items[k].is_var || !is_txt_type(p->type)) continue;
+                if (!p || p->reads_only || p->sink || p->is_var || fn->params.items[k].is_var || !(is_txt_type(p->type) || num_list(p->type))) continue;
                 if (!scanned) {
                     stk_scan(&st, &fn->body);
                     scanned = true;
                 }
-                if (only_read(&st, p, &fn->body, true, 0)) {
+                if (only_read(&st, p, &fn->body, true, 0, NULL)) {
                     p->reads_only = true;
                     changed = true;
                 }
@@ -1443,13 +1512,17 @@ static void stack_text(FnDecl *fn) {
     Stk st = {0};
     stk_scan(&st, &fn->body);
     each_block(&fn->body, mark_tmp, &st);
+    for (int i = 0; i < st.fors.len; i++) { /* for x in [a, b, c] */
+        Expr *it = st.fors.items[i]->as.for_.iter;
+        if (stack_candidate(it)) it->stack = true;
+    }
     for (int i = 0; i < st.lets.len; i++) {
         Stmt *s = st.lets.items[i];
         bool decl = s->kind == ST_ASSIGN;
         Local *l = decl ? s->as.assign.declares : s->as.let.local;
         Expr *init = decl ? s->as.assign.value : s->as.let.init;
-        if (l->is_var || !is_txt_type(l->type) || !is_txt_type(init->type)) continue;
-        if (only_read(&st, l, &fn->body, false, decl ? 1 : 0)) init->as.interp.stack = true;
+        if (l->is_var || l->type != init->type) continue;
+        if (only_read(&st, l, &fn->body, false, decl ? 1 : 0, decl ? s->as.assign.target : NULL)) init->stack = true;
     }
     stk_free(&st);
 }
@@ -1509,9 +1582,14 @@ static void slot_kids(Expr *e, int *n) {
     }
 }
 
+static int (*slot_size)(Expr *e);
+
 static void slot_expr(Expr *e, int *n) {
     if (!e) return;
-    if (e->kind == EX_INTERP && e->as.interp.stack) e->as.interp.slot = (*n)++;
+    if (e->stack) {
+        *n += (slot_size(e) + 7) & ~7;
+        e->slot = *n;
+    }
     slot_kids(e, n);
 }
 
@@ -1564,8 +1642,9 @@ static void slot_block(Block *b, int *n) {
     for (int i = 0; i < b->len; i++) slot_stmt(b->items[i], n);
 }
 
-int own_stack_slots(FnDecl *fn) {
+int own_stack_layout(FnDecl *fn, int (*size)(Expr *e)) {
     int n = 0;
+    slot_size = size;
     slot_block(&fn->body, &n);
     return n;
 }

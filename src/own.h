@@ -42,9 +42,10 @@ int own_count_uses(Local *l, Expr *e);
 bool own_const_list(Expr *e);
 /* One of its items: the value of an int / bool (iv) or float (fv). */
 bool own_const_item(Expr *x, Type *t, int64_t *iv, double *fv);
-/* Numbers the function's stack text (Expr.as.interp.slot, lambdas
-   excluded); returns how many. */
-int own_stack_slots(FnDecl *fn);
+/* Lays out the function's stack text and lists (lambdas excluded): each
+   gets size(e) bytes (rounded to 8), Expr.slot = the end of its area in bytes
+   from the areas' base; returns the bytes needed. */
+int own_stack_layout(FnDecl *fn, int (*size)(Expr *e));
 /* Bytes of a stack text area: longer text goes to the heap. */
 #define OWN_STACK_TXT 120
 /* The count a static list starts with: it never comes down to 1. */

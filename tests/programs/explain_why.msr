@@ -1,0 +1,23 @@
+# --explain says why a variable kept a reference of its own (own.c: Local.why).
+struct P:
+    name: txt
+fn f(n: int) -> int:
+    var p = P("ann")
+    nm = p.name
+    p.name = "bob"
+    print(nm)
+    var keep: list[txt] = []
+    key = "k{n}"
+    print(key)
+    keep.append(key)
+    tag = "t{n}"
+    g = fn() => tag
+    print(g())
+    return len(keep)
+print(f(3))# expect: ann
+# expect: k3
+# expect: t3
+# expect: 1
+# expect-explain: explain_why.msr:6: 'nm' has its own reference instead of borrowing: 'p' changes at line 7 while 'nm' is in use
+# expect-explain: explain_why.msr:10: 'key' is built on the heap, not the stack: line 12 keeps it (stores, returns or passes it on)
+# expect-explain: explain_why.msr:13: 'tag' is built on the heap, not the stack: a lambda captures it

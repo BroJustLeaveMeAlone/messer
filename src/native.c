@@ -157,7 +157,7 @@ typedef struct {
     FnDecl *fn;
     Vec(Home) homes;
     int locals_top; /* bytes below rbp for saved registers and local slots */
-    int stk_base;   /* stack text areas (own.c): area k ends at rbp-(stk_base + (k+1)*OWN_STACK_TXT) */
+    int stk_base;   /* stack text and list areas (own.c): one ends at rbp-(stk_base + Expr.slot) */
     int tmp, tmp_max;
     int stack_args;
     bool unsafe;
@@ -2239,6 +2239,12 @@ static int fn_index(N *g, FnDecl *fn) {
     return i;
 }
 
+static bool has_sink(FnDecl *fn) {
+    for (int k = 0; k < fn->params.len; k++)
+        if (fn->params.items[k].local && fn->params.items[k].local->sink) return true;
+    return false;
+}
+
 /* The static closure of a function: its label. */
 static const char *static_closure(N *g, FnDecl *fn) {
     int i = fn_index(g, fn);
@@ -2702,21 +2708,33 @@ static void gen_print(N *g, Expr *e) {
 }
 
 /* "a {x} b" or txt(x) as a value: a new temporary. */
-static TV gen_built_txt(N *g, Expr *x) {
+/* Bytes of the stack area own.c's Expr.stack value needs. */
+static int stack_size(Expr *e) { return e->kind == EX_LIST ? 32 + 8 * e->as.list.items.len : OWN_STACK_TXT; }
+
+/* Finish the text in the shared buffer into temporary t: into the stack
+   area of site (own.c: only read) or a new buffer. */
+static void finish_txt(N *g, TV t, Expr *site) {
+    tv_addr(g, t, "rcx");
+    if (site && site->stack) {
+        emit(g, "lea rdx, [rbp-%d]", g->stk_base + site->slot);
+        emit(g, "mov r8d, %d", OWN_STACK_TXT);
+        emit(g, "call msrn_finish_on");
+    } else {
+        emit(g, "call msrn_finish");
+    }
+}
+
+static TV gen_built_txt_at(N *g, Expr *x, Expr *site);
+static TV gen_built_txt(N *g, Expr *x) { return gen_built_txt_at(g, x, x); }
+
+static TV gen_built_txt_at(N *g, Expr *x, Expr *site) {
     Pieces ps = {0};
     int pushed = 0;
     TV t = {TV_STATIC, 0, 0, false, MK_TXT, 0, false};
     if (add_piece(g, &ps, x, NULL, &pushed, NULL, 0)) {
         emit_pieces(g, &ps, &pushed);
         t = new_temp(g, MK_TXT);
-        tv_addr(g, t, "rcx");
-        if (x->kind == EX_INTERP && x->as.interp.stack) { /* own.c: only read, so copied into a stack area */
-            emit(g, "lea rdx, [rbp-%d]", g->stk_base + (x->as.interp.slot + 1) * OWN_STACK_TXT);
-            emit(g, "mov r8d, %d", OWN_STACK_TXT);
-            emit(g, "call msrn_finish_on");
-        } else {
-            emit(g, "call msrn_finish");
-        }
+        finish_txt(g, t, site);
     }
     g->tmp -= pushed;
     vec_free(&ps);
@@ -2908,7 +2926,7 @@ static TV gen_managed_call(N *g, Expr *e) {
     if (e->as.call.kind == CALL_CONSTRUCT) return gen_construct(g, e);
     if (e->as.call.kind == CALL_CONVERT) { /* txt(x): formatted like print */
         if (is_txt(a0->type)) return gen_txt(g, a0);
-        return gen_built_txt(g, a0);
+        return gen_built_txt_at(g, a0, e);
     }
     if (e->as.call.kind == CALL_VALUE) return gen_value_call(g, e);
     if (e->as.call.kind == CALL_IFACE) return gen_iface_call(g, e);
@@ -3049,6 +3067,15 @@ static TV gen_txt(N *g, Expr *e) {
         if (is_coalesce(x)) return gen_coalesce(g, x);
         if (x->as.binary.op != TOK_PLUS) break;
         TV a = stable(g, gen_txt(g, x->as.binary.left), x->as.binary.right), b = gen_txt(g, x->as.binary.right);
+        if (x->stack) { /* own.c: only read: both parts copied into a stack area */
+            tv_addr(g, a, "rcx");
+            emit(g, "call msrn_put_txt");
+            tv_addr(g, b, "rcx");
+            emit(g, "call msrn_put_txt");
+            TV t = new_temp(g, MK_TXT);
+            finish_txt(g, t, x);
+            return t;
+        }
         TV t = new_temp(g, MK_TXT);
         tv_addr(g, t, "rcx");
         tv_addr(g, a, "rdx");
@@ -3781,6 +3808,24 @@ static TV gen_list(N *g, Expr *e) {
     case EX_LIST: { /* [a, b, c] */
         TV t = new_temp(g, MK_LIST);
         int n = x->as.list.items.len;
+        if (x->stack && n) { /* own.c: numbers only read: the buffer is in the frame, its count never reaches 1 */
+            emit(g, "lea rax, [rbp-%d]", g->stk_base + x->slot);
+            emit(g, "mov rcx, %s", OWN_STATIC_RC);
+            emit(g, "mov qword [rax], rcx");
+            emit(g, "mov qword [rax+8], 0");
+            emit(g, "mov qword [rax+16], %d", n);
+            emit(g, "mov qword [rax+24], %d", ek);
+            emit(g, "mov qword %s, rax", temp_addr(g, t.k));
+            int sz = elem_size(ek);
+            for (int i = 0; i < n && !g->why; i++) {
+                ElemVal ev = elem_value(g, x->as.list.items.items[i], e->type->elem);
+                emit(g, "mov rax, qword %s", temp_addr(g, t.k));
+                emit(g, "mov qword [rax+8], %d", i + 1);
+                emit(g, "add rax, %d", 32 + i * sz);
+                put_elem(g, &ev);
+            }
+            return t;
+        }
         if (own_const_list(x) && (ek == EK_INT || ek == EK_FLOAT || ek == EK_BOOL || ek == EK_TXT)) {
             int k = g->nkl++; /* built once: {rc, len, cap, kind} then the items, never freed */
             sb_printf(&g->kls, "align 8\nKL%d: dq %s, %d, %d, %d\n", k, OWN_STATIC_RC, n, n, ek);
@@ -6152,7 +6197,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     if (ret_txt) g->out_off = off += 8;
     g->save_off = off += 16;
     g->stk_base = off;
-    off += own_stack_slots(fn) * OWN_STACK_TXT;
+    off += own_stack_layout(fn, stack_size);
     g->locals_top = off;
     g->fn_id = g->label + 1;
 
@@ -6362,6 +6407,38 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     sb_puts(&a, "    call msrn_exit\n    leave\n    ret\n");
     sb_puts(&a, sb_cstr(&g->out));
 
+    /* A function with kept parameters (own.c) used as a value: callers
+       through the value lend those arguments, so its static closure runs a
+       thunk that takes a reference of its own to each, then goes on to the
+       function with every argument register and stack slot as they were. */
+    for (int i = 0; i < g->fvs.len; i++) {
+        FnDecl *fn = g->fns.items[g->fvs.items[i]];
+        if (!has_sink(fn)) continue;
+        int shift = mkind(ret_of(fn)) ? 1 : 0;
+        sb_printf(&a, "\nFT%d:\n    push rbp\n    mov rbp, rsp\n    sub rsp, 112\n", g->fvs.items[i]);
+        sb_puts(&a, "    mov qword [rbp-8], rcx\n    mov qword [rbp-16], rdx\n    mov qword [rbp-24], r8\n    mov qword [rbp-32], r9\n"
+                    "    mov qword [rbp-40], r10\n    movsd qword [rbp-48], xmm0\n    movsd qword [rbp-56], xmm1\n"
+                    "    movsd qword [rbp-64], xmm2\n    movsd qword [rbp-72], xmm3\n");
+        for (int k = 0; k < fn->params.len; k++) {
+            Local *p = fn->params.items[k].local;
+            if (!p || !p->sink) continue;
+            int pos = k + shift, mk = mkind(p->type);
+            if (pos < 4) sb_printf(&a, "    mov rcx, qword [rbp-%d]\n", 8 * (pos + 1));
+            else sb_printf(&a, "    mov rcx, qword [rbp+%d]\n", 16 + 8 * pos);
+            if (mk == MK_LIST || mk == MK_TXT) {
+                sb_printf(&a, "    mov rax, qword [rcx%s]\n    test rax, rax\n    jz .k%d\n    inc qword [rax]\n.k%d:\n", mk == MK_TXT ? "+16" : "", k, k);
+            } else if (mk >= MK_STRUCT) {
+                sb_printf(&a, "    call SR%d\n", mk - MK_STRUCT);
+            } else {
+                sb_printf(&a, "    call %s\n", mk == MK_DICT ? "msrn_dict_retain" : "msrn_fn_retain");
+            }
+        }
+        sb_puts(&a, "    mov rcx, qword [rbp-8]\n    mov rdx, qword [rbp-16]\n    mov r8, qword [rbp-24]\n    mov r9, qword [rbp-32]\n"
+                    "    mov r10, qword [rbp-40]\n    movsd xmm0, qword [rbp-48]\n    movsd xmm1, qword [rbp-56]\n"
+                    "    movsd xmm2, qword [rbp-64]\n    movsd xmm3, qword [rbp-72]\n    leave\n");
+        sb_printf(&a, "    jmp %s\n", fn_symbol(g, fn));
+    }
+
     /* per struct: stubs that retain / release one (rcx = its address) */
     for (int i = 0; i < sts.len; i++) {
         SInfo *si = &sts.items[i];
@@ -6460,7 +6537,8 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         sb_puts(&a, sb_cstr(&sd));
         sb_puts(&a, sb_cstr(&g->vts)); /* vtables: method addresses */
         for (int i = 0; i < g->fvs.len; i++) /* static closures: never counted */
-            sb_printf(&a, "FV%d: dq -1, 0, %s\n", g->fvs.items[i], fn_symbol(g, g->fns.items[g->fvs.items[i]]));
+            sb_printf(&a, "FV%d: dq -1, 0, %s\n", g->fvs.items[i],
+                      has_sink(g->fns.items[g->fvs.items[i]]) ? F(g, "FT%d", g->fvs.items[i]) : fn_symbol(g, g->fns.items[g->fvs.items[i]]));
     }
     sb_free(&sd);
     if (g->kls.len) { /* written to: their counts change */

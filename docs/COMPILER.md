@@ -385,9 +385,9 @@ or an argument is rooted at y; `self` in a method that changes it).
 3. **Loops without a snapshot**: `for x in place` gets `borrow_iter` when the
    body never writes the place's variable.
 4. **Kept parameters** (`own_module`, once per program): a parameter of a
-   plain function (not a lambda, generic template, a function used as a value
-   anywhere: `as_value`, or a method whose name an interface declares, since
-   a vtable call can't pass owned: `iface_method`) is `sink` when its last use is at
+   plain function (not a lambda, a generic template, or a method whose name
+   an interface declares, since a vtable call can't pass owned:
+   `iface_method`) is `sink` when its last use is at
    the function's top loop level, alone in its statement, and stores it:
    `return p`, `x = p`, a list, tuple or dict literal, a constructor or
    variant, `append`/`insert`, or a call passing it to another kept
@@ -397,6 +397,11 @@ or an argument is rooted at y; `self` in a method that changes it).
    failure check). The callee owns it like a variable: C adds it to the
    body's scope, native gives it a home of its own (copied in on entry, not
    zeroed), so it moves on at its last use and is released on other paths.
+   A function used as a value is called through a wrapper that lends: C's
+   `thunk__<name>` retains each kept argument before the call; native's
+   static closure `FV<n>` points at a thunk `FT<n>` that saves the argument
+   registers, retains each kept argument (by address, from its register or
+   stack slot) and jumps to the function.
 5. **Take and put back** (`take_block` / `try_take`): `var l = P` where P is
    a changeable place (`changeable_place`: a `var` local or `var` parameter,
    then struct fields and list or dict elements whose keys are literals or
@@ -431,6 +436,16 @@ or an argument is rooted at y; `self` in a method that changes it).
    retain and release do nothing; text that doesn't fit goes to the heap as
    usual. Soundness rests on `reads_child`: nothing listed there keeps its
    operand or returns a view of it.
+   Beyond interpolations (`stack_candidate`): `a + b` of text (reading its
+   parts when the `+` is itself on the stack), `txt(x)` of a non-text, and
+   non-constant list literals of `int`, `float` or `bool` (`num_list`), for
+   which reading also means `for x in xs`, `xs[i]` (not a slice, not a target),
+   `sum`, and either side of a list `+`; txt and number-list parameters can
+   be `reads_only`. A stack list is a buffer `{rc = OWN_STATIC_RC, len, cap,
+   data[n]}` in the frame (C: a block-scope struct; native: `32 + 8n` bytes),
+   never freed and copied by any change. Native areas have their sizes from
+   `stack_size` and offsets from `own_stack_layout` (`Expr.slot`, the end of
+   the area below `stk_base`); `finish_txt` finishes text into one.
 7. **Constant lists** (`own_const_list`): a non-empty list literal whose
    items are literals of the element type itself (`int`, `float`, `bool`,
    `txt`; a leading minus allowed) is emitted once as static data with a
@@ -457,6 +472,11 @@ or an argument is rooted at y; `self` in a method that changes it).
    method that changes self. Such a name is recorded in `fixed_now` until
    its statement ends, and `no_move_reason` refuses to move it meanwhile (a
    comprehension later in the same statement can't take it away).
+
+`--explain` says why a variable kept a reference of its own (`Local.why`,
+set by `try_borrow` and `only_read`; printed by `explain_why` in
+codegen.c): its source changes or may be moved at a given line, a defer or
+lambda uses it, or a given line keeps it (so it couldn't go on the stack).
 
 Two runtime changes go with these. `text.split` makes its pieces with
 `msr_txt_view` (a view not yet counted) and counts all of them at the end

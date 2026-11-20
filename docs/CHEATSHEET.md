@@ -864,9 +864,19 @@ A test also fails if the program leaks memory.
   moves straight in (`make(name, tags)` then `Person(name, tags)` inside costs
   nothing), and the function frees it if it doesn't keep it after all. Methods
   too (`bag.add(item)`), except the ones an interface names, which are called
-  one fixed way. Other parameters are borrowed, as before. `messer explain`
+  one fixed way. A function you use as a value (`f = make`) keeps this too:
+  calls through the value go through a small wrapper that lends instead. Other parameters are borrowed, as before. `messer explain`
   lists kept parameters.
-- **Text that's only read lives on the stack:** an f-string you only look at
+- **`messer explain` says why** when it couldn't avoid a reference: `'n' has
+  its own reference instead of borrowing: 'p' changes at line 12 while 'n' is
+  in use`, or `'key' is built on the heap, not the stack: line 20 keeps it`.
+  Change that line (or read the value later) and the copy goes away.
+- **Text and number lists that are only read live on the stack:** an
+  f-string, `a + b` of text, `txt(x)`, or a list of numbers like
+  `[i - 1, i, i + 1]` that you only look at (loop over it, index it, `sum` it,
+  compare it, pass it to a function that only reads it) gets no heap memory
+  at all. More on text:
+- An f-string you only look at
   (print it, compare it, check `len`/`contains`/`starts_with`, look it up with
   `d[k]`, `d.get(k)` or `k in d`, or pass it to a function that only does those
   things with it) is built in a buffer on the stack: no allocation, no
