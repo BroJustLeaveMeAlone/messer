@@ -1,0 +1,102 @@
+# The standard library's functions written in C, written to stress the
+# native backend (phase 6): files written, appended, read, listed by lines
+# and removed, missing files as errors, text searched, split and parsed
+# (with errors), seeded random numbers, generic library functions
+# (shuffle, choice, clamp), environment and arguments, and time. Every
+# line must print the same with and without --native, and nothing may leak.
+
+import fs
+import text
+import random
+import sys
+import time
+import math
+
+path = "native_library_test.tmp"
+fs.write(path, "one\ntwo\n") except e:
+    print("write failed: {e}")
+fs.append(path, "three") except e:
+    print("append failed: {e}")
+print(fs.exists(path), fs.exists(path + ".nope"))
+data = fs.read(path) except: "?"
+print(len(data), data.upper())
+ls = fs.read_lines(path) except: []
+print(ls, len(ls))
+fs.remove(path) except e:
+    print("remove failed: {e}")
+print(fs.exists(path))
+missing = fs.read(path) except e:
+    print("caught: {e.message.starts_with("can't read")}")
+    "none"
+print(missing)
+
+s = "the cat sat on the mat, the end"
+print(text.find(s, "the"), text.find(s, "dog"), text.count(s, "the"), text.count(s, "at"))
+print(text.split(s, ", "), text.words("  a  b\tc "), text.lines("x\ny\n"))
+print(text.join(["p", "q", "r"], "+"), text.reverse("héllo"), text.split("a,b,,c", ","))
+for t in ["42", "-7", "x1", "", "99999999999999999999"]:
+    n = text.parse_int(t) except e:
+        print("bad int '{t}': {e}")
+        continue
+    print("int", n * 2)
+for t in ["2.5", "-1e3", "nan?", "1.5x"]:
+    f = text.parse_float(t) except e:
+        print("bad float '{t}': {e}")
+        continue
+    print("float", f / 2)
+print(text.is_digit("7"), text.is_letter("é"), text.is_space("\t"), text.is_digit("a"))
+
+random.seed(42)
+first = [random.between(1, 6) for i in 0..5]
+random.seed(42)
+again = [random.between(1, 6) for i in 0..5]
+print(first == again, all_in(first, 1, 6))
+var deck = [1, 2, 3, 4, 5, 6, 7, 8]
+random.shuffle(deck)
+var sorted_deck = deck
+sorted_deck.sort()
+print(sorted_deck, len(deck), random.choice(deck) in deck)
+u = random.uniform(2.0, 3.0)
+print(u >= 2.0 and u < 3.0, random.float01() < 1.0, random.chance(1.0), random.chance(0.0))
+print(math.clamp(15, 0, 10), math.clamp(-2.5, -1.0, 1.0), math.gcd(84, 36))
+
+print(sys.env("MESSER_SURELY_NOT_SET_42"), sys.env("MESSER_SURELY_NOT_SET_42") ?? "unset")
+print(len(sys.args()), sys.program().ends_with(".exe") or len(sys.program()) > 0)
+start = time.now()
+time.sleep(0.01)
+print(time.since(start) >= 0.005, start > 1700000000.0)
+
+fn all_in(xs: list[int], lo: int, hi: int) -> bool:
+    for x in xs:
+        if x < lo or x > hi:
+            return false
+    return true
+
+# expect: true false
+# expect: 13 ONE
+# expect: TWO
+# expect: THREE
+# expect: ["one", "two", "three"] 3
+# expect: false
+# expect: caught: true
+# expect: none
+# expect: 0 none 3 3
+# expect: ["the cat sat on the mat", "the end"] ["a", "b", "c"] ["x", "y"]
+# expect: p+q+r olléh ["a", "b", "", "c"]
+# expect: int 84
+# expect: int -14
+# expect: bad int 'x1': 'x1' is not a whole number
+# expect: bad int '': '' is not a whole number
+# expect: bad int '99999999999999999999': '99999999999999999999' is too big for an int
+# expect: float 1.25
+# expect: float -500.0
+# expect: bad float 'nan?': 'nan?' is not a number
+# expect: bad float '1.5x': '1.5x' is not a number
+# expect: true false true false
+# expect: true true
+# expect: [1, 2, 3, 4, 5, 6, 7, 8] 8 true
+# expect: true true true false
+# expect: 10 -1.0 12
+# expect: none unset
+# expect: 0 true
+# expect: true true

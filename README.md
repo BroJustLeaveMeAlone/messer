@@ -41,7 +41,7 @@ build/messer build examples/fib.msr --release    # -> examples/fib.exe
 |---|---|
 | `messer run file.msr [args]` | compile and run |
 | `messer build file.msr [-o out] [--release] [--emit-c]` | build an executable (and optionally keep the generated C) |
-| `messer build file.msr --native [--emit-asm]` | generate x86-64 assembly directly (NASM) instead of C; numbers, bools, text, lists, structs, dicts, enums, optionals, errors, tuples, lambdas, defer, interfaces, sized numbers, `var` parameters, raw pointers, functions and loops so far |
+| `messer build file.msr --native [--emit-asm]` | generate x86-64 assembly directly (NASM) instead of C; numbers, bools, text, lists, structs, dicts, enums, optionals, errors, tuples, lambdas, defer, interfaces, sized numbers, `var` parameters, raw pointers, the standard library, functions and loops so far |
 | `messer check file.msr` | report errors only |
 | `messer test dir` | run test programs (see [Testing](#testing)) |
 | `messer lex` / `messer parse` | show tokens / the syntax tree |

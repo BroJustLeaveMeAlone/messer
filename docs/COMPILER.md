@@ -31,7 +31,7 @@ executable that depends only on the C standard library.
 | `src/check.c` | Names, types, inference, mutability, exhaustiveness. Annotates the tree. |
 | `src/consteval.c` | Runs every `const` at compile time (a small interpreter) and stores the result. |
 | `src/codegen.c` | Checked tree → C, including every memory retain/release. |
-| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors, tuples, lambdas, defer, interfaces, sized numbers, var numbers, raw pointers so far). |
+| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors, tuples, lambdas, defer, interfaces, sized numbers, var numbers, raw pointers, the standard library so far). |
 | `src/process.c` | Running gcc and programs (Windows and POSIX), temp files. |
 | `src/common.c` | Arena allocator, growable arrays, string builder, interning, diagnostics. |
 | `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics. |
@@ -794,6 +794,15 @@ through the same element code as lists. An element has its list width
 `ptr[S]` passed to or returned by a C function is refused unless every
 field is a word (`c_layout`), where C's layout is the same.
 
+**The standard library.** Its functions written in C are `extern "msr_..."`
+declarations in `lib/`. `lib_fn` lists them; a call goes to the runtime's
+`msrn_lib_<name>` (runtime/native_rt.c), a one-line wrapper around the C
+function that takes `txt` by address and writes a `txt` result to the
+address passed first, so the call is made exactly like a Messer function's
+(`pass_args` with the result temporary as `out`). Other `extern` functions
+are plain C calls (numbers, bools, pointers); a `txt` parameter or result on
+one is refused.
+
 **Compound assignment to an element or field** (`xs[i] += v`) reads the
 target again for the old value; when `v` contains a call, it is computed
 first into a short-lived home (`g->extra`), so its output comes before a
@@ -811,7 +820,7 @@ the C backend's.
 of `make test`) runs every test it can compile and skips the rest.
 `tests/programs/native_scalars.msr`, `native_text.msr`, `native_lists.msr`,
 `native_structs.msr`, `native_dicts.msr`, `native_enums.msr`, `native_errors.msr`,
-`native_error_main.msr`, `native_tuples.msr`, `native_lambdas.msr`, `native_defer.msr`, `native_defer_exit.msr`, `native_interfaces.msr`, `native_sized.msr`, `native_var_params.msr` and `native_pointers.msr` exercise the corners and give the same output with
+`native_error_main.msr`, `native_tuples.msr`, `native_lambdas.msr`, `native_defer.msr`, `native_defer_exit.msr`, `native_interfaces.msr`, `native_sized.msr`, `native_var_params.msr`, `native_pointers.msr` and `native_library.msr` exercise the corners and give the same output with
 both backends, in debug and release.
 
 ---

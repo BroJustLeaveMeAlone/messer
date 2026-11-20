@@ -1006,3 +1006,29 @@ double msrn_list_sum_f32(NL **l) {
     for (int64_t i = 0; b && i < b->len; i++) s += *(const float *)NL_AT(b, i);
     return s;
 }
+/* The standard library's functions written in C (lib/*.msr, extern "msr_..."):
+   msrn_lib_X wraps msr_X in the native calling convention, txt arguments by
+   address (borrowed) and a txt result written to the address in the first
+   argument, like a Messer function's. */
+#define TXT_OUT(name, call) void msrn_lib_##name call
+TXT_OUT(fs_read, (T *out, const T *path)) { *out = msr_fs_read(*path); }
+void msrn_lib_fs_write(const T *path, const T *data, bool append) { msr_fs_write(*path, *data, append); }
+void msrn_lib_fs_remove(const T *path) { msr_fs_remove(*path); }
+bool msrn_lib_fs_exists(const T *path) { return msr_fs_exists(*path); }
+bool msrn_lib_native_ok(void) { return msr_native_ok(); }
+TXT_OUT(native_error, (T *out)) { *out = msr_native_error(); }
+void msrn_lib_random_seed(int64_t seed) { msr_random_seed(seed); }
+double msrn_lib_random_float(void) { return msr_random_float(); }
+int64_t msrn_lib_random_between(int64_t lo, int64_t hi) { return msr_random_between(lo, hi); }
+int64_t msrn_lib_arg_count(void) { return msr_arg_count(); }
+TXT_OUT(arg, (T *out, int64_t i)) { *out = msr_arg(i); }
+TXT_OUT(getenv, (T *out, const T *name)) { *out = msr_getenv(*name); }
+void msrn_lib_exit(int64_t code) { msr_exit(code); }
+int64_t msrn_lib_txt_find(const T *s, const T *sub, int64_t from) { return msr_txt_find(*s, *sub, from); }
+int64_t msrn_lib_txt_find_byte(const T *s, const T *sub, int64_t from) { return msr_txt_find_byte(*s, *sub, from); }
+int64_t msrn_lib_txt_byte_len(const T *s) { return msr_txt_byte_len(*s); }
+TXT_OUT(txt_bytes, (T *out, const T *s, int64_t a, int64_t b)) { *out = msr_txt_bytes(*s, a, b); }
+int64_t msrn_lib_parse_int(const T *s) { return msr_parse_int(*s); }
+double msrn_lib_parse_float(const T *s) { return msr_parse_float(*s); }
+double msrn_lib_time_now(void) { return msr_time_now(); }
+void msrn_lib_time_sleep(double seconds) { msr_time_sleep(seconds); }

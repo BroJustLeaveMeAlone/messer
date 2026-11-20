@@ -5,6 +5,13 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, fourteenth slice: the standard library. The functions
+  written in C behind `fs`, `text`, `random`, `sys` and `time` (files,
+  searching and parsing text, seeded random numbers, arguments, environment,
+  time, `sys.exit`) now compile natively, through small wrappers in the
+  native runtime. New test `native_library.msr`; `slices_and_text.msr`,
+  `stdlib.msr` and `regions.msr` now run natively
+
 - Native backend, thirteenth slice: `var` number parameters and raw
   pointers. Numbers, floats and bools can be passed as `var` from
   variables, struct fields, and list, dict and pointer elements (written

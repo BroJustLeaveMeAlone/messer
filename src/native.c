@@ -22,6 +22,7 @@
  * methods); i8-u64 and f32 (integers held extended to 64 bits and fitted
  * after each operation, f32 as an exactly-f32 double; their own width in
  * lists); raw pointers (alloc / free / p[i], an address held like an int);
+ * the standard library (its C functions through msrn_lib_* wrappers);
  * functions (recursion, extern C functions, parameters and results of all
  * these, var parameters: numbers through a word slot written back after the
  * call); if / while / for, break / continue / return, constants, unsafe blocks, and
@@ -1901,6 +1902,20 @@ static bool c_layout(Type *t) {
     return true;
 }
 
+/* The standard library's functions written in C (extern "msr_..." in lib/),
+   which runtime/native_rt.c wraps as msrn_lib_<name> with txt passed and
+   returned by address, like Messer functions. */
+static bool lib_fn(const char *c) {
+    static const char *names[] = {
+        "msr_fs_read", "msr_fs_write", "msr_fs_remove", "msr_fs_exists", "msr_native_ok", "msr_native_error",
+        "msr_random_seed", "msr_random_float", "msr_random_between", "msr_arg_count", "msr_arg", "msr_getenv",
+        "msr_exit", "msr_txt_find", "msr_txt_find_byte", "msr_txt_byte_len", "msr_txt_bytes", "msr_parse_int",
+        "msr_parse_float", "msr_time_now", "msr_time_sleep"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+        if (!strcmp(c, names[i])) return true;
+    return false;
+}
+
 /* A call of a Messer or extern function. A txt result comes back in a new
    temporary (returned); other results in rax / xmm0. */
 static TV gen_fn_call(N *g, Expr *e) {
@@ -1974,6 +1989,19 @@ static TV gen_fn_call(N *g, Expr *e) {
             emit(g, "and al, cl");
             emit(g, "movzx eax, al");
             return none;
+        }
+        if (!strncmp(c, "msr_", 4) && lib_fn(c)) { /* the standard library's C functions: runtime wrappers */
+            const char *w = F(g, "msrn_lib_%s", c + 4);
+            need_extern(g, w);
+            TV r = none, *out = NULL;
+            if (mkind(ret_of(fn))) {
+                r = new_temp(g, mkind(ret_of(fn)));
+                out = &r;
+            }
+            pass_args(g, args, types, var, n, out, NULL);
+            emit(g, "call %s", w);
+            if (is_bool(fn->ret)) emit(g, "movzx eax, al");
+            return r;
         }
         if (!strncmp(c, "msr_", 4) || any_txt) {
             unsupported(g, e->line, "the library function %s", fn->name);

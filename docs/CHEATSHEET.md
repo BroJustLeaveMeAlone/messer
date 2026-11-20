@@ -1021,10 +1021,11 @@ default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
-`assert`, `int()`/`float()`, and the `math` functions.
+`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`).
 
-**Not yet:** the library functions written in C (the `text` module, `fs.exists`), and
-passing a `ptr[S]` to C when `S` has fields narrower than 8 bytes (C would lay them out differently). Using one
+**Not yet:** passing a `ptr[S]` to C when `S` has fields narrower than 8 bytes
+(C would lay them out differently), and `txt` parameters or results of your own
+`extern` C functions (the standard library's work). Using one
 stops the build with a clear message (`the native backend can't compile values
 of type dict[txt, int] yet (app.msr:3)`).
 Build without `--native` for those programs.
