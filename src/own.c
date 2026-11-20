@@ -475,6 +475,22 @@ void own_fn(FnDecl *fn) {
 /* (f(x, x) reads x twice).                                            */
 /* ------------------------------------------------------------------ */
 
+/* Where a use is: the branch arms around it, outermost first. */
+typedef struct {
+    Stmt *s; /* an if or match */
+    int arm;
+} Arm;
+typedef Vec(Arm) ArmList;
+
+typedef struct {
+    Local *l;
+    Expr *e;
+    Stmt *stmt;
+    int loops;
+    Arm *path;
+    int depth;
+} UseRec;
+
 typedef struct {
     int loops;
     int in_defer;
@@ -482,9 +498,23 @@ typedef struct {
     Local *counting; /* counting mode: only count the uses of this variable */
     int count;
     Expr *found;
+    ArmList arms;          /* the branch arms the scan is in */
+    Vec(UseRec) uses;      /* every use, in source order (for path_last) */
 } Scan;
 
 static void scan_block(Scan *s, Block *b);
+
+/* One arm of an if or match: uses in different arms never both run. */
+static void scan_arm(Scan *s, Stmt *st, int arm, Block *b) {
+    if (s->counting) {
+        scan_block(s, b);
+        return;
+    }
+    Arm a = {st, arm};
+    vec_push(&s->arms, a);
+    scan_block(s, b);
+    s->arms.len--;
+}
 
 static void scan_decl(Scan *s, Local *l) {
     if (!l || s->counting) return;
@@ -505,6 +535,12 @@ static void scan_use(Scan *s, Expr *e) {
     }
     if (!l || l->last_use == e) return; /* the same expression reached twice */
     if (s->in_defer) l->no_move = true;
+    UseRec r = {l, e, s->stmt, s->loops, NULL, s->arms.len};
+    if (r.depth) {
+        r.path = malloc(sizeof(Arm) * (size_t)r.depth);
+        memcpy(r.path, s->arms.items, sizeof(Arm) * (size_t)r.depth);
+    }
+    vec_push(&s->uses, r);
     if (l->last_stmt == s->stmt) l->last_stmt_uses++;
     else {
         l->last_stmt = s->stmt;
@@ -600,9 +636,9 @@ static void scan_stmt(Scan *s, Stmt *st) {
                 Local *n = st->as.if_.narrowed.items[i];
                 if (n->narrowed_from) n->narrowed_from->no_move = true; /* the unwrapped copy borrows it */
             }
-            scan_block(s, &st->as.if_.blocks.items[i]);
+            scan_arm(s, st, i, &st->as.if_.blocks.items[i]);
         }
-        if (st->as.if_.has_else) scan_block(s, &st->as.if_.else_block);
+        if (st->as.if_.has_else) scan_arm(s, st, st->as.if_.conds.len, &st->as.if_.else_block);
         break;
     case ST_WHILE:
         s->loops++;
@@ -619,7 +655,7 @@ static void scan_stmt(Scan *s, Stmt *st) {
     case ST_RETURN: scan_expr(s, st->as.ret.value); break;
     case ST_MATCH:
         scan_expr(s, st->as.match.subject);
-        for (int i = 0; i < st->as.match.arms.len; i++) scan_block(s, &st->as.match.arms.items[i].body);
+        for (int i = 0; i < st->as.match.arms.len; i++) scan_arm(s, st, i, &st->as.match.arms.items[i].body);
         break;
     case ST_RAISE: scan_expr(s, st->as.raise.value); break;
     case ST_COMP_PUSH:
@@ -655,7 +691,7 @@ static void mark_overwrite(Stmt *st, Stmt *next) {
     if (t->kind != EX_NAME || t->as.name.ref != REF_LOCAL || !t->as.name.local) return;
     if (st->except || !(st->kind == ST_EXPR || st->kind == ST_LET || st->kind == ST_ASSIGN || st->kind == ST_COMP_PUSH)) return;
     Local *l = t->as.name.local;
-    Scan c = {0, 0, NULL, l, 0, NULL};
+    Scan c = {0, 0, NULL, l, 0, NULL, {0}, {0}};
     scan_expr(&c, next->as.assign.value);
     if (c.count) return;
     scan_stmt(&c, st);
@@ -670,11 +706,52 @@ static void scan_block(Scan *s, Block *b) {
     }
 }
 
+/* Can use b run after use a? Not when they are in different arms of the
+   same if or match. */
+static bool exclusive(UseRec *a, UseRec *b) {
+    for (int k = 0; k < a->depth && k < b->depth; k++) {
+        if (a->path[k].s != b->path[k].s) return false; /* different statements, one after the other */
+        if (a->path[k].arm != b->path[k].arm) return true;
+    }
+    return false;
+}
+
+static bool dict_key_target(Stmt *st, Expr *e) {
+    if (!st || st->kind != ST_ASSIGN || st->as.assign.op != TOK_EQ || st->except) return false;
+    Expr *t = st->as.assign.target;
+    return t->kind == EX_INDEX && t->as.index.index == e && t->as.index.object->type && t->as.index.object->type->kind == TY_DICT;
+}
+
+/* path_last: a use that is the last one on every path through it (later
+   uses are all in other arms of an if or match around it), in the loops of
+   the declaration and alone in its statement, may move the variable like its
+   last use: `if key in d: ... else: d[key] = v` hands key to the dict. */
+static void mark_path_last(Scan *s) {
+    for (int i = 0; i < s->uses.len; i++) {
+        UseRec *u = &s->uses.items[i];
+        Local *l = u->l;
+        if (u->loops != l->decl_loops || !l->movable) continue;
+        bool key = dict_key_target(u->stmt, u->e); /* d[k] = v: v is computed before k is stored */
+        bool ok = true;
+        for (int j = 0; j < s->uses.len && ok; j++) {
+            UseRec *v = &s->uses.items[j];
+            if (v->l != l || j == i) continue;
+            if (v->stmt == u->stmt) ok = key && j < i; /* used twice in this statement: only reads in the value before */
+            else if (j > i && !exclusive(u, v)) ok = false;
+        }
+        if (ok) u->e->as.name.path_last = true;
+    }
+    for (int i = 0; i < s->uses.len; i++) free(s->uses.items[i].path);
+    vec_free(&s->uses);
+    vec_free(&s->arms);
+}
+
 static void scan_fn(FnDecl *fn) {
     Scan s = {0};
     for (int i = 0; i < fn->params.len; i++) /* a kept parameter owns its value, like a variable */
         if (fn->params.items[i].local && fn->params.items[i].local->sink) scan_decl(&s, fn->params.items[i].local);
     scan_block(&s, &fn->body);
+    mark_path_last(&s);
 }
 
 int own_count_uses(Local *l, Expr *e) {
@@ -691,7 +768,7 @@ const char *own_no_move(Local *l, Expr *e) {
     if (l->borrowed) return "it reads another variable in place";
     if (l->narrowed_from || !l->movable) return "a loop or pattern variable";
     if (l->no_move) return "used by a defer or a lambda";
-    if (!e->as.name.overwritten_next) {
+    if (!e->as.name.overwritten_next && !e->as.name.path_last) {
         if (l->last_use != e) return "used again later";
         if (l->last_loops != l->decl_loops) return "inside a loop";
         if (l->last_stmt_uses != 1) return "used twice in this statement";

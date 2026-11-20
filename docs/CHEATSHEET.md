@@ -846,7 +846,10 @@ A test also fails if the program leaks memory.
   list, a struct, a `return`) at its **last use**, or right before the variable
   gets a new value, the value is moved: no copy, no reference counting. So
   `return out`, `Person(name, tags)` and `parts.append(cur)` followed by
-  `cur = ""` cost nothing extra.
+  `cur = ""` cost nothing extra. A use that is the last one on its branch
+  counts too: in `if key in d: d[key] += 1` / `else: d[key] = 1`, the new key
+  is handed to the dict, and `d[key] = (d.get(key) ?? 0) + 1` may read `key`
+  before handing it over.
 - **Borrowing:** a variable that reads part of another one (`w = words[i]`,
   `n = p.name`, `first = people[0]`) reads it in place, with no reference
   count at all, as long as nothing changes that other variable while the new

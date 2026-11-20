@@ -5,6 +5,13 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Fewer reference counts again, found by recording where each remaining one
+  comes from (`-DMSR_COUNT_RC_SITES`). A variable's last use on its branch now
+  moves it (`if key in d: ... else: d[key] = v` hands the key to the dict, and
+  `d[key] = (d.get(key) ?? 0) + 1` may read `key` first), and arguments that
+  nothing in a call can change are no longer copied around it. The test
+  programs went from 173 thousand count changes to 30 thousand, dict_stress
+  from 156 thousand to 18 thousand.
 - Reference counting only where values are really shared. Text that is only
   read (printed, compared, measured, looked up with `d[k]`, `d.get(k)` or
   `k in d`, or passed to a function that only reads it) is built on the stack:

@@ -136,7 +136,7 @@ really shared:
 | binarytrees | 22,347,786 | 7,449,262 | **0** | 7,449,262 |
 | wordfreq | 12,002,004 | 6,002 | 4,000 | 2,002 |
 | strbuild | 2,000,006 | 2,000,004 | **6** | 2 |
-| the test programs that run to the end (55) | 1,021,930 | 822,522 | 173,122 | 245,287 |
+| the test programs that run to the end (55) | 1,021,930 | 822,522 | 29,619 | 245,314 |
 
 The first two columns counted frees as changes too, so binarytrees' 7.4 M
 were all frees, and wordfreq's 6,002 are now 4,000 changes and 2,002 frees.

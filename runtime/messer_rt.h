@@ -44,7 +44,33 @@ static int64_t msr_live_bufs; /* live text buffers, for the leak check */
    they make and print the total at exit (for measuring the compiler). */
 #ifdef MSR_COUNT_RC
 static uint64_t msr_rc_ops, msr_frees;
+#ifdef MSR_COUNT_RC_SITES
+/* -DMSR_COUNT_RC_SITES too (build with -O0 -fno-inline -g): each change is
+   also recorded by the address it was called from, and the busiest sites are
+   printed at exit as "count function address" (addr2line turns the address
+   into a line of the generated C). */
+static struct { void *at; const char *fn; uint64_t n; } msr_rc_sites[8192];
+static void msr_rc_site(void *at, const char *fn) {
+    msr_rc_ops++;
+    size_t h = ((uintptr_t)at >> 2) * 0x9E3779B97F4A7C15ull >> 51;
+    while (msr_rc_sites[h].at && (msr_rc_sites[h].at != at || msr_rc_sites[h].fn != fn)) h = (h + 1) & 8191;
+    msr_rc_sites[h].at = at;
+    msr_rc_sites[h].fn = fn;
+    msr_rc_sites[h].n++;
+}
+static int msr_rc_site_cmp(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)((const char *)a + 16), y = *(const uint64_t *)((const char *)b + 16);
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+static void msr_rc_sites_print(void) {
+    qsort(msr_rc_sites, 8192, sizeof msr_rc_sites[0], msr_rc_site_cmp);
+    for (int i = 0; i < 40 && msr_rc_sites[i].n; i++)
+        fprintf(stderr, "site %llu %s %p\n", (unsigned long long)msr_rc_sites[i].n, msr_rc_sites[i].fn, msr_rc_sites[i].at);
+}
+#define MSR_RC_TICK() msr_rc_site(__builtin_return_address(0), __func__)
+#else
 #define MSR_RC_TICK() (msr_rc_ops++)
+#endif
 #define MSR_FREE_TICK() (msr_frees++) /* a release that frees a value nobody else holds: not counting */
 #else
 #define MSR_RC_TICK() ((void)0)
@@ -1307,6 +1333,9 @@ MSR_FN int msr_rt_exit(int code) {
     fflush(stdout);
 #ifdef MSR_COUNT_RC
     fprintf(stderr, "rc ops: %llu\nfrees: %llu\n", (unsigned long long)msr_rc_ops, (unsigned long long)msr_frees);
+#ifdef MSR_COUNT_RC_SITES
+    msr_rc_sites_print();
+#endif
 #endif
     if (getenv("MESSER_CHECK_LEAKS") && msr_live_bufs != 0) {
         fprintf(stderr, "leak check: %" PRId64 " text buffer(s) still alive at exit\n", msr_live_bufs);

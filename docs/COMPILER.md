@@ -441,6 +441,23 @@ or an argument is rooted at y; `self` in a method that changes it).
    moves). The temporary takes its reference with one uncounted increment,
    like a fresh list's count of 1.
 
+8. **Moves on a branch's last use** (`mark_path_last`, during `scan_fn`):
+   the scan records every use with the if/match arms around it (`Arm`
+   path). A use is `path_last` when every later use of the variable is in a
+   different arm of an if or match that also holds this one (`exclusive`),
+   it is in the declaration's loops, and it is alone in its statement,
+   except that `d[k] = v` may read k in v first (`dict_key_target`: v is
+   computed before the key is stored; the C backend hoists v when k is a
+   variable). `own_no_move` treats it like the last use, so
+   `if key in d: ... else: d[key] = v` hands key to the dict.
+9. **Arguments read in place around calls** (C backend, `fixed_name` /
+   `guard`): an argument, receiver or index that later code in the
+   statement could change is copied first (`materialize`), unless it is a
+   name nothing can change: an immutable local, or a parameter outside a
+   method that changes self. Such a name is recorded in `fixed_now` until
+   its statement ends, and `no_move_reason` refuses to move it meanwhile (a
+   comprehension later in the same statement can't take it away).
+
 Two runtime changes go with these. `text.split` makes its pieces with
 `msr_txt_view` (a view not yet counted) and counts all of them at the end
 with `msr_txt_share(s, len(parts))`. Lists of txt retain and release their
@@ -1010,7 +1027,11 @@ both backends, in debug and release.
   and release code) and prints `rc ops: N` to stderr at exit, then `frees: M`:
   releases that freed a value nobody else held (`MSR_FREE_TICK`; what C's
   `free` does too, so not counted as reference counting). Normal builds
-  compile the counters away.
+  compile the counters away. With `-DMSR_COUNT_RC_SITES` as well (and
+  `-O0 -fno-inline -g -Wl,--disable-dynamicbase`), each change is recorded
+  by the address it was called from and the 40 busiest are printed as
+  `site <count> <function> <address>`; `addr2line` maps an address to a line
+  of the generated C. This is how the remaining changes were found.
 - `msr_sb`: the text builder behind `print`, interpolation and `txt(x)`.
   `msr_sb_on(area, size)` starts it in a stack area (`stack`): it moves to
   the heap if the text outgrows the area, and `msr_sb_finish_on` returns a

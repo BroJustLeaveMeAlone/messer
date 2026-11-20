@@ -277,6 +277,40 @@ ps = pieces()
 var qs = ps
 qs.append("e")
 print(ps, qs, text.split("x", ","), text.split("", ","))
+# 12. moves on the last use of a branch, dict keys moved after the value read
+# them, arguments read in place around calls (and not moved away under them)
+fn tally(words: list[txt]) -> dict[txt, int]:
+    var d: dict[txt, int] = {}
+    var gone: list[txt] = []
+    for w in words:
+        key = "{w}!"
+        if key in d:
+            d[key] = d[key] + 1
+        elif len(w) > 3:
+            gone.append(key)
+        else:
+            d[key] = (d.get(key) ?? 0) + 1
+    d["gone"] = len(gone)
+    return d
+print(tally(["a", "b", "a", "long", "b", "a"]))
+fn sized(xs: list[int], n: int) -> int:
+    return len(xs) + n
+ns = [1, 2, 3]
+print(sized(ns, len(ns)), ns, [x * 2 for x in ns])
+var dd2: dict[txt, int] = {"x": 1}
+kx = "x"
+dd2.remove(kx)
+print(dd2, kx)
+fn pick(flag: bool) -> list[txt]:
+    s = "v{flag}"
+    var out: list[txt] = []
+    if flag:
+        out.append(s)
+    else:
+        out.append(s + "?")
+        out.append(s)
+    return out
+print(pick(true), pick(false))
 # expect: a ["z", "b", "c"]
 # expect: b 4
 # expect: c changed
@@ -325,3 +359,7 @@ print(ps, qs, text.split("x", ","), text.split("", ","))
 # expect: 13
 # expect: ["N", "e", "s", "w", "up"] ["n", "e", "s", "w"] 18 [0.5, -2.0] [true]
 # expect: ["a", "b", "", "c", "d"] ["a", "b", "", "c", "d", "e"] ["x"] [""]
+# expect: {"a!": 3, "b!": 2, "gone": 1}
+# expect: 6 [1, 2, 3] [2, 4, 6]
+# expect: {} x
+# expect: ["vtrue"] ["vfalse?", "vfalse"]

@@ -47,6 +47,7 @@ typedef struct {
     int tmp;
     FnDecl *fn;
     Vec(Owned) temps;  /* owned temporaries awaiting release */
+    Vec(Local *) fixed_now; /* read in place (fixed_name) by the statements being generated: not moved before they end */
     Vec(Owned) locals; /* managed variables in scope, innermost last */
     Vec(int) scopes;   /* locals.len at the start of each open block */
     Vec(int) loops;    /* index into scopes of each enclosing loop body */
@@ -385,6 +386,23 @@ static bool take_temp(Gen *g, const char *code) {
     return false;
 }
 
+/* A variable nothing in a call can change or free: an immutable local (it
+   holds its value until its block ends; a borrowed one only while nothing
+   writes its source, own.c), or a parameter outside a method that changes
+   self (callers' variables are out of reach, except fields of self). Its
+   value needs no copy of its own around the call. */
+static bool fixed_name(Gen *g, Expr *e) {
+    if (!e || e->kind != EX_NAME || e->as.name.ref != REF_LOCAL) return false;
+    Local *l = e->as.name.local;
+    if (!l || l->is_var || l->by_ref || l->take) return false;
+    if (l->is_param && (l->sink || !g->fn || g->fn->is_mutating)) return false;
+    vec_push(&g->fixed_now, l);
+    return true;
+}
+
+/* materialize, unless e is a name nothing can change (fixed_name). */
+static CVal materialize(Gen *g, CVal v, Type *t);
+static CVal guard(Gen *g, Expr *e, CVal v) { return fixed_name(g, e) ? v : materialize(g, v, e->type); }
 /* Copy a value into a temporary so later code can't change it under us.
    Managed values are retained (and released at the end of the statement). */
 static CVal materialize(Gen *g, CVal v, Type *t) {
@@ -407,6 +425,8 @@ static const char *no_move_reason(Gen *g, Local *l, Expr *e) {
         if (g->captures.items[i] == l) return "captured by this lambda";
     const char *why = own_no_move(l, e);
     if (why) return why;
+    for (int i = 0; i < g->fixed_now.len; i++)
+        if (g->fixed_now.items[i] == l) return "read in place earlier in this statement";
     const char *name = local_name(g, l);
     for (int i = 0; i < g->locals.len; i++)
         if (strcmp(g->locals.items[i].name, name) == 0) return NULL;
@@ -662,7 +682,7 @@ static CVal gen_soa_field(Gen *g, Expr *e) {
     Expr *ixe = e->as.field.object, *lst = ixe->as.index.object, *ix = ixe->as.index.index;
     const char *L = list_name(g, lst->type), *f = field_name(g, e->as.field.name);
     CVal o = gen_expr(g, lst);
-    if (has_call(ix)) o = materialize(g, o, lst->type);
+    if (has_call(ix)) o = guard(g, lst, o);
     CVal i = gen_expr(g, ix);
     const char *ic = cast(g, i.code, ix->type, &type_i64);
     const char *fp = fast_ptr(g, ixe);
@@ -715,7 +735,7 @@ static const char *gen_lvalue(Gen *g, Expr *e) {
         Expr *obj = e->as.index.object, *ix = e->as.index.index;
         const char *base = gen_lvalue(g, obj);
         if (obj->type->kind == TY_DICT) {
-            CVal k = materialize(g, gen_expr(g, ix), ix->type);
+            CVal k = guard(g, ix, gen_expr(g, ix));
             return F("(*%s__at_mut(&%s, %s, %d))", ctype(g, obj->type), base, cast(g, k.code, ix->type, obj->type->key), e->line);
         }
         CVal i = gen_expr(g, ix);
@@ -867,7 +887,7 @@ static void gen_args(Gen *g, Expr **exprs, int n, CVal *out, bool retain_managed
             continue;
         }
         CVal v = gen_expr(g, exprs[i]);
-        if (later_calls || (retain_managed && type_is_managed(exprs[i]->type) && !v.owned))
+        if ((later_calls || (retain_managed && type_is_managed(exprs[i]->type) && !v.owned)) && !fixed_name(g, exprs[i]))
             v = materialize(g, v, exprs[i]->type);
         out[i] = v;
     }
@@ -888,7 +908,7 @@ static CVal gen_user_call(Gen *g, Expr *e) {
         CVal o = gen_expr(g, recv);
         bool later_calls = false;
         for (int i = 0; i < n; i++) later_calls |= has_call(e->as.call.args.items[i].value);
-        if (later_calls) o = materialize(g, o, recv->type);
+        if (later_calls) o = guard(g, recv, o);
         else if (!o.stable) o = hoist(g, recv->type, o.code, false);
         sb_printf(&args, "(%s).box", o.code);
         callee = F("(%s).vt->%s", o.code, mangle(g, "m_", fn->name));
@@ -958,7 +978,7 @@ static const char *gen_field_inits(Gen *g, FieldList *fields, Expr **vals) {
             code = cast(g, gen_owned(g, v), v->type, fd->type);
         } else {
             CVal c = gen_expr(g, v);
-            if (later_calls) c = materialize(g, c, v->type);
+            if (later_calls) c = guard(g, v, c);
             code = cast(g, c.code, v->type, fd->type);
         }
         sb_printf(&init, "%s.%s = %s", f ? ", " : "", field_name(g, fd->name), code);
@@ -1076,7 +1096,7 @@ static CVal gen_builtin(Gen *g, Expr *e) {
         Type *lt = recv->type, *et = lt->elem;
         Expr *f = a0;
         Type *ft = f->type;
-        CVal xs = materialize(g, gen_expr(g, recv), lt);
+        CVal xs = guard(g, recv, gen_expr(g, recv));
         if (!xs.stable) xs = hoist(g, lt, xs.code, false);
         CVal fv = gen_expr(g, f);
         if (!fv.stable) fv = hoist(g, ft, fv.code, false);
@@ -1119,12 +1139,12 @@ static CVal gen_builtin(Gen *g, Expr *e) {
         const char *L = ctype(g, lt), *T = ctype(g, tt);
         Builtin b = e->as.call.builtin;
         Expr *x = b == BI_ITEMS ? recv : a0;
-        CVal xs = materialize(g, gen_expr(g, x), x->type);
+        CVal xs = guard(g, x, gen_expr(g, x));
         if (!xs.stable) xs = hoist(g, x->type, xs.code, false);
         CVal ys = {NULL, false, true};
         if (b == BI_ZIP) {
             Expr *y = e->as.call.args.items[1].value;
-            ys = materialize(g, gen_expr(g, y), y->type);
+            ys = guard(g, y, gen_expr(g, y));
             if (!ys.stable) ys = hoist(g, y->type, ys.code, false);
         }
         const char *r = new_tmp(g), *i = new_tmp(g), *t = new_tmp(g);
@@ -1171,7 +1191,7 @@ static CVal gen_builtin(Gen *g, Expr *e) {
     }
     case BI_REMOVE: {
         Type *dt = recv->type;
-        CVal k = materialize(g, gen_expr(g, a0), a0->type);
+        CVal k = guard(g, a0, gen_expr(g, a0));
         const char *d = gen_lvalue(g, recv);
         return hoist(g, &type_bool, F("%s__remove(&%s, %s)", ctype(g, dt), d, cast(g, k.code, a0->type, dt->key)), false);
     }
@@ -1602,7 +1622,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
                 code = hoist(g, t->elems[i], code, false).code; /* owned, not registered */
             } else {
                 CVal v = gen_expr(g, it);
-                if (later) v = materialize(g, v, it->type);
+                if (later) v = guard(g, it, v);
                 code = cast(g, v.code, it->type, t->elems[i]);
             }
             sb_printf(&init, "%s%s", i ? ", " : "", code);
@@ -1677,7 +1697,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
         Expr *l = e->as.binary.left, *r = e->as.binary.right;
         Type *ot = e->as.binary.operand_type;
         CVal lv = gen_expr(g, l);
-        if (has_call(r)) lv = materialize(g, lv, l->type);
+        if (has_call(r)) lv = guard(g, l, lv);
         CVal rv = gen_expr(g, r);
         if (ot->kind == TY_OPTIONAL && (l->kind == EX_NONE || r->kind == EX_NONE) && (op == TOK_EQEQ || op == TOK_BANGEQ)) {
             const char *x = l->kind == EX_NONE ? rv.code : lv.code;
@@ -1726,7 +1746,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
         if (obj->type->kind == TY_TUPLE)
             return val(F("(%s).f%llu", o.code, (unsigned long long)ix->as.int_lit.value), false);
         if (obj->type->kind == TY_DICT) {
-            if (has_call(ix)) o = materialize(g, o, obj->type);
+            if (has_call(ix)) o = guard(g, obj, o);
             CVal k = gen_expr(g, ix);
             return val(F("(*%s__at(%s, %s, %d))", ctype(g, obj->type), o.code, cast(g, k.code, ix->type, obj->type->key), e->line), false);
         }
@@ -1739,14 +1759,14 @@ static CVal gen_expr(Gen *g, Expr *e) {
         if (ix->kind == EX_RANGE) {
             Expr *bounds[2] = {ix->as.range.lo, ix->as.range.hi};
             CVal bv[2];
-            if (has_call(ix)) o = materialize(g, o, obj->type);
+            if (has_call(ix)) o = guard(g, obj, o);
             gen_args(g, bounds, 2, bv, false, NULL);
             const char *a = bounds[0] ? cast(g, bv[0].code, bounds[0]->type, &type_i64) : "INT64_C(0)";
             const char *b = bounds[1] ? cast(g, bv[1].code, bounds[1]->type, &type_i64) : "INT64_MAX";
             if (is_list) return hoist(g, obj->type, F("%s__slice(%s, %s, %s)", list_name(g, obj->type), o.code, a, b), true);
             return val(F("msr_txt_slice(%s, %s, %s)", o.code, a, b), false); /* a view: borrowed */
         }
-        if (has_call(ix)) o = materialize(g, o, obj->type);
+        if (has_call(ix)) o = guard(g, obj, o);
         CVal i = gen_expr(g, ix);
         const char *ic = cast(g, i.code, ix->type, &type_i64);
         const char *fp = is_list ? fast_ptr(g, e) : NULL;
@@ -2572,7 +2592,7 @@ static void gen_assign(Gen *g, Stmt *s) {
         Type *dt = target->as.index.object->type;
         Expr *ix = target->as.index.index;
         const char *v = cast(g, type_is_managed(value->type) ? gen_owned(g, value) : gen_expr(g, value).code, value->type, dt->elem);
-        if (type_is_managed(dt->elem)) v = hoist(g, dt->elem, v, false).code;
+        if (type_is_managed(dt->elem) || ix->kind == EX_NAME) v = hoist(g, dt->elem, v, false).code; /* computed before a key variable may move */
         /* a key that isn't a temporary or a variable at its last use is
            borrowed: the dict takes a reference only when it's a new key */
         bool borrow = false;
@@ -2753,7 +2773,7 @@ static void gen_except_stmt(Gen *g, Stmt *s) {
         if (te->kind == EX_INDEX && te->as.index.object->type->kind == TY_DICT) {
             dt = te->as.index.object->type;
             Expr *ix = te->as.index.index;
-            CVal k = materialize(g, gen_expr(g, ix), ix->type);
+            CVal k = guard(g, ix, gen_expr(g, ix));
             dkey = cast(g, k.code, ix->type, dt->key);
             dbase = gen_lvalue(g, te->as.index.object);
             target = dbase;
@@ -2796,7 +2816,15 @@ static void gen_except_stmt(Gen *g, Stmt *s) {
     if (decl) add_local(g, target, tt);
 }
 
+static void gen_stmt_inner(Gen *g, Stmt *s);
+
 static void gen_stmt(Gen *g, Stmt *s) {
+    int fixed = g->fixed_now.len;
+    gen_stmt_inner(g, s);
+    g->fixed_now.len = fixed;
+}
+
+static void gen_stmt_inner(Gen *g, Stmt *s) {
     if (s->except && (s->kind == ST_EXPR || s->kind == ST_LET || s->kind == ST_ASSIGN)) {
         gen_except_stmt(g, s);
         return;
@@ -2835,7 +2863,7 @@ static void gen_stmt(Gen *g, Stmt *s) {
         int m = stmt_begin(g);
         Expr *v = s->as.unpack.value;
         Type *t = v->type;
-        CVal src = materialize(g, gen_expr(g, v), t);
+        CVal src = guard(g, v, gen_expr(g, v));
         if (!src.stable) src = hoist(g, t, src.code, false);
         for (int i = 0; i < s->as.unpack.names.len; i++) {
             Local *l = s->as.unpack.locals ? s->as.unpack.locals[i] : NULL;

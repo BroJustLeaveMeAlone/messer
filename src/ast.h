@@ -284,6 +284,7 @@ struct Expr {
             Builtin builtin;
             Type *conv; /* REF_TYPE */
             bool overwritten_next; /* set by codegen: the next statement assigns this variable, so this use may move it */
+            bool path_last; /* own.c: no use of the variable can run after this one (later ones are in other branches) */
         } name;
         struct {
             TokenKind op;
