@@ -37,7 +37,10 @@
  * end of their statement, and conditions that make them are decided first,
  * so no jump can skip a release.
  *
- * Code shape (no optimizer, so the generator itself avoids waste):
+ * Code shape (no separate optimizer pass, so the generator itself avoids waste):
+ *  - range loops over lists that the body only indexes are versioned: the
+ *    lists are checked once, then xs[i] is a load from a pointer that moves
+ *    with i (the ordinary loop runs if a check fails)
  *  - each function's most used scalar locals live in callee-saved registers
  *    (rbx, rsi, rdi, r12-r15 for ints and bools; xmm6-xmm15 for floats),
  *    picked by a use count weighted by loop depth; the rest live in stack slots
@@ -102,6 +105,28 @@ typedef struct {
     int a, w, ek;
 } VarWB;
 
+/* Loop versioning: in for i in a..b, a list that the body only indexes (it
+   isn't resized, replaced or shared there) is checked once before the loop:
+   not empty, b within its length, and unshared if the body writes to it.
+   Then xs[i] is the address of its first element (kept in a home of its own,
+   keyed by this entry) plus i times the element size, with no checks; if a
+   check fails, the ordinary loop runs instead. */
+typedef struct {
+    Stmt *loop;
+    Local *list, *var;
+    bool written;
+} VList;
+static Vec(VList *) fast_on; /* the entries of the loops being generated in their fast form */
+
+static VList *fast_of(Expr *e) {
+    if (e->kind != EX_INDEX || !fast_on.len) return NULL;
+    Expr *o = e->as.index.object, *ix = e->as.index.index;
+    if (o->kind != EX_NAME || o->as.name.ref != REF_LOCAL || ix->kind != EX_NAME || ix->as.name.ref != REF_LOCAL) return NULL;
+    for (int i = fast_on.len - 1; i >= 0; i--)
+        if (fast_on.items[i]->list == o->as.name.local && fast_on.items[i]->var == ix->as.name.local) return fast_on.items[i];
+    return NULL;
+}
+
 typedef struct {
     Arena *arena;
     const NativeOptions *o;
@@ -138,6 +163,7 @@ typedef struct {
     Home extra[4];          /* short-lived homes for values computed ahead (fixed: pointers stay valid) */
     int nextra;
     Vec(VarWB) wbs;         /* numbers passed to var parameters, until their call returns */
+    Vec(VList *) vls;       /* this function's versioned loops' lists */
 
     /* x = f() except e: ...  while its statement is generated: the call whose
        failure jumps to the except block (label), and which temporaries hold
@@ -170,8 +196,30 @@ static void emit(N *g, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     sb_puts(&g->body, "    ");
+    size_t at = g->body.len;
     sb_vprintf(&g->body, fmt, ap);
     va_end(ap);
+    /* movsd between registers keeps the destination's upper half, so it waits
+       for the destination's last value: a chain through xmm0 across a whole
+       loop. movapd copies the register and depends on the source only. */
+    char *l = g->body.data + at;
+    if (!strncmp(l, "movsd xmm", 9)) {
+        char *c = strchr(l, ',');
+        if (c && !strncmp(c, ", xmm", 5)) {
+            char line[64];
+            snprintf(line, sizeof line, "movapd%s", l + 5);
+            g->body.len = at;
+            g->body.data[at] = '\0';
+            sb_puts(&g->body, line);
+        }
+    } else if (!strncmp(l, "cvtsi2sd xmm", 12) || !strncmp(l, "cvtsi2ss xmm", 12)) { /* the same, from an integer */
+        char reg[8] = {0}, line[96];
+        sscanf(l + 9, "%7[^,]", reg);
+        snprintf(line, sizeof line, "xorps %s, %s\n    %s", reg, reg, l);
+        g->body.len = at;
+        g->body.data[at] = '\0';
+        sb_puts(&g->body, line);
+    }
     sb_putc(&g->body, '\n');
 }
 
@@ -552,6 +600,18 @@ static const char *local_field_op(N *g, Expr *e) {
     return off ? F(g, "qword [rbp-%d]", off) : NULL;
 }
 
+static VList *fast_place(N *g, Expr *e, int *disp);
+
+/* An 8-byte xs[i] (or field of one) in a versioned loop whose element
+   address is in a register: an operand, with nothing to emit. */
+static const char *fast_op(N *g, Expr *e) {
+    int d;
+    VList *v = fast_on.len ? fast_place(g, e, &d) : NULL;
+    if (!v || home_of(g, v)->reg < 0) return NULL;
+    const char *r = home_op(g, home_of(g, v));
+    return d ? F(g, "qword [%s+%d]", r, d) : F(g, "qword [%s]", r);
+}
+
 static int push_tmp(N *g) {
     if (++g->tmp > g->tmp_max) g->tmp_max = g->tmp;
     return g->tmp;
@@ -570,7 +630,10 @@ static const char *iop(N *g, Expr *e, bool alu) {
         Home *h = home_of(g, e->as.name.local);
         if (h) return home_op(g, h);
     }
-    if (is_i64(e->type) || is_u64(e->type)) return local_field_op(g, e); /* narrower fields: load_ek */
+    if (is_i64(e->type) || is_u64(e->type)) { /* narrower fields: load_ek */
+        const char *f = fast_op(g, e);
+        return f ? f : local_field_op(g, e);
+    }
     return NULL;
 }
 
@@ -583,7 +646,10 @@ static const char *fop(N *g, Expr *e) {
         Home *h = home_of(g, e->as.name.local);
         if (h) return home_op(g, h);
     }
-    if (is_flt(e->type) && !is_f32(e->type)) return local_field_op(g, e);
+    if (is_flt(e->type) && !is_f32(e->type)) {
+        const char *f = fast_op(g, e);
+        return f ? f : local_field_op(g, e);
+    }
     return NULL;
 }
 
@@ -629,6 +695,36 @@ static void call_release(N *g, int mk) {
 static void kind_to(N *g, const char *reg64, int ek) {
     if (ek >= EK_STRUCT) emit(g, "lea %s, [rel SD%d]", reg64, ek - EK_STRUCT);
     else emit(g, "mov %s, %d", reg64, ek);
+}
+
+/* rax = the address of a new last element of the list whose variable's
+   address is in rcx (for put_elem to fill). Inline when the list is unshared
+   and has room ({rc, len, cap, kind} then the elements); otherwise
+   msrn_list_push, which grows it, copies a shared one or makes a new one. */
+static int elem_size(int ek);
+static void push_slot(N *g, int ek) {
+    int slow = new_label(g), done = new_label(g), sz = elem_size(ek);
+    emit(g, "mov rax, qword [rcx]");
+    emit(g, "test rax, rax");
+    emit(g, "jz L%d", slow);
+    emit(g, "cmp qword [rax], 1");
+    emit(g, "jne L%d", slow);
+    emit(g, "mov rdx, qword [rax+8]");
+    emit(g, "cmp rdx, qword [rax+16]");
+    emit(g, "jae L%d", slow);
+    emit(g, "lea r8, [rdx+1]");
+    emit(g, "mov qword [rax+8], r8");
+    if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+        emit(g, "lea rax, [rax+rdx*%d+32]", sz);
+    } else {
+        emit(g, "imul rdx, rdx, %d", sz);
+        emit(g, "lea rax, [rax+rdx+32]");
+    }
+    put_label(g, done);
+    sb_printf(&g->cold, "L%d:\n", slow);
+    if (ek >= EK_STRUCT) sb_printf(&g->cold, "    lea rdx, [rel SD%d]\n", ek - EK_STRUCT);
+    else sb_printf(&g->cold, "    mov rdx, %d\n", ek);
+    sb_printf(&g->cold, "    call msrn_list_push\n    jmp L%d\n", done);
 }
 
 /* Temporary k sits at [rbp - TQ<fn>_<k>]; the symbols are defined after the
@@ -850,6 +946,8 @@ static void dict_compare(N *g, TokenKind op, Expr *l, Expr *r);
 static bool gen_dict_builtin(N *g, Expr *e);
 static TV gen_dict(N *g, Expr *e);
 static void field_load(N *g, Expr *e);
+static void fast_addr(N *g, Expr *e, VList *v);
+static const char *fast_mem(N *g, VList *v, int disp);
 static TV field_tv(N *g, Expr *e);
 static void elem_read_addr(N *g, Expr *e);
 static bool is_elem_index(Expr *e);
@@ -955,7 +1053,8 @@ static bool calls(Expr *e) {
     case EX_NAME: return false;
     case EX_FIELD: /* a field of a variable is a load; of anything else, maybe not */
         while (e->kind == EX_FIELD) e = e->as.field.object;
-        return e->kind != EX_NAME;
+        return e->kind != EX_NAME && !fast_of(e);
+    case EX_INDEX: return !fast_of(e); /* xs[i] in a versioned loop: a load */
     default: return true; /* list reads may call the runtime */
     }
 }
@@ -1426,6 +1525,11 @@ static void gen_int(N *g, Expr *e) {
             return;
         }
         if (is_elem_index(e)) { /* xs[i] */
+            VList *fv = fast_of(e);
+            if (fv) {
+                load_ek(g, elem_kind(e->type), fast_mem(g, fv, 0));
+                return;
+            }
             elem_read_addr(g, e);
             load_ek(g, elem_kind(e->type), "[rax]");
             return;
@@ -1569,6 +1673,11 @@ static void gen_flt(N *g, Expr *e) {
             return;
         }
         if (is_elem_index(e)) {
+            VList *fv = fast_of(e);
+            if (fv) {
+                load_ek(g, elem_kind(e->type), fast_mem(g, fv, 0));
+                return;
+            }
             elem_read_addr(g, e);
             load_ek(g, elem_kind(e->type), "[rax]");
             return;
@@ -1676,6 +1785,7 @@ static void place_read_addr(N *g, Expr *e);
 
 static int pass_args(N *g, Expr **args, Type **types, const bool *var, int n, const TV *out, const Recv *recv) {
     const char **src = arena_alloc(g->arena, sizeof(char *) * (size_t)(n + 1));
+    memset(src, 0, sizeof(char *) * (size_t)(n + 1));
     TV *tv = arena_alloc(g->arena, sizeof(TV) * (size_t)(n + 1));
     int pushed = 0, shift = (out ? 1 : 0) + (recv ? 1 : 0), nwb = 0;
     /* the slots of numbers passed as var come first: they outlive the others
@@ -1726,6 +1836,13 @@ static int pass_args(N *g, Expr **args, Type **types, const bool *var, int n, co
         }
         bool f = is_flt(types[i]);
         src[i] = f ? (is_flt(args[i]->type) ? fop(g, args[i]) : NULL) : iop(g, args[i], false);
+        if (!src[i] && i == n - 1 && !recv && i + shift < 4) {
+            /* the last argument, in a register: it can stay in rax / xmm0
+               (moving the others into place doesn't touch them) */
+            gen_as(g, args[i], types[i]);
+            src[i] = f ? "xmm0" : "rax";
+            continue;
+        }
         if (!src[i]) {
             gen_as(g, args[i], types[i]);
             int t = push_tmp(g);
@@ -1771,7 +1888,8 @@ static int pass_args(N *g, Expr **args, Type **types, const bool *var, int n, co
             emit(g, "mov qword [rsp+%d], rax", 8 * pos);
         }
     }
-    for (int i = 0; i < n; i++) {
+    for (int k = 0; k < n; k++) {
+        int i = n > 0 && src[n - 1] && (!strcmp(src[n - 1], "rax") || !strcmp(src[n - 1], "xmm0")) ? (k + n - 1) % n : k; /* a last argument in rax / xmm0 goes first */
         int pos = i + shift;
         if (pos >= 4) continue;
         if (mkind(types[i]) && !(var && var[i])) tv_addr(g, tv[i], ARG_I[pos]);
@@ -2244,8 +2362,7 @@ static TV gen_map(N *g, Expr *e) {
     if (b == BI_MAP) {
         if (!managed_r) emit(g, ek_flt(rek) ? "movsd %s, xmm0" : "mov %s, rax", sav);
         tv_addr(g, out, "rcx");
-        kind_to(g, "rdx", rek);
-        emit(g, "call msrn_list_push");
+        push_slot(g, rek);
         if (managed_r) {
             emit(g, "mov r11, rax");
             copy_to_r11(g, r);
@@ -2261,8 +2378,7 @@ static TV gen_map(N *g, Expr *e) {
         emit(g, "test al, al");
         emit(g, "jz L%d", next);
         tv_addr(g, out, "rcx");
-        kind_to(g, "rdx", ek);
-        emit(g, "call msrn_list_push");
+        push_slot(g, ek);
         emit(g, "mov r11, rax");
         tv_addr(g, xs, "r10");
         emit(g, "mov r10, qword [r10]");
@@ -3060,6 +3176,7 @@ static bool is_root_name(Expr *t) {
 static bool lvalue_indices(N *g, Expr *t, Indices *ix) {
     if (is_root_name(t)) return true;
     if (t->kind == EX_FIELD && is_field(t)) return lvalue_indices(g, t->as.field.object, ix);
+    if (fast_of(t)) return true; /* xs[i] in a versioned loop: nothing to compute ahead */
     if (is_ptr_index(t) && ix->n < MAX_DEPTH) { /* p[i]: the chain starts at the pointer */
         ix->src[ix->n++] = int_src(g, t->as.index.index, &ix->pushed);
         return true;
@@ -3096,6 +3213,11 @@ static bool lvalue_walk(N *g, Expr *t, Indices *ix) {
         if (d) emit(g, "add rax, %d", d);
         return true;
     }
+    VList *fv = fast_of(t);
+    if (fv) {
+        fast_addr(g, t, fv);
+        return true;
+    }
     if (is_ptr_index(t)) {
         const char *i = ix->src[ix->pos++];
         gen_int(g, t->as.index.object);
@@ -3124,8 +3246,36 @@ static bool lvalue_addr(N *g, Expr *t) {
     return ok;
 }
 
+/* rax = the address of xs[i] in a versioned loop: its home holds it (the
+   loop moves it one element on with i). */
+static void fast_addr(N *g, Expr *e, VList *v) {
+    (void)e;
+    emit(g, "mov rax, %s", home_op(g, home_of(g, v)));
+}
+
+/* xs[i] plus disp as a memory operand ("[rsi+24]"); from rax when the
+   element's address isn't in a register. */
+static const char *fast_mem(N *g, VList *v, int disp) {
+    Home *h = home_of(g, v);
+    const char *r = "rax";
+    if (h->reg >= 0) r = home_op(g, h);
+    else emit(g, "mov rax, %s", home_op(g, h));
+    return disp ? F(g, "[%s+%d]", r, disp) : F(g, "[%s]", r);
+}
+
+/* A field (at any depth) of xs[i] in a versioned loop, or xs[i] itself: its
+   entry, with the fields' offset in *disp. */
+static VList *fast_place(N *g, Expr *e, int *disp) {
+    return fast_of(field_root(g, e, disp));
+}
+
 /* rax = the address of element e (an index into a list, dict or pointer), for reading. */
 static void elem_read_addr(N *g, Expr *e) {
+    VList *fv = fast_of(e);
+    if (fv) {
+        fast_addr(g, e, fv);
+        return;
+    }
     if (is_ptr_index(e)) {
         int pushed = 0;
         const char *i = int_src(g, e->as.index.index, &pushed);
@@ -3254,8 +3404,7 @@ static void list_push(N *g, Expr *list_lvalue, Local *list_local, Expr *v, Type 
     } else {
         home_addr(g, home_of(g, list_local), "rcx");
     }
-    kind_to(g, "rdx", ev.ek);
-    emit(g, "call msrn_list_push");
+    push_slot(g, ev.ek);
     put_elem(g, &ev);
 }
 
@@ -3433,8 +3582,7 @@ static TV gen_list(N *g, Expr *e) {
         for (int i = 0; i < n && !g->why; i++) {
             ElemVal ev = elem_value(g, x->as.list.items.items[i], e->type->elem);
             tv_addr(g, t, "rcx");
-            kind_to(g, "rdx", ek);
-            emit(g, "call msrn_list_push");
+            push_slot(g, ek);
             put_elem(g, &ev);
         }
         return t;
@@ -3772,6 +3920,12 @@ static void place_read_addr(N *g, Expr *e) {
 
 /* An int, float or bool field: into rax / xmm0. */
 static void field_load(N *g, Expr *e) {
+    int fd;
+    VList *fv = fast_place(g, e, &fd);
+    if (fv) { /* a field of xs[i] in a versioned loop: one load */
+        load_ek(g, elem_kind(e->type), fast_mem(g, fv, fd));
+        return;
+    }
     int d = place_base(g, e);
     load_ek(g, elem_kind(e->type), F(g, "[rax+%d]", d));
 }
@@ -4244,6 +4398,19 @@ static void gen_assign(N *g, Stmt *s) {
             x->as.binary.operand_type = s->as.assign.operand_type ? s->as.assign.operand_type : t->type;
             value = x;
         }
+        int fd;
+        VList *fv = is_scalar(t->type) ? fast_place(g, t, &fd) : NULL;
+        if (fv) { /* xs[i].f = v in a versioned loop: the value goes straight in */
+            int ek = elem_kind(t->type);
+            gen_as(g, value, t->type);
+            if (!ek_flt(ek)) emit(g, "mov rcx, rax");
+            store_ek(g, ek, fast_mem(g, fv, fd));
+            if (ahead) {
+                g->nextra--;
+                g->tmp--;
+            }
+            return;
+        }
         Indices ix = {0};
         if (lvalue_indices(g, t, &ix)) {
             ElemVal ev = elem_value(g, value, t->type);
@@ -4516,6 +4683,57 @@ static void gen_for(N *g, Stmt *s) {
     store(g, hi, s->as.for_.hi);
     if (step) store(g, step, s->as.for_.step);
     bool incl = s->as.for_.inclusive;
+    /* versioned: the lists' checks once, then the loop without them; if a
+       check fails (or the loop is empty), the ordinary loop below runs */
+    VList *vl[16];
+    int nv = 0, done = -1;
+    for (int k = 0; !step && k < g->vls.len && nv < 16; k++)
+        if (g->vls.items[k]->loop == s) vl[nv++] = g->vls.items[k];
+    if (nv) {
+        int slow = new_label(g);
+        done = new_label(g);
+        cmp_homes(g, v, hi);
+        emit(g, "j%s L%d", incl ? "g" : "ge", slow);
+        emit(g, "cmp %s, 0", home_op(g, v));
+        emit(g, "jl L%d", slow);
+        for (int k = 0; k < nv; k++) {
+            home_addr(g, home_of(g, vl[k]->list), "rax");
+            emit(g, "mov rax, qword [rax]");
+            emit(g, "test rax, rax");
+            emit(g, "jz L%d", slow);
+            emit(g, "mov rdx, %s", home_op(g, hi));
+            emit(g, "cmp rdx, qword [rax+8]");
+            emit(g, "j%s L%d", incl ? "ge" : "g", slow);
+            if (vl[k]->written) {
+                emit(g, "cmp qword [rax], 1");
+                emit(g, "jne L%d", slow);
+            }
+            int sz = elem_size(elem_kind(vl[k]->list->type->elem)); /* &xs[a] */
+            emit(g, "mov rdx, %s", home_op(g, v));
+            if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+                emit(g, "lea rax, [rax+rdx*%d+32]", sz);
+            } else {
+                emit(g, "imul rdx, rdx, %d", sz);
+                emit(g, "lea rax, [rax+rdx+32]");
+            }
+            emit(g, "mov %s, rax", home_op(g, home_of(g, vl[k])));
+        }
+        int ftop = new_label(g), fcont = new_label(g), fend = new_label(g);
+        int mark = fast_on.len;
+        for (int k = 0; k < nv; k++) vec_push(&fast_on, vl[k]);
+        put_label(g, ftop); /* not empty: the test comes after the body */
+        gen_loop_body(g, &s->as.for_.body, fend, fcont);
+        put_label(g, fcont);
+        emit(g, "add %s, 1", home_op(g, v));
+        for (int k = 0; k < nv; k++) /* each element address moves on with i */
+            emit(g, "add %s, %d", home_op(g, home_of(g, vl[k])), elem_size(elem_kind(vl[k]->list->type->elem)));
+        cmp_homes(g, v, hi);
+        emit(g, "j%s L%d", incl ? "le" : "l", ftop);
+        put_label(g, fend);
+        fast_on.len = mark;
+        emit(g, "jmp L%d", done);
+        put_label(g, slow);
+    }
     int top = new_label(g), cont = new_label(g), cond = new_label(g), end = new_label(g);
     if (!step && !incl) { /* for i in a..b: i + 1 can't overflow while i < b */
         emit(g, "jmp L%d", cond);
@@ -4527,6 +4745,7 @@ static void gen_for(N *g, Stmt *s) {
         cmp_homes(g, v, hi);
         emit(g, "jl L%d", top);
         put_label(g, end);
+        if (nv) put_label(g, done);
         return;
     }
     /* general form: stops cleanly at the type's limits instead of overflowing */
@@ -4565,6 +4784,7 @@ static void gen_for(N *g, Stmt *s) {
     emit(g, "jo L%d", end);
     emit(g, "jmp L%d", cond);
     put_label(g, end);
+    if (nv) put_label(g, done);
 }
 
 /* return: every live temporary of the enclosing statements is released (a
@@ -4932,6 +5152,212 @@ static void gen_block(N *g, Block *b) {
 /* Choosing registers: count uses, weighted by loop depth              */
 /* ------------------------------------------------------------------ */
 
+typedef Vec(Local *) LocalVec;
+
+/* ---- loop versioning: which lists a range loop's body only indexes ----
+   la_* walk a loop body for one list (or, with list NULL, collect the lists
+   indexed by the loop variable). Anything not understood counts as bad. */
+typedef struct {
+    Local *list, *var;
+    int hits;          /* xs[var] in the body */
+    bool bad;          /* the list is used some other way */
+    bool written;      /* an element is changed (or may be, through var or a mutating method) */
+    bool loop_bad;     /* the body has a lambda or assigns the loop variable */
+    LocalVec *cands;
+} LUse;
+
+static bool is_name_of(Expr *e, Local *l) {
+    return l && e && e->kind == EX_NAME && e->as.name.ref == REF_LOCAL && e->as.name.local == l;
+}
+
+/* Is e a field or element (at any depth) of an element of list l? */
+static bool on_list(Expr *e, Local *l) {
+    while (e) {
+        if ((e->kind == EX_FIELD || e->kind == EX_SAFE_FIELD) && e->as.field.object) {
+            e = e->as.field.object;
+        } else if (e->kind == EX_INDEX) {
+            if (is_name_of(e->as.index.object, l)) return true;
+            e = e->as.index.object;
+        } else {
+            return false;
+        }
+    }
+    return false;
+}
+
+static void la_block(Block *b, LUse *u);
+static void la_expr(Expr *e, LUse *u) {
+    if (!e || u->bad) return;
+    switch (e->kind) {
+    case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_STRING: case EX_NONE: return;
+    case EX_NAME:
+        if (is_name_of(e, u->list)) u->bad = true;
+        return;
+    case EX_UNARY: la_expr(e->as.unary.operand, u); return;
+    case EX_BINARY:
+        la_expr(e->as.binary.left, u);
+        la_expr(e->as.binary.right, u);
+        return;
+    case EX_COND:
+        la_expr(e->as.cond.cond, u);
+        la_expr(e->as.cond.then, u);
+        la_expr(e->as.cond.els, u);
+        return;
+    case EX_INDEX: {
+        Expr *o = e->as.index.object, *ix = e->as.index.index;
+        if (u->cands && o->kind == EX_NAME && o->as.name.ref == REF_LOCAL && is_name_of(ix, u->var) && is_list(o->type) &&
+            !ek_rc(elem_kind(o->type->elem))) {
+            bool have = false;
+            for (int i = 0; i < u->cands->len; i++) have |= u->cands->items[i] == o->as.name.local;
+            if (!have) vec_push(u->cands, o->as.name.local);
+        }
+        if (is_name_of(o, u->list)) {
+            if (ix->kind == EX_RANGE) u->bad = true;
+            else if (is_name_of(ix, u->var)) u->hits++;
+        } else {
+            la_expr(o, u);
+        }
+        la_expr(ix, u);
+        return;
+    }
+    case EX_FIELD:
+    case EX_SAFE_FIELD: la_expr(e->as.field.object, u); return;
+    case EX_RANGE:
+        la_expr(e->as.range.lo, u);
+        la_expr(e->as.range.hi, u);
+        return;
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++) la_expr(e->as.interp.parts.items[i].expr, u);
+        return;
+    case EX_LIST:
+    case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++) la_expr(e->as.list.items.items[i], u);
+        return;
+    case EX_DICT:
+        for (int i = 0; i < e->as.dict.keys.len; i++) {
+            la_expr(e->as.dict.keys.items[i], u);
+            la_expr(e->as.dict.values.items[i], u);
+        }
+        return;
+    case EX_TRY: la_expr(e->as.try_.operand, u); return;
+    case EX_BOX: la_expr(e->as.box.operand, u); return;
+    case EX_COMP:
+        if (e->as.comp.loop) la_block(e->as.comp.loop, u);
+        return;
+    case EX_CALL: {
+        int n = e->as.call.args.len;
+        if (e->as.call.kind == CALL_BUILTIN && e->as.call.builtin == BI_LEN && !e->as.call.receiver && n == 1 &&
+            is_name_of(e->as.call.args.items[0].value, u->list))
+            return; /* len(xs) reads it */
+        FnDecl *fn = e->as.call.kind == CALL_FN || e->as.call.kind == CALL_METHOD ? e->as.call.fn : NULL;
+        if (e->as.call.receiver && on_list(e->as.call.receiver, u->list) && (!fn || fn->is_mutating)) u->written = true;
+        for (int i = 0; i < n; i++)
+            if (on_list(e->as.call.args.items[i].value, u->list) && (!fn || i >= fn->params.len || fn->params.items[i].is_var))
+                u->written = true;
+        la_expr(e->as.call.receiver, u);
+        if (e->as.call.kind == CALL_VALUE) la_expr(e->as.call.callee, u);
+        for (int i = 0; i < n; i++) la_expr(e->as.call.args.items[i].value, u);
+        return;
+    }
+    case EX_LAMBDA: /* its code would be generated twice */
+        u->loop_bad = u->bad = true;
+        return;
+    default:
+        if (!u->list) u->loop_bad = u->bad = true;
+        else if (mentions(e, u->list)) u->bad = true;
+        return;
+    }
+}
+
+static void la_stmt(Stmt *s, LUse *u) {
+    if (u->bad) return;
+    switch (s->kind) {
+    case ST_EXPR: la_expr(s->as.expr.expr, u); break;
+    case ST_LET: la_expr(s->as.let.init, u); break;
+    case ST_ASSIGN: {
+        Expr *t = s->as.assign.target;
+        if (is_name_of(t, u->var)) u->loop_bad = u->bad = true;
+        if (on_list(t, u->list)) u->written = true;
+        la_expr(t, u);
+        la_expr(s->as.assign.value, u);
+        break;
+    }
+    case ST_IF:
+        for (int i = 0; i < s->as.if_.conds.len; i++) {
+            la_expr(s->as.if_.conds.items[i], u);
+            la_block(&s->as.if_.blocks.items[i], u);
+        }
+        la_block(&s->as.if_.else_block, u);
+        break;
+    case ST_WHILE:
+        la_expr(s->as.while_.cond, u);
+        la_block(&s->as.while_.body, u);
+        break;
+    case ST_FOR:
+        la_expr(s->as.for_.lo, u);
+        la_expr(s->as.for_.hi, u);
+        la_expr(s->as.for_.step, u);
+        la_expr(s->as.for_.iter, u);
+        la_block(&s->as.for_.body, u);
+        break;
+    case ST_BREAK: case ST_CONTINUE: case ST_PASS: break;
+    case ST_RETURN: la_expr(s->as.ret.value, u); break;
+    case ST_RAISE: la_expr(s->as.raise.value, u); break;
+    case ST_MATCH:
+        la_expr(s->as.match.subject, u);
+        for (int a = 0; a < s->as.match.arms.len; a++) {
+            MatchArm *arm = &s->as.match.arms.items[a];
+            for (int k = 0; k < arm->patterns.len; k++) la_expr(arm->patterns.items[k].literal, u);
+            la_block(&arm->body, u);
+        }
+        break;
+    case ST_COMP_PUSH:
+        la_expr(s->as.push.key, u);
+        la_expr(s->as.push.value, u);
+        break;
+    case ST_UNPACK:
+        la_expr(s->as.unpack.value, u);
+        for (int i = 0; s->as.unpack.locals && i < s->as.unpack.names.len; i++) {
+            if (s->as.unpack.locals[i] == u->var) u->loop_bad = u->bad = true;
+            if (u->list && s->as.unpack.locals[i] == u->list) u->bad = true;
+        }
+        break;
+    case ST_DEFER: la_block(&s->as.defer.body, u); break;
+    case ST_ARENA: la_block(&s->as.arena.body, u); break;
+    case ST_UNSAFE: la_block(&s->as.unsafe.body, u); break;
+    default: u->bad = u->loop_bad = true; break;
+    }
+    if (s->except && !u->bad) la_block(&s->except->body, u);
+}
+
+static void la_block(Block *b, LUse *u) {
+    for (int i = 0; i < b->len && !u->bad; i++) la_stmt(b->items[i], u);
+}
+
+/* for i in a..b (or a..=b) over an int: the lists to version it for, each
+   given a home for its first element's address. */
+static void plan_versions(N *g, Stmt *s) {
+    Local *var = s->as.for_.local;
+    if (s->as.for_.step || !is_i64(var->type)) return;
+    LocalVec cands = {0};
+    LUse c = {NULL, var, 0, false, false, false, &cands};
+    la_block(&s->as.for_.body, &c);
+    for (int k = 0; !c.loop_bad && k < cands.len; k++) {
+        LUse u = {cands.items[k], var, 0, false, false, false, NULL};
+        la_block(&s->as.for_.body, &u);
+        if (u.bad || !u.hits || !home_of(g, u.list)) continue;
+        VList *v = arena_new(g->arena, VList);
+        v->loop = s;
+        v->list = u.list;
+        v->var = var;
+        v->written = u.written;
+        vec_push(&g->vls, v);
+        add_home(g, v, &type_i64);
+        use(g, v, 2.0 * u.hits);
+    }
+    vec_free(&cands);
+}
+
 static void scan_block(N *g, Block *b);
 
 static void scan_expr(N *g, Expr *e) {
@@ -5062,6 +5488,7 @@ static void scan_stmt(N *g, Stmt *s) {
             scan_expr(g, s->as.for_.iter);
         }
         g->weight = w * 8 > 1e12 ? 1e12 : w * 8;
+        if (s->as.for_.iter_kind == FOR_RANGE) plan_versions(g, s);
         use(g, s->as.for_.local, 2);
         use(g, &s->as.for_.hi, 1);
         use(g, &s->as.for_.step, 2);
@@ -5118,6 +5545,8 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     g->iscratch = g->fscratch = 0;
     g->brk.len = g->cont.len = 0;
     g->defers.len = g->loop_defers.len = 0;
+    g->vls.len = 0;
+    fast_on.len = 0;
     g->body.len = 0;
     g->cold.len = 0;
     if (g->body.data) g->body.data[0] = '\0';
@@ -5364,6 +5793,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         vec_free(&g->fns);
         vec_free(&g->externs);
     vec_free(&g->wbs);
+    vec_free(&g->vls);
         vec_free(&g->floats);
         vec_free(&g->strs);
         vec_free(&g->homes);
@@ -5469,6 +5899,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     vec_free(&g->fns);
     vec_free(&g->externs);
     vec_free(&g->wbs);
+    vec_free(&g->vls);
     vec_free(&g->floats);
     vec_free(&g->strs);
     vec_free(&g->homes);

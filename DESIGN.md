@@ -419,7 +419,7 @@ Every phase produces a working language.
 | **3** ✅ | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` ✅ | `with arena` regions ✅ (inferred regions moved to phase 4) | C |
 | **4** ✅ | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` ✅ | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis), inferred regions for loops ✅ | C |
 | **5** ✅ | Loops checked once + SIMD through the C compiler ✅, field reordering ✅, automatic SoA layout ✅ | | C |
-| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print), text ✅, lists ✅, structs ✅, dicts ✅, enums and optionals ✅, errors ✅, tuples ✅, lambdas ✅, defer ✅, interfaces ✅, sized numbers ✅, `var` number parameters and `ptr[T]` ✅, the standard library ✅; an optimizer pass next | Text and lists: compiler-inserted reference counting in the generated assembly; one runtime for every list type | NASM x86-64 |
+| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print), text ✅, lists ✅, structs ✅, dicts ✅, enums and optionals ✅, errors ✅, tuples ✅, lambdas ✅, defer ✅, interfaces ✅, sized numbers ✅, `var` number parameters and `ptr[T]` ✅, the standard library ✅, first optimizer pass ✅ (loop versioning); memory regions, `while` loops and inlining next | Text and lists: compiler-inserted reference counting in the generated assembly; one runtime for every list type | NASM x86-64 |
 | **7** | Self-hosting: rewrite the compiler in Messer | | |
 
 ### 9.1 Phase 1: what was built (2026-11-13)
@@ -696,9 +696,27 @@ the feature and the line.
   natively (`regions.msr` gives the same output; the runner skips it for its
   C-only `--explain` notes). Every test the native backend skips now does so
   only for those notes.
-- **Next slices:** an optimizer pass (bounds checks once per loop, common
-  subexpressions, inlining small functions, keeping struct fields of locals
-  in registers), a Linux (System V) variant, and linking without gcc.
+- **Fifteenth slice (2026-11-20): first optimizer pass.** Measured on
+  `bench/` first (native was 1.1× to 4.8× plain C), then:
+  - **Loop versioning** (decision 94): a `for i in a..b` loop whose lists
+    are only indexed in its body is generated twice. Before the fast copy,
+    each list is checked once (not empty, `b` within its length, unshared
+    when the body writes to it); each then has a pointer to `xs[i]` in a
+    register, moved one element on with `i`, so `xs[i]` and `ps[i].x` are
+    single loads and stores. If a check fails the ordinary loop runs, so
+    panics and copy-on-write behave as before.
+  - **`movapd` for register copies** (and zeroing before `cvtsi2sd`):
+    `movsd` between registers waits for the destination's old value, which
+    chained every float expression through `xmm0`.
+  - **Inline appends** when the list is unshared and has room.
+  - **The last argument** of a call goes straight into its register.
+  arrays 459 → 160 ms, nbody 328 → 103, particles 610 → 171, mandelbrot
+  330 → 144, sieve 202 → 150, fib 73 → 58; now 1.1× to 2× plain C except
+  wordfreq (3×). New test `native_fast_loops.msr`.
+- **Next slices:** memory regions per loop iteration (binarytrees is 4×
+  the C backend), versioning `while` loops, inlining small functions,
+  common subexpressions, a Linux (System V) variant, and linking without
+  gcc.
 
 ---
 
@@ -811,6 +829,7 @@ the feature and the line.
 | 88 | Native function values: counted closures, called with the closure in r10 | A function value is a pointer to a runtime closure `{rc, captures descriptor, code, captured values}`; the code is called with the normal convention plus the closure in r10. Named functions and lambdas that capture nothing are static closures that are never counted; a capturing lambda copies its variables into a new closure, laid out as a tuple whose descriptor the runtime uses to release them | The C backend's `{fn, env}` pair (16 bytes, two words to copy and pass); passing the environment as a hidden first argument, with a thunk per named function used as a value | One word is one more managed kind like a list, so every container, field and copy handled it at once. r10 is free in the Windows x64 convention (it is also the static-chain register of other compilers), so no thunks: a named function is its own closure code |
 | 89 | Native defer: generated at every exit, error set aside | Each way out of a block (its end, `break`/`continue`, `return`, a failure leaving the function) generates the pending deferred blocks in place, newest first; on a failure the pending error is moved to a frame slot while they run and put back after | A runtime stack of deferred closures; one shared cleanup block per function reached by jumps with a "where to next" variable | Like the C backend, the cost is only code size: no runtime bookkeeping, and every deferred block is ordinary straight-line code the register allocator already understands. Setting the error aside keeps the one-slot error design (decision 86) correct when a deferred block calls something that can fail |
 | 90 | Native interfaces: one pointer to a counted box, vtables of the struct's own methods | An interface value points at `{rc, struct descriptor, vtable, struct copy}`, the closure header (decision 88), so the runtime retains, releases and prints boxes with the code it has. The vtable holds the struct's method symbols directly; a call passes box + 24 as `self` and finds the vtable at `[self - 8]` | The C backend's `{box, vtable}` pair with a thunk per method; a separate box layout | Native methods already take `self` by address, so the thunks the C backend needs (to turn `void *` into the struct pointer) would only add a jump. Sharing the closure header kept the runtime change to one constructor |
+| 94 | Native loop versioning: checks once, then a pointer per list | For `for i in a..b`, each list the body only indexes (never resizes, replaces, shares or captures) is checked before the loop: not empty, `a >= 0`, `b` within its length, unshared if written. The loop is generated twice; the fast copy keeps `&xs[i]` in a register and adds the element size each iteration, the other is the ordinary loop, taken when a check fails | Hoisting checks without a fallback (wrong panics on bad ranges); a register allocator that understands addresses; bounds-check elimination by range analysis | The body's uses decide it syntactically, so the analysis is a short walk that says no to anything it doesn't understand. Keeping the ordinary loop as the fallback means every failing case (out of range, shared lists, empty lists) still behaves exactly as before, so only the fast copy needs to be right. A moving pointer replaces a multiply per access for struct elements |
 | 93 | Native standard library: one wrapper per C function | The library's C functions (`msr_*`) are reached through `msrn_lib_*` wrappers in the native runtime, which take `txt` by address and write a `txt` result to the address passed first, the native convention for Messer functions; the backend knows the list and calls them like Messer functions | Teaching the backend the Windows x64 rules for passing and returning 24-byte structs by value (hidden copies and a hidden result pointer) | The wrappers are one line each and reuse the C backend's functions unchanged, so files, parsing and random numbers behave exactly the same. A `txt` passed by address is already how every native call works; the by-value rules would only matter for these few calls |
 | 92 | Native `var` numbers: a word slot, copied in and written back | A number passed to a `var` parameter goes as the address of an 8-byte slot holding it, extended to 64 bits. The callee keeps the number in its own home (a register if it's used often) and writes it back through the address on its way out; the caller then stores the slot into the variable, field or element at that place's width | Passing the place's own address and reading through it at every use, as the C backend does | A list element of a `u8` is one byte and a local is a register, so their addresses can't be read the same way; the slot gives every place one shape. Keeping the number in a home means the callee's loops use registers. The checker forbids passing a variable as `var` while using it elsewhere in the call, and functions can't see top-level variables, so nothing can observe the copy |
 | 91 | Native sized numbers: 64-bit registers, fitted after each operation | Every integer type is held sign- or zero-extended to 64 bits and re-extended from its low bits after each operation (a change means overflow); `u64` uses unsigned instructions; `f32` is held as a double and rounded to `f32` after each operation. In lists a sized value keeps its own width; in structs it gets a word | 8-, 16- and 32-bit registers and instructions per type; `f32` in single-precision SSE instructions | One code path for every width: only `fit` and the loads and stores know the width. Rounding a double result to `f32` is exact for `+ - * /`, so the float code only needed a rounding step. Overflow checks cost a compare instead of a flag test |

@@ -92,46 +92,33 @@ results (`tests/programs/dict_stress.msr`).
 
 ## Native backend (phase 6)
 
-`--native` compiles without the C compiler's optimizer, so it is slower than
-the default backend. Release builds, best of 7, process start included:
+`--native` generates the machine code itself, with a few optimizations of its
+own (fifteenth slice): range loops over lists are versioned (the lists are
+checked once before the loop, then each `xs[i]` is a load from a pointer that
+moves with `i`), registers are copied with `movapd` so float code doesn't
+wait on stale values, and appends skip the runtime when the list has room.
+Release builds, best of 7, process start included (2026-11-20):
 
-| Benchmark | C backend (`-O3`) | `--native` |
-|---|---:|---:|
-| fib | 106 ms | 148 ms |
-| mandelbrot | 191 ms | 408 ms |
+| Benchmark | `--native` | C backend (`-O3`) | plain C (`-O2`) | native / C |
+|---|---:|---:|---:|---:|
+| arrays | 160 ms | 110 ms | 93 ms | 1.72 |
+| binarytrees | 1029 ms | 258 ms | 689 ms | 1.49 |
+| fib | 58 ms | 28 ms | 29 ms | 2.00 |
+| mandelbrot | 144 ms | 114 ms | 107 ms | 1.35 |
+| nbody | 103 ms | 68 ms | 68 ms | 1.51 |
+| particles | 171 ms | 90 ms | 127 ms | 1.35 |
+| sieve | 150 ms | 102 ms | 82 ms | 1.83 |
+| sort | 425 ms | 396 ms | 388 ms | 1.10 |
+| strbuild | 137 ms | 124 ms | 125 ms | 1.10 |
+| wordfreq | 187 ms | 99 ms | 62 ms | 3.02 |
 
-Text (no benchmark program yet, measured with small loops): one million
-`s += txt(i * 7)` appends take 117 ms native vs 110 ms with C; a loop that
-makes several temporary texts per round takes about 2× (each temporary is a
-call into the runtime, which C inlines). With lists (third slice):
-
-| Benchmark | C backend (`-O3`) | `--native` |
-|---|---:|---:|
-| sort | 410 ms | 431 ms |
-| sieve | 127 ms | 204 ms |
-| arrays | 122 ms | 487 ms |
-
-Sorting is a call into the same `qsort`, so it matches. The array loops are
-where gcc's optimizer wins: it checks bounds once per loop and vectorizes,
-while native code checks every access. With structs (fourth slice):
-
-| Benchmark | C backend (`-O3`) | `--native` |
-|---|---:|---:|
-| nbody | 80 ms | 333 ms |
-| particles | 95 ms | 619 ms |
-| binarytrees | 267 ms | 1003 ms |
-
-Same output in each case. Here the C backend's layout work shows: it stores
-`list[P]` as one array per field and gcc vectorizes the particles loop, while
-native code finds and bounds-checks the element again for every field it
-reads or writes (`ps[i].x += ps[i].vx * 0.01` checks `ps[i]` twice).
-binarytrees spends its time making and freeing small lists of structs
-through the generic runtime. With dicts (fifth slice), wordfreq takes
-284 ms native vs 190 ms with C: the native runtime has one dict for every
-key type, so each lookup hashes and compares through a switch on the key's
-kind, where C gets a table specialized per type. strbuild (the `text`
-module) doesn't compile natively yet.
-
+Before the optimizations, arrays took 459 ms, nbody 328, particles 610 and
+mandelbrot 330. What is left: gcc vectorizes the array loops and inlines
+`fib`'s recursion; `sieve`'s inner loop is a `while`, which isn't versioned;
+binarytrees makes and frees millions of small lists with `malloc`, where the
+C backend gives each loop iteration a memory region; and the native runtime
+has one dict for every key type, so each wordfreq lookup goes through a
+switch on the key's kind.
 ## Speed round (what helped, measured A/B)
 
 | Change | Effect |

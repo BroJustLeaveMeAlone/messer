@@ -5,6 +5,15 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native backend, fifteenth slice: the first optimizations. Range loops over
+  lists check them once before the loop and then index with one
+  instruction (falling back to the ordinary loop when a check fails),
+  float registers are copied without false dependencies, appends are inline
+  when the list has room, and a call's last argument goes straight into its
+  register. arrays 459 → 160 ms, nbody 328 → 103, particles 610 → 171,
+  mandelbrot 330 → 144, sieve 202 → 150, fib 73 → 58 (now 1.1× to 2×
+  plain C, wordfreq 3×). New test `native_fast_loops.msr`
+
 - Native backend, fourteenth slice: the standard library. The functions
   written in C behind `fs`, `text`, `random`, `sys` and `time` (files,
   searching and parsing text, seeded random numbers, arguments, environment,

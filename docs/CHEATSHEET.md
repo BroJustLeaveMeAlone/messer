@@ -1030,16 +1030,16 @@ stops the build with a clear message (`the native backend can't compile values
 of type dict[txt, int] yet (app.msr:3)`).
 Build without `--native` for those programs.
 
-**Speed:** about 1.4× (fib) to 2× (mandelbrot) the time of the C backend at
-`-O3` on number crunching; appending text and sorting a list run at nearly
-the same speed (117 vs 110 ms, 431 vs 410 ms); loops over arrays take up to
-4× (gcc vectorizes them; native code still checks bounds on every access). Locals live in registers, chosen by how often they are used inside
-loops, but there is no optimizer yet. Struct-heavy loops are slower still
-(nbody, particles and binarytrees take 3.8 to 6.5 times as long): every
-`ps[i].x` checks bounds again, where the C backend splits a `list[P]` into one
-array per field and gcc vectorizes the loop. Counting words in a dict takes
-1.5 times as long (one generic dict for every key type instead of one
-specialized per type). The C backend stays the default.
+**Speed:** 1.1× to 2× the time of plain C on the benchmarks (`bench/README.md`),
+3× on counting words in a dict. Locals live in registers, chosen by how often
+they are used inside loops. A `for i in a..b` loop whose lists are only
+indexed in its body (not resized, replaced or shared there) checks them once
+before the loop and then reads `xs[i]` and `ps[i].x` with a single
+instruction; if a check fails, the ordinary loop runs, with its checks and
+the same panics. Struct-heavy loops (nbody, particles) run at about 1.4 to
+1.5× C. Making and freeing many small lists (binarytrees) takes 1.5× C and
+4× the C backend, which gives each loop iteration a memory region. The dict is one generic table for every key type instead of one specialized
+per type. The C backend stays the default.
 
 ---
 

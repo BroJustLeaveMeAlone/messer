@@ -794,6 +794,27 @@ through the same element code as lists. An element has its list width
 `ptr[S]` passed to or returned by a C function is refused unless every
 field is a word (`c_layout`), where C's layout is the same.
 
+**Loop versioning** (the first optimizations). `plan_versions`, called
+from the scan for each `for i in a..b` (no step, an `int` variable), walks
+the body (`la_block` / `la_expr`): the lists it indexes with `xs[i]`
+(`cands`), then for each whether it is only ever indexed or passed to
+`len` (anything else, including a lambda in the body or an assignment to
+`i`, rules the list or the loop out) and whether an element may change
+(assignment, `var` argument, mutating method). Each surviving list gets a
+`VList` and a home of its own (weighted like a loop variable, so usually a
+register). `gen_for` emits the checks, then the fast copy of the loop with
+the entries on `fast_on`, then the ordinary loop for when a check fails.
+While an entry is on `fast_on`, `fast_of` recognizes `xs[i]`: `calls()`
+says it calls nothing (so operands wait in scratch registers),
+`fast_op` / `fast_mem` give `[reg+disp]` operands for it and its fields,
+and assignments store into it directly.
+Two peepholes live in `emit`: a register-to-register `movsd` becomes
+`movapd` (no dependency on the destination's old value), and `cvtsi2sd`
+is preceded by `xorps` on its destination. `push_slot` appends inline when
+the list is unshared and has room ({rc, len, cap, kind}), calling
+`msrn_list_push` otherwise. The last argument of a call, when it goes in a
+register and no receiver follows, stays in `rax` / `xmm0` and is moved first.
+
 **The standard library.** Its functions written in C are `extern "msr_..."`
 declarations in `lib/`. `lib_fn` lists them; a call goes to the runtime's
 `msrn_lib_<name>` (runtime/native_rt.c), a one-line wrapper around the C
@@ -820,7 +841,7 @@ the C backend's.
 of `make test`) runs every test it can compile and skips the rest.
 `tests/programs/native_scalars.msr`, `native_text.msr`, `native_lists.msr`,
 `native_structs.msr`, `native_dicts.msr`, `native_enums.msr`, `native_errors.msr`,
-`native_error_main.msr`, `native_tuples.msr`, `native_lambdas.msr`, `native_defer.msr`, `native_defer_exit.msr`, `native_interfaces.msr`, `native_sized.msr`, `native_var_params.msr`, `native_pointers.msr` and `native_library.msr` exercise the corners and give the same output with
+`native_error_main.msr`, `native_tuples.msr`, `native_lambdas.msr`, `native_defer.msr`, `native_defer_exit.msr`, `native_interfaces.msr`, `native_sized.msr`, `native_var_params.msr`, `native_pointers.msr`, `native_library.msr` and `native_fast_loops.msr` exercise the corners and give the same output with
 both backends, in debug and release.
 
 ---

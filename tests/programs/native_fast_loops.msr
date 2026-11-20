@@ -1,0 +1,178 @@
+# Range loops over lists, written to stress the native backend's loop
+# versioning (phase 6): lists only indexed in the body are checked once
+# before the loop; the ordinary loop runs when a check fails (shared lists
+# that are written, ranges past the end, empty or reversed ranges). Elements
+# of every width and structs, inclusive ranges, break / continue / return /
+# defer in the body, nested loops, list parameters, elements passed as var
+# or changed by methods, len() and other indices next to xs[i], and lists
+# the body resizes. Every line must print the same with and without
+# --native, and nothing may leak.
+
+struct P:
+    x: float
+    v: float
+    hits: int
+
+    fn speed() -> float:
+        return v * 2
+
+    fn bump():
+        hits += 1
+
+fn add_one(var n: int):
+    n += 1
+
+fn scale(xs: list[float], k: float) -> float:
+    var s = 0.0
+    for i in 0..len(xs):
+        s += xs[i] * k
+    return s
+
+fn fill(var xs: list[int], v: int):
+    for i in 0..len(xs):
+        xs[i] = v + i
+
+fn find(xs: list[int], want: int) -> int:
+    for i in 0..len(xs):
+        if xs[i] == want:
+            return i
+    return -1
+
+fn sum_upto(xs: list[int], n: int) -> int:
+    var s = 0
+    for i in 0..=n:
+        defer s += 1000
+        if xs[i] < 0:
+            continue
+        s += xs[i]
+    return s
+
+var a = [1, 2, 3, 4, 5]
+var b = a
+for i in 0..len(a):
+    a[i] = a[i] * 10 + b[i]
+print(a, b)
+
+var c = [5, 6, 7]
+for i in 0..len(c):
+    c[i] += 1
+print(c)
+
+bytes: list[u8] = [250, 1, 2, 3]
+var widths: list[i16] = [-1, 2, -3]
+var halves: list[f32] = [0.1, 0.2, 0.3]
+var flags = [true, false, true]
+var total = 0
+for i in 0..4:
+    total += int(bytes[i])
+for i in 0..3:
+    widths[i] = widths[i] * 100
+    halves[i] = halves[i] * 3
+    flags[i] = not flags[i]
+print(total, widths, halves, flags)
+
+var ps = [P(0.0, 1.0, 0), P(1.0, -0.5, 0), P(2.0, 0.25, 0)]
+for step in 0..3:
+    for i in 0..len(ps):
+        ps[i].x += ps[i].v
+        ps[i].bump()
+        if ps[i].x < 0.0:
+            ps[i].v = -ps[i].v
+print(ps)
+var fastest = 0.0
+for i in 0..len(ps):
+    if ps[i].speed() > fastest:
+        fastest = ps[i].speed()
+print(fastest)
+
+var grid = [0, 0, 0, 0, 0, 0]
+var rows = [0, 1, 2]
+var cols = [0, 1]
+for r in 0..3:
+    for k in 0..2:
+        grid[rows[r] * 2 + cols[k]] = rows[r] * 10 + cols[k]
+print(grid)
+
+var m = [[1, 2], [3, 4]]
+for i in 0..2:
+    m[i][0] += 100
+print(m)
+
+var ns = [1, 2, 3, 4]
+for i in 0..len(ns):
+    add_one(ns[i])
+    if i + 1 < len(ns):
+        ns[i] += ns[i + 1]
+print(ns)
+
+var grow = [1, 2]
+var src = [10, 20, 30]
+for i in 0..3:
+    grow.append(src[i] + len(grow))
+print(grow)
+
+print(scale([1.0, 2.0, 3.0], 0.5), scale([], 2.0))
+var filled = [0, 0, 0]
+fill(filled, 7)
+print(filled, find(filled, 8), find(filled, 1))
+print(sum_upto([1, -2, 3, 4], 2), sum_upto([5], 0))
+
+var hits = 0
+var row = [3, 1, 4, 1, 5, 9, 2, 6]
+for i in 2..len(row):
+    if row[i] == 9:
+        break
+    hits += row[i]
+for i in 5..2:
+    hits += row[i] * 1000
+print(hits)
+
+fn sub(a: float, b: float) -> float:
+    return a - b
+
+fn label(n: int, x: float) -> txt:
+    return "{n}:{x}"
+
+fn twice(x: float) -> float:
+    print("twice {x}")
+    return x * 2
+
+var fx = 1.5
+print(sub(fx * 2.0, fx + 1.0), sub(1.0, fx * 4.0), sub(fx * 3.0, 0.5), label(7, fx / 2.0), label(len([1, 2]) * 3, 0.25))
+var qs = [P(1.0, 2.0, 0), P(3.0, 4.0, 0)]
+for i in 0..2:
+    qs[i].x += twice(qs[i].v)
+    qs[i].hits = qs[i].hits + i * 10
+print(qs)
+var short = [1, 2, 3]
+var seen = 0
+for i in 0..2:
+    seen += short[i]
+print(seen)
+for i in 0..5:
+    print("reading", i)
+    seen += short[i]
+
+# expect: [11, 22, 33, 44, 55] [1, 2, 3, 4, 5]
+# expect: [6, 7, 8]
+# expect: 256 [-100, 200, -300] [0.3, 0.6, 0.90000004] [false, true, false]
+# expect: [P(x=3.0, v=1.0, hits=3), P(x=-0.5, v=0.5, hits=3), P(x=2.75, v=0.25, hits=3)]
+# expect: 2.0
+# expect: [0, 1, 10, 11, 20, 21]
+# expect: [[101, 2], [103, 4]]
+# expect: [4, 6, 8, 5]
+# expect: [1, 2, 12, 23, 34]
+# expect: 3.0 0.0
+# expect: [7, 8, 9] 1 -1
+# expect: 3004 1005
+# expect: 10
+# expect: 0.5 -5.0 4.0 7:0.75 6:0.25
+# expect: twice 2.0
+# expect: twice 4.0
+# expect: [P(x=5.0, v=2.0, hits=0), P(x=11.0, v=4.0, hits=10)]
+# expect: 3
+# expect: reading 0
+# expect: reading 1
+# expect: reading 2
+# expect: reading 3
+# expect-panic: index 3 is out of range (length 3)
