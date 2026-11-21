@@ -5,6 +5,11 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Messer's own free lists for small heap blocks (16-byte size classes up
+  to 512 bytes; per thread while threads run). Interpreter (16× workload):
+  C backend ~977 → ~900 ms (1.6× hand-written C), native 1,172 → ~1,100
+  (1.95×); binarytrees C 266 → 141 ms, native 375 → 266 ms; four
+  interpreters at once 380 → 365 ms (C), 490 → 430 ms (native).
 - `except` inside expressions: `print(parse(s) except: 0)`,
   `total += parse(s) except: 0`, `return load(p) except e: "failed: {e}"`
   (in brackets, arguments, list items, lambda bodies, return values, after

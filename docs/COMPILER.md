@@ -1146,6 +1146,17 @@ both backends, in debug and release.
 
 ## 8. Runtime (`runtime/messer_rt.h`)
 
+- Memory: `msr_alloc` gives every block a 16-byte header `{size,
+  in_region}`. Region blocks (`in_region` 1) come from the open region's
+  chunks. Other blocks of at most 512 bytes (header included) belong to a
+  size class `k` (16-byte steps, `in_region` = 2 + k) and are recycled
+  through `msr_pool[k]` (a free list, at most `MSR_POOL_MAX` bytes per
+  class); bigger ones are plain malloc (`in_region` 0). `msr_realloc` keeps
+  a pooled block while the new size still fits its class. In a program that
+  spawns, `MSR_POOL()` picks the shared lists while `msr_mt` is 0 and the
+  thread's own (`msr_tpool`, thread-local) otherwise; a thread empties its
+  lists (`msr_pool_drain`) before it stops counting itself. A pooled block
+  is a malloc block, so `free()` is always a valid way out.
 - `msr_txt`: a view `{ptr, len, buf}` into a reference-counted buffer (or a
   literal, `buf == NULL`); views can share a buffer (`trim`, slices). A buffer
   (`msr_strbuf`) knows its byte length and an `ascii` flag (-1 until first

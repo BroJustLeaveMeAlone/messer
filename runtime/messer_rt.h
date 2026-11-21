@@ -136,12 +136,46 @@ static void msr_panic(const char *msg, int line) { msr_panicf(line, "%s", msg); 
 /* ---- memory ----
    Every allocation has a 16-byte header. Inside with arena: blocks,
    allocations come from a region (a bump allocator): msr_free does nothing
-   for them, and msr_region_end releases the whole region at once. */
+   for them, and msr_region_end releases the whole region at once.
+   Small heap blocks (up to 512 bytes, header included) come in classes of
+   16-byte steps; a freed one goes on its class's list and the next
+   allocation of that class takes it back, without malloc or free. The lists
+   are only touched while no other thread runs (a pooled block is still a
+   malloc block, so freeing it with free() is always right); each keeps at
+   most MSR_POOL_MAX bytes. While other threads run, each thread uses lists
+   of its own (a block may be freed by another thread than the one that made
+   it: it simply joins that thread's list); a thread empties its lists when
+   it finishes. */
 
 typedef struct {
     uint64_t size;
-    uint64_t in_region;
+    uint64_t in_region; /* 0: malloc, 1: a region, 2 + k: a pooled block of class k */
 } msr_hdr;
+
+#define MSR_POOL_CLASSES 32               /* 16, 32, ... 512 bytes */
+#define MSR_POOL_MAX ((size_t)4 << 20)    /* bytes a class keeps for reuse */
+typedef struct {
+    void *head;
+    size_t bytes;
+} msr_pool_list;
+static msr_pool_list msr_pool[MSR_POOL_CLASSES];
+#ifdef MSR_THREADS
+static MSR_TLS msr_pool_list msr_tpool[MSR_POOL_CLASSES];
+#define MSR_POOL() (MSR_MT() ? msr_tpool : msr_pool) /* the shared lists belong to the only thread running */
+static void msr_pool_drain(void) {
+    for (int k = 0; k < MSR_POOL_CLASSES; k++) {
+        for (void *b = msr_tpool[k].head; b;) {
+            void *next = *(void **)b;
+            free(b);
+            b = next;
+        }
+        msr_tpool[k].head = NULL;
+        msr_tpool[k].bytes = 0;
+    }
+}
+#else
+#define MSR_POOL() msr_pool
+#endif
 
 typedef struct msr_chunk {
     struct msr_chunk *next;
@@ -202,7 +236,24 @@ static void *msr_alloc(size_t n) {
             return h + 1;
         }
     }
-    msr_hdr *h = malloc(sizeof(msr_hdr) + (n ? n : 1));
+    size_t need = (sizeof(msr_hdr) + n + 15) & ~(size_t)15;
+    msr_hdr *h;
+    if (need <= 16 * MSR_POOL_CLASSES) {
+        size_t k = need / 16 - 1;
+        msr_pool_list *pl = &MSR_POOL()[k];
+        if (pl->head) {
+            h = pl->head;
+            pl->head = *(void **)h;
+            pl->bytes -= need;
+        } else {
+            h = malloc(need);
+            if (!h) msr_panic("out of memory", 0);
+        }
+        h->size = n;
+        h->in_region = 2 + k;
+        return h + 1;
+    }
+    h = malloc(sizeof(msr_hdr) + n);
     if (!h) msr_panic("out of memory", 0);
     h->size = n;
     h->in_region = 0;
@@ -211,7 +262,18 @@ static void *msr_alloc(size_t n) {
 MSR_FN void msr_free(void *p) {
     if (!p) return;
     msr_hdr *h = (msr_hdr *)p - 1;
-    if (!h->in_region) free(h);
+    if (h->in_region == 1) return;
+    if (h->in_region >= 2) {
+        size_t k = (size_t)h->in_region - 2, need = 16 * (k + 1);
+        msr_pool_list *pl = &MSR_POOL()[k];
+        if (pl->bytes + need <= MSR_POOL_MAX) {
+            *(void **)h = pl->head;
+            pl->head = h;
+            pl->bytes += need;
+            return;
+        }
+    }
+    free(h);
 }
 
 MSR_FN void *msr_realloc(void *p, size_t n) {
@@ -223,8 +285,13 @@ MSR_FN void *msr_realloc(void *p, size_t n) {
         h->size = n;
         return h + 1;
     }
-    void *q = msr_alloc(n); /* region memory: move to a bigger piece */
+    if (h->in_region >= 2 && sizeof(msr_hdr) + n <= 16 * (h->in_region - 1)) { /* still fits its class */
+        h->size = n;
+        return p;
+    }
+    void *q = msr_alloc(n); /* region memory or an outgrown class: move to a bigger piece */
     memcpy(q, p, h->size < n ? h->size : n);
+    msr_free(p);
     return q;
 }
 
@@ -1452,6 +1519,7 @@ static unsigned long __stdcall msr_task_main(void *p) {
     MSR_THREAD_INIT();
     msr_task *t = p;
     t->run(t);
+    msr_pool_drain();
     __atomic_sub_fetch(&msr_mt, 1, __ATOMIC_RELEASE); /* the last thing this thread does with values */
     return 0;
 }
@@ -1467,6 +1535,7 @@ static void *msr_task_main(void *p) {
     MSR_THREAD_INIT();
     msr_task *t = p;
     t->run(t);
+    msr_pool_drain();
     __atomic_sub_fetch(&msr_mt, 1, __ATOMIC_RELEASE);
     return NULL;
 }

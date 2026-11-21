@@ -86,7 +86,7 @@ void msrn_finish_on(T *out, char *area, int64_t cap) {
     T t = {area, n, NULL};
     *out = t;
     msrn_line.len = 0;
-    if (msrn_line.b && ((msr_hdr *)msrn_line.b - 1)->in_region) msrn_line = msr_sb_new(); /* region memory: freed with its region, so not kept */
+    if (msrn_line.b && ((msr_hdr *)msrn_line.b - 1)->in_region == 1) msrn_line = msr_sb_new(); /* region memory: freed with its region, so not kept */
 }
 
 void msrn_txt_concat(T *out, const T *a, const T *b) { *out = msr_txt_concat(*a, *b); }
