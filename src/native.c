@@ -69,7 +69,7 @@ static const char *ARG_I[4] = {"rcx", "rdx", "r8", "r9"};
 typedef struct {
     const void *key; /* a Local, or a hidden value (a for loop's end and step) */
     bool isf;
-    int mk;   /* a managed value, never in a register: MK_TXT (24 bytes {ptr, len, buf}) or MK_LIST (an 8-byte buffer pointer) */
+    int mk;   /* a managed value, never in a register: MK_TXT (16 bytes {ptr, int32 len, uint32 back}: the buffer, if any, is at ptr - back) or MK_LIST (an 8-byte buffer pointer) */
     bool ptr; /* a managed parameter: the slot holds the caller's address (borrowed, or var) */
     double weight;
     int reg; /* -1: a stack slot */
@@ -449,7 +449,7 @@ static int elem_size(int ek) {
     case EK_BOOL: case EK_I8: case EK_U8: return 1;
     case EK_I16: case EK_U16: return 2;
     case EK_I32: case EK_U32: case EK_F32: return 4;
-    case EK_TXT: return 24;
+    case EK_TXT: return 16;
     default: return 8;
     }
 }
@@ -481,7 +481,7 @@ static int mkind(const Type *t) {
     return MK_NONE;
 }
 static int mk_form(int mk) { return mk >= MK_STRUCT ? sts.items[mk - MK_STRUCT].form : -1; }
-static int mk_size(int mk) { return mk == MK_TXT ? 24 : mk < MK_STRUCT ? 8 : sts.items[mk - MK_STRUCT].size; }
+static int mk_size(int mk) { return mk == MK_TXT ? 16 : mk < MK_STRUCT ? 8 : sts.items[mk - MK_STRUCT].size; }
 static bool mk_rc(int mk) { return (mk > MK_NONE && mk < MK_STRUCT) || (mk >= MK_STRUCT && sts.items[mk - MK_STRUCT].managed); }
 static bool ek_rc(int ek) { return mk_rc(ek_mk(ek)); }
 static bool is_value(const Type *t) { return is_scalar(t) || mkind(t); } /* what this backend handles */
@@ -739,8 +739,10 @@ static void txt_dec(StrBuf *a, bool threads, int id, const char *last, int last_
 static void stub_field(StrBuf *a, int k, int off, bool retain, int *lbl, bool threads) {
     int l = (*lbl)++;
     if (k == EK_TXT || k == EK_LIST) {
-        int at = k == EK_TXT ? off + 16 : off; /* a txt's count is in its buffer */
-        sb_printf(a, "    mov rax, qword [rbx+%d]\n    test rax, rax\n    jz .f%d\n", at, l);
+        if (k == EK_TXT) /* a txt's count is in its buffer, at ptr - back */
+            sb_printf(a, "    mov eax, dword [rbx+%d]\n    test eax, eax\n    jz .f%d\n    neg rax\n    add rax, qword [rbx+%d]\n", off + 12, l, off);
+        else
+            sb_printf(a, "    mov rax, qword [rbx+%d]\n    test rax, rax\n    jz .f%d\n", off, l);
         if (retain) {
             txt_inc(a, threads, l);
             sb_printf(a, ".f%d:\n", l);
@@ -895,13 +897,27 @@ static void call_stub(N *g, int mk, bool retain) {
     if (l >= 0) put_label(g, l);
 }
 
+/* rax = the address of the count of the list or txt at rcx; to L<none> when
+   it has none (an empty list, a literal or stack text). Only rax changes. */
+static void load_rc_ptr(N *g, int mk, int none) {
+    if (mk == MK_TXT) { /* the buffer is at ptr - back (back 0: no buffer) */
+        emit(g, "mov eax, dword [rcx+12]");
+        emit(g, "test eax, eax");
+        emit(g, "jz L%d", none);
+        emit(g, "neg rax");
+        emit(g, "add rax, qword [rcx]");
+        return;
+    }
+    emit(g, "mov rax, qword [rcx]");
+    emit(g, "test rax, rax");
+    emit(g, "jz L%d", none);
+}
+
 static void call_retain(N *g, int mk) {
     if (!mk_rc(mk)) return;
     if (mk == MK_LIST || mk == MK_TXT) { /* inline: one more reference (clobbers rax, like a call); a txt's count is in its buffer */
         int l = new_label(g);
-        emit(g, "mov rax, qword [rcx%s]", mk == MK_TXT ? "+16" : "");
-        emit(g, "test rax, rax");
-        emit(g, "jz L%d", l);
+        load_rc_ptr(g, mk, l);
         emit_inc(g);
         put_label(g, l);
         return;
@@ -913,9 +929,7 @@ static void call_release(N *g, int mk) {
     if (!mk_rc(mk)) return;
     if (mk == MK_LIST || mk == MK_TXT) { /* inline unless it's the last reference: then the runtime frees it */
         int l = new_label(g), last = new_label(g);
-        emit(g, "mov rax, qword [rcx%s]", mk == MK_TXT ? "+16" : "");
-        emit(g, "test rax, rax");
-        emit(g, "jz L%d", l);
+        load_rc_ptr(g, mk, l);
         emit(g, "cmp qword [rax], 1");
         emit(g, "je L%d", last);
         dec_or_last(g, last);
@@ -1255,7 +1269,7 @@ static bool short_lit(Expr *e) {
 /* The txt at [reg] equals the literal: falls through if it does, jumps to
    L<miss> if not (clobbers rax, rdx). */
 static void lit_eq(N *g, const char *reg, Expr *lit, int miss) {
-    emit(g, "cmp qword [%s+8], %d", reg, lit->as.str.len);
+    emit(g, "cmp dword [%s+8], %d", reg, lit->as.str.len);
     emit(g, "jne L%d", miss);
     if (lit->as.str.len == 0) return;
     emit(g, "mov rdx, qword [%s]", reg);
@@ -3514,12 +3528,12 @@ static TV gen_fnv(N *g, Expr *e);
 static TV gen_box(N *g, Expr *e);
 /* ---- threads: spawn f(args) and t.wait() ----
    A task block (runtime NTask): the task header and the result's kind,
-   whether f failed and its error (72 bytes), then the result, then the
+   whether f failed and its error (64 bytes), then the result, then the
    arguments, each in a slot of its own. The new thread runs SP<n> with the
    block in rcx: it passes the arguments the way gen_fn_call does (managed
    ones by address), stores the result, hands a failure to the block
    (msrn_task_done) and releases the arguments that aren't kept parameters. */
-#define TASK_HEAD 72
+#define TASK_HEAD 64 /* runtime NTask: the task header (32), result kind, failed, error (16) */
 static int task_rsize(Type *rt) {
     if (rt->kind == TY_VOID) return 0;
     int mk = mkind(rt);
@@ -4421,7 +4435,7 @@ static TV gen_list(N *g, Expr *e) {
                 double fv = 0;
                 own_const_item(it, x->type->elem, &iv, &fv);
                 if (ek == EK_TXT) {
-                    sb_printf(&g->kls, "    dq S%d, %d, 0\n", str_index(g, it->as.str.bytes, it->as.str.len), it->as.str.len);
+                    sb_printf(&g->kls, "    dq S%d\n    dd %d, 0\n", str_index(g, it->as.str.bytes, it->as.str.len), it->as.str.len);
                 } else if (ek == EK_FLOAT) {
                     uint64_t bits;
                     memcpy(&bits, &fv, 8);
@@ -7215,7 +7229,10 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
             if (pos < 4) sb_printf(&a, "    mov rcx, qword [rbp-%d]\n", 8 * (pos + 1));
             else sb_printf(&a, "    mov rcx, qword [rbp+%d]\n", 16 + 8 * pos);
             if (mk == MK_LIST || mk == MK_TXT) {
-                sb_printf(&a, "    mov rax, qword [rcx%s]\n    test rax, rax\n    jz .k%d\n", mk == MK_TXT ? "+16" : "", k);
+                if (mk == MK_TXT)
+                    sb_printf(&a, "    mov eax, dword [rcx+12]\n    test eax, eax\n    jz .k%d\n    neg rax\n    add rax, qword [rcx]\n", k);
+                else
+                    sb_printf(&a, "    mov rax, qword [rcx]\n    test rax, rax\n    jz .k%d\n", k);
                 txt_inc(&a, g->threads, k);
                 sb_printf(&a, ".k%d:\n", k);
             } else if (mk >= MK_STRUCT) {
@@ -7320,7 +7337,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     for (int i = 0; i < g->floats.len; i++) sb_printf(&a, "F%d: dq 0x%016llx\n", i, (unsigned long long)g->floats.items[i]);
     for (int i = 0; i < g->tslits.len; i++) { /* txt literals: {ptr, len, buf = NULL} */
         int k = g->tslits.items[i];
-        sb_printf(&a, "TS%d: dq S%d, %d, 0\n", k, k, g->strs.items[k].n);
+        sb_printf(&a, "TS%d: dq S%d\n    dd %d, 0\n", k, k, g->strs.items[k].n);
     }
     for (int i = 0; i < g->strs.len; i++) {
         sb_printf(&a, "S%d: db ", i);

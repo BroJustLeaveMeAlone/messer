@@ -217,6 +217,8 @@ lines"""
 | `s.replace(old, new)` | txt with every `old` replaced |
 | `s.repeat(n)` | txt repeated `n` times |
 
+A text is at most 2 GB (longer panics); a txt value itself is 16 bytes.
+
 ---
 
 ## 7. Control flow

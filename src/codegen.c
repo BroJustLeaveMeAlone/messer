@@ -2132,7 +2132,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
                 if (i) sb_puts(&init, ", ");
                 if (lt->elem->kind == TY_TXT) {
                     Expr *x = it;
-                    sb_printf(&init, "{%s, %d, NULL}", c_string(g, x->as.str.bytes, x->as.str.len), x->as.str.len);
+                    sb_printf(&init, "{%s, %d, 0}", c_string(g, x->as.str.bytes, x->as.str.len), x->as.str.len);
                 } else if (lt->elem->kind == TY_FLOAT) sb_printf(&init, "%.17g", fv);
                 else if (lt->elem->kind == TY_BOOL) sb_puts(&init, iv ? "true" : "false");
                 else if (iv == INT64_MIN) sb_puts(&init, "INT64_MIN");
@@ -2792,7 +2792,7 @@ static void gen_for_each(Gen *g, Stmt *s) {
         g->indent++;
         emit(g, "%s = msr_utf8_len((unsigned char)%s.ptr[%s]);", n, snap, i);
         emit(g, "if (%s + %s > %s.len) %s = %s.len - %s;", i, n, snap, n, snap, i);
-        emit(g, "msr_txt %s = {%s.ptr + %s, %s, %s.buf};", var, snap, i, n, snap);
+        emit(g, "msr_txt %s = {%s.ptr + %s, (int32_t)%s, %s.back ? %s.back + (uint32_t)%s : 0};", var, snap, i, n, snap, snap, i);
         g->indent--;
     }
     gen_loop_body(g, s, &s->as.for_.body);
@@ -3487,7 +3487,7 @@ static int64_t layout_size(Gen *g, FieldList *fields, int *order) {
         int64_t a, sz;
         if (t->kind == TY_INT || t->kind == TY_FLOAT) a = sz = t->bits / 8;
         else if (t->kind == TY_BOOL) a = sz = 1;
-        else if (t->kind == TY_TXT) a = 8, sz = 24;
+        else if (t->kind == TY_TXT) a = 8, sz = 16;
         else if (t->kind == TY_LIST || t->kind == TY_DICT || t->kind == TY_PTR) a = sz = 8;
         else return -1;
         off = (off + a - 1) / a * a + sz;
@@ -4904,7 +4904,7 @@ static void emit_const_decl(Gen *g, ConstDecl *cd) {
         return;
     }
     if (t->kind == TY_TXT) {
-        emit(g, "static msr_txt %s = { %s, %d, NULL };", name, c_string(g, f->as.str.bytes, f->as.str.len), f->as.str.len);
+        emit(g, "static msr_txt %s = { %s, %d, 0 };", name, c_string(g, f->as.str.bytes, f->as.str.len), f->as.str.len);
         note_in(g, cd->mod, cd->line, "const %s computed at compile time: a text of %d bytes, no allocation", cd->name, f->as.str.len);
         return;
     }

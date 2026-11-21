@@ -83,7 +83,7 @@ void msrn_finish_on(T *out, char *area, int64_t cap) {
     }
     if (n) memcpy(area, msrn_line.b->data, (size_t)n);
     area[n] = '\0';
-    T t = {area, n, NULL};
+    T t = {area, (int32_t)n, 0};
     *out = t;
     msrn_line.len = 0;
     if (msrn_line.b && ((msr_hdr *)msrn_line.b - 1)->in_region == 1) msrn_line = msr_sb_new(); /* region memory: freed with its region, so not kept */
@@ -184,7 +184,7 @@ int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
     int64_t n = msr_utf8_len((unsigned char)s->ptr[off]);
     if (off + n > s->len) n = s->len - off;
     msr_txt_release(*c);
-    T v = {s->ptr + off, n, s->buf};
+    T v = {s->ptr + off, (int32_t)n, s->back ? s->back + (uint32_t)off : 0};
     msr_txt_retain(v);
     *c = v;
     return off + n;
@@ -237,7 +237,7 @@ static int64_t ek_size(int64_t k) {
     case EK_BOOL: case EK_I8: case EK_U8: return 1;
     case EK_I16: case EK_U16: return 2;
     case EK_I32: case EK_U32: case EK_F32: return 4;
-    case EK_TXT: return 24;
+    case EK_TXT: return 16;
     default: return 8;
     }
 }

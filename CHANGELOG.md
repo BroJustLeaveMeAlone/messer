@@ -5,6 +5,9 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Text values are 16 bytes instead of 24 (a text is at most 2 GB): lists
+  of text, dict keys and enums holding text take a third less memory;
+  native about 3% faster on the interpreter, the rest unchanged.
 - Native: a peephole pass over the generated assembly (jumps over jumps,
   jumps to the next line, register round trips): about 1.5%. Short text
   equality uses two overlapping word loads (both runtimes). An inliner was

@@ -553,7 +553,7 @@ frees.
   helpers always go through these macros (plain when not threaded);
   copy on write releases the old buffer through the type's release.
 - Native: a task is `MK_TASK` / `EK_TASK` (a counted pointer to the
-  runtime's `NTask` block: task header, result kind, failure and error, 72
+  runtime's `NTask` block: task header, result kind, failure and error, 64
   bytes, then the result and the arguments). `gen_spawn` hands the
   arguments to the block (`give`, owned) and starts it; each site gets an
   `SP<n>` routine (in `g->spawns`) that the thread runs with the block in
@@ -1176,8 +1176,12 @@ both backends, in debug and release.
   thread's own (`msr_tpool`, thread-local) otherwise; a thread empties its
   lists (`msr_pool_drain`) before it stops counting itself. A pooled block
   is a malloc block, so `free()` is always a valid way out.
-- `msr_txt`: a view `{ptr, len, buf}` into a reference-counted buffer (or a
-  literal, `buf == NULL`); views can share a buffer (`trim`, slices). A buffer
+- `msr_txt`: a 16-byte view `{ptr, int32 len, uint32 back}` into a
+  reference-counted buffer, found at `ptr - back` (`MSR_TXT_BUF`; `back` 0:
+  a literal or stack text, no buffer; all zero is the empty text); views
+  can share a buffer (`trim`, slices: `back` grows with the offset). Texts
+  are at most 2 GB (`msr_txt_make` panics). Native reads the count through
+  `load_rc_ptr` (`mov eax, dword [rcx+12]` / `neg rax` / `add rax, [rcx]`). A buffer
   (`msr_strbuf`) knows its byte length and an `ascii` flag (-1 until first
   needed): for ASCII text, character positions are byte positions, so
   `msr_txt_len`, `msr_char_offset` and `msr_txt_find` are O(1)/direct. The

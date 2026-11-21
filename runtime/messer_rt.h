@@ -352,15 +352,25 @@ typedef struct msr_strbuf {
     char data[];
 } msr_strbuf;
 
-/* A txt is a view (ptr, len) into either a literal (buf == NULL) or a
-   reference-counted buffer. Views can share a buffer (e.g. trim()). */
+/* A txt is a view (ptr, len) into either a literal or a reference-counted
+   buffer; views can share a buffer (e.g. trim()). 16 bytes: back is how far
+   ptr is past the start of its buffer (0: no buffer, a literal or stack
+   text), so the buffer is ptr - back. All zero is the empty text. Texts are
+   limited to 2 GB. */
 typedef struct {
     const char *ptr;
-    int64_t len;
-    msr_strbuf *buf;
+    int32_t len;
+    uint32_t back;
 } msr_txt;
 
-#define MSR_LIT(s, n) ((msr_txt){(s), (n), NULL})
+#define MSR_TXT_BUF(s) ((s).back ? (msr_strbuf *)((s).ptr - (s).back) : (msr_strbuf *)NULL)
+#define MSR_LIT(s, n) ((msr_txt){(s), (int32_t)(n), 0})
+#define MSR_TXT_MAX 0x7fffffffLL
+static inline __attribute__((unused)) msr_txt msr_txt_make(const char *p, int64_t n, const msr_strbuf *b) {
+    if (n > MSR_TXT_MAX) msr_panic("text longer than 2 GB", 0);
+    msr_txt t = {p, (int32_t)n, b ? (uint32_t)(p - (const char *)b) : 0};
+    return t;
+}
 
 /* The C backend's failures: a function that can fail (T!) returns T and,
    when it fails, puts the error here; the caller checks the flag right after
@@ -418,17 +428,18 @@ static inline msr_txt msr_take_err(void) {
 }
 
 MSR_FN void msr_txt_retain(msr_txt s) {
-    if (s.buf) { MSR_RC_TICK(); MSR_RC_INC(s.buf->rc); }
+    if (s.back) { MSR_RC_TICK(); MSR_RC_INC(MSR_TXT_BUF(s)->rc); }
 }
 
 MSR_FN void msr_txt_release(msr_txt s) {
-    if (!s.buf) return;
-    if (!MSR_RC_DROP(s.buf->rc)) { /* shared: one holder fewer */
+    if (!s.back) return;
+    msr_strbuf *sbuf = MSR_TXT_BUF(s);
+    if (!MSR_RC_DROP(sbuf->rc)) { /* shared: one holder fewer */
         MSR_RC_TICK();
         return;
     }
     MSR_FREE_TICK();
-    msr_free(s.buf);
+    msr_free(sbuf);
     MSR_LIVE(-1);
 }
 
@@ -441,7 +452,7 @@ MSR_FN msr_txt msr_txt_new(int64_t len, char **out) {
     b->data[len] = '\0';
     MSR_LIVE(1);
     *out = b->data;
-    msr_txt t = {b->data, len, b};
+    msr_txt t = msr_txt_make(b->data, len, b);
     return t;
 }
 
@@ -450,9 +461,9 @@ MSR_FN msr_txt msr_txt_new(int64_t len, char **out) {
    its buffer's count once. */
 MSR_FN void msr_txt_retain_n(const msr_txt *v, int64_t n) {
     for (int64_t i = 0; i < n;) {
-        msr_strbuf *b = v[i].buf;
+        msr_strbuf *b = MSR_TXT_BUF(v[i]);
         int64_t j = i + 1;
-        while (j < n && v[j].buf == b) j++;
+        while (j < n && MSR_TXT_BUF(v[j]) == b) j++;
         if (b) {
             MSR_RC_TICK();
             MSR_RC_ADD(b->rc, j - i);
@@ -462,9 +473,9 @@ MSR_FN void msr_txt_retain_n(const msr_txt *v, int64_t n) {
 }
 MSR_FN void msr_txt_release_n(const msr_txt *v, int64_t n) {
     for (int64_t i = 0; i < n;) {
-        msr_strbuf *b = v[i].buf;
+        msr_strbuf *b = MSR_TXT_BUF(v[i]);
         int64_t j = i + 1;
-        while (j < n && v[j].buf == b) j++;
+        while (j < n && MSR_TXT_BUF(v[j]) == b) j++;
         if (b) {
             if (MSR_RC_DROPN(b->rc, j - i)) {
                 MSR_FREE_TICK();
@@ -501,8 +512,8 @@ MSR_FN msr_txt msr_txt_concat(msr_txt a, msr_txt b) {
    loop of appends is linear); otherwise a new text is built, as usual. */
 MSR_FN void msr_txt_append(msr_txt *s, msr_txt b) {
     if (b.len == 0) return;
-    msr_strbuf *buf = s->buf;
-    if (buf && buf->rc == 1 && s->ptr == buf->data && b.buf != buf) {
+    msr_strbuf *buf = MSR_TXT_BUF(*s);
+    if (buf && buf->rc == 1 && s->ptr == buf->data && MSR_TXT_BUF(b) != buf) {
         msr_hdr *h = (msr_hdr *)buf - 1;
         int64_t cap = (int64_t)h->size - (int64_t)sizeof(msr_strbuf) - 1;
         int64_t need = s->len + b.len;
@@ -510,8 +521,8 @@ MSR_FN void msr_txt_append(msr_txt *s, msr_txt b) {
             int64_t nc = cap * 2 > need ? cap * 2 : need;
             if (nc < 16) nc = 16;
             buf = msr_realloc(buf, sizeof(msr_strbuf) + (size_t)nc + 1);
-            s->buf = buf;
             s->ptr = buf->data;
+            s->back = (uint32_t)offsetof(msr_strbuf, data);
         }
         memcpy(buf->data + s->len, b.ptr, (size_t)b.len);
         buf->data[need] = '\0';
@@ -569,9 +580,10 @@ MSR_FN bool msr_bytes_ascii(const char *p, int64_t n) {
 }
 
 MSR_FN bool msr_txt_ascii(msr_txt s) {
-    if (!s.buf) return msr_bytes_ascii(s.ptr, s.len); /* literals and their views */
-    if (s.buf->ascii < 0) s.buf->ascii = msr_bytes_ascii(s.buf->data, s.buf->len);
-    return s.buf->ascii == 1;
+    msr_strbuf *sbuf = MSR_TXT_BUF(s);
+    if (!sbuf) return msr_bytes_ascii(s.ptr, s.len); /* literals and their views */
+    if (sbuf->ascii < 0) sbuf->ascii = msr_bytes_ascii(sbuf->data, sbuf->len);
+    return sbuf->ascii == 1;
 }
 
 /* Number of characters (code points). */
@@ -617,7 +629,7 @@ MSR_FN msr_txt msr_txt_trim(msr_txt s) {
     int64_t a = 0, b = s.len;
     while (a < b && (s.ptr[a] == ' ' || s.ptr[a] == '\t' || s.ptr[a] == '\n' || s.ptr[a] == '\r')) a++;
     while (b > a && (s.ptr[b - 1] == ' ' || s.ptr[b - 1] == '\t' || s.ptr[b - 1] == '\n' || s.ptr[b - 1] == '\r')) b--;
-    msr_txt t = {s.ptr + a, b - a, s.buf};
+    msr_txt t = {s.ptr + a, (int32_t)(b - a), s.back ? s.back + (uint32_t)a : 0};
     msr_txt_retain(t);
     return t;
 }
@@ -844,7 +856,7 @@ MSR_FN msr_txt msr_txt_char_at(msr_txt s, int64_t i, int line) {
     if (off >= s.len) msr_panicf(line, "index %" PRId64 " is out of range (length %" PRId64 ")", i, msr_txt_len(s));
     int64_t n = msr_utf8_len((unsigned char)s.ptr[off]);
     if (off + n > s.len) n = s.len - off;
-    msr_txt t = {s.ptr + off, n, s.buf};
+    msr_txt t = {s.ptr + off, (int32_t)n, s.back ? s.back + (uint32_t)off : 0};
     return t;
 }
 
@@ -856,7 +868,7 @@ MSR_FN msr_txt msr_txt_slice(msr_txt s, int64_t a, int64_t b) {
     if (b <= a) return MSR_LIT("", 0);
     int64_t start = msr_char_offset(s, a);
     int64_t end = msr_char_offset(s, b);
-    msr_txt t = {s.ptr + start, end - start, s.buf};
+    msr_txt t = {s.ptr + start, (int32_t)(end - start), s.back ? s.back + (uint32_t)start : 0};
     return t;
 }
 
@@ -984,7 +996,7 @@ MSR_FN msr_txt msr_sb_finish(msr_sb *sb) {
     sb->b->ascii = -1;
     sb->b->data[sb->len] = '\0';
     MSR_LIVE(1);
-    msr_txt t = {sb->b->data, sb->len, sb->b};
+    msr_txt t = msr_txt_make(sb->b->data, sb->len, sb->b);
     return t;
 }
 
@@ -1000,7 +1012,7 @@ MSR_FN msr_sb msr_sb_on(void *area, int64_t size) {
 MSR_FN msr_txt msr_sb_finish_on(msr_sb *sb) {
     if (!sb->stack) return msr_sb_finish(sb);
     sb->b->data[sb->len] = '\0';
-    msr_txt t = {sb->b->data, sb->len, NULL};
+    msr_txt t = msr_txt_make(sb->b->data, sb->len, NULL);
     return t;
 }
 
@@ -1009,7 +1021,7 @@ MSR_FN msr_txt msr_sb_finish_on(msr_sb *sb) {
    msr_sb_finish hands the text back. */
 MSR_FN msr_sb msr_sb_take(msr_txt *s) {
     msr_sb sb = {NULL, 0, 0};
-    msr_strbuf *b = s->buf;
+    msr_strbuf *b = MSR_TXT_BUF(*s);
     if (b && b->rc == 1 && s->ptr == b->data) {
         msr_hdr *h = (msr_hdr *)b - 1;
         sb.b = b;
@@ -1248,7 +1260,7 @@ MSR_FN msr_txt msr_txt_bytes(msr_txt s, int64_t a, int64_t b) { /* a view: +1 fo
     if (b > s.len) b = s.len;
     if (b <= a) return MSR_LIT("", 0);
     msr_txt_retain(s);
-    msr_txt t = {s.ptr + a, b - a, s.buf};
+    msr_txt t = {s.ptr + a, (int32_t)(b - a), s.back ? s.back + (uint32_t)a : 0};
     return t;
 }
 
@@ -1258,13 +1270,13 @@ MSR_FN msr_txt msr_txt_view(msr_txt s, int64_t a, int64_t b) {
     if (a < 0) a = 0;
     if (b > s.len) b = s.len;
     if (b < a) b = a;
-    msr_txt t = {s.ptr + a, b - a, s.buf};
+    msr_txt t = {s.ptr + a, (int32_t)(b - a), s.back ? s.back + (uint32_t)a : 0};
     return t;
 }
 MSR_FN void msr_txt_share(msr_txt s, int64_t n) {
-    if (s.buf && n > 0) {
+    if (s.back && n > 0) {
         MSR_RC_TICK();
-        MSR_RC_ADD(s.buf->rc, n);
+        MSR_RC_ADD(MSR_TXT_BUF(s)->rc, n);
     }
 }
 
