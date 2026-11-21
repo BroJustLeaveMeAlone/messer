@@ -5,6 +5,11 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native: a peephole pass over the generated assembly (jumps over jumps,
+  jumps to the next line, register round trips): about 1.5%. Short text
+  equality uses two overlapping word loads (both runtimes). An inliner was
+  measured first and set aside: the interpreter's small hot functions are
+  only ~7% of native time (decision 131).
 - C backend: functions that can fail return their value and report a
   failure through a per-thread flag (as native does) instead of a result
   struct. Interpreter (16× workload): ~898 → 766 ms, 1.36× hand-written C;

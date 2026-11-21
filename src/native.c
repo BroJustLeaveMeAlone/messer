@@ -7047,6 +7047,84 @@ static void sd_field(N *g, StrBuf *sd, int off, int ek, const char *name) {
     else sb_printf(sd, "    dq %d, %d, S%d, %d\n", off, ek, s, (int)strlen(name));
 }
 
+/* A last pass over the finished assembly, line by line, against what was
+   kept so far:
+     jcc A / jmp B / A:   ->  jncc B / A:    (no jump over a jump)
+     jmp A / A:           ->  A:
+     jmp A / jmp B        ->  jmp A          (the second can't be reached)
+     mov r1, r2 / mov r2, r1  ->  mov r1, r2  (also movapd)
+   Only exact matches of whole lines, so nothing else can change meaning. */
+static const char *inverse_jcc(const char *op) {
+    static const char *pairs[][2] = {{"je", "jne"}, {"jne", "je"}, {"jl", "jge"}, {"jge", "jl"}, {"jg", "jle"}, {"jle", "jg"},
+                                     {"jb", "jae"}, {"jae", "jb"}, {"ja", "jbe"}, {"jbe", "ja"}, {"jz", "jnz"}, {"jnz", "jz"},
+                                     {"js", "jns"}, {"jns", "js"}, {"jc", "jnc"}, {"jnc", "jc"}, {"jp", "jnp"}, {"jnp", "jp"}};
+    for (size_t i = 0; i < sizeof pairs / sizeof pairs[0]; i++)
+        if (!strcmp(op, pairs[i][0])) return pairs[i][1];
+    return NULL;
+}
+static char *peephole(const char *text) {
+    Vec(char *) out = {0};
+    const char *p = text;
+    while (*p) {
+        const char *e = strchr(p, '\n');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        char *line = xmalloc(n + 1);
+        memcpy(line, p, n);
+        line[n] = 0;
+        p = e ? e + 1 : p + n;
+        const char *s = line;
+        while (*s == ' ') s++;
+        size_t sl = strlen(s);
+        bool label = sl > 1 && s[sl - 1] == ':' && !strchr(s, ' ');
+        if (label && out.len >= 2) { /* jcc A / jmp B / A: */
+            char op[8], a[64], b[64];
+            const char *l1 = out.items[out.len - 2], *l2 = out.items[out.len - 1];
+            while (*l1 == ' ') l1++;
+            while (*l2 == ' ') l2++;
+            if (sscanf(l1, "%7s %63s", op, a) == 2 && sscanf(l2, "jmp %63s", b) == 1 && strlen(a) == sl - 1 && !strncmp(a, s, sl - 1) &&
+                inverse_jcc(op)) {
+                char *nl = xmalloc(strlen(b) + 16);
+                sprintf(nl, "    %s %s", inverse_jcc(op), b);
+                free(out.items[out.len - 2]);
+                free(out.items[out.len - 1]);
+                out.len -= 2;
+                vec_push(&out, nl);
+            }
+        }
+        if (label && out.len >= 1) { /* jmp A / A: */
+            const char *l = out.items[out.len - 1];
+            while (*l == ' ') l++;
+            if (!strncmp(l, "jmp ", 4) && strlen(l + 4) == sl - 1 && !strncmp(l + 4, s, sl - 1)) {
+                free(out.items[--out.len]);
+            }
+        }
+        if (out.len >= 1 && !label) {
+            const char *l = out.items[out.len - 1];
+            while (*l == ' ') l++;
+            if (!strncmp(s, "jmp ", 4) && !strncmp(l, "jmp ", 4)) { /* unreachable */
+                free(line);
+                continue;
+            }
+            char op1[8], r1[16], r2[16], op2[8], r3[16], r4[16];
+            if (sscanf(l, "%7s %15[^,], %15s", op1, r1, r2) == 3 && sscanf(s, "%7s %15[^,], %15s", op2, r3, r4) == 3 &&
+                (!strcmp(op1, "mov") || !strcmp(op1, "movapd")) && !strcmp(op1, op2) && !strchr(r1, '[') && !strchr(r2, '[') &&
+                !strcmp(r1, r4) && !strcmp(r2, r3) && strlen(s) == strlen(op2) + 1 + strlen(r3) + 2 + strlen(r4)) {
+                free(line);
+                continue;
+            }
+        }
+        vec_push(&out, line);
+    }
+    StrBuf sb = {0};
+    for (int i = 0; i < out.len; i++) {
+        sb_puts(&sb, out.items[i]);
+        sb_putc(&sb, '\n');
+        free(out.items[i]);
+    }
+    vec_free(&out);
+    return sb.data ? sb.data : xmalloc(1);
+}
+
 char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **why) {
     N g0 = {0};
     N *g = &g0;
@@ -7291,5 +7369,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     vec_free(&g->loop_defers);
     vec_free(&g->vt_keys);
     sb_free(&g->vts);
-    return a.data;
+    char *out = peephole(a.data);
+    free(a.data);
+    return out;
 }

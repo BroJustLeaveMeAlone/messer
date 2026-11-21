@@ -534,12 +534,21 @@ MSR_FN void msr_txt_append(msr_txt *s, msr_txt b) {
 static inline __attribute__((always_inline, unused)) bool msr_txt_eq(msr_txt a, msr_txt b) {
     if (a.len != b.len) return false;
     if (a.ptr == b.ptr) return true;
-    if (a.len <= 16) { /* short text (most dict keys): no call into the C library */
-        for (int64_t i = 0; i < a.len; i++)
-            if (a.ptr[i] != b.ptr[i]) return false;
-        return true;
+    size_t n = (size_t)a.len;
+    if (n <= 16) { /* short text (most dict keys): two overlapping loads, no call into the C library */
+        if (n >= 8) {
+            uint64_t x0, y0, x1, y1;
+            memcpy(&x0, a.ptr, 8), memcpy(&y0, b.ptr, 8), memcpy(&x1, a.ptr + n - 8, 8), memcpy(&y1, b.ptr + n - 8, 8);
+            return x0 == y0 && x1 == y1;
+        }
+        if (n >= 4) {
+            uint32_t x0, y0, x1, y1;
+            memcpy(&x0, a.ptr, 4), memcpy(&y0, b.ptr, 4), memcpy(&x1, a.ptr + n - 4, 4), memcpy(&y1, b.ptr + n - 4, 4);
+            return x0 == y0 && x1 == y1;
+        }
+        return n == 0 || (a.ptr[0] == b.ptr[0] && a.ptr[n >> 1] == b.ptr[n >> 1] && a.ptr[n - 1] == b.ptr[n - 1]);
     }
-    return memcmp(a.ptr, b.ptr, (size_t)a.len) == 0;
+    return memcmp(a.ptr, b.ptr, n) == 0;
 }
 
 /* Byte order of UTF-8 is code point order. */

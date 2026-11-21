@@ -191,6 +191,7 @@ A 16× longer run (the timer here ticks every 15.6 ms), CPU time, best of 5:
 | native: a borrowed `x = d.get(k)` holds the value without a count | 563 ms | | 1,164 ms (2.1×) |
 | own free lists for blocks up to 512 bytes | 563 ms | ~900 ms (1.6×) | ~1,100 ms (1.95×) |
 | C: failures through a per-thread flag, values returned directly | 563 ms | 766 ms (1.36×) | |
+| native: jump peephole | 563 ms | | ~1,085 ms (1.93×) |
 
 The free lists, on the other benchmarks (CPU time, best of 5; the timer
 ticks every 15.6 ms, so a change of one tick is noise): binarytrees C

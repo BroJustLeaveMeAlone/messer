@@ -799,8 +799,25 @@ static int64_t nd_find_h(ND *b, const void *k, uint64_t h) {
     }
 }
 
+/* Text keys (most dicts): the same steps without asking the key kind at
+   every comparison, the hash computed here. */
+static int64_t nd_find_txt(ND *b, const T *k) {
+    if (b->last >= 0 && b->last < b->n && ND_ALIVE(b, b->last) && msr_txt_eq(*(const T *)ND_KEY(b, b->last), *k)) return b->last;
+    uint64_t h = b->strong ? msr_hash_txt_strong(*k) : msr_hash_txt(*k);
+    uint64_t mask = (uint64_t)b->icap - 1, tag = h & 0xFFFFFFFF00000000ull;
+    for (uint64_t i = h & mask;; i = (i + 1) & mask) {
+        uint64_t s = b->index[i];
+        if (s == 0) return -1;
+        if ((s & 0xFFFFFFFF00000000ull) == tag && (uint32_t)s >= 2) {
+            int64_t x = (int64_t)(uint32_t)s - 2;
+            if (msr_txt_eq(*(const T *)ND_KEY(b, x), *k)) return MSR_SET_LAST(b, x);
+        }
+    }
+}
+
 static int64_t nd_find(ND *b, const void *k) {
     if (!b) return -1;
+    if (b->kk == EK_TXT) return nd_find_txt(b, (const T *)k);
     if (b->last >= 0 && b->last < b->n && ND_ALIVE(b, b->last) && nd_key_eq(b->kk, ND_KEY(b, b->last), k)) return b->last;
     return nd_find_h(b, k, nd_hash(b, k));
 }

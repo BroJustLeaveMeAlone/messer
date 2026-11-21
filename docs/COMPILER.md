@@ -802,6 +802,10 @@ handle yet (`u8`, an optional...) makes the whole struct unsupported.
   `store_bits` copies the found value's bytes into the optional without a
   count, and the home is never zeroed, released or emptied by a region (a
   copy out of it, like `return x`, retains as usual).
+- **Peephole** (`peephole`, run on the finished text by `codegen_native`):
+  exact whole-line rewrites only: `jcc A / jmp B / A:` becomes `jncc B / A:`,
+  `jmp A / A:` loses the jump, a `jmp` right after a `jmp` goes (it can't be
+  reached), and `mov r1, r2 / mov r2, r1` keeps the first.
 - **Fields.** `field_root` follows a chain like `a.b.c` (or a field of self
   named alone) to the value it starts from and the total offset. Rooted at a
   local, the field is read in place: an int or float field of a struct local
