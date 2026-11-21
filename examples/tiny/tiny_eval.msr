@@ -125,6 +125,8 @@ struct Interp:
     breaking: int = 0           # 1: break, 2: continue
     ret: Value = Value.Nil
     calls: int = 0
+    echo: bool = true           # print as it goes, or collect the output in lines
+    lines: list[txt] = []
 
     fn lookup(vname: txt, line: int) -> Value!:
         if len(frames) > 0:
@@ -231,6 +233,29 @@ struct Interp:
             _: raise "this isn't a value"
 
     fn call(fname: txt, args: list[Node], line: int) -> Value!:
+        if fname == "print" or fname == "len" or fname == "range" or fname == "str":
+            return try builtin(fname, args, line)
+        f = funcs.get(fname)
+        if not f:
+            raise "line {line}: no function '{fname}'"
+        if f:
+            if len(args) != len(f.params):
+                raise "line {line}: {fname}() takes {len(f.params)} values, got {len(args)}"
+            var frame: dict[txt, Value] = {}  # the arguments go straight into the new scope
+            for i, p in enumerate(f.params):
+                frame[p] = try eval(args[i])
+            frames.append(frame)
+            calls += 1
+            try exec_block(f.body)
+            frames.pop()
+            if returning:
+                returning = false
+                r = ret
+                ret = Value.Nil
+                return r
+        return Value.Nil
+
+    fn builtin(fname: txt, args: list[Node], line: int) -> Value!:
         var vals: list[Value] = []
         for a in args:
             vals.append(try eval(a))
@@ -240,7 +265,10 @@ struct Interp:
                 if i > 0:
                     out += " "
                 out += show(v)
-            print(out)
+            if echo:
+                print(out)
+            else:
+                lines.append(out)
             return Value.Nil
         if fname == "len":
             if len(vals) == 1:
@@ -259,30 +287,9 @@ struct Interp:
                         return Value.List(out)
                     _: pass
             raise "line {line}: range() takes one number"
-        if fname == "str":
-            if len(vals) == 1:
-                return Value.Str(show(vals[0]))
-            raise "line {line}: str() takes one value"
-        f = funcs.get(fname)
-        if not f:
-            raise "line {line}: no function '{fname}'"
-        if f:
-            if len(vals) != len(f.params):
-                raise "line {line}: {fname}() takes {len(f.params)} values, got {len(vals)}"
-            var frame: dict[txt, Value] = {}
-            for i, p in enumerate(f.params):
-                frame[p] = vals[i]
-            frames.append(frame)
-            calls += 1
-            try exec_block(f.body)
-            frames.pop()
-            if returning:
-                returning = false
-                r = ret
-                ret = Value.Nil
-                return r
-        return Value.Nil
-
+        if len(vals) == 1:
+            return Value.Str(show(vals[0]))
+        raise "line {line}: str() takes one value"
     fn exec_block(body: list[Node]) -> !:
         for st in body:
             try exec(st)
@@ -353,3 +360,13 @@ fn run(prog: list[Node]) -> int!:
     var it = Interp({}, {}, [])
     try it.exec_block(prog)
     return it.calls
+
+# What a program printed and how many calls it made (for running several at once).
+struct Report:
+    lines: list[txt]
+    calls: int
+
+fn run_quiet(prog: list[Node]) -> Report!:
+    var it = Interp({}, {}, [], echo=false)
+    try it.exec_block(prog)
+    return Report(it.lines, it.calls)

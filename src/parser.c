@@ -622,6 +622,12 @@ static Expr *parse_prefix(Parser *p) {
         e->as.unary.operand = parse_binary(p, PREC_UNARY);
         return e;
     }
+    case TOK_SPAWN: { /* spawn f(args) */
+        advance(p);
+        Expr *e = new_expr(p, EX_SPAWN, t->line, t->col);
+        e->as.spawn.call = parse_binary(p, PREC_UNARY);
+        return e;
+    }
     case TOK_TRY: {
         advance(p);
         Expr *e = new_expr(p, EX_TRY, t->line, t->col);

@@ -1,5 +1,6 @@
 # tiny: an interpreter for a small scripting language, written in Messer.
 #   messer run tiny.msr -- program.tiny
+#   (tiny_par.msr runs several programs at once, each on a thread of its own)
 import fs
 import sys
 import tiny_lex

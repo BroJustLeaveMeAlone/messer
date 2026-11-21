@@ -10,72 +10,12 @@ static const char *msrn_source = "<program>";
 #define MSR_SOURCE_FILE msrn_source
 #include "messer_rt.h"
 
-/* MESSER_PROFILE=1 (for measuring the compiler): a thread samples where the
-   program is about once a millisecond and prints the busiest addresses at
-   exit ("prof <count> <address>"; nm on the program names them). */
-#ifdef _WIN32
-/* declared here like the rest of the runtime's Windows calls (no windows.h) */
-__declspec(dllimport) unsigned long __stdcall SuspendThread(void *);
-__declspec(dllimport) unsigned long __stdcall ResumeThread(void *);
-__declspec(dllimport) int __stdcall GetThreadContext(void *, void *);
-__declspec(dllimport) void *__stdcall CreateThread(void *, size_t, unsigned long(__stdcall *)(void *), void *, unsigned long, unsigned long *);
-__declspec(dllimport) void *__stdcall GetCurrentProcess(void);
-__declspec(dllimport) void *__stdcall GetCurrentThread(void);
-__declspec(dllimport) int __stdcall DuplicateHandle(void *, void *, void *, void **, unsigned long, int, unsigned long);
-__declspec(dllimport) void *__stdcall GetModuleHandleA(const char *);
-static void *msrn_prof_main;
-static volatile long msrn_prof_stop;
-static struct { uintptr_t at; uint64_t n; } msrn_prof[16384];
-static unsigned long __stdcall msrn_prof_thread(void *unused) {
-    (void)unused;
-    static _Alignas(16) unsigned char ctx[1232]; /* CONTEXT (x64): flags at 0x30, Rip at 0xF8 */
-    while (!msrn_prof_stop) {
-        for (volatile int k = 0; k < 100000; k++) /* about 0.1 ms (Sleep(1) waits ~15 ms on Windows) */
-            ;
-        if (SuspendThread(msrn_prof_main) == (unsigned long)-1) continue;
-        *(uint32_t *)(ctx + 0x30) = 0x100001; /* CONTEXT_CONTROL */
-        if (GetThreadContext(msrn_prof_main, ctx)) {
-            uintptr_t at = *(uint64_t *)(ctx + 0xF8);
-            size_t h = (at >> 2) * 0x9E3779B97F4A7C15ull >> 50;
-            while (msrn_prof[h].at && msrn_prof[h].at != at) h = (h + 1) & 16383;
-            msrn_prof[h].at = at;
-            msrn_prof[h].n++;
-        }
-        ResumeThread(msrn_prof_main);
-    }
-    return 0;
-}
-static int msrn_prof_cmp(const void *a, const void *b) {
-    uint64_t x = ((const uint64_t *)a)[1], y = ((const uint64_t *)b)[1];
-    return x < y ? 1 : x > y ? -1 : 0;
-}
-#endif
-
 void msrn_start(int argc, char **argv, const char *source) {
     msrn_source = source;
     msr_rt_init(argc, argv);
-#ifdef _WIN32
-    if (getenv("MESSER_PROFILE")) {
-        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &msrn_prof_main, 0, 0,
-                        2 /* DUPLICATE_SAME_ACCESS */);
-        CreateThread(NULL, 0, msrn_prof_thread, NULL, 0, NULL);
-    }
-#endif
 }
 
-int msrn_exit(int64_t code) {
-#ifdef _WIN32
-    if (msrn_prof_main) {
-        msrn_prof_stop = 1;
-        Sleep(5);
-        qsort(msrn_prof, 16384, sizeof msrn_prof[0], msrn_prof_cmp);
-        uintptr_t base = (uintptr_t)GetModuleHandleA(NULL); /* addresses relative to where the program was loaded */
-        for (int i = 0; i < 2000 && msrn_prof[i].n; i++)
-            fprintf(stderr, "prof %llu %llx\n", (unsigned long long)msrn_prof[i].n, (unsigned long long)(msrn_prof[i].at - base));
-    }
-#endif
-    return msr_rt_exit((int)code);
-}
+int msrn_exit(int64_t code) { return msr_rt_exit((int)code); }
 
 void msrn_panic(const char *msg, int64_t line) { msr_panic(msg, (int)line); }
 
@@ -744,11 +684,17 @@ static uint64_t nd_hash(const ND *b, const void *k) {
     return b->strong ? msr_hash_u64_strong(x) : msr_hash_u64(x);
 }
 
+/* A new dict's index sits right after its entries (one allocation); one
+   that grows gets an index of its own. */
+static inline uint64_t *nd_inl(ND *b) { return (uint64_t *)((char *)b + sizeof(ND) + (size_t)(b->cap * b->esz)); }
+
 static ND *nd_alloc(int64_t kk, int64_t vk, int64_t cap) {
     if (cap < 4) cap = 4;
     if (!msr_hash_ready) msr_hash_init();
     int64_t ksz = round8(ek_size(kk)), vsz = round8(ek_size(vk)), esz = 16 + ksz + vsz;
-    ND *b = msr_alloc(sizeof(ND) + (size_t)(cap * esz));
+    int64_t icap = 8;
+    while (icap < cap * 2) icap *= 2;
+    ND *b = msr_alloc(sizeof(ND) + (size_t)(cap * esz) + (size_t)icap * sizeof(uint64_t));
     b->rc = 1;
     b->len = b->n = 0;
     b->cap = cap;
@@ -759,9 +705,8 @@ static ND *nd_alloc(int64_t kk, int64_t vk, int64_t cap) {
     b->ksz = ksz;
     b->vsz = vsz;
     b->esz = esz;
-    b->icap = 8;
-    while (b->icap < cap * 2) b->icap *= 2;
-    b->index = msr_alloc((size_t)b->icap * sizeof(uint64_t));
+    b->icap = icap;
+    b->index = nd_inl(b);
     memset(b->index, 0, (size_t)b->icap * sizeof(uint64_t));
     msr_live_bufs++;
     return b;
@@ -779,7 +724,7 @@ void msrn_dict_release(ND **d) {
         ev_release(b->kk, ND_KEY(b, i));
         ev_release(b->vk, ND_VAL(b, i));
     }
-    msr_free(b->index);
+    if (b->index != nd_inl(b)) msr_free(b->index);
     msr_free(b);
     msr_live_bufs--;
 }
@@ -842,7 +787,7 @@ static void nd_rebuild(ND *b) {
     int64_t icap = 8;
     while (icap < b->cap * 2) icap *= 2;
     if (icap != b->icap) {
-        msr_free(b->index);
+        if (b->index != nd_inl(b)) msr_free(b->index);
         b->index = msr_alloc((size_t)icap * sizeof(uint64_t));
         b->icap = icap;
     }
@@ -891,7 +836,12 @@ void *msrn_dict_put(ND **d, const void *k, int64_t kk, int64_t vk) {
             nd_rebuild(b);
         } else {
             int64_t cap = b->cap * 2;
+            bool inl = b->index == nd_inl(b);
             b = msr_realloc(b, sizeof(ND) + (size_t)(cap * b->esz));
+            if (inl) { /* it was inside the old block: nd_rebuild makes one of its own */
+                b->index = NULL;
+                b->icap = 0;
+            }
             b->cap = cap;
             *d = b;
             nd_rebuild(b);

@@ -110,6 +110,7 @@ static Expr *clone_expr(Arena *a, const Expr *e) {
         clone_list(a, &c->as.dict.values);
         break;
     case EX_TRY: c->as.try_.operand = clone_expr(a, e->as.try_.operand); break;
+    case EX_SPAWN: c->as.spawn.call = clone_expr(a, e->as.spawn.call); break;
     case EX_BOX: c->as.box.operand = clone_expr(a, e->as.box.operand); break;
     case EX_COMP:
         c->as.comp.key = clone_expr(a, e->as.comp.key);
@@ -395,6 +396,11 @@ static void dump_expr(const Expr *e, FILE *out) {
     case EX_TRY:
         fputs("(try ", out);
         dump_expr(e->as.try_.operand, out);
+        fputc(')', out);
+        break;
+    case EX_SPAWN:
+        fputs("(spawn ", out);
+        dump_expr(e->as.spawn.call, out);
         fputc(')', out);
         break;
     }

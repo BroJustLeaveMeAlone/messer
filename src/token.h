@@ -21,7 +21,7 @@
     X(AND) X(AS) X(BREAK) X(CONST) X(CONTINUE) X(DEFER) X(ELIF)        \
     X(ELSE) X(ENUM) X(EXCEPT) X(EXTERN) X(FALSE) X(FN) X(FOR) X(FROM) X(IF)      \
     X(IMPORT) X(IN) X(INTERFACE) X(MATCH) X(NONE) X(NOT) X(OR)         \
-    X(PASS) X(RAISE) X(RETURN) X(STRUCT) X(TRUE) X(TRY) X(UNSAFE)      \
+    X(PASS) X(RAISE) X(RETURN) X(SPAWN) X(STRUCT) X(TRUE) X(TRY) X(UNSAFE)      \
     X(VAR) X(WHILE) X(WITH)                                            \
                                                                        \
     /* brackets and punctuation */                                     \

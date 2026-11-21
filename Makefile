@@ -66,6 +66,8 @@ test-examples: $(MESSER) $(NATIVE_RT)
 	$(SHELL_MESSER) run examples/tiny/tiny.msr -- examples/tiny/bench.tiny > build/tiny_c.out
 	$(SHELL_MESSER) run examples/tiny/tiny.msr --native -- examples/tiny/bench.tiny > build/tiny_n.out
 	$(MESSER) run tools/same.msr -- examples/tiny/bench.expected build/tiny_c.out build/tiny_n.out
+	$(SHELL_MESSER) run examples/tiny/tiny_par.msr -- examples/tiny/bench.tiny examples/tiny/bench.tiny > build/tiny_par.out
+	$(MESSER) run tools/same.msr -- examples/tiny/bench_par.expected build/tiny_par.out
 
 build:
 	mkdir build

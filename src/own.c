@@ -344,9 +344,13 @@ static bool root_ok(Own *o, Local *r, bool self) {
 static void try_borrow(Own *o, Block *b, int i, Local *l, Expr *init) {
     if (!l) return;
     l->borrowed = false;
-    if (l->is_var || !type_is_managed(l->type) || init->type != l->type || !is_place(init)) return;
+    /* d.get(k) reads a value of d's in place too (an optional around it) */
+    bool get = init->kind == EX_CALL && init->as.call.kind == CALL_BUILTIN && init->as.call.builtin == BI_GET &&
+               init->as.call.receiver && init->as.call.receiver->type && init->as.call.receiver->type->kind == TY_DICT &&
+               is_place(init->as.call.receiver);
+    if (l->is_var || !type_is_managed(l->type) || init->type != l->type || !(is_place(init) || get)) return;
     bool self = false;
-    Local *r = place_root(init, &self);
+    Local *r = place_root(get ? init->as.call.receiver : init, &self);
     if (!root_ok(o, r, self) || r == l) return;
     int last = i;
     for (int k = i + 1; k < b->len; k++) {

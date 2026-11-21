@@ -48,7 +48,7 @@ bool type_is_managed(const Type *t) {
     return t->kind == TY_TXT || t->kind == TY_LIST || (t->kind == TY_STRUCT && t->decl->is_managed) ||
            (t->kind == TY_ENUM && t->enum_decl->is_managed) || (t->kind == TY_OPTIONAL && type_is_managed(t->elem)) ||
            t->kind == TY_RESULT || t->kind == TY_ERRVAL || t->kind == TY_DICT || t->kind == TY_INTERFACE ||
-           (t->kind == TY_TUPLE && tuple_managed(t)) || t->kind == TY_FN;
+           (t->kind == TY_TUPLE && tuple_managed(t)) || t->kind == TY_FN || t->kind == TY_TASK;
 }
 
 static bool tuple_managed(const Type *t) {
@@ -282,6 +282,27 @@ Type *ptr_of(Type *elem) {
     vec_push(&ptr_types, t);
     return t;
 }
+
+static Vec(Type *) task_types;
+static Module *c_module; /* the program being checked (spawn marks it as using threads) */
+
+Type *task_of(Type *result) {
+    for (int i = 0; i < task_types.len; i++)
+        if (task_types.items[i]->elem == result) return task_types.items[i];
+    Type *t = xmalloc(sizeof(Type));
+    memset(t, 0, sizeof *t);
+    t->kind = TY_TASK;
+    t->elem = result;
+    const char *in = result->kind == TY_VOID ? "" : result->name;
+    size_t n = strlen(in) + 7;
+    char *name = xmalloc(n);
+    snprintf(name, n, "task[%s]", in);
+    t->name = name;
+    vec_push(&task_types, t);
+    return t;
+}
+int task_type_count(void) { return task_types.len; }
+Type *task_type_at(int i) { return task_types.items[i]; }
 
 /* A raw pointer inside a list, dict, optional, result, tuple or function
    type: never allowed (pointers stay in plain variables inside unsafe). */
@@ -813,6 +834,15 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
         Type *elem = resolve_value_type(c, te->args.items[0]);
         if (elem->kind == TY_ERROR) return &type_error;
         return list_of(elem);
+    }
+    if (te->name == intern_cstr("task")) { /* task[R]: R may be R! (the function can fail) */
+        if (te->args.len != 1) {
+            err(c, te->line, te->col, "task needs the result type, e.g. task[int] (a task with no result has its type worked out from spawn)");
+            return &type_error;
+        }
+        Type *r = resolve_type(c, te->args.items[0]);
+        if (r->kind == TY_ERROR) return &type_error;
+        return task_of(r);
     }
     if (te->name == intern_cstr("ptr")) {
         if (te->args.len != 1) {
@@ -2367,6 +2397,17 @@ static Type *check_call(Checker *c, Expr *e) {
             check_fn_args(c, e, m, arena_printf(c->arena, "%s.%s()", id->name, name), false);
             return m->ret ? m->ret : &type_error;
         }
+        if (ot->kind == TY_TASK) { /* t.wait(): the result, once the task is done */
+            if (name != intern_cstr("wait")) {
+                err(c, callee->line, callee->col, "tasks have one method, wait()");
+                return &type_error;
+            }
+            if (e->as.call.args.len) err(c, e->line, e->col, "wait() takes no arguments");
+            e->as.call.kind = CALL_BUILTIN;
+            e->as.call.builtin = BI_WAIT;
+            e->as.call.receiver = obj;
+            return ot->elem;
+        }
         if (ot->kind == TY_LIST || ot->kind == TY_DICT) {
             bool is_dict = ot->kind == TY_DICT;
             int count = is_dict ? COUNT(dict_methods) : COUNT(list_methods);
@@ -2986,6 +3027,33 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
         if (!res->type) res->type = &type_error;
         return set(e, res->type);
     }
+    case EX_SPAWN: { /* spawn f(args): f runs on a thread of its own */
+        Expr *x = e->as.spawn.call;
+        region_spoil_all(c); /* the thread may outlive any loop iteration */
+        if (c->arenas.len) err(c, e->line, e->col, "'spawn' can't be used inside 'with arena' (the thread could outlive its memory)");
+        if (c->in_defer) err(c, e->line, e->col, "'spawn' can't be used in a deferred block");
+        if (x->kind != EX_CALL) {
+            err(c, e->line, e->col, "spawn takes a call of a function, e.g. spawn work(x)");
+            check_expr(c, x, NULL);
+            return set(e, &type_error);
+        }
+        Expr *saved = c->allow_result_for;
+        c->allow_result_for = x; /* its failure arrives with wait() */
+        Type *t = check_expr(c, x, NULL);
+        c->allow_result_for = saved;
+        if (is_error(t)) return set(e, t);
+        FnDecl *fn = x->as.call.fn;
+        if (x->as.call.kind != CALL_FN || !fn || fn->is_extern) {
+            err(c, e->line, e->col, "spawn runs a function of your own by name (not a method, a function value or a C function)");
+            return set(e, &type_error);
+        }
+        if (x->as.call.has_var_arg) {
+            err(c, e->line, e->col, "a spawned function can't take var arguments: they'd change a variable from another thread");
+            return set(e, &type_error);
+        }
+        if (c_module) c_module->uses_threads = true;
+        return set(e, task_of(t));
+    }
     case EX_TRY: {
         Expr *x = e->as.try_.operand;
         if (c->in_defer) err(c, e->line, e->col, "'try' can't pass errors out of a deferred block; use except");
@@ -3579,7 +3647,9 @@ static void check_stmt(Checker *c, Stmt *s) {
         }
         check_expr(c, e, NULL);
         if (e->kind != EX_CALL && !(e->kind == EX_TRY && e->as.try_.operand->kind == EX_CALL) && !is_error(e->type)) {
-            if (e->kind == EX_BINARY && e->as.binary.op == TOK_EQEQ)
+            if (e->kind == EX_SPAWN)
+                err(c, e->line, e->col, "keep the task spawn gives (t = spawn ...) and t.wait() for it; a task nobody holds is waited for at once");
+            else if (e->kind == EX_BINARY && e->as.binary.op == TOK_EQEQ)
                 err(c, e->line, e->col, "this comparison does nothing; did you mean '=' to assign?");
             else
                 err(c, e->line, e->col, "this expression does nothing");
@@ -4151,12 +4221,14 @@ static void check_duplicates(Checker *c) {
 }
 
 bool check_module(Module *m, Arena *arena, Diags *diags) {
+    c_module = m;
     Checker C = {0};
     Checker *c = &C;
     list_types.len = 0; /* list types belong to one compilation (they can point at its structs) */
     option_types.len = 0;
     result_types.len = 0;
     ptr_types.len = 0;
+    task_types.len = 0;
     dict_types.len = 0;
     iface_impls.len = 0;
     tuple_types.len = 0;

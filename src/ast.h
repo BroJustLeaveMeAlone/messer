@@ -54,6 +54,7 @@ typedef enum {
     TY_TUPLE, /* (int, txt): elems */
     TY_FN,    /* fn(int, txt) -> bool: parameter types in elems, result in elem */
     TY_PTR,   /* ptr[T]: a raw pointer to T (inside unsafe only); T in elem */
+    TY_TASK,  /* task[R]: a running spawn f(...); R (f's return type, possibly R! or nothing) in elem */
 } TypeKind;
 
 struct Type {
@@ -149,6 +150,7 @@ typedef enum {
     EX_DICT,
     EX_TRY,
     EX_BOX, /* added by the checker: a struct value used as an interface */
+    EX_SPAWN, /* spawn f(args): runs the call on a new thread, gives a task[R] */
     EX_COMP, /* [x * 2 for x in xs if x > 0]  /  {k: v for ...} */
     EX_TUPLE, /* (a, b): the items are in as.list */
     EX_LAMBDA, /* fn(x) => x * 2 */
@@ -218,6 +220,7 @@ typedef enum {
 typedef enum {
     BI_NONE,
     BI_PRINT,
+    BI_WAIT,  /* task.wait() */
     BI_LEN,
     BI_ABS,
     BI_MIN,
@@ -342,6 +345,10 @@ struct Expr {
         struct {
             Expr *operand;
         } try_;
+        struct {
+            Expr *call; /* a call of a named function */
+            int id;     /* set by codegen: which spawn site */
+        } spawn;
         struct {
             Expr *operand; /* the struct value */
         } box;
@@ -639,6 +646,7 @@ typedef struct {
     Vec(ModuleInfo *) modules; /* every file in the program; [0] is the main file */
     Vec(FnDecl *) instances;   /* specialized copies of generic functions (set by the checker) */
     FnDecl *main;   /* `fn main` or the implicit script main; may be NULL */
+    bool uses_threads; /* set by the checker: the program spawns (counts become atomic, runtime state per thread) */
     Block script;   /* top-level statements */
     int script_line;
 } Module;

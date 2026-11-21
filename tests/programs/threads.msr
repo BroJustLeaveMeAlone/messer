@@ -1,0 +1,91 @@
+# Threads: spawn f(args) runs f on a thread of its own, t.wait() gives its
+# result. Values are copies, so threads share nothing they can change: big
+# data can be passed to many threads at once (shared, counted atomically),
+# and every result is the thread's own.
+
+fn count_primes(lo: int, hi: int) -> int:
+    var n = 0
+    for x in lo..hi:
+        if x < 2:
+            continue
+        var p = true
+        var d = 2
+        while d * d <= x:
+            if x % d == 0:
+                p = false
+                break
+            d += 1
+        if p:
+            n += 1
+    return n
+
+fn total(xs: list[int], first: int, step: int) -> int:
+    var t = 0
+    var i = first
+    while i < len(xs):
+        t += xs[i]
+        i += step
+    return t
+
+fn shout(words: list[txt]) -> list[txt]:
+    var out: list[txt] = []
+    for w in words:
+        out.append(w.upper() + "!")
+    return out
+
+fn checked(n: int) -> int!:
+    if n < 0:
+        raise "negative: {n}"
+    return n * 2
+
+fn note(msg: txt):
+    s = msg + "."
+    assert(len(s) > 1)
+
+# work split over threads, results combined
+var parts: list[task[int]] = []
+for k in 0..4:
+    parts.append(spawn count_primes(k * 5000, (k + 1) * 5000))
+var primes = 0
+for t in parts:
+    primes += t.wait()
+print("primes below 20000:", primes)
+
+# one big list read by several threads at once (shared, not copied)
+big = [i % 7 for i in 0..100000]
+a = spawn total(big, 0, 2)
+b = spawn total(big, 1, 2)
+print("sum", a.wait() + b.wait(), "of", len(big))
+
+# text and lists go to a thread and come back
+words = ["red", "green", "blue"]
+loud = spawn shout(words)
+print(loud.wait(), words)
+
+# a function that can fail: its error arrives with wait()
+good = spawn checked(21)
+bad = spawn checked(-1)
+print(try good.wait())
+r = bad.wait() except e: -1
+print("bad gives", r)
+
+# waiting twice gives the same result; a task is waited for when its last
+# handle goes away at the latest
+again = spawn count_primes(0, 100)
+print(again.wait(), again.wait())
+done = spawn note("waited")
+unwaited = spawn note("never waited for: joined when it goes away")
+done.wait()
+tasks = [spawn checked(i) for i in 0..3]
+var got: list[int] = []
+for t in tasks:
+    v = t.wait() except e: 0
+    got.append(v)
+print(got)
+# expect: primes below 20000: 2262
+# expect: sum 299995 of 100000
+# expect: ["RED!", "GREEN!", "BLUE!"] ["red", "green", "blue"]
+# expect: 42
+# expect: bad gives -1
+# expect: 25 25
+# expect: [0, 2, 4]

@@ -40,6 +40,32 @@ __declspec(dllimport) int __stdcall SetConsoleOutputCP(unsigned int);
 
 static int64_t msr_live_bufs; /* live text buffers, for the leak check */
 
+/* Threads (MSR_THREADS: the compiler defines it for programs that spawn).
+   Values are never changed while shared, so the only thing threads share is
+   reference counts: those become atomic, and the runtime's own state
+   (regions, the last error of a C call, the random generator) is per thread.
+   Programs without spawn get the plain versions, at no cost.
+   MSR_RC_DROP(x): give up one reference; true when it was the last one (the
+   caller frees). A count of 1 means nobody else holds it, so no other
+   thread can be changing it. */
+#ifdef MSR_THREADS
+#define MSR_TLS _Thread_local
+#define MSR_RC_INC(x) ((void)__atomic_add_fetch(&(x), 1, __ATOMIC_RELAXED))
+#define MSR_RC_ADD(x, n) ((void)__atomic_add_fetch(&(x), (n), __ATOMIC_RELAXED))
+#define MSR_RC_DROP(x) ((x) == 1 || __atomic_sub_fetch(&(x), 1, __ATOMIC_ACQ_REL) == 0)
+#define MSR_RC_DROPN(x, n) ((x) == (n) || __atomic_sub_fetch(&(x), (n), __ATOMIC_ACQ_REL) == 0)
+#define MSR_LIVE(d) ((void)__atomic_add_fetch(&msr_live_bufs, (d), __ATOMIC_RELAXED))
+#define MSR_SET_LAST(b, x) ((b)->rc == 1 ? ((b)->last = (x)) : (x)) /* a dict's lookup cache: only while unshared */
+#else
+#define MSR_TLS
+#define MSR_RC_INC(x) ((void)((x)++))
+#define MSR_RC_ADD(x, n) ((void)((x) += (n)))
+#define MSR_RC_DROP(x) ((x) == 1 || ((x)--, 0))
+#define MSR_RC_DROPN(x, n) ((x) == (n) || ((x) -= (n), 0))
+#define MSR_LIVE(d) ((void)(msr_live_bufs += (d)))
+#define MSR_SET_LAST(b, x) ((b)->last = (x))
+#endif
+
 /* Compiled with -DMSR_COUNT_RC, programs count the reference count changes
    they make and print the total at exit (for measuring the compiler). */
 #ifdef MSR_COUNT_RC
@@ -122,10 +148,10 @@ typedef struct msr_region {
 
 #define MSR_CHUNK 65536
 
-static msr_region *msr_region_top;
-static msr_chunk *msr_chunk_pool;   /* finished regions keep their chunks for the next one */
-static int msr_chunk_pool_n;
-static msr_region *msr_region_pool;
+static MSR_TLS msr_region *msr_region_top;
+static MSR_TLS msr_chunk *msr_chunk_pool;   /* finished regions keep their chunks for the next one */
+static MSR_TLS int msr_chunk_pool_n;
+static MSR_TLS msr_region *msr_region_pool;
 
 static void *msr_alloc(size_t n) {
     msr_region *r = msr_region_top;
@@ -248,19 +274,18 @@ typedef struct {
 #define MSR_LIT(s, n) ((msr_txt){(s), (n), NULL})
 
 MSR_FN void msr_txt_retain(msr_txt s) {
-    if (s.buf) { MSR_RC_TICK(); s.buf->rc++; }
+    if (s.buf) { MSR_RC_TICK(); MSR_RC_INC(s.buf->rc); }
 }
 
 MSR_FN void msr_txt_release(msr_txt s) {
     if (!s.buf) return;
-    if (s.buf->rc > 1) { /* shared: one holder fewer */
+    if (!MSR_RC_DROP(s.buf->rc)) { /* shared: one holder fewer */
         MSR_RC_TICK();
-        s.buf->rc--;
         return;
     }
     MSR_FREE_TICK();
     msr_free(s.buf);
-    msr_live_bufs--;
+    MSR_LIVE(-1);
 }
 
 /* New buffer of `len` bytes (plus NUL); write the bytes through *out. */
@@ -270,7 +295,7 @@ MSR_FN msr_txt msr_txt_new(int64_t len, char **out) {
     b->len = len;
     b->ascii = -1;
     b->data[len] = '\0';
-    msr_live_bufs++;
+    MSR_LIVE(1);
     *out = b->data;
     msr_txt t = {b->data, len, b};
     return t;
@@ -286,7 +311,7 @@ MSR_FN void msr_txt_retain_n(const msr_txt *v, int64_t n) {
         while (j < n && v[j].buf == b) j++;
         if (b) {
             MSR_RC_TICK();
-            b->rc += j - i;
+            MSR_RC_ADD(b->rc, j - i);
         }
         i = j;
     }
@@ -297,13 +322,12 @@ MSR_FN void msr_txt_release_n(const msr_txt *v, int64_t n) {
         int64_t j = i + 1;
         while (j < n && v[j].buf == b) j++;
         if (b) {
-            if (b->rc == j - i) {
+            if (MSR_RC_DROPN(b->rc, j - i)) {
                 MSR_FREE_TICK();
                 msr_free(b);
-                msr_live_bufs--;
+                MSR_LIVE(-1);
             } else {
                 MSR_RC_TICK();
-                b->rc -= j - i;
             }
         }
         i = j;
@@ -362,7 +386,8 @@ MSR_FN void msr_txt_append(msr_txt *s, msr_txt b) {
     *s = t;
 }
 
-MSR_FN bool msr_txt_eq(msr_txt a, msr_txt b) {
+/* always inlined: against a literal (op == "+"), the length is a constant and the compare a few instructions */
+static inline __attribute__((always_inline, unused)) bool msr_txt_eq(msr_txt a, msr_txt b) {
     if (a.len != b.len) return false;
     if (a.ptr == b.ptr) return true;
     if (a.len <= 16) { /* short text (most dict keys): no call into the C library */
@@ -483,13 +508,12 @@ typedef struct msr_env {
     void (*drop)(struct msr_env *);
 } msr_env;
 MSR_FN void msr_env_retain(msr_env *e) {
-    if (e) { MSR_RC_TICK(); e->rc++; }
+    if (e) { MSR_RC_TICK(); MSR_RC_INC(e->rc); }
 }
 MSR_FN void msr_env_release(msr_env *e) {
     if (!e) return;
-    if (e->rc > 1) {
+    if (!MSR_RC_DROP(e->rc)) {
         MSR_RC_TICK();
-        e->rc--;
         return;
     }
     MSR_FREE_TICK();
@@ -806,7 +830,7 @@ MSR_FN msr_txt msr_sb_finish(msr_sb *sb) {
     sb->b->len = sb->len;
     sb->b->ascii = -1;
     sb->b->data[sb->len] = '\0';
-    msr_live_bufs++;
+    MSR_LIVE(1);
     msr_txt t = {sb->b->data, sb->len, sb->b};
     return t;
 }
@@ -838,7 +862,7 @@ MSR_FN msr_sb msr_sb_take(msr_txt *s) {
         sb.b = b;
         sb.len = s->len;
         sb.cap = (int64_t)h->size - (int64_t)sizeof(msr_strbuf);
-        msr_live_bufs--; /* counted again by msr_sb_finish */
+        MSR_LIVE(-1); /* counted again by msr_sb_finish */
     } else {
         msr_sb_putn(&sb, s->ptr, s->len);
         msr_txt_release(*s);
@@ -1008,8 +1032,8 @@ MSR_FN float msr_max_f32(float a, float b) { return a > b ? a : b; }
 
 static int msr_argc;
 static char **msr_argv;
-static bool msr_native_failed;
-static msr_txt msr_native_err;
+static MSR_TLS bool msr_native_failed;
+static MSR_TLS msr_txt msr_native_err;
 
 MSR_FN void msr_native_fail(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 MSR_FN void msr_native_fail(const char *fmt, ...) {
@@ -1087,7 +1111,7 @@ MSR_FN msr_txt msr_txt_view(msr_txt s, int64_t a, int64_t b) {
 MSR_FN void msr_txt_share(msr_txt s, int64_t n) {
     if (s.buf && n > 0) {
         MSR_RC_TICK();
-        s.buf->rc += n;
+        MSR_RC_ADD(s.buf->rc, n);
     }
 }
 
@@ -1195,7 +1219,7 @@ MSR_FN void msr_time_sleep(double seconds) {
 
 /* ---- random (xoshiro256**, seeded from the clock unless seeded) ---- */
 
-static uint64_t msr_rng[4];
+static MSR_TLS uint64_t msr_rng[4];
 static bool msr_rng_ready;
 
 MSR_FN void msr_random_seed(int64_t seed) {
@@ -1320,18 +1344,166 @@ static void msr_install_crash_handler(void) {
 /* Program start and end                                               */
 /* ------------------------------------------------------------------ */
 
+/* MESSER_PROFILE=1 (for measuring the compiler): a thread samples where the
+   program is about every 0.1 ms and prints the busiest addresses at exit
+   ("prof <count> <address>", relative to where the program was loaded; nm
+   on the program names them). Both backends. */
+#ifdef _WIN32
+__declspec(dllimport) unsigned long __stdcall SuspendThread(void *);
+__declspec(dllimport) unsigned long __stdcall ResumeThread(void *);
+__declspec(dllimport) int __stdcall GetThreadContext(void *, void *);
+__declspec(dllimport) void *__stdcall CreateThread(void *, size_t, unsigned long(__stdcall *)(void *), void *, unsigned long, unsigned long *);
+__declspec(dllimport) void *__stdcall GetCurrentProcess(void);
+__declspec(dllimport) void *__stdcall GetCurrentThread(void);
+__declspec(dllimport) int __stdcall DuplicateHandle(void *, void *, void *, void **, unsigned long, int, unsigned long);
+__declspec(dllimport) void *__stdcall GetModuleHandleA(const char *);
+static void *msr_prof_main;
+static volatile long msr_prof_stop;
+static struct { uintptr_t at; uint64_t n; } msr_prof[16384];
+static unsigned long __stdcall msr_prof_thread(void *unused) {
+    (void)unused;
+    static _Alignas(16) unsigned char ctx[1232]; /* CONTEXT (x64): flags at 0x30, Rip at 0xF8 */
+    while (!msr_prof_stop) {
+        for (volatile int k = 0; k < 100000; k++) /* about 0.1 ms (Sleep(1) waits ~15 ms on Windows) */
+            ;
+        if (SuspendThread(msr_prof_main) == (unsigned long)-1) continue;
+        *(uint32_t *)(ctx + 0x30) = 0x100001; /* CONTEXT_CONTROL */
+        if (GetThreadContext(msr_prof_main, ctx)) {
+            uintptr_t at = *(uint64_t *)(ctx + 0xF8);
+            size_t h = (at >> 2) * 0x9E3779B97F4A7C15ull >> 50;
+            while (msr_prof[h].at && msr_prof[h].at != at) h = (h + 1) & 16383;
+            msr_prof[h].at = at;
+            msr_prof[h].n++;
+        }
+        ResumeThread(msr_prof_main);
+    }
+    return 0;
+}
+static int msr_prof_cmp(const void *a, const void *b) {
+    uint64_t x = ((const uint64_t *)a)[1], y = ((const uint64_t *)b)[1];
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+#endif
+
+/* ---- threads: spawn f(...) and t.wait() (programs with MSR_THREADS) ----
+   A task is one block the generated code lays out: this header, then the
+   result (struct TK_...), then the arguments (one struct per spawn site).
+   run (on the new thread) calls the function with the arguments, stores the
+   result and releases the arguments; drop releases the result. The handle
+   is counted like any value; the last release waits for the thread, so no
+   thread outlives every handle to it. */
+#ifdef MSR_THREADS
+#ifndef _WIN32
+#include <pthread.h>
+#endif
+typedef struct msr_task {
+    int64_t rc;
+    void (*run)(struct msr_task *);
+    void (*drop)(struct msr_task *);
+#ifdef _WIN32
+    void *thread;
+#else
+    pthread_t tid;
+    pthread_mutex_t lock;
+    int joined;
+#endif
+} msr_task;
+typedef msr_task *msr_taskp; /* task[R] values */
+
+MSR_FN msr_task *msr_task_new(size_t size) {
+    msr_task *t = calloc(1, size);
+    if (!t) msr_panic("out of memory", 0);
+    t->rc = 1;
+    MSR_LIVE(1);
+    return t;
+}
+
+#ifdef _WIN32
+__declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void *, unsigned long);
+__declspec(dllimport) int __stdcall CloseHandle(void *);
+static unsigned long __stdcall msr_task_main(void *p) {
+    unsigned long reserve = 64 * 1024; /* as the main thread: room for the stack overflow message */
+    SetThreadStackGuarantee(&reserve);
+    msr_task *t = p;
+    t->run(t);
+    return 0;
+}
+MSR_FN void msr_task_start(msr_task *t) {
+    t->thread = CreateThread(NULL, (size_t)8 << 20, msr_task_main, t, 0x00010000 /* the size reserves the stack */, NULL);
+    if (!t->thread) msr_panic("can't start a thread", 0);
+}
+MSR_FN void msr_task_join(msr_task *t) { WaitForSingleObject(t->thread, 0xFFFFFFFFul); }
+static void msr_task_close(msr_task *t) { CloseHandle(t->thread); }
+#else
+static void *msr_task_main(void *p) {
+    msr_task *t = p;
+    t->run(t);
+    return NULL;
+}
+MSR_FN void msr_task_start(msr_task *t) {
+    pthread_attr_t a;
+    pthread_attr_init(&a);
+    pthread_attr_setstacksize(&a, (size_t)8 << 20);
+    pthread_mutex_init(&t->lock, NULL);
+    if (pthread_create(&t->tid, &a, msr_task_main, t)) msr_panic("can't start a thread", 0);
+    pthread_attr_destroy(&a);
+}
+MSR_FN void msr_task_join(msr_task *t) {
+    pthread_mutex_lock(&t->lock);
+    if (!t->joined) {
+        pthread_join(t->tid, NULL);
+        t->joined = 1;
+    }
+    pthread_mutex_unlock(&t->lock);
+}
+static void msr_task_close(msr_task *t) { pthread_mutex_destroy(&t->lock); }
+#endif
+
+MSR_FN void msr_task_retain(msr_task **t) {
+    if (*t) MSR_RC_INC((*t)->rc);
+}
+MSR_FN void msr_task_release(msr_task **t) {
+    msr_task *k = *t;
+    if (!k || !MSR_RC_DROP(k->rc)) return;
+    msr_task_join(k);
+    msr_task_close(k);
+    k->drop(k);
+    free(k);
+    MSR_LIVE(-1);
+}
+#endif
+
 MSR_FN void msr_rt_init(int argc, char **argv) {
     msr_argc = argc;
     msr_argv = argv;
+#ifdef MSR_THREADS
+    msr_hash_init(); /* the seed is made before any thread can race to make it */
+#endif
 #ifdef _WIN32
     SetConsoleOutputCP(65001); /* UTF-8 */
 #endif
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
     msr_install_crash_handler();
+#ifdef _WIN32
+    if (getenv("MESSER_PROFILE")) {
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &msr_prof_main, 0, 0, 2 /* SAME_ACCESS */);
+        CreateThread(NULL, 0, msr_prof_thread, NULL, 0, NULL);
+    }
+#endif
 }
 
 MSR_FN int msr_rt_exit(int code) {
     fflush(stdout);
+#ifdef _WIN32
+    if (msr_prof_main) {
+        msr_prof_stop = 1;
+        Sleep(5);
+        qsort(msr_prof, 16384, sizeof msr_prof[0], msr_prof_cmp);
+        uintptr_t base = (uintptr_t)GetModuleHandleA(NULL);
+        for (int i = 0; i < 2000 && msr_prof[i].n; i++)
+            fprintf(stderr, "prof %llu %llx\n", (unsigned long long)msr_prof[i].n, (unsigned long long)(msr_prof[i].at - base));
+    }
+#endif
 #ifdef MSR_COUNT_RC
     fprintf(stderr, "rc ops: %llu\nfrees: %llu\n", (unsigned long long)msr_rc_ops, (unsigned long long)msr_frees);
 #ifdef MSR_COUNT_RC_SITES

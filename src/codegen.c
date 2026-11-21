@@ -183,6 +183,7 @@ static const char *ctype(Gen *g, Type *t) {
     case TY_FN:
     case TY_INTERFACE: return type_tag(g, t);
     case TY_PTR: return F("%s *", ctype(g, t->elem));
+    case TY_TASK: return "msr_taskp"; /* a typedef: `const E *` must mean a pointer to a const handle */
     case TY_ERRVAL: return "msr_txt";
     case TY_VOID: return "void";
     case TY_BOOL: return "bool";
@@ -216,6 +217,7 @@ static const char *type_tag(Gen *g, Type *t) {
     case TY_RESULT: return t->elem->kind == TY_VOID ? "R_void" : F("R_%s", type_tag(g, t->elem));
     case TY_ERRVAL: return "err";
     case TY_PTR: return F("P_%s", type_tag(g, t->elem));
+    case TY_TASK: return t->elem->kind == TY_VOID ? "TK_void" : F("TK_%s", type_tag(g, t->elem));
     case TY_DICT: return F("D_%s__%s", type_tag(g, t->key), type_tag(g, t->elem));
     case TY_INTERFACE: return mangle(g, "I_", qual(g, t->iface->mod, t->iface->name));
     case TY_FN: { /* fn(int) -> bool -> F1_i64__bool */
@@ -306,6 +308,7 @@ static const char *c_string(Gen *g, const char *s, int n) {
 
 static void emit_retain(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT || t->kind == TY_ERRVAL) emit(g, "msr_txt_retain(%s);", lv);
+    else if (t->kind == TY_TASK) emit(g, "msr_task_retain(&%s);", lv);
     else if (t->kind == TY_FN) emit(g, "msr_env_retain((%s).env);", lv);
     else if (t->kind == TY_RESULT || t->kind == TY_DICT || t->kind == TY_INTERFACE || (t->kind == TY_TUPLE && type_is_managed(t)))
         emit(g, "%s__retain(&%s);", ctype(g, t), lv);
@@ -317,6 +320,7 @@ static void emit_retain(Gen *g, Type *t, const char *lv) {
 
 static void emit_release(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT || t->kind == TY_ERRVAL) emit(g, "msr_txt_release(%s);", lv);
+    else if (t->kind == TY_TASK) emit(g, "msr_task_release(&%s);", lv);
     else if (t->kind == TY_FN) emit(g, "msr_env_release((%s).env);", lv);
     else if (t->kind == TY_RESULT || t->kind == TY_DICT || t->kind == TY_INTERFACE || (t->kind == TY_TUPLE && type_is_managed(t)))
         emit(g, "%s__release(&%s);", ctype(g, t), lv);
@@ -647,6 +651,7 @@ static bool has_call(Expr *e) {
             if (has_call(e->as.list.items.items[i])) return true;
         return false;
     case EX_COMP: return true; /* runs a loop */
+    case EX_SPAWN: return true;
     case EX_INDEX: return has_call(e->as.index.object) || has_call(e->as.index.index);
     case EX_RANGE: return has_call(e->as.range.lo) || has_call(e->as.range.hi);
     case EX_LIST:
@@ -906,6 +911,7 @@ static void gen_append(Gen *g, const char *sbp, const char *code, Type *t, const
     case TY_TUPLE:
     case TY_INTERFACE: emit(g, "%s__repr(%s, &%s);", ctype(g, t), sbp, code); break;
     case TY_FN: emit(g, "msr_sb_cstr(%s, \"<fn>\");", sbp); break;
+    case TY_TASK: emit(g, "msr_sb_cstr(%s, \"<task>\");", sbp); break;
     case TY_OPTIONAL:
         emit(g, "if ((%s).has) {", code);
         g->indent++;
@@ -1127,6 +1133,94 @@ static CVal gen_convert(Gen *g, Expr *e) {
     return v;
 }
 
+/* task[R]'s C struct (TK_...): the task header, then the result; its drop
+   releases the result. Emitted once per R, before the code that uses it. */
+static Vec(Type *) tasks_done;
+static const char *task_struct(Gen *g, Type *tt) {
+    const char *K = type_tag(g, tt);
+    for (int i = 0; i < tasks_done.len; i++)
+        if (tasks_done.items[i] == tt) return K;
+    vec_push(&tasks_done, tt);
+    StrBuf *o = g->lambdas;
+    Type *r = tt->elem;
+    if (r->kind == TY_VOID) sb_printf(o, "typedef struct { msr_task h; } %s;\n", K);
+    else sb_printf(o, "typedef struct { msr_task h; %s res; } %s;\n", ctype(g, r), K);
+    Gen saved = *g;
+    StrBuf buf = {0};
+    g->out = &buf;
+    g->indent = 0;
+    emit(g, "static void %s__drop(msr_task *t) {", K);
+    g->indent++;
+    emit(g, "(void)t;");
+    if (r->kind != TY_VOID) emit_release(g, r, F("((%s *)t)->res", K));
+    g->indent--;
+    emit(g, "}");
+    sb_putn(o, sb_cstr(&buf), buf.len);
+    sb_free(&buf);
+    *g = saved;
+    return K;
+}
+
+/* spawn f(a, b): a block {task header, result, arguments} (SP<n>), run on a
+   new thread by SP<n>__run: the arguments are handed over (owned) when the
+   task starts and released by the thread once f returns (kept parameters
+   take theirs over, as in any call). */
+static int spawn_sites;
+static CVal gen_spawn(Gen *g, Expr *e) {
+    Expr *call = e->as.spawn.call;
+    FnDecl *fn = call->as.call.fn;
+    const char *K = task_struct(g, e->type);
+    int id = e->as.spawn.id = ++spawn_sites;
+    int n = call->as.call.args.len;
+    StrBuf *o = g->lambdas;
+    sb_printf(o, "typedef struct {\n    %s k;\n", K);
+    for (int i = 0; i < n; i++) sb_printf(o, "    %s a%d;\n", ctype(g, fn->params.items[i].local->type), i);
+    sb_printf(o, "} SP%d;\n", id);
+    {
+        Gen saved = *g;
+        StrBuf buf = {0};
+        g->out = &buf;
+        g->indent = 0;
+        emit(g, "static void SP%d__run(msr_task *t) {", id);
+        g->indent++;
+        emit(g, "SP%d *s = (SP%d *)t;", id, id);
+        StrBuf args = {0};
+        for (int i = 0; i < n; i++)
+            sb_printf(&args, "%s%ss->a%d", i ? ", " : "", fn->params.items[i].local->by_ref ? "&" : "", i);
+        if (fn->ret->kind == TY_VOID) emit(g, "%s(%s);", fn_name(g, fn), sb_cstr(&args));
+        else emit(g, "s->k.res = %s(%s);", fn_name(g, fn), sb_cstr(&args));
+        sb_free(&args);
+        for (int i = 0; i < n; i++) { /* the thread's copies of the arguments, done with */
+            Local *p = fn->params.items[i].local;
+            if (!p->sink) emit_release(g, p->type, F("s->a%d", i));
+        }
+        g->indent--;
+        emit(g, "}");
+        sb_putn(o, sb_cstr(&buf), buf.len);
+        sb_free(&buf);
+        *g = saved;
+    }
+    /* here: the block, its arguments (owned), then the thread */
+    const char *sp = new_tmp(g);
+    emit(g, "SP%d *%s = (SP%d *)msr_task_new(sizeof(SP%d));", id, sp, id, id);
+    emit(g, "%s->k.h.run = SP%d__run;", sp, id);
+    emit(g, "%s->k.h.drop = %s__drop;", sp, K);
+    for (int i = 0; i < n; i++) {
+        Expr *a = call->as.call.args.items[i].value;
+        Type *pt = fn->params.items[i].local->type;
+        const char *v = type_is_managed(a->type) ? gen_owned(g, a) : gen_expr(g, a).code;
+        emit(g, "%s->a%d = %s;", sp, i, cast(g, v, a->type, pt));
+    }
+    emit(g, "msr_task_start(&%s->k.h);", sp);
+    if (explaining(g)) note(g, e->line, "spawn: %s runs on a thread of its own; its arguments are handed over", fn->name);
+    const char *t = new_tmp(g);
+    emit(g, "msr_task *%s = &%s->k.h;", t, sp);
+    Owned ow = {t, e->type};
+    vec_push(&g->temps, ow);
+    CVal r = {t, true, true};
+    return r;
+}
+
 static CVal gen_builtin(Gen *g, Expr *e) {
     int n = e->as.call.args.len;
     Expr *recv = e->as.call.receiver;
@@ -1134,6 +1228,22 @@ static CVal gen_builtin(Gen *g, Expr *e) {
     int line = e->line;
 
     switch (e->as.call.builtin) {
+    case BI_WAIT: { /* t.wait(): once the thread is done, a copy of its result */
+        Type *tt = e->as.call.receiver->type;
+        const char *K = task_struct(g, tt);
+        CVal t = gen_expr(g, e->as.call.receiver);
+        if (!t.stable) t = hoist(g, tt, t.code, false);
+        emit(g, "msr_task_join(%s);", t.code);
+        if (tt->elem->kind == TY_VOID) return val("", true);
+        CVal r = hoist(g, tt->elem, F("((%s *)%s)->res", K, t.code), false);
+        if (type_is_managed(tt->elem)) {
+            emit_retain(g, tt->elem, r.code);
+            Owned ow = {r.code, tt->elem};
+            vec_push(&g->temps, ow);
+            r.owned = true;
+        }
+        return r;
+    }
     case BI_PRINT: {
         Expr **exprs = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(n + 1));
         CVal *vals = arena_alloc(g->arena, sizeof(CVal) * (size_t)(n + 1));
@@ -1550,7 +1660,7 @@ static void gen_lambda_fn(Gen *g, Expr *e) {
         emit(g, "Lam%d_env *env = (Lam%d_env *)e;", id, id);
         for (int i = 0; i < nc; i++) emit_release(g, g->captures.items[i]->type, F("env->c%d", i));
         emit(g, "msr_free(env);");
-        emit(g, "msr_live_bufs--;");
+        emit(g, "MSR_LIVE(-1);");
         g->indent--;
         emit(g, "}");
     }
@@ -1637,6 +1747,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
         return val(e->as.bool_lit ? "true" : "false", true);
     case EX_NONE:
         return val(F("((%s){0})", opt_name(g, e->type)), true);
+    case EX_SPAWN: return gen_spawn(g, e);
     case EX_TRY: { /* try f(): pass a failure up, otherwise use the value */
         Expr *x = e->as.try_.operand;
         CVal r = gen_expr(g, x);
@@ -1672,7 +1783,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
         emit(g, "Lam%d_env *%s = msr_alloc(sizeof(Lam%d_env));", id, ev, id);
         emit(g, "%s->hdr.rc = 1;", ev);
         emit(g, "%s->hdr.drop = Lam%d_drop;", ev, id);
-        emit(g, "msr_live_bufs++;");
+        emit(g, "MSR_LIVE(1);");
         for (int k = 0; k < nc; k++) {
             Local *l = e->as.lambda.captures.items[k];
             const char *field = F("%s->c%d", ev, k);
@@ -1923,7 +2034,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
                  OWN_STATIC_RC, n, n, sb_cstr(&init));
             sb_free(&init);
             emit(g, "%s %s = { (struct %s_buf *)&%s };", ln, t, ln, k);
-            emit(g, "%s.b->rc++;", t); /* the temporary's own reference, like a fresh list's */
+            emit(g, "MSR_RC_INC(%s.b->rc);", t); /* the temporary's own reference, like a fresh list's */
             if (explaining(g)) note(g, e->line, "constant list: built once, as static data (changing a copy of it copies it first)");
             Owned o = {t, lt};
             vec_push(&g->temps, o);
@@ -3278,7 +3389,7 @@ static void emit_type_def(Gen *g, Type *t, TypeList *done) {
         Type *e = t->elem;
         if (e->kind == TY_STRUCT || e->kind == TY_ENUM || e->kind == TY_OPTIONAL || e->kind == TY_TUPLE) emit_type_def(g, e, done);
         if (e->kind == TY_VOID) emit(g, "struct %s { bool ok; msr_txt err; };", ctype(g, t));
-        else emit(g, "struct %s { bool ok; %s val; msr_txt err; };", ctype(g, t), ctype(g, e));
+        else emit(g, "struct %s { bool ok; union { %s val; msr_txt err; }; };", ctype(g, t), ctype(g, e)); /* never both: they share the space */
         return;
     }
     if (t->kind == TY_OPTIONAL) { /* T? = { has, val } */
@@ -3848,16 +3959,16 @@ static void emit_soa_helpers(Gen *g, Type *lt) {
     emit(g, "char *p = (char *)l.b + ((sizeof(%s_buf) + 15) & ~(size_t)15);", L);
     for (int i = 0; i < nf; i++)
         emit(g, "l.b->%s = (%s *)p; p += ((size_t)cap * sizeof(%s) + 15) & ~(size_t)15;", FN(i), FT(i), FT(i));
-    emit(g, "msr_live_bufs++;");
+    emit(g, "MSR_LIVE(1);");
     emit(g, "return l;");
     g->indent--;
     emit(g, "}");
     emit(g, "static inline int64_t %s__len(%s l) { return l.b ? l.b->len : 0; }", L, L);
-    emit(g, "static void %s__retain(%s *l) { if (l->b) { MSR_RC_TICK(); l->b->rc++; } }", L, L);
+    emit(g, "static void %s__retain(%s *l) { if (l->b) { MSR_RC_TICK(); MSR_RC_INC(l->b->rc); } }", L, L);
     emit(g, "static void %s__release(%s *l) {", L, L);
-    emit(g, "    if (!l->b) return; if (l->b->rc > 1) { MSR_RC_TICK(); l->b->rc--; return; } MSR_FREE_TICK();");
+    emit(g, "    if (!l->b) return; if (!MSR_RC_DROP(l->b->rc)) { MSR_RC_TICK(); return; } MSR_FREE_TICK();");
     emit(g, "    msr_free(l->b);");
-    emit(g, "    msr_live_bufs--;");
+    emit(g, "    MSR_LIVE(-1);");
     emit(g, "}");
     /* the elements a .. a+n of src in a fresh list with room for cap */
     emit(g, "static %s %s__copy_range(%s src, int64_t a, int64_t n, int64_t cap) {", L, L, L);
@@ -3871,8 +3982,9 @@ static void emit_soa_helpers(Gen *g, Type *lt) {
     emit(g, "static inline void %s__unique(%s *l) {", L, L);
     emit(g, "    if (__builtin_expect(l->b && l->b->rc > 1, 0)) {");
     emit(g, "        %s n = %s__copy_range(*l, 0, l->b->len, l->b->cap);", L, L);
-    emit(g, "        l->b->rc--;");
+    emit(g, "        %s o = *l;", L);
     emit(g, "        *l = n;");
+    emit(g, "        %s__release(&o); /* our reference to the shared one (another thread may drop the last) */", L);
     emit(g, "    }");
     emit(g, "}");
     emit(g, "static void %s__reserve(%s *l, int64_t extra) {", L, L);
@@ -3883,7 +3995,7 @@ static void emit_soa_helpers(Gen *g, Type *lt) {
     emit(g, "    if (cap < l->b->len + extra) cap = l->b->len + extra;");
     emit(g, "    %s n = %s__copy_range(*l, 0, l->b->len, cap);", L, L);
     emit(g, "    msr_free(l->b);");
-    emit(g, "    msr_live_bufs--;");
+    emit(g, "    MSR_LIVE(-1);");
     emit(g, "    *l = n;");
     emit(g, "}");
     /* gather / scatter one element (no checks: callers check) */
@@ -4015,15 +4127,15 @@ static void emit_list_helpers(Gen *g, Type *lt) {
     emit(g, "    %s l;", L);
     emit(g, "    l.b = msr_alloc(sizeof(%s_buf) + (size_t)cap * sizeof(%s));", L, E);
     emit(g, "    l.b->rc = 1; l.b->len = 0; l.b->cap = cap;");
-    emit(g, "    msr_live_bufs++;");
+    emit(g, "    MSR_LIVE(1);");
     emit(g, "    return l;");
     emit(g, "}");
     emit(g, "static inline int64_t %s__len(%s l) { return l.b ? l.b->len : 0; }", L, L);
-    emit(g, "static void %s__retain(%s *l) { if (l->b) { MSR_RC_TICK(); l->b->rc++; } }", L, L);
+    emit(g, "static void %s__retain(%s *l) { if (l->b) { MSR_RC_TICK(); MSR_RC_INC(l->b->rc); } }", L, L);
 
     emit(g, "static void %s__release(%s *l) {", L, L);
     g->indent++;
-    emit(g, "if (!l->b) return; if (l->b->rc > 1) { MSR_RC_TICK(); l->b->rc--; return; } MSR_FREE_TICK();");
+    emit(g, "if (!l->b) return; if (!MSR_RC_DROP(l->b->rc)) { MSR_RC_TICK(); return; } MSR_FREE_TICK();");
     if (et->kind == TY_TXT) {
         emit(g, "msr_txt_release_n(l->b->data, l->b->len);"); /* a run of pieces of one text: one change */
     } else if (managed) {
@@ -4034,7 +4146,7 @@ static void emit_list_helpers(Gen *g, Type *lt) {
         emit(g, "}");
     }
     emit(g, "msr_free(l->b);");
-    emit(g, "msr_live_bufs--;");
+    emit(g, "MSR_LIVE(-1);");
     g->indent--;
     emit(g, "}");
 
@@ -4060,8 +4172,9 @@ static void emit_list_helpers(Gen *g, Type *lt) {
     emit(g, "static inline void %s__unique(%s *l) {", L, L);
     emit(g, "    if (__builtin_expect(l->b && l->b->rc > 1, 0)) {");
     emit(g, "        %s n = %s__copy(l->b->data, l->b->len, l->b->cap);", L, L);
-    emit(g, "        l->b->rc--;");
+    emit(g, "        %s o = *l;", L);
     emit(g, "        *l = n;");
+    emit(g, "        %s__release(&o); /* our reference to the shared one (another thread may drop the last) */", L);
     emit(g, "    }");
     emit(g, "}");
 
@@ -4219,23 +4332,27 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     /* strong: this dict saw a probe longer than MSR_PROBE_LIMIT and switched to SipHash */
     emit(g, "static inline uint64_t %s__hash(const %s_buf *b, %s k) { return __builtin_expect(b->strong, 0) ? %s : %s; }", D, D, K,
          hash_code(g, kt, "k", true), hash_code(g, kt, "k", false));
+    emit(g, "static inline uint64_t *%s__inl(%s_buf *b) { return (uint64_t *)((char *)b + sizeof(%s_buf) + (size_t)b->cap * sizeof(%s_ent)); }", D, D, D, D);
     emit(g, "static %s %s__alloc(int64_t cap) {", D, D);
     emit(g, "    if (cap < 4) cap = 4;");
     emit(g, "    if (__builtin_expect(!msr_hash_ready, 0)) msr_hash_init();");
     emit(g, "    %s d;", D);
-    emit(g, "    d.b = msr_alloc(sizeof(%s_buf) + (size_t)cap * sizeof(%s_ent));", D, D);
-    emit(g, "    d.b->rc = 1; d.b->len = 0; d.b->n = 0; d.b->cap = cap; d.b->icap = 8; d.b->last = -1; d.b->strong = 0;");
-    emit(g, "    while (d.b->icap < cap * 2) d.b->icap *= 2;");
-    emit(g, "    d.b->index = msr_alloc((size_t)d.b->icap * sizeof(uint64_t));");
+    emit(g, "    int64_t icap = 8;");
+    emit(g, "    while (icap < cap * 2) icap *= 2;");
+    /* one allocation: the entries, then the index right after them (a dict
+       that grows gets an index of its own, see __set) */
+    emit(g, "    d.b = msr_alloc(sizeof(%s_buf) + (size_t)cap * sizeof(%s_ent) + (size_t)icap * sizeof(uint64_t));", D, D);
+    emit(g, "    d.b->rc = 1; d.b->len = 0; d.b->n = 0; d.b->cap = cap; d.b->icap = icap; d.b->last = -1; d.b->strong = 0;");
+    emit(g, "    d.b->index = %s__inl(d.b);", D);
     emit(g, "    memset(d.b->index, 0, (size_t)d.b->icap * sizeof(uint64_t));");
-    emit(g, "    msr_live_bufs++;");
+    emit(g, "    MSR_LIVE(1);");
     emit(g, "    return d;");
     emit(g, "}");
     emit(g, "static int64_t %s__len(%s d) { return d.b ? d.b->len : 0; }", D, D);
-    emit(g, "static void %s__retain(%s *d) { if (d->b) { MSR_RC_TICK(); d->b->rc++; } }", D, D);
+    emit(g, "static void %s__retain(%s *d) { if (d->b) { MSR_RC_TICK(); MSR_RC_INC(d->b->rc); } }", D, D);
     emit(g, "static void %s__release(%s *d) {", D, D);
     g->indent++;
-    emit(g, "if (!d->b) return; if (d->b->rc > 1) { MSR_RC_TICK(); d->b->rc--; return; } MSR_FREE_TICK();");
+    emit(g, "if (!d->b) return; if (!MSR_RC_DROP(d->b->rc)) { MSR_RC_TICK(); return; } MSR_FREE_TICK();");
     if (type_is_managed(kt) || type_is_managed(vt)) {
         emit(g, "for (int64_t i = 0; i < d->b->n; i++) {");
         g->indent++;
@@ -4245,9 +4362,9 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
         g->indent--;
         emit(g, "}");
     }
-    emit(g, "msr_free(d->b->index);");
+    emit(g, "if (d->b->index != %s__inl(d->b)) msr_free(d->b->index);", D);
     emit(g, "msr_free(d->b);");
-    emit(g, "msr_live_bufs--;");
+    emit(g, "MSR_LIVE(-1);");
     g->indent--;
     emit(g, "}");
 
@@ -4263,7 +4380,7 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "        if (s == 0) return -1;");
     emit(g, "        if ((s & 0xFFFFFFFF00000000ull) == tag && (uint32_t)s >= 2) {");
     emit(g, "            int64_t x = (int64_t)(uint32_t)s - 2;");
-    emit(g, "            if (%s) return d.b->last = x;", eq_code(g, kt, "d.b->e[x].key", "k"));
+    emit(g, "            if (%s) return MSR_SET_LAST(d.b, x);", eq_code(g, kt, "d.b->e[x].key", "k"));
     emit(g, "        }");
     emit(g, "    }");
     emit(g, "}");
@@ -4292,7 +4409,7 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "    int64_t icap = 8;");
     emit(g, "    while (icap < b->cap * 2) icap *= 2;");
     emit(g, "    if (icap != b->icap) {");
-    emit(g, "        msr_free(b->index);");
+    emit(g, "        if (b->index != %s__inl(b)) msr_free(b->index);", D);
     emit(g, "        b->index = msr_alloc((size_t)icap * sizeof(uint64_t));");
     emit(g, "        b->icap = icap;");
     emit(g, "    }");
@@ -4324,8 +4441,9 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     g->indent--;
     emit(g, "}");
     emit(g, "c.b->len = d->b->len;");
-    emit(g, "d->b->rc--;");
+    emit(g, "%s o = *d;", D);
     emit(g, "*d = c;");
+    emit(g, "%s__release(&o);", D);
     g->indent--;
     emit(g, "}");
 
@@ -4351,8 +4469,10 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "        %s__rebuild(d->b);", D);
     emit(g, "    } else {");
     emit(g, "        int64_t cap = d->b->cap * 2;");
+    emit(g, "        bool inl = d->b->index == %s__inl(d->b);", D);
     emit(g, "        %s_buf *nb = msr_realloc(d->b, sizeof(%s_buf) + (size_t)cap * sizeof(%s_ent));", D, D, D);
     emit(g, "        if (!nb) msr_panic(\"out of memory\", 0);");
+    emit(g, "        if (inl) { nb->index = NULL; nb->icap = 0; } /* it was inside the old block: __rebuild makes one of its own */");
     emit(g, "        nb->cap = cap;");
     emit(g, "        d->b = nb;");
     emit(g, "        %s__rebuild(d->b);", D);
@@ -4510,8 +4630,8 @@ static void emit_iface_vtable_type(Gen *g, IfaceDecl *id) {
 
 static void emit_iface_helpers(Gen *g, IfaceDecl *id) {
     const char *I = ctype(g, id->type);
-    emit(g, "static void %s__retain(%s *p) { (*(int64_t *)p->box)++; }", I, I);
-    emit(g, "static void %s__release(%s *p) { if (p->box && --(*(int64_t *)p->box) == 0) p->vt->drop(p->box); }", I, I);
+    emit(g, "static void %s__retain(%s *p) { MSR_RC_INC(*(int64_t *)p->box); }", I, I);
+    emit(g, "static void %s__release(%s *p) { if (p->box && MSR_RC_DROP(*(int64_t *)p->box)) p->vt->drop(p->box); }", I, I);
     emit(g, "static void %s__repr(msr_sb *sb, const %s *p) { p->vt->repr(sb, p->box); }", I, I);
 }
 
@@ -4520,7 +4640,7 @@ static void emit_box_helpers(Gen *g, StructDecl *sd) {
     emit(g, "static void %s__drop(void *b) {", B);
     if (sd->is_managed) emit(g, "    %s__release(&((%s *)b)->val);", S, B);
     emit(g, "    msr_free(b);");
-    emit(g, "    msr_live_bufs--;");
+    emit(g, "    MSR_LIVE(-1);");
     emit(g, "}");
     emit(g, "static void %s__repr(msr_sb *sb, const void *b) { %s__repr(sb, &((const %s *)b)->val); }", B, S, B);
 }
@@ -4552,7 +4672,7 @@ static void emit_impl(Gen *g, StructDecl *sd, IfaceDecl *id) {
     emit(g, "    b->rc = 1;");
     emit(g, "    b->val = *v;");
     if (sd->is_managed) emit(g, "    %s__retain(&b->val);", S);
-    emit(g, "    msr_live_bufs++;");
+    emit(g, "    MSR_LIVE(1);");
     emit(g, "    return (%s){ b, &%s__%s__vt };", I, I, S);
     emit(g, "}");
 }
@@ -4650,10 +4770,13 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     g->opts = opts;
     g->out = &out;
     own_module(m); /* which parameters functions keep (passed owned) */
+    tasks_done.len = 0; /* spawn sites and task structs belong to one compilation */
+    spawn_sites = 0;
     choose_soa(g, m); /* before any type is emitted: it decides how lists are laid out */
 
     sb_printf(&out, "/* Generated by the Messer compiler from %s. */\n\n", opts->source_name);
     sb_printf(&out, "#define MSR_OVERFLOW_CHECKS %d\n", opts->overflow_checks ? 1 : 0);
+    if (m->uses_threads) sb_puts(&out, "#define MSR_THREADS 1 /* spawn: atomic counts, runtime state per thread */\n");
     sb_printf(&out, "#define MSR_SOURCE_FILE %s\n\n", c_string(g, opts->source_name, (int)strlen(opts->source_name)));
     sb_putn(&out, messer_runtime, messer_runtime_len);
     sb_puts(&out, "\n/* ---- program ---- */\n\n");

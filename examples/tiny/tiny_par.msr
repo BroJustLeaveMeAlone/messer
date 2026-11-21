@@ -1,0 +1,38 @@
+# tiny_par: run several tiny programs at once, each on a thread of its own
+# with an interpreter of its own; each program's output is printed in order
+# once it's done.
+#   messer run tiny_par.msr -- a.tiny b.tiny c.tiny
+import fs
+import sys
+import tiny_lex
+import tiny_parse
+import tiny_eval
+from tiny_eval import Report
+
+fn run_alone(src: txt) -> Report!:
+    toks = try tiny_lex.lex(src)
+    prog = try tiny_parse.parse(toks)
+    return try tiny_eval.run_quiet(prog)
+
+fn main() -> int:
+    args = sys.args()
+    if len(args) == 0:
+        print("usage: tiny_par <program.tiny> [more.tiny ...]")
+        return 2
+    var tasks: list[task[Report!]] = []
+    for path in args:
+        src = fs.read(path) except e:
+            print("can't read {path}: {e}")
+            return 2
+        tasks.append(spawn run_alone(src))
+    var code = 0
+    for i, t in enumerate(tasks):
+        print("== {args[i]}")
+        rep = t.wait() except e:
+            print("error: {e}")
+            code = 1
+            continue
+        for line in rep.lines:
+            print(line)
+        print("({rep.calls} calls)")
+    return code

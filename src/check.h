@@ -56,6 +56,11 @@ Type *ptr_of(Type *elem);
 int ptr_type_count(void);
 Type *ptr_type_at(int i);
 
+/* task[R] types (spawn f(...); R is f's return type, maybe R! or nothing). */
+Type *task_of(Type *result);
+int task_type_count(void);
+Type *task_type_at(int i);
+
 /* T! types (T may be the void type, for functions declared `-> !`). */
 Type *result_of(Type *inner);
 int result_type_count(void);

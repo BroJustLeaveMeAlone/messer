@@ -169,6 +169,7 @@ typedef struct {
     int fn_id;              /* names this function's TT symbol (where txt temporaries start) */
     Vec(bool) tlive;        /* per temporary: holds a reference to release */
     Vec(int) tkind;         /* per temporary: MK_TXT or MK_LIST */
+    Vec(int) tsize;         /* per temporary slot: the bytes of the largest kind it ever holds */
     int tt, tt_max;         /* txt temporaries in use / most at once */
     int tstride;            /* bytes per temporary: the largest kind this function uses */
     int out_off;            /* txt-returning function: slot with the caller's result address */
@@ -856,6 +857,8 @@ static TV new_temp(N *g, int mk) {
     g->tlive.items[g->tt] = true;
     g->tkind.items[g->tt] = mk;
     if (mk_size(mk) > g->tstride) g->tstride = (mk_size(mk) + 7) & ~7;
+    while (g->tsize.len <= g->tt) vec_push(&g->tsize, 8);
+    if (mk_size(mk) > g->tsize.items[g->tt]) g->tsize.items[g->tt] = (mk_size(mk) + 7) & ~7;
     if (++g->tt > g->tt_max) g->tt_max = g->tt;
     return t;
 }
@@ -1923,7 +1926,30 @@ static void place_read_addr(N *g, Expr *e);
 
 static void read_place_addr(N *g, Expr *place);
 static bool read_place_ok(N *g, Expr *e, int depth);
+static bool has_call(Expr *e);
 
+/* A place nothing in a call can change or free (the C backend's fixed_name):
+   rooted at an immutable local or a parameter, through struct fields, tuple
+   parts and list elements (indexes without calls), or self in a method that
+   doesn't change self. Callers of methods that change their receiver copy
+   anything else first, so a parameter is out of the callee's reach. */
+static bool fixed_place(N *g, Expr *e) {
+    switch (e->kind) {
+    case EX_FIELD:
+        return e->as.field.object->type && e->as.field.object->type->kind == TY_STRUCT && fixed_place(g, e->as.field.object);
+    case EX_INDEX:
+        return e->as.index.index->kind != EX_RANGE && e->as.index.object->type &&
+               (e->as.index.object->type->kind == TY_LIST || e->as.index.object->type->kind == TY_TUPLE) &&
+               !has_call(e->as.index.index) && fixed_place(g, e->as.index.object);
+    case EX_NAME: {
+        if (e->as.name.ref == REF_SELF || e->as.name.ref == REF_FIELD) return g->fn && g->fn->owner && !g->fn->is_mutating;
+        if (e->as.name.ref != REF_LOCAL) return false;
+        Local *l = e->as.name.local;
+        return l && !l->is_var && !l->by_ref && !l->take && !l->sink;
+    }
+    default: return false;
+    }
+}
 static int pass_args(N *g, Expr **args, Type **types, const bool *var, int n, const TV *out, const Recv *recv) {
     const bool *sink = g->sink_of; /* kept parameters: their arguments are passed owned */
     g->sink_of = NULL;
@@ -1974,7 +2000,7 @@ static int pass_args(N *g, Expr **args, Type **types, const bool *var, int n, co
             emit(g, "mov %s, rax", src[i]);
             continue;
         }
-        if (mkind(types[i]) && borrow && !(sink && sink[i]) && args[i]->kind != EX_NAME && args[i]->type == types[i] &&
+        if (mkind(types[i]) && (borrow || fixed_place(g, args[i])) && !(sink && sink[i]) && args[i]->kind != EX_NAME && args[i]->type == types[i] &&
             read_place_ok(g, args[i], 0)) { /* xs[i], p.f: passed where it is (the callee only reads it), as C does */
             read_place_addr(g, args[i]);
             int t = push_tmp(g);
@@ -6274,6 +6300,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     g->unsafe = false;
     g->tt = g->tt_max = 0;
     g->tstride = 8;
+    g->tsize.len = 0;
     g->iscratch = g->fscratch = 0;
     g->brk.len = g->cont.len = 0;
     g->defers.len = g->loop_defers.len = 0;
@@ -6436,17 +6463,21 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     gen_block(g, &fn->body);
     if (g->why) return;
 
-    StrBuf zero = {0}; /* every temporary starts all zero (empty) */
-    int stride = g->tstride, base = g->locals_top + 8 * g->tmp_max, words = stride / 8 * g->tt_max;
-    if (words > 0 && words <= 12) {
-        for (int i = 0; i < words; i++) sb_printf(&zero, "    mov qword [rbp-%d], 0\n", base + stride * g->tt_max - 8 * i);
-    } else if (words > 0) {
-        int l = new_label(g);
-        sb_printf(&zero, "    lea r10, [rbp-%d]\n    mov r11d, %d\n    xor eax, eax\nL%d:\n    mov qword [r10], rax\n"
-                         "    add r10, 8\n    dec r11\n    jnz L%d\n", base + stride * g->tt_max, words, l, l);
+    /* the temporaries, each slot as big as the largest value it ever holds,
+       packed below the scratch words; every one starts all zero (empty) */
+    int base = g->locals_top + 8 * g->tmp_max, tbytes = 0;
+    while (g->tsize.len < g->tt_max) vec_push(&g->tsize, 8);
+    for (int k = 0; k < g->tt_max; k++) tbytes += g->tsize.items[k];
+    StrBuf zero = {0};
+    if (tbytes > 0) {
+        int lo = base + tbytes; /* the lowest address is rbp-lo */
+        if (tbytes >= 16) sb_puts(&zero, "    pxor xmm5, xmm5\n");
+        int at = 0;
+        for (; at + 16 <= tbytes; at += 16) sb_printf(&zero, "    movdqu [rbp-%d], xmm5\n", lo - at);
+        for (; at < tbytes; at += 8) sb_printf(&zero, "    mov qword [rbp-%d], 0\n", lo - at);
     }
     int outgoing = 32 + 8 * (g->stack_args > 4 ? g->stack_args - 4 : 0);
-    int frame = (base + stride * g->tt_max + outgoing + 15) & ~15;
+    int frame = (base + tbytes + outgoing + 15) & ~15;
 
     StrBuf *o = &g->out;
     sb_printf(o, "\n; fn %s (line %d)\n%s:\n", fn->name, fn->line, sym);
@@ -6487,7 +6518,10 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     for (int i = 0; i < nf; i++) sb_printf(o, "    movdqu xmm%d, [rbp-%d]\n", 6 + i, fsave[i]);
     sb_puts(o, "    leave\n    ret\n");
     sb_puts(o, sb_cstr(&g->cold));
-    for (int k = 0; k < g->tt_max; k++) sb_printf(o, "TQ%d_%d equ %d\n", g->fn_id, k, base + stride * (k + 1));
+    for (int k = 0, end = base; k < g->tt_max; k++) {
+        end += g->tsize.items[k];
+        sb_printf(o, "TQ%d_%d equ %d\n", g->fn_id, k, end); /* the slot is [rbp-end, rbp-end+size) */
+    }
 }
 
 /* ------------------------------------------------------------------ */
