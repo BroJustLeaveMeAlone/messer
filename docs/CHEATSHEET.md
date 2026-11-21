@@ -689,7 +689,6 @@ for t in parts:
 - A program that spawns makes its reference counts atomic and keeps the
   runtime's memory regions per thread; its single-threaded parts run about
   15% slower. Programs without `spawn` pay nothing.
-- The native backend doesn't compile `spawn` yet.
 
 ## 16. Modules
 

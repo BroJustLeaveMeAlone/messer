@@ -152,9 +152,19 @@ static MSR_TLS msr_region *msr_region_top;
 static MSR_TLS msr_chunk *msr_chunk_pool;   /* finished regions keep their chunks for the next one */
 static MSR_TLS int msr_chunk_pool_n;
 static MSR_TLS msr_region *msr_region_pool;
+#ifdef MSR_THREADS
+/* regions open in any thread: while none is, an allocation doesn't look up
+   this thread's region (a thread-local read costs a call with this compiler) */
+static int64_t msr_regions_open;
+#define MSR_REGION_TOP() (__atomic_load_n(&msr_regions_open, __ATOMIC_RELAXED) ? msr_region_top : NULL)
+#define MSR_REGIONS(d) ((void)__atomic_add_fetch(&msr_regions_open, (d), __ATOMIC_RELAXED))
+#else
+#define MSR_REGION_TOP() msr_region_top
+#define MSR_REGIONS(d) ((void)0)
+#endif
 
 static void *msr_alloc(size_t n) {
-    msr_region *r = msr_region_top;
+    msr_region *r = MSR_REGION_TOP();
     if (r) {
         size_t need = (sizeof(msr_hdr) + n + 15) & ~(size_t)15;
         if (!r->budget || r->used + need <= r->budget) {
@@ -220,6 +230,7 @@ MSR_FN void msr_region_begin_budget(size_t budget) {
     r->budget = budget;
     r->outer = msr_region_top;
     msr_region_top = r;
+    MSR_REGIONS(1);
 }
 
 MSR_FN void msr_region_begin(void) { msr_region_begin_budget(0); }
@@ -238,6 +249,7 @@ MSR_FN void msr_region_end(void) {
         c = next;
     }
     msr_region_top = r->outer;
+    MSR_REGIONS(-1);
     r->outer = msr_region_pool;
     msr_region_pool = r;
 }
@@ -1393,6 +1405,9 @@ static int msr_prof_cmp(const void *a, const void *b) {
    is counted like any value; the last release waits for the thread, so no
    thread outlives every handle to it. */
 #ifdef MSR_THREADS
+#ifndef MSR_THREAD_INIT
+#define MSR_THREAD_INIT() ((void)0) /* the native runtime sets up each thread's error slot here */
+#endif
 #ifndef _WIN32
 #include <pthread.h>
 #endif
@@ -1424,6 +1439,7 @@ __declspec(dllimport) int __stdcall CloseHandle(void *);
 static unsigned long __stdcall msr_task_main(void *p) {
     unsigned long reserve = 64 * 1024; /* as the main thread: room for the stack overflow message */
     SetThreadStackGuarantee(&reserve);
+    MSR_THREAD_INIT();
     msr_task *t = p;
     t->run(t);
     return 0;
@@ -1436,6 +1452,7 @@ MSR_FN void msr_task_join(msr_task *t) { WaitForSingleObject(t->thread, 0xFFFFFF
 static void msr_task_close(msr_task *t) { CloseHandle(t->thread); }
 #else
 static void *msr_task_main(void *p) {
+    MSR_THREAD_INIT();
     msr_task *t = p;
     t->run(t);
     return NULL;

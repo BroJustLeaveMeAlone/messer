@@ -8,11 +8,19 @@
 
 static const char *msrn_source = "<program>";
 #define MSR_SOURCE_FILE msrn_source
+#ifdef MSR_THREADS
+static void msrn_thread_init(void); /* each thread: its own error slot, found by generated code */
+static void msrn_threads_start(void);
+#define MSR_THREAD_INIT() msrn_thread_init()
+#endif
 #include "messer_rt.h"
 
 void msrn_start(int argc, char **argv, const char *source) {
     msrn_source = source;
     msr_rt_init(argc, argv);
+#ifdef MSR_THREADS
+    msrn_threads_start();
+#endif
 }
 
 int msrn_exit(int64_t code) { return msr_rt_exit((int)code); }
@@ -22,7 +30,7 @@ void msrn_panic(const char *msg, int64_t line) { msr_panic(msg, (int)line); }
 /* print and text building: values are appended to one buffer, which is then
    written out (print) or becomes a txt (interpolation, txt(x)). Generated code
    computes every value first, so the buffer is never in use twice. */
-static msr_sb msrn_line;
+static MSR_TLS msr_sb msrn_line;
 
 void msrn_put_i64(int64_t v) { msr_sb_i64(&msrn_line, v); }
 void msrn_put_f64(double v) { msr_sb_f64(&msrn_line, v); }
@@ -111,8 +119,25 @@ void msrn_assert_fail(const T *msg, int64_t line) {
    msrn_failing and returns; the caller tests msrn_failing right after the
    call. Nothing else runs between the raise and the code that handles it
    (try passes it up the same way, except takes it), so one slot is enough. */
+#ifdef MSR_THREADS
+/* Threads: every thread has its own error slot {failing, pad, err}. The
+   generated code finds it through a Windows thread-local slot
+   (gs:[0x1480 + 8 * msrn_tls_slot]); the C code here through MSR_TLS. */
+typedef struct {
+    unsigned char failing, pad[7];
+    T err;
+} msrn_errblock;
+static MSR_TLS msrn_errblock msrn_eb;
+#define msrn_failing (msrn_eb.failing)
+#define msrn_err (msrn_eb.err)
+uint32_t msrn_tls_slot;
+__declspec(dllimport) unsigned long __stdcall TlsAlloc(void);
+__declspec(dllimport) int __stdcall TlsSetValue(unsigned long, void *);
+static void msrn_thread_init(void) { TlsSetValue(msrn_tls_slot, &msrn_eb); }
+#else
 T msrn_err;
 unsigned char msrn_failing;
+#endif
 
 /* except e: the error moves into e (e's old value is released) */
 void msrn_err_take(T *dst) {
@@ -171,7 +196,7 @@ int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
    variable (NL **) and reads elements in place at data + i * size. */
 
 enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN, EK_BOX,
-       EK_I8, EK_I16, EK_I32, EK_U8, EK_U16, EK_U32, EK_U64, EK_F32 }; /* the sized numbers: their own size in lists */
+       EK_I8, EK_I16, EK_I32, EK_U8, EK_U16, EK_U32, EK_U64, EK_F32, EK_TASK }; /* the sized numbers: their own size in lists */
 
 /* A kind is one of the numbers above, or the address of a descriptor made by
    the compiler in read-only data: the value's size, its form, its fields,
@@ -227,7 +252,7 @@ static int64_t ek_int(int64_t k, const void *p) {
     default: return *(const int64_t *)p;
     }
 }
-static bool ek_rc(int64_t k) { return k == EK_TXT || k == EK_LIST || k == EK_DICT || k == EK_FN || k == EK_BOX || (IS_SD(k) && SD_OF(k)->managed); }
+static bool ek_rc(int64_t k) { return k == EK_TXT || k == EK_LIST || k == EK_DICT || k == EK_FN || k == EK_BOX || k == EK_TASK || (IS_SD(k) && SD_OF(k)->managed); }
 #define NL_AT(b, i) ((b)->data + (i) * ek_size((b)->kind))
 
 void msrn_list_release(NL **l);
@@ -255,7 +280,7 @@ NF *msrn_fn_new(void *code, const SDesc *caps) {
     f->caps = caps;
     f->code = code;
     memset(f->data, 0, (size_t)caps->size);
-    msr_live_bufs++;
+    MSR_LIVE(1);
     return f;
 }
 /* An interface value is a pointer to a box with the same header: the
@@ -269,18 +294,18 @@ NF *msrn_box_new(void *vt, const SDesc *d, const void *src) {
     f->code = vt;
     memcpy(f->data, src, (size_t)d->size);
     if (d->managed) ev_retain((int64_t)(intptr_t)d, f->data);
-    msr_live_bufs++;
+    MSR_LIVE(1);
     return f;
 }
 void msrn_fn_retain(NF **f) {
-    if (*f && (*f)->rc >= 0) (*f)->rc++;
+    if (*f && (*f)->rc >= 0) MSR_RC_INC((*f)->rc);
 }
 void msrn_fn_release(NF **f) {
     NF *c = *f;
-    if (!c || c->rc < 0 || --c->rc > 0) return;
+    if (!c || c->rc < 0 || !MSR_RC_DROP(c->rc)) return;
     if (c->caps && c->caps->managed) ev_release((int64_t)(intptr_t)c->caps, c->data);
     msr_free(c);
-    msr_live_bufs--;
+    MSR_LIVE(-1);
 }
 void msrn_dict_release(ND **d);
 static void nd_retain(ND *d);
@@ -291,11 +316,15 @@ static void ev_retain(int64_t k, void *p) {
     if (k == EK_TXT) {
         msr_txt_retain(*(T *)p);
     } else if (k == EK_LIST) {
-        if (*(NL **)p) (*(NL **)p)->rc++;
+        if (*(NL **)p) MSR_RC_INC((*(NL **)p)->rc);
     } else if (k == EK_DICT) {
         nd_retain(*(ND **)p);
     } else if (k == EK_FN || k == EK_BOX) {
         msrn_fn_retain((NF **)p);
+#ifdef MSR_THREADS
+    } else if (k == EK_TASK) {
+        msr_task_retain((msr_task **)p);
+#endif
     } else if (IS_SD(k) && SD_OF(k)->managed) {
         const SDesc *d = SD_OF(k);
         if (d->form == SD_ENUM) ev_retain(d->f[TAG(p)].kind, p);
@@ -314,6 +343,10 @@ static void ev_release(int64_t k, void *p) {
         msrn_dict_release((ND **)p);
     } else if (k == EK_FN || k == EK_BOX) {
         msrn_fn_release((NF **)p);
+#ifdef MSR_THREADS
+    } else if (k == EK_TASK) {
+        msr_task_release((msr_task **)p);
+#endif
     } else if (IS_SD(k) && SD_OF(k)->managed) {
         const SDesc *d = SD_OF(k);
         if (d->form == SD_ENUM) ev_release(d->f[TAG(p)].kind, p);
@@ -334,7 +367,7 @@ static NL *nl_alloc(int64_t kind, int64_t cap) {
     b->len = 0;
     b->cap = cap;
     b->kind = kind;
-    msr_live_bufs++;
+    MSR_LIVE(1);
     return b;
 }
 
@@ -351,24 +384,24 @@ static NL *nl_copy(int64_t kind, const char *src, int64_t n, int64_t cap) {
 }
 
 void msrn_list_retain(NL **l) {
-    if (*l) (*l)->rc++;
+    if (*l) MSR_RC_INC((*l)->rc);
 }
 void msrn_list_release(NL **l) {
     NL *b = *l;
-    if (!b || --b->rc > 0) return;
+    if (!b || !MSR_RC_DROP(b->rc)) return;
     if (b->kind == EK_TXT) msr_txt_release_n((const T *)b->data, b->len);
     else if (ek_rc(b->kind))
         for (int64_t i = 0; i < b->len; i++) ev_release(b->kind, NL_AT(b, i));
     msr_free(b);
-    msr_live_bufs--;
+    MSR_LIVE(-1);
 }
 
 static void nl_unique(NL **l) {
     NL *b = *l;
     if (b && b->rc > 1) {
         NL *n = nl_copy(b->kind, b->data, b->len, b->cap);
-        b->rc--;
         *l = n;
+        msrn_list_release(&b); /* our reference to the shared one (another thread may drop the last) */
     }
 }
 
@@ -547,6 +580,7 @@ static bool ev_eq(int64_t k, const void *a, const void *b) {
     case EK_TXT: return msr_txt_eq(*(const T *)a, *(const T *)b);
     case EK_DICT: return nd_eq(*(ND *const *)a, *(ND *const *)b);
     case EK_FN:
+    case EK_TASK:
     case EK_BOX: return *(NF *const *)a == *(NF *const *)b;
     case EK_F32: return *(const float *)a == *(const float *)b;
     case EK_I8: case EK_I16: case EK_I32: case EK_U8: case EK_U16: case EK_U32: case EK_U64: return ek_int(k, a) == ek_int(k, b);
@@ -619,6 +653,7 @@ static void ev_repr(msr_sb *sb, int64_t k, const void *p) {
     case EK_U64: msr_sb_u64(sb, *(const uint64_t *)p); break;
     case EK_I8: case EK_I16: case EK_I32: case EK_U8: case EK_U16: case EK_U32: msr_sb_i64(sb, ek_int(k, p)); break;
     case EK_BOX: ev_repr(sb, (int64_t)(intptr_t)(*(NF *const *)p)->caps, (*(NF *const *)p)->data); break;
+    case EK_TASK: msr_sb_cstr(sb, "<task>"); break;
     default: nl_repr(sb, *(NL *const *)p); break;
     }
 }
@@ -708,17 +743,17 @@ static ND *nd_alloc(int64_t kk, int64_t vk, int64_t cap) {
     b->icap = icap;
     b->index = nd_inl(b);
     memset(b->index, 0, (size_t)b->icap * sizeof(uint64_t));
-    msr_live_bufs++;
+    MSR_LIVE(1);
     return b;
 }
 
 static void nd_retain(ND *d) {
-    if (d) d->rc++;
+    if (d) MSR_RC_INC(d->rc);
 }
 void msrn_dict_retain(ND **d) { nd_retain(*d); }
 void msrn_dict_release(ND **d) {
     ND *b = *d;
-    if (!b || --b->rc > 0) return;
+    if (!b || !MSR_RC_DROP(b->rc)) return;
     for (int64_t i = 0; i < b->n; i++) {
         if (!ND_ALIVE(b, i)) continue;
         ev_release(b->kk, ND_KEY(b, i));
@@ -726,7 +761,7 @@ void msrn_dict_release(ND **d) {
     }
     if (b->index != nd_inl(b)) msr_free(b->index);
     msr_free(b);
-    msr_live_bufs--;
+    MSR_LIVE(-1);
 }
 
 /* Keys compared: text and whole numbers (most dicts' keys) without going
@@ -752,7 +787,7 @@ static int64_t nd_find_h(ND *b, const void *k, uint64_t h) {
         if (s == 0) return -1;
         if ((s & 0xFFFFFFFF00000000ull) == tag && (uint32_t)s >= 2) {
             int64_t x = (int64_t)(uint32_t)s - 2;
-            if (nd_key_eq(kk, ND_KEY(b, x), k)) return b->last = x;
+            if (nd_key_eq(kk, ND_KEY(b, x), k)) return MSR_SET_LAST(b, x);
         }
     }
 }
@@ -816,8 +851,8 @@ static void nd_unique(ND **d) {
         nd_index_put(c, c->n++);
     }
     c->len = b->len;
-    b->rc--;
     *d = c;
+    msrn_dict_release(&b);
 }
 
 /* d[k] = v: the value's slot, for the caller to fill (owned). An existing
@@ -1098,3 +1133,64 @@ int64_t msrn_lib_parse_int(const T *s) { return msr_parse_int(*s); }
 double msrn_lib_parse_float(const T *s) { return msr_parse_float(*s); }
 double msrn_lib_time_now(void) { return msr_time_now(); }
 void msrn_lib_time_sleep(double seconds) { msr_time_sleep(seconds); }
+
+/* ---- threads (programs that spawn: built with MSR_THREADS) ----
+   A task block: the runtime's task header, the result's kind, whether the
+   function failed and its error, then the result and the arguments (laid
+   out by the generated code). The thread runs the generated SP<n> code with
+   the block in rcx: it calls the function and then msrn_task_done. */
+#ifdef MSR_THREADS
+typedef struct {
+    msr_task h;
+    int64_t rk; /* the result's kind, -1 for none */
+    int64_t failed;
+    T err;
+} NTask;
+#define NT_RES(k) ((char *)(k) + sizeof(NTask))
+
+static void ntask_drop(msr_task *t) {
+    NTask *k = (NTask *)t;
+    if (k->failed) msr_txt_release(k->err);
+    else if (k->rk >= 0 && ek_rc(k->rk)) ev_release(k->rk, NT_RES(k));
+}
+void *msrn_task_new(int64_t size, void (*run)(msr_task *), int64_t rk) {
+    NTask *k = (NTask *)msr_task_new((size_t)size);
+    k->h.run = run;
+    k->h.drop = ntask_drop;
+    k->rk = rk;
+    return k;
+}
+void msrn_task_start(NTask *k) { msr_task_start(&k->h); }
+/* on the task's thread, after the call: a failure moves into the block */
+void msrn_task_done(NTask *k) {
+    if (!msrn_failing) return;
+    k->err = msrn_err;
+    msrn_err = (T){0};
+    msrn_failing = 0;
+    k->failed = 1;
+}
+/* t.wait(): the result copied to out (+1), or the task's error made this
+   thread's (the generated code then checks for it like after a call) */
+void msrn_task_wait(NTask **t, void *out) {
+    NTask *k = *t;
+    msr_task_join(&k->h);
+    if (k->failed) {
+        msrn_err = k->err;
+        msr_txt_retain(msrn_err);
+        msrn_failing = 1;
+        return;
+    }
+    if (out && k->rk >= 0) {
+        memcpy(out, NT_RES(k), (size_t)ek_size(k->rk));
+        if (ek_rc(k->rk)) ev_retain(k->rk, out);
+    }
+}
+void msrn_task_retain(NTask **t) { msr_task_retain((msr_task **)t); }
+void msrn_task_release(NTask **t) { msr_task_release((msr_task **)t); }
+
+static void msrn_threads_start(void) {
+    msrn_tls_slot = (uint32_t)TlsAlloc();
+    if (msrn_tls_slot >= 64) msr_panic("too many thread-local slots in use", 0);
+    msrn_thread_init();
+}
+#endif

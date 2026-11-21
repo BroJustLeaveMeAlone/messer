@@ -9,7 +9,8 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   gives its result (an error arrives there too). Values are copies, so
   threads can't race on anything; big data is shared between threads, not
   copied. Programs that spawn count references atomically (about 15% on
-  their single-threaded parts); others pay nothing. C backend only for now.
+  their single-threaded parts); others pay nothing. Both backends (native:
+  locked counts and a per-thread error slot).
   New test `threads.msr`; `examples/tiny/tiny_par.msr` runs several tiny
   programs at once (4 at once: 336 ms, against 595 ms for the hand-written
   C version run 4 times).

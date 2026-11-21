@@ -26,7 +26,7 @@ TESTS   = build/test_lexer$(EXE)
 
 .PHONY: all test test-lexer test-programs test-native test-examples clean
 
-NATIVE_RT = build/native_rt.o build/native_rt_release.o
+NATIVE_RT = build/native_rt.o build/native_rt_release.o build/native_rt_mt.o build/native_rt_mt_release.o
 
 all: $(MESSER) $(NATIVE_RT)
 
@@ -36,6 +36,13 @@ build/native_rt.o: runtime/native_rt.c runtime/messer_rt.h | build
 
 build/native_rt_release.o: runtime/native_rt.c runtime/messer_rt.h | build
 	$(CC) -std=gnu11 -O2 -w -Iruntime -DMSR_OVERFLOW_CHECKS=0 -c -o $@ runtime/native_rt.c
+
+# The same for programs that spawn threads (atomic counts, state per thread).
+build/native_rt_mt.o: runtime/native_rt.c runtime/messer_rt.h | build
+	$(CC) -std=gnu11 -O2 -w -Iruntime -DMSR_THREADS -c -o $@ runtime/native_rt.c
+
+build/native_rt_mt_release.o: runtime/native_rt.c runtime/messer_rt.h | build
+	$(CC) -std=gnu11 -O2 -w -Iruntime -DMSR_THREADS -DMSR_OVERFLOW_CHECKS=0 -c -o $@ runtime/native_rt.c
 
 $(MESSER): $(CORE) src/main.c $(HDR) $(RUNTIME) | build
 	$(CC) $(CFLAGS) -Isrc -o $@ $(CORE) src/main.c $(RUNTIME) $(LDFLAGS)
@@ -67,7 +74,8 @@ test-examples: $(MESSER) $(NATIVE_RT)
 	$(SHELL_MESSER) run examples/tiny/tiny.msr --native -- examples/tiny/bench.tiny > build/tiny_n.out
 	$(MESSER) run tools/same.msr -- examples/tiny/bench.expected build/tiny_c.out build/tiny_n.out
 	$(SHELL_MESSER) run examples/tiny/tiny_par.msr -- examples/tiny/bench.tiny examples/tiny/bench.tiny > build/tiny_par.out
-	$(MESSER) run tools/same.msr -- examples/tiny/bench_par.expected build/tiny_par.out
+	$(SHELL_MESSER) run examples/tiny/tiny_par.msr --native -- examples/tiny/bench.tiny examples/tiny/bench.tiny > build/tiny_par_n.out
+	$(MESSER) run tools/same.msr -- examples/tiny/bench_par.expected build/tiny_par.out build/tiny_par_n.out
 
 build:
 	mkdir build

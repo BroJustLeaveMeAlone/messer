@@ -78,7 +78,7 @@ typedef struct {
 
 /* Managed values: txt, lists and structs (MK_STRUCT + the struct's number).
    They live in memory and are passed by address. */
-enum { MK_NONE, MK_TXT, MK_LIST, MK_DICT, MK_FN, MK_BOX, MK_STRUCT };
+enum { MK_NONE, MK_TXT, MK_LIST, MK_DICT, MK_FN, MK_BOX, MK_TASK, MK_STRUCT };
 
 /* Where a managed value is. Owned temporaries are released at the end of the
    statement unless something takes them over (moved). */
@@ -184,6 +184,9 @@ typedef struct {
     Vec(int) loop_tt;              /* per loop being generated: the temporaries in use before its body */
     const bool *sink_of;           /* the next pass_args: which arguments go to kept parameters (own.c) */
     bool borrow_args;              /* the next pass_args: the callee changes nothing of the caller's, so places pass by address */
+    bool threads;                  /* the program spawns: counts change with lock, the error slot is per thread */
+    int nspawn;                    /* spawn sites so far (SP<n>) */
+    StrBuf spawns;                 /* the code each spawned thread runs */
     Vec(TV) sinks;                 /* arguments passed owned, to empty right after their call */
 
     /* x = f() except e: ...  while its statement is generated: the call whose
@@ -293,6 +296,7 @@ static bool is_intlike(const Type *t) { return is_int(t) || is_bool(t) || is_ptr
 static bool is_scalar(const Type *t) { return is_int(t) || is_flt(t) || is_bool(t) || is_ptr(t); }
 static bool is_txt(const Type *t) { return t && (t->kind == TY_TXT || t->kind == TY_ERRVAL); } /* an Error is its message */
 static bool is_fnv(const Type *t) { return t && t->kind == TY_FN; } /* a function value: a pointer to a closure */
+static bool is_task(const Type *t) { return t && t->kind == TY_TASK; } /* spawn: a pointer to the runtime's task block */
 static bool is_iface(const Type *t) { return t && t->kind == TY_INTERFACE; } /* a pointer to a box: a struct and its vtable */
 
 /* What a function gives back when it succeeds: T for T!, nothing for !. */
@@ -303,7 +307,7 @@ static bool can_fail(const FnDecl *fn) { return fn->ret && fn->ret->kind == TY_R
    EK_STRUCT + i is the struct with registry number i (the runtime gets the
    address of its descriptor SD<i> instead). -1: not handled yet. */
 enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN, EK_BOX,
-       EK_I8, EK_I16, EK_I32, EK_U8, EK_U16, EK_U32, EK_U64, EK_F32, EK_STRUCT };
+       EK_I8, EK_I16, EK_I32, EK_U8, EK_U16, EK_U32, EK_U64, EK_F32, EK_TASK, EK_STRUCT };
 
 /* Structs, enums and optionals live in memory, laid out by the registry
    (per program). A struct: its fields in declaration order, each at a
@@ -425,6 +429,7 @@ static int elem_kind(const Type *t) {
     if (is_txt(t)) return EK_TXT;
     if (is_fnv(t)) return EK_FN;
     if (is_iface(t)) return EK_BOX;
+    if (is_task(t)) return EK_TASK;
     if (t && t->kind == TY_LIST && elem_kind(t->elem) >= 0) return EK_LIST;
     if (t && t->kind == TY_DICT && (is_i64(t->key) || is_bool(t->key) || is_txt(t->key)) && elem_kind(t->elem) >= 0) return EK_DICT;
     if (t && (t->kind == TY_STRUCT || t->kind == TY_ENUM || t->kind == TY_OPTIONAL || t->kind == TY_TUPLE)) {
@@ -454,6 +459,7 @@ static int ek_mk(int ek) {
            : ek == EK_DICT ? MK_DICT
            : ek == EK_FN   ? MK_FN
            : ek == EK_BOX  ? MK_BOX
+           : ek == EK_TASK ? MK_TASK
            : ek >= EK_STRUCT ? MK_STRUCT + (ek - EK_STRUCT)
                              : MK_NONE;
 }
@@ -463,6 +469,7 @@ static int mkind(const Type *t) {
     if (is_dict(t)) return MK_DICT;
     if (is_fnv(t)) return MK_FN;
     if (is_iface(t)) return MK_BOX;
+    if (is_task(t)) return MK_TASK;
     if (is_agg(t)) return MK_STRUCT + struct_id((Type *)t);
     return MK_NONE;
 }
@@ -695,13 +702,16 @@ static TV txt_lit(N *g, const char *s, int n) {
 
 /* One counted field at [rbx+off] (kind k): retained or released. Labels are
    local to the stub (.f<n>). */
-static void stub_field(StrBuf *a, int k, int off, bool retain, int *lbl) {
+static void stub_field(StrBuf *a, int k, int off, bool retain, int *lbl, bool threads) {
     int l = (*lbl)++;
     if (k == EK_TXT || k == EK_LIST) {
         int at = k == EK_TXT ? off + 16 : off; /* a txt's count is in its buffer */
         sb_printf(a, "    mov rax, qword [rbx+%d]\n    test rax, rax\n    jz .f%d\n", at, l);
         if (retain) {
-            sb_printf(a, "    inc qword [rax]\n.f%d:\n", l);
+            sb_printf(a, "    %sinc qword [rax]\n.f%d:\n", threads ? "lock " : "", l);
+        } else if (threads) { /* another thread may let go meanwhile: then ours was the last */
+            sb_printf(a, "    cmp qword [rax], 1\n    je .g%d\n    lock dec qword [rax]\n    jnz .f%d\n    mov qword [rax], 1\n.g%d:\n", l, l, l);
+            sb_printf(a, "    lea rcx, [rbx+%d]\n    call %s\n.f%d:\n", off, k == EK_TXT ? "msrn_txt_release" : "msrn_list_release", l);
         } else {
             sb_printf(a, "    cmp qword [rax], 1\n    je .g%d\n    dec qword [rax]\n    jmp .f%d\n.g%d:\n", l, l, l);
             sb_printf(a, "    lea rcx, [rbx+%d]\n    call %s\n.f%d:\n", off, k == EK_TXT ? "msrn_txt_release" : "msrn_list_release", l);
@@ -711,6 +721,7 @@ static void stub_field(StrBuf *a, int k, int off, bool retain, int *lbl) {
     const char *fn;
     if (k >= EK_STRUCT) fn = NULL;
     else if (k == EK_DICT) fn = retain ? "msrn_dict_retain" : "msrn_dict_release";
+    else if (k == EK_TASK) fn = retain ? "msrn_task_retain" : "msrn_task_release";
     else fn = retain ? "msrn_fn_retain" : "msrn_fn_release"; /* EK_FN, EK_BOX */
     sb_printf(a, "    lea rcx, [rbx+%d]\n", off);
     if (fn) sb_printf(a, "    call %s\n", fn);
@@ -719,7 +730,6 @@ static void stub_field(StrBuf *a, int k, int off, bool retain, int *lbl) {
 
 /* SR<i> / SX<i>: retain / release the struct, tuple, enum or optional i at rcx. */
 static void stub_rc(N *g, StrBuf *a, int i, bool retain) {
-    (void)g;
     SInfo *si = &sts.items[i];
     int lbl = 0;
     sb_printf(a, "\nS%c%d:\n    push rbx\n    sub rsp, 32\n    mov rbx, rcx\n", retain ? 'R' : 'X', i);
@@ -727,13 +737,13 @@ static void stub_rc(N *g, StrBuf *a, int i, bool retain) {
         int nf = si->form == FORM_STRUCT ? ((StructDecl *)si->t->decl)->fields.len : si->t->nelems;
         for (int f = 0; f < nf; f++) {
             int k = elem_kind(si->form == FORM_STRUCT ? ((StructDecl *)si->t->decl)->fields.items[f].type : si->t->elems[f]);
-            if (ek_rc(k)) stub_field(a, k, si->off[f], retain, &lbl);
+            if (ek_rc(k)) stub_field(a, k, si->off[f], retain, &lbl, g->threads);
         }
     } else if (si->form == FORM_OPT) {
         int k = elem_kind(si->t->elem);
         if (ek_rc(k)) {
             sb_puts(a, "    cmp qword [rbx], 0\n    je .done\n");
-            stub_field(a, k, 8, retain, &lbl);
+            stub_field(a, k, 8, retain, &lbl, g->threads);
         }
     } else if (si->form == FORM_ENUM) {
         EnumDecl *ed = si->t->enum_decl;
@@ -746,7 +756,7 @@ static void stub_rc(N *g, StrBuf *a, int i, bool retain) {
             sb_printf(a, "    cmp rax, %d\n    jne .v%d\n", v, v);
             for (int f = 0; f < fl->len; f++) {
                 int k = elem_kind(fl->items[f].type);
-                if (ek_rc(k)) stub_field(a, k, si->voff[v][f], retain, &lbl);
+                if (ek_rc(k)) stub_field(a, k, si->voff[v][f], retain, &lbl, g->threads);
             }
             sb_printf(a, "    jmp .done\n.v%d:\n    mov rax, qword [rbx]\n", v);
         }
@@ -755,12 +765,44 @@ static void stub_rc(N *g, StrBuf *a, int i, bool retain) {
 }
 static const char *release_name(N *g, int mk) {
     if (mk >= MK_STRUCT) return F(g, "SX%d", mk - MK_STRUCT);
-    return mk == MK_LIST ? "msrn_list_release" : mk == MK_DICT ? "msrn_dict_release" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_release" : "msrn_txt_release";
+    return mk == MK_LIST ? "msrn_list_release" : mk == MK_DICT ? "msrn_dict_release" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_release" : mk == MK_TASK ? "msrn_task_release" : "msrn_txt_release";
 }
 
 /* Retaining and releasing a managed value whose address is in rcx. Structs
    go through two small stubs per struct (SR<i> / SX<i>) that hand the
    runtime the struct's descriptor; structs of plain numbers need neither. */
+/* In a program that spawns, counts change atomically: "lock inc", and a
+   release that isn't the last ("lock dec") may find that another thread let
+   go meanwhile, making ours the last: then the count goes back to 1 and the
+   runtime frees it as usual. */
+static const char *lk(N *g) { return g->threads ? "lock " : ""; }
+static void dec_or_last(N *g, int last) {
+    if (!g->threads) {
+        emit(g, "dec qword [rax]");
+        return;
+    }
+    int l = new_label(g);
+    emit(g, "lock dec qword [rax]");
+    emit(g, "jnz L%d", l);
+    emit(g, "mov qword [rax], 1");
+    emit(g, "jmp L%d", last);
+    put_label(g, l);
+}
+/* reg = the address of this thread's error slot {failing, pad, err} (threads only) */
+static void err_slot(N *g, const char *reg32, const char *reg64) {
+    emit(g, "mov %s, dword [rel msrn_tls_slot]", reg32);
+    emit(g, "mov %s, qword [gs:%s*8+0x1480]", reg64, reg64);
+}
+/* flags = msrn_failing compared with 0 (clobbers r11 when threaded) */
+static void cmp_failing(N *g) {
+    if (!g->threads) {
+        emit(g, "cmp byte [rel msrn_failing], 0");
+        return;
+    }
+    err_slot(g, "r11d", "r11");
+    emit(g, "cmp byte [r11], 0");
+}
+
 static void call_retain(N *g, int mk) {
     if (!mk_rc(mk)) return;
     if (mk == MK_LIST || mk == MK_TXT) { /* inline: one more reference (clobbers rax, like a call); a txt's count is in its buffer */
@@ -768,12 +810,12 @@ static void call_retain(N *g, int mk) {
         emit(g, "mov rax, qword [rcx%s]", mk == MK_TXT ? "+16" : "");
         emit(g, "test rax, rax");
         emit(g, "jz L%d", l);
-        emit(g, "inc qword [rax]");
+        emit(g, "%sinc qword [rax]", lk(g));
         put_label(g, l);
         return;
     }
     if (mk >= MK_STRUCT) emit(g, "call SR%d", mk - MK_STRUCT);
-    else emit(g, "call %s", mk == MK_LIST ? "msrn_list_retain" : mk == MK_DICT ? "msrn_dict_retain" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_retain" : "msrn_txt_retain");
+    else emit(g, "call %s", mk == MK_LIST ? "msrn_list_retain" : mk == MK_DICT ? "msrn_dict_retain" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_retain" : mk == MK_TASK ? "msrn_task_retain" : "msrn_txt_retain");
 }
 static void call_release(N *g, int mk) {
     if (!mk_rc(mk)) return;
@@ -784,7 +826,7 @@ static void call_release(N *g, int mk) {
         emit(g, "jz L%d", l);
         emit(g, "cmp qword [rax], 1");
         emit(g, "je L%d", last);
-        emit(g, "dec qword [rax]");
+        dec_or_last(g, last);
         put_label(g, l);
         sb_printf(&g->cold, "L%d:\n    call %s\n    jmp L%d\n", last, release_name(g, mk), l);
         return;
@@ -1045,6 +1087,7 @@ static TV gen_txt(N *g, Expr *e);
 static TV gen_list(N *g, Expr *e);
 static TV gen_managed(N *g, Expr *e);
 static TV gen_managed_call(N *g, Expr *e);
+static void wait_call(N *g, Expr *e, const char *out_lea);
 static TV gen_struct(N *g, Expr *e);
 static TV gen_construct(N *g, Expr *e);
 static TV gen_as_mk(N *g, Expr *e, int mk);
@@ -2178,11 +2221,11 @@ static int fail_stub(N *g) {
 static void fail_check(N *g, Expr *call) {
     if (call != g->except_call) {
         int l = fail_stub(g);
-        emit(g, "cmp byte [rel msrn_failing], 0");
+        cmp_failing(g);
         emit(g, "jne L%d", l);
         return;
     }
-    emit(g, "cmp byte [rel msrn_failing], 0");
+    cmp_failing(g);
     emit(g, "jne L%d", g->except_label);
     g->except_live.len = 0; /* what the except block must release first */
     for (int k = g->except_tt; k < g->tt; k++)
@@ -2793,8 +2836,8 @@ static void emit_pieces(N *g, Pieces *ps, int *pushed) {
         Type *t = p->e->type;
         if (p->kind == 2) {
             tv_addr(g, p->tv, "rcx");
-            if (p->tv.mk >= MK_STRUCT || p->tv.mk == MK_FN || p->tv.mk == MK_BOX) {
-                kind_to(g, "rdx", p->tv.mk == MK_FN ? EK_FN : p->tv.mk == MK_BOX ? EK_BOX : EK_STRUCT + (p->tv.mk - MK_STRUCT));
+            if (p->tv.mk >= MK_STRUCT || p->tv.mk == MK_FN || p->tv.mk == MK_BOX || p->tv.mk == MK_TASK) {
+                kind_to(g, "rdx", p->tv.mk == MK_FN ? EK_FN : p->tv.mk == MK_BOX ? EK_BOX : p->tv.mk == MK_TASK ? EK_TASK : EK_STRUCT + (p->tv.mk - MK_STRUCT));
                 emit(g, "call msrn_put_val");
             } else {
                 emit(g, "call %s", p->tv.mk == MK_LIST ? "msrn_put_list" : p->tv.mk == MK_DICT ? "msrn_put_dict" : "msrn_put_txt");
@@ -2887,6 +2930,18 @@ static void gen_builtin(N *g, Expr *e) {
     Expr *a1 = n > 1 ? e->as.call.args.items[1].value : NULL;
     if (gen_list_builtin(g, e) || gen_dict_builtin(g, e)) return;
     switch (e->as.call.builtin) {
+    case BI_WAIT: { /* t.wait() with a number, a bool or nothing: through a word slot */
+        Type *vt = recv->type->elem->kind == TY_RESULT ? recv->type->elem->elem : recv->type->elem;
+        if (vt->kind == TY_VOID) {
+            wait_call(g, e, NULL);
+            return;
+        }
+        int slot = push_tmp(g);
+        wait_call(g, e, tmp_op(g, slot) + 6); /* "qword [..]" -> "[..]" */
+        emit(g, is_flt(vt) ? "movsd xmm0, %s" : "mov rax, %s", tmp_op(g, slot));
+        g->tmp--;
+        return;
+    }
     case BI_PRINT: gen_print(g, e); return;
     case BI_ALLOC: { /* alloc[T](n): n zeroed T values; the runtime panics on a negative count, as in C */
         int ek = elem_kind(e->as.call.conv);
@@ -3072,6 +3127,12 @@ static TV gen_managed_call(N *g, Expr *e) {
     if (e->as.call.kind != CALL_BUILTIN) {
         gen_call(g, e); /* reports what isn't supported */
         return none;
+    }
+    if (e->as.call.builtin == BI_WAIT) { /* t.wait() with a managed result: into a new temporary */
+        Type *vt = recv->type->elem->kind == TY_RESULT ? recv->type->elem->elem : recv->type->elem;
+        TV r = new_temp(g, mkind(vt));
+        wait_call(g, e, temp_addr(g, r.k));
+        return r;
     }
     if (e->as.call.builtin == BI_POP && recv && is_list(recv->type)) { /* a txt or list element comes out */
         int pushed = 0;
@@ -3289,7 +3350,157 @@ static TV gen_dict(N *g, Expr *e);
 
 static TV gen_fnv(N *g, Expr *e);
 static TV gen_box(N *g, Expr *e);
+/* ---- threads: spawn f(args) and t.wait() ----
+   A task block (runtime NTask): the task header and the result's kind,
+   whether f failed and its error (72 bytes), then the result, then the
+   arguments, each in a slot of its own. The new thread runs SP<n> with the
+   block in rcx: it passes the arguments the way gen_fn_call does (managed
+   ones by address), stores the result, hands a failure to the block
+   (msrn_task_done) and releases the arguments that aren't kept parameters. */
+#define TASK_HEAD 72
+static int task_rsize(Type *rt) {
+    if (rt->kind == TY_VOID) return 0;
+    int mk = mkind(rt);
+    return mk ? (mk_size(mk) + 7) & ~7 : 8;
+}
+static TV gen_spawn(N *g, Expr *x) {
+    TV none = {TV_STATIC, 0, 0, false, MK_TASK, 0, false};
+    Expr *call = x->as.spawn.call;
+    FnDecl *fn = call->as.call.fn;
+    int n = call->as.call.args.len;
+    Type *rt = ret_of(fn);
+    int rk = rt->kind == TY_VOID ? -1 : elem_kind(rt);
+    if (rt->kind != TY_VOID && rk < 0) {
+        unsupported(g, x->line, "spawning a function that returns %s", rt->name);
+        return none;
+    }
+    int *off = arena_alloc(g->arena, sizeof(int) * (size_t)(n + 1));
+    int end = TASK_HEAD + task_rsize(rt);
+    for (int i = 0; i < n; i++) {
+        Type *pt = fn->params.items[i].local->type;
+        if (!is_value(pt)) {
+            unsupported(g, x->line, "passing %s to a spawned function", pt->name);
+            return none;
+        }
+        off[i] = end;
+        end += mkind(pt) ? (mk_size(mkind(pt)) + 7) & ~7 : 8;
+    }
+    int id = ++g->nspawn;
+    need_extern(g, "msrn_task_new");
+    need_extern(g, "msrn_task_start");
+    need_extern(g, "msrn_task_done");
+    int slot = push_tmp(g);
+    const char *sp = tmp_op(g, slot);
+    emit(g, "mov rcx, %d", end);
+    emit(g, "lea rdx, [rel SP%d]", id);
+    if (rk < 0) emit(g, "mov r8, -1");
+    else kind_to(g, "r8", rk);
+    emit(g, "call msrn_task_new");
+    emit(g, "mov %s, rax", sp);
+    for (int i = 0; i < n && !g->why; i++) { /* the arguments, handed to the block */
+        Expr *a = call->as.call.args.items[i].value;
+        Type *pt = fn->params.items[i].local->type;
+        if (mkind(pt)) {
+            TV v = gen_as_mk(g, a, mkind(pt));
+            give(g, v, F(g, "mov r11, %s\n    add r11, %d", sp, off[i]));
+        } else {
+            gen_as(g, a, pt);
+            emit(g, "mov r11, %s", sp);
+            emit(g, is_flt(pt) ? "movsd qword [r11+%d], xmm0" : "mov qword [r11+%d], rax", off[i]);
+        }
+    }
+    emit(g, "mov rcx, %s", sp);
+    emit(g, "call msrn_task_start");
+    TV t = new_temp(g, MK_TASK);
+    emit(g, "mov rax, %s", sp);
+    emit(g, "mov qword %s, rax", temp_addr(g, t.k));
+    g->tmp--;
+
+    /* SP<n>: what the thread runs */
+    StrBuf *o = &g->spawns;
+    int shift = mkind(rt) ? 1 : 0, nargs = n + shift;
+    int frame = 8 + 32 + 8 * (nargs > 4 ? nargs - 4 : 0);
+    if (frame % 16 != 8) frame += 8; /* rsp is 16-aligned at the call */
+    sb_printf(o, "\nSP%d:\n    push rbp\n    mov rbp, rsp\n    push rbx\n    sub rsp, %d\n    mov rbx, rcx\n", id, frame);
+    static const char *REG[4] = {"rcx", "rdx", "r8", "r9"};
+    for (int i = 0; i < n; i++) { /* arguments past the fourth: on the stack */
+        int pos = i + shift;
+        if (pos < 4) continue;
+        Type *pt = fn->params.items[i].local->type;
+        if (mkind(pt)) sb_printf(o, "    lea rax, [rbx+%d]\n    mov qword [rsp+%d], rax\n", off[i], 8 * pos);
+        else sb_printf(o, "    mov rax, qword [rbx+%d]\n    mov qword [rsp+%d], rax\n", off[i], 8 * pos);
+    }
+    for (int i = 0; i < n; i++) {
+        int pos = i + shift;
+        if (pos >= 4) continue;
+        Type *pt = fn->params.items[i].local->type;
+        if (mkind(pt)) sb_printf(o, "    lea %s, [rbx+%d]\n", REG[pos], off[i]);
+        else if (is_flt(pt)) sb_printf(o, "    movsd xmm%d, qword [rbx+%d]\n", pos, off[i]);
+        else sb_printf(o, "    mov %s, qword [rbx+%d]\n", REG[pos], off[i]);
+    }
+    if (shift) sb_printf(o, "    lea rcx, [rbx+%d]\n", TASK_HEAD);
+    sb_printf(o, "    call %s\n", fn_symbol(g, fn));
+    if (rt->kind != TY_VOID && !mkind(rt)) {
+        if (is_flt(rt)) sb_printf(o, "    movsd qword [rbx+%d], xmm0\n", TASK_HEAD);
+        else {
+            if (is_bool(rt)) sb_puts(o, "    movzx eax, al\n");
+            sb_printf(o, "    mov qword [rbx+%d], rax\n", TASK_HEAD);
+        }
+    }
+    sb_puts(o, "    mov rcx, rbx\n    call msrn_task_done\n");
+    for (int i = 0; i < n; i++) { /* the thread's arguments, done with (kept parameters took theirs) */
+        Local *p = fn->params.items[i].local;
+        int mk = mkind(p->type);
+        if (!mk || !mk_rc(mk) || p->sink) continue;
+        sb_printf(o, "    lea rcx, [rbx+%d]\n    call %s\n", off[i], release_name(g, mk));
+    }
+    sb_printf(o, "    add rsp, %d\n    pop rbx\n    pop rbp\n    ret\n", frame);
+    return t;
+}
+
+/* t.wait(): rcx = the task, rdx = where its result goes (or 0); on a failure
+   of its function, this thread's error is set and checked as after a call. */
+static void wait_call(N *g, Expr *e, const char *out_lea) {
+    Expr *recv = e->as.call.receiver;
+    need_extern(g, "msrn_task_wait");
+    TV t = gen_managed(g, recv);
+    tv_addr(g, t, "rcx");
+    if (out_lea) emit(g, "lea rdx, %s", out_lea);
+    else emit(g, "xor edx, edx");
+    emit(g, "call msrn_task_wait");
+    if (recv->type->elem->kind == TY_RESULT) fail_check(g, e);
+}
+
+static TV gen_task(N *g, Expr *e) {
+    TV none = {TV_STATIC, 0, 0, false, MK_TASK, 0, false};
+    Expr *x = folded(e);
+    switch (x->kind) {
+    case EX_SPAWN: return gen_spawn(g, x);
+    case EX_NAME: {
+        if (x->as.name.ref == REF_FIELD) return field_tv(g, x);
+        Home *h = x->as.name.ref == REF_LOCAL ? home_of(g, x->as.name.local) : NULL;
+        if (h) return home_tv(h);
+        break;
+    }
+    case EX_FIELD:
+        if (is_field(x)) return field_tv(g, x);
+        break;
+    case EX_INDEX:
+        if (is_elem_index(x)) {
+            elem_read_addr(g, x);
+            return elem_to_temp(g, MK_TASK);
+        }
+        break;
+    case EX_CALL:
+    case EX_TRY: return gen_managed_call(g, x);
+    default: break;
+    }
+    unsupported_expr(g, x);
+    return none;
+}
+
 static TV gen_managed(N *g, Expr *e) {
+    if (is_task(e->type)) return gen_task(g, e);
     if (is_fnv(e->type)) return gen_fnv(g, e);
     if (is_iface(e->type)) return e->kind == EX_BOX ? gen_box(g, e) : gen_struct(g, e);
     if (is_list(e->type)) return gen_list(g, e);
@@ -3995,7 +4206,7 @@ static TV gen_list(N *g, Expr *e) {
                 else sb_printf(&g->kls, "    dq 0x%016llx\n", (unsigned long long)iv);
             }
             emit(g, "lea rax, [rel KL%d]", k);
-            emit(g, "inc qword [rax]"); /* the temporary's own reference */
+            emit(g, "%sinc qword [rax]", lk(g)); /* the temporary's own reference */
             emit(g, "mov qword %s, rax", temp_addr(g, t.k));
             return t;
         }
@@ -5607,8 +5818,14 @@ static void gen_stmt_inner(N *g, Stmt *s) {
     case ST_MATCH: gen_match(g, s); return;
     case ST_RAISE: { /* the message moves into msrn_err, then out as with try */
         TV r = gen_as_mk(g, s->as.raise.value, MK_TXT);
-        give(g, r, "lea r11, [rel msrn_err]");
-        emit(g, "mov byte [rel msrn_failing], 1");
+        if (g->threads) { /* this thread's error slot: {failing, pad, err} */
+            give(g, r, "mov r11d, dword [rel msrn_tls_slot]\n    mov r11, qword [gs:r11*8+0x1480]\n    add r11, 8");
+            err_slot(g, "r10d", "r10");
+            emit(g, "mov byte [r10], 1");
+        } else {
+            give(g, r, "lea r11, [rel msrn_err]");
+            emit(g, "mov byte [rel msrn_failing], 1");
+        }
         int l = fail_stub(g);
         emit(g, "jmp L%d", l);
         return;
@@ -6505,8 +6722,12 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
             if (!h->mk || h->ptr || !mk_rc(h->mk)) continue;
             if (h->mk == MK_LIST) { /* inline unless it's the last reference */
                 int l = new_label(g), last = new_label(g);
-                sb_printf(o, "    mov rax, qword [rbp-%d]\n    test rax, rax\n    jz L%d\n    cmp qword [rax], 1\n    je L%d\n    dec qword [rax]\nL%d:\n",
-                          h->off, l, last, l);
+                if (g->threads)
+                    sb_printf(o, "    mov rax, qword [rbp-%d]\n    test rax, rax\n    jz L%d\n    cmp qword [rax], 1\n    je L%d\n    lock dec qword [rax]\n"
+                                 "    jnz L%d\n    mov qword [rax], 1\n    jmp L%d\nL%d:\n", h->off, l, last, l, last, l);
+                else
+                    sb_printf(o, "    mov rax, qword [rbp-%d]\n    test rax, rax\n    jz L%d\n    cmp qword [rax], 1\n    je L%d\n    dec qword [rax]\nL%d:\n",
+                              h->off, l, last, l);
                 sb_printf(&g->cold, "L%d:\n    lea rcx, [rbp-%d]\n    call msrn_list_release\n    jmp L%d\n", last, h->off, l);
             } else {
                 sb_printf(o, "    lea rcx, [rbp-%d]\n    call %s\n", h->off, release_name(g, h->mk));
@@ -6571,6 +6792,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         unsupported(g, m->main->line, "main returning %s", m->main->ret->name);
     }
     own_module(m); /* which parameters functions keep (passed owned) */
+    g->threads = m->uses_threads;
     const char *main_sym = m->main ? fn_symbol(g, m->main) : NULL;
     for (int i = 0; i < g->fns.len && !g->why; i++) gen_function(g, g->fns.items[i], fn_symbol(g, g->fns.items[i]));
 
@@ -6599,18 +6821,29 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     int src = str_index(g, opts->source_name, (int)strlen(opts->source_name));
     StrBuf a = {0};
     sb_puts(&a, "; generated by messer (native backend, Windows x64)\ndefault rel\nbits 64\n\n");
-    for (size_t i = 0; i < sizeof RUNTIME_FNS / sizeof *RUNTIME_FNS; i++) sb_printf(&a, "extern %s\n", RUNTIME_FNS[i]);
+    if (g->threads) sb_puts(&a, "; messer: threads (link the threaded runtime)\nextern msrn_tls_slot\nextern msrn_task_retain\nextern msrn_task_release\n");
+    for (size_t i = 0; i < sizeof RUNTIME_FNS / sizeof *RUNTIME_FNS; i++) {
+        if (g->threads && (!strcmp(RUNTIME_FNS[i], "msrn_err") || !strcmp(RUNTIME_FNS[i], "msrn_failing"))) continue; /* per thread: no symbols */
+        sb_printf(&a, "extern %s\n", RUNTIME_FNS[i]);
+    }
     for (int i = 0; i < g->externs.len; i++) sb_printf(&a, "extern %s\n", g->externs.items[i]);
     sb_puts(&a, "global main\n\nsection .text\n\n");
     sb_puts(&a, "main:\n    push rbp\n    mov rbp, rsp\n    sub rsp, 32\n");
     sb_printf(&a, "    lea r8, [rel S%d]\n    call msrn_start\n", src);
     if (main_sym) sb_printf(&a, "    call %s\n", main_sym);
-    if (main_sym && can_fail(m->main)) /* main() -> !: an error that got out ends the program */
-        sb_puts(&a, "    cmp byte [rel msrn_failing], 0\n    je .ok\n    call msrn_fail_exit\n.ok:\n");
+    if (main_sym && can_fail(m->main)) { /* main() -> !: an error that got out ends the program */
+        if (g->threads)
+            sb_puts(&a, "    mov r11d, dword [rel msrn_tls_slot]\n    mov r11, qword [gs:r11*8+0x1480]\n    cmp byte [r11], 0\n"
+                        "    je .ok\n    call msrn_fail_exit\n.ok:\n");
+        else
+            sb_puts(&a, "    cmp byte [rel msrn_failing], 0\n    je .ok\n    call msrn_fail_exit\n.ok:\n");
+    }
     if (main_sym && is_int(m->main->ret)) sb_puts(&a, "    mov rcx, rax\n");
     else sb_puts(&a, "    xor ecx, ecx\n");
     sb_puts(&a, "    call msrn_exit\n    leave\n    ret\n");
     sb_puts(&a, sb_cstr(&g->out));
+    sb_puts(&a, sb_cstr(&g->spawns)); /* what spawned threads run */
+    sb_free(&g->spawns);
 
     /* A function with kept parameters (own.c) used as a value: callers
        through the value lend those arguments, so its static closure runs a
@@ -6631,7 +6864,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
             if (pos < 4) sb_printf(&a, "    mov rcx, qword [rbp-%d]\n", 8 * (pos + 1));
             else sb_printf(&a, "    mov rcx, qword [rbp+%d]\n", 16 + 8 * pos);
             if (mk == MK_LIST || mk == MK_TXT) {
-                sb_printf(&a, "    mov rax, qword [rcx%s]\n    test rax, rax\n    jz .k%d\n    inc qword [rax]\n.k%d:\n", mk == MK_TXT ? "+16" : "", k, k);
+                sb_printf(&a, "    mov rax, qword [rcx%s]\n    test rax, rax\n    jz .k%d\n    %sinc qword [rax]\n.k%d:\n", mk == MK_TXT ? "+16" : "", k, g->threads ? "lock " : "", k);
             } else if (mk >= MK_STRUCT) {
                 sb_printf(&a, "    call SR%d\n", mk - MK_STRUCT);
             } else {
@@ -6665,9 +6898,11 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
             }
         }
         if (nrc == 1 && ek == EK_LIST) {
-            sb_printf(&a, "\nSR%d:\n    mov rax, qword [rcx+%d]\n    test rax, rax\n    jz .n\n    inc qword [rax]\n.n:\n    ret\n", i, off);
+            sb_printf(&a, "\nSR%d:\n    mov rax, qword [rcx+%d]\n    test rax, rax\n    jz .n\n    %sinc qword [rax]\n.n:\n    ret\n", i, off,
+                      g->threads ? "lock " : "");
             sb_printf(&a, "SX%d:\n    mov rax, qword [rcx+%d]\n    test rax, rax\n    jz .n\n    cmp qword [rax], 1\n    je .last\n"
-                          "    dec qword [rax]\n.n:\n    ret\n.last:\n    add rcx, %d\n    jmp msrn_list_release\n", i, off, off);
+                          "    %sdec qword [rax]\n%s.n:\n    ret\n.last:\n    add rcx, %d\n    jmp msrn_list_release\n", i, off,
+                      g->threads ? "lock " : "", g->threads ? "    jnz .n\n    mov qword [rax], 1\n    jmp .last\n" : "", off);
         } else if (nrc == 1 && ek < EK_STRUCT) {
             int mk = ek_mk(ek);
             const char *rn = mk == MK_DICT ? "msrn_dict_retain" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_retain" : "msrn_txt_retain";

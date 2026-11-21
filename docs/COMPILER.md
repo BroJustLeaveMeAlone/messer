@@ -541,7 +541,22 @@ frees.
   only while unshared; the hash seed is made in `msr_rt_init`. Generated
   helpers always go through these macros (plain when not threaded);
   copy on write releases the old buffer through the type's release.
-- Native: `spawn` and task types are refused ("can't compile ... yet").
+- Native: a task is `MK_TASK` / `EK_TASK` (a counted pointer to the
+  runtime's `NTask` block: task header, result kind, failure and error, 72
+  bytes, then the result and the arguments). `gen_spawn` hands the
+  arguments to the block (`give`, owned) and starts it; each site gets an
+  `SP<n>` routine (in `g->spawns`) that the thread runs with the block in
+  rcx: arguments as `gen_fn_call` passes them, the result stored, then
+  `msrn_task_done` (a failure moves into the block) and the release of the
+  arguments that aren't kept parameters. `wait` calls `msrn_task_wait`,
+  which copies the result out (+1) or makes the task's error this thread's,
+  then `fail_check`s like any failing call. In a program that spawns
+  (`g->threads`; the assembly says `; messer: threads`, and the compiler
+  then links `native_rt_mt*.o`, built with `MSR_THREADS`): inline counts
+  use `lock inc` / `lock dec` (a decrement that reaches 0 sets the count
+  back to 1 and takes the freeing path), and the error state is per thread,
+  found at `gs:[0x1480 + 8 * msrn_tls_slot]` (a Windows TLS slot each thread
+  points at its own `{failing, err}` block).
 
 ## 7a0. Regions for loops (inferred)
 

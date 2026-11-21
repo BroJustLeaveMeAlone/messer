@@ -152,7 +152,12 @@ static bool assemble(const char *asm_path, const char *exe_path, bool release, c
     bool ok = code == 0;
     if (ok) {
         char rt[4200];
-        snprintf(rt, sizeof rt, "%s/%s", exe_dir, release ? "native_rt_release.o" : "native_rt.o");
+        size_t asz;
+        char *text = read_file(asm_path, &asz);
+        bool threads = text && strstr(text, "; messer: threads") != NULL; /* the program spawns: the threaded runtime */
+        free(text);
+        snprintf(rt, sizeof rt, "%s/%s", exe_dir,
+                 threads ? (release ? "native_rt_mt_release.o" : "native_rt_mt.o") : (release ? "native_rt_release.o" : "native_rt.o"));
         FILE *f = fopen(rt, "rb");
         if (!f) {
             fprintf(stderr, "messer: the native runtime '%s' is missing (run make)\n", rt);
