@@ -700,6 +700,33 @@ static TV txt_lit(N *g, const char *s, int n) {
     return v;
 }
 
+/* Count changes on the count at [rax]. In a program that spawns they are
+   atomic ("lock") only while another thread runs (msr_mt, the runtime's
+   count of running threads, isn't 0): a thread that is the only one changes
+   counts like any program. Labels .ia<id> / .da<id> are local to the stub. */
+static void txt_inc(StrBuf *a, bool threads, int id) {
+    if (!threads) {
+        sb_puts(a, "    inc qword [rax]\n");
+        return;
+    }
+    sb_printf(a, "    cmp dword [rel msr_mt], 0\n    jne .ia%d\n    inc qword [rax]\n    jmp .ib%d\n.ia%d:\n    lock inc qword [rax]\n.ib%d:\n", id,
+              id, id, id);
+}
+/* One reference fewer, the count known not to be 1: falls through, or (when
+   another thread let go meanwhile, making ours the last) goes to last with
+   the count back at 1. */
+static void txt_dec(StrBuf *a, bool threads, int id, const char *last, int last_id) {
+    if (!threads) {
+        sb_puts(a, "    dec qword [rax]\n");
+        return;
+    }
+    sb_printf(a, "    cmp dword [rel msr_mt], 0\n    jne .da%d\n    dec qword [rax]\n    jmp .db%d\n.da%d:\n    lock dec qword [rax]\n"
+                 "    jnz .db%d\n    mov qword [rax], 1\n    jmp %s",
+              id, id, id, id, last);
+    if (last_id >= 0) sb_printf(a, "%d", last_id);
+    sb_printf(a, "\n.db%d:\n", id);
+}
+
 /* One counted field at [rbx+off] (kind k): retained or released. Labels are
    local to the stub (.f<n>). */
 static void stub_field(StrBuf *a, int k, int off, bool retain, int *lbl, bool threads) {
@@ -708,12 +735,12 @@ static void stub_field(StrBuf *a, int k, int off, bool retain, int *lbl, bool th
         int at = k == EK_TXT ? off + 16 : off; /* a txt's count is in its buffer */
         sb_printf(a, "    mov rax, qword [rbx+%d]\n    test rax, rax\n    jz .f%d\n", at, l);
         if (retain) {
-            sb_printf(a, "    %sinc qword [rax]\n.f%d:\n", threads ? "lock " : "", l);
-        } else if (threads) { /* another thread may let go meanwhile: then ours was the last */
-            sb_printf(a, "    cmp qword [rax], 1\n    je .g%d\n    lock dec qword [rax]\n    jnz .f%d\n    mov qword [rax], 1\n.g%d:\n", l, l, l);
-            sb_printf(a, "    lea rcx, [rbx+%d]\n    call %s\n.f%d:\n", off, k == EK_TXT ? "msrn_txt_release" : "msrn_list_release", l);
+            txt_inc(a, threads, l);
+            sb_printf(a, ".f%d:\n", l);
         } else {
-            sb_printf(a, "    cmp qword [rax], 1\n    je .g%d\n    dec qword [rax]\n    jmp .f%d\n.g%d:\n", l, l, l);
+            sb_printf(a, "    cmp qword [rax], 1\n    je .g%d\n", l);
+            txt_dec(a, threads, l, ".g", l);
+            sb_printf(a, "    jmp .f%d\n.g%d:\n", l, l);
             sb_printf(a, "    lea rcx, [rbx+%d]\n    call %s\n.f%d:\n", off, k == EK_TXT ? "msrn_txt_release" : "msrn_list_release", l);
         }
         return;
@@ -728,11 +755,20 @@ static void stub_field(StrBuf *a, int k, int off, bool retain, int *lbl, bool th
     else sb_printf(a, "    call S%c%d\n", retain ? 'R' : 'X', k - EK_STRUCT);
 }
 
+static unsigned long long enum_rc_mask(SInfo *si);
 /* SR<i> / SX<i>: retain / release the struct, tuple, enum or optional i at rcx. */
 static void stub_rc(N *g, StrBuf *a, int i, bool retain) {
     SInfo *si = &sts.items[i];
     int lbl = 0;
-    sb_printf(a, "\nS%c%d:\n    push rbx\n    sub rsp, 32\n    mov rbx, rcx\n", retain ? 'R' : 'X', i);
+    sb_printf(a, "\nS%c%d:\n", retain ? 'R' : 'X', i);
+    /* nothing counted in this variant (an empty optional, a plain enum
+       variant): return before setting up a frame */
+    if (si->form == FORM_OPT) {
+        sb_puts(a, "    cmp qword [rcx], 0\n    jne .go\n    ret\n.go:\n");
+    } else if (enum_rc_mask(si)) {
+        sb_printf(a, "    mov rax, qword [rcx]\n    mov rdx, 0x%llx\n    bt rdx, rax\n    jc .go\n    ret\n.go:\n", enum_rc_mask(si));
+    }
+    sb_puts(a, "    push rbx\n    sub rsp, 32\n    mov rbx, rcx\n");
     if (si->form == FORM_STRUCT || si->form == FORM_TUPLE) {
         int nf = si->form == FORM_STRUCT ? ((StructDecl *)si->t->decl)->fields.len : si->t->nelems;
         for (int f = 0; f < nf; f++) {
@@ -771,22 +807,35 @@ static const char *release_name(N *g, int mk) {
 /* Retaining and releasing a managed value whose address is in rcx. Structs
    go through two small stubs per struct (SR<i> / SX<i>) that hand the
    runtime the struct's descriptor; structs of plain numbers need neither. */
-/* In a program that spawns, counts change atomically: "lock inc", and a
-   release that isn't the last ("lock dec") may find that another thread let
-   go meanwhile, making ours the last: then the count goes back to 1 and the
-   runtime frees it as usual. */
-static const char *lk(N *g) { return g->threads ? "lock " : ""; }
+/* In a program that spawns, counts change atomically while another thread
+   runs: "lock inc", and a release that isn't the last ("lock dec") may find
+   that another thread let go meanwhile, making ours the last: then the count
+   goes back to 1 and the runtime frees it as usual. */
+/* The count at [rax] one up; atomically only while another thread runs
+   (the atomic form out of line). */
+static void emit_inc(N *g) {
+    if (!g->threads) {
+        emit(g, "inc qword [rax]");
+        return;
+    }
+    int c = new_label(g), back = new_label(g);
+    emit(g, "cmp dword [rel msr_mt], 0");
+    emit(g, "jne L%d", c);
+    emit(g, "inc qword [rax]");
+    put_label(g, back);
+    sb_printf(&g->cold, "L%d:\n    lock inc qword [rax]\n    jmp L%d\n", c, back);
+}
 static void dec_or_last(N *g, int last) {
     if (!g->threads) {
         emit(g, "dec qword [rax]");
         return;
     }
-    int l = new_label(g);
-    emit(g, "lock dec qword [rax]");
-    emit(g, "jnz L%d", l);
-    emit(g, "mov qword [rax], 1");
-    emit(g, "jmp L%d", last);
-    put_label(g, l);
+    int c = new_label(g), back = new_label(g);
+    emit(g, "cmp dword [rel msr_mt], 0");
+    emit(g, "jne L%d", c);
+    emit(g, "dec qword [rax]");
+    put_label(g, back);
+    sb_printf(&g->cold, "L%d:\n    lock dec qword [rax]\n    jnz L%d\n    mov qword [rax], 1\n    jmp L%d\n", c, back, last);
 }
 /* reg = the address of this thread's error slot {failing, pad, err} (threads only) */
 static void err_slot(N *g, const char *reg32, const char *reg64) {
@@ -803,6 +852,41 @@ static void cmp_failing(N *g) {
     emit(g, "cmp byte [r11], 0");
 }
 
+/* An enum's variants that hold counted data, as a bit mask (0: all of them,
+   or too many variants). */
+static unsigned long long enum_rc_mask(SInfo *si) {
+    if (si->form != FORM_ENUM || si->nv > 64) return 0;
+    EnumDecl *ed = si->t->enum_decl;
+    unsigned long long mask = 0;
+    for (int v = 0; v < si->nv; v++) {
+        FieldList *fl = &ed->variants.items[v].fields;
+        for (int f = 0; f < fl->len; f++)
+            if (ek_rc(elem_kind(fl->items[f].type))) mask |= 1ull << v;
+    }
+    return mask == (si->nv == 64 ? ~0ull : (1ull << si->nv) - 1) ? 0 : mask;
+}
+/* Structs, enums and optionals at rcx go through their stub; an enum value
+   of a variant with nothing counted (or an empty optional) skips the call. */
+static void call_stub(N *g, int mk, bool retain) {
+    SInfo *si = &sts.items[mk - MK_STRUCT];
+    unsigned long long mask = enum_rc_mask(si);
+    int l = -1;
+    if (mask) {
+        l = new_label(g);
+        emit(g, "mov rax, qword [rcx]");
+        if (mask <= 0x7fffffff) emit(g, "mov edx, %llu", mask);
+        else emit(g, "mov rdx, 0x%llx", mask);
+        emit(g, "bt rdx, rax");
+        emit(g, "jnc L%d", l);
+    } else if (si->form == FORM_OPT) {
+        l = new_label(g);
+        emit(g, "cmp qword [rcx], 0");
+        emit(g, "je L%d", l);
+    }
+    emit(g, "call S%c%d", retain ? 'R' : 'X', mk - MK_STRUCT);
+    if (l >= 0) put_label(g, l);
+}
+
 static void call_retain(N *g, int mk) {
     if (!mk_rc(mk)) return;
     if (mk == MK_LIST || mk == MK_TXT) { /* inline: one more reference (clobbers rax, like a call); a txt's count is in its buffer */
@@ -810,11 +894,11 @@ static void call_retain(N *g, int mk) {
         emit(g, "mov rax, qword [rcx%s]", mk == MK_TXT ? "+16" : "");
         emit(g, "test rax, rax");
         emit(g, "jz L%d", l);
-        emit(g, "%sinc qword [rax]", lk(g));
+        emit_inc(g);
         put_label(g, l);
         return;
     }
-    if (mk >= MK_STRUCT) emit(g, "call SR%d", mk - MK_STRUCT);
+    if (mk >= MK_STRUCT) call_stub(g, mk, true);
     else emit(g, "call %s", mk == MK_LIST ? "msrn_list_retain" : mk == MK_DICT ? "msrn_dict_retain" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_retain" : mk == MK_TASK ? "msrn_task_retain" : "msrn_txt_retain");
 }
 static void call_release(N *g, int mk) {
@@ -831,7 +915,7 @@ static void call_release(N *g, int mk) {
         sb_printf(&g->cold, "L%d:\n    call %s\n    jmp L%d\n", last, release_name(g, mk), l);
         return;
     }
-    if (mk >= MK_STRUCT) emit(g, "call SX%d", mk - MK_STRUCT);
+    if (mk >= MK_STRUCT) call_stub(g, mk, false);
     else emit(g, "call %s", release_name(g, mk));
 }
 
@@ -4206,7 +4290,7 @@ static TV gen_list(N *g, Expr *e) {
                 else sb_printf(&g->kls, "    dq 0x%016llx\n", (unsigned long long)iv);
             }
             emit(g, "lea rax, [rel KL%d]", k);
-            emit(g, "%sinc qword [rax]", lk(g)); /* the temporary's own reference */
+            emit_inc(g); /* the temporary's own reference */
             emit(g, "mov qword %s, rax", temp_addr(g, t.k));
             return t;
         }
@@ -4326,6 +4410,21 @@ static void dict_put(N *g, Expr *dict_lvalue, Local *dict_local, Expr *key, Elem
     g->tmp -= pushed;
 }
 
+/* frames[i].get(k), k in frames[i]: a dict that is an element is looked up
+   where it is (no reference of its own). Only when the key runs no code, so
+   it can be computed first and nothing can change the list meanwhile. */
+static bool dict_in_place(N *g, Expr *dict, Expr *key, const char *fn) {
+    if (dict->kind != EX_INDEX || is_tuple_part(dict) || !is_elem_index(dict) || has_call(key) || has_call(dict)) return false;
+    int pushed = 0;
+    KeySrc k = key_src(g, key, &pushed);
+    elem_read_addr(g, dict);
+    emit(g, "mov rcx, rax");
+    key_to(g, &k, "rdx");
+    emit(g, "call %s", fn);
+    g->tmp -= pushed;
+    return true;
+}
+
 /* Builtins on a dict with an int or bool result (or none). */
 static bool gen_dict_builtin(N *g, Expr *e) {
     Expr *recv = e->as.call.receiver;
@@ -4333,6 +4432,7 @@ static bool gen_dict_builtin(N *g, Expr *e) {
     if (!recv || !is_dict(recv->type)) return false;
     switch (e->as.call.builtin) {
     case BI_CONTAINS: {
+        if (dict_in_place(g, recv, a0, "msrn_dict_contains")) return true;
         TV o = gen_dict(g, recv);
         int pushed = 0;
         KeySrc k = key_src(g, a0, &pushed);
@@ -4371,6 +4471,8 @@ static bool is_get_or(Expr *e) {
 
 /* rax = the value's address, or 0 when the key is missing */
 static void dict_find(N *g, Expr *get) {
+    Expr *recv = get->as.call.receiver, *key = get->as.call.args.items[0].value;
+    if (dict_in_place(g, recv, key, "msrn_dict_find")) return;
     TV o = gen_dict(g, get->as.call.receiver);
     int pushed = 0;
     KeySrc k = key_src(g, get->as.call.args.items[0].value, &pushed);
@@ -4419,6 +4521,7 @@ static TV gen_get_or(N *g, Expr *e) {
 /* `k in d`, d == e, d != e: rax = 0 or 1 */
 static void dict_compare(N *g, TokenKind op, Expr *l, Expr *r) {
     if (op == TOK_IN) {
+        if (dict_in_place(g, r, l, "msrn_dict_contains")) return;
         TV o = gen_dict(g, r);
         int pushed = 0;
         KeySrc k = key_src(g, l, &pushed);
@@ -4964,6 +5067,14 @@ static bool has_call(Expr *e) {
         for (int i = 0; i < e->as.interp.parts.len; i++)
             if (has_call(e->as.interp.parts.items[i].expr)) return true;
         return false;
+    case EX_CALL: /* built-ins that change nothing and print nothing read like names */
+        if (e->as.call.kind == CALL_BUILTIN && (e->as.call.builtin == BI_LEN || e->as.call.builtin == BI_ABS)) {
+            if (has_call(e->as.call.receiver)) return true;
+            for (int i = 0; i < e->as.call.args.len; i++)
+                if (has_call(e->as.call.args.items[i].value)) return true;
+            return false;
+        }
+        return true;
     default: return true;
     }
 }
@@ -6659,8 +6770,14 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         Home *h = &g->homes.items[i];
         bool kept = false; /* a kept parameter already holds its value */
         for (int k = 0; k < fn->params.len; k++) kept |= h->key == fn->params.items[k].local && fn->params.items[k].local->sink;
-        if (h->mk && !h->ptr && !kept)
-            for (int k = 0; k < mk_size(h->mk); k += 8) emit(g, "mov qword [rbp-%d], 0", h->off - k);
+        if (h->mk && !h->ptr && !kept) {
+            /* an enum whose variant 0 holds nothing counted is empty by its tag
+               alone (releasing looks at the tag first) */
+            SInfo *si = h->mk >= MK_STRUCT ? &sts.items[h->mk - MK_STRUCT] : NULL;
+            unsigned long long mask = si ? enum_rc_mask(si) : 0;
+            int size = mask && !(mask & 1) ? 8 : mk_size(h->mk);
+            for (int k = 0; k < size; k += 8) emit(g, "mov qword [rbp-%d], 0", h->off - k);
+        }
     }
     for (int i = 0; lam && i < lam->as.lambda.captures.len; i++) {
         Home *h = home_of(g, lam->as.lambda.captures.items[i]);
@@ -6722,15 +6839,29 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
             if (!h->mk || h->ptr || !mk_rc(h->mk)) continue;
             if (h->mk == MK_LIST) { /* inline unless it's the last reference */
                 int l = new_label(g), last = new_label(g);
-                if (g->threads)
-                    sb_printf(o, "    mov rax, qword [rbp-%d]\n    test rax, rax\n    jz L%d\n    cmp qword [rax], 1\n    je L%d\n    lock dec qword [rax]\n"
-                                 "    jnz L%d\n    mov qword [rax], 1\n    jmp L%d\nL%d:\n", h->off, l, last, l, last, l);
-                else
+                if (g->threads) { /* atomic only while another thread runs (out of line) */
+                    int c = new_label(g);
+                    sb_printf(o, "    mov rax, qword [rbp-%d]\n    test rax, rax\n    jz L%d\n    cmp qword [rax], 1\n    je L%d\n"
+                                 "    cmp dword [rel msr_mt], 0\n    jne L%d\n    dec qword [rax]\nL%d:\n", h->off, l, last, c, l);
+                    sb_printf(&g->cold, "L%d:\n    lock dec qword [rax]\n    jnz L%d\n    mov qword [rax], 1\n    jmp L%d\n", c, l, last);
+                } else
                     sb_printf(o, "    mov rax, qword [rbp-%d]\n    test rax, rax\n    jz L%d\n    cmp qword [rax], 1\n    je L%d\n    dec qword [rax]\nL%d:\n",
                               h->off, l, last, l);
                 sb_printf(&g->cold, "L%d:\n    lea rcx, [rbp-%d]\n    call msrn_list_release\n    jmp L%d\n", last, h->off, l);
             } else {
+                /* an enum holding a variant with nothing counted (or an empty optional) skips the call */
+                SInfo *si = h->mk >= MK_STRUCT ? &sts.items[h->mk - MK_STRUCT] : NULL;
+                unsigned long long mask = si ? enum_rc_mask(si) : 0;
+                int l = -1;
+                if (mask) {
+                    l = new_label(g);
+                    sb_printf(o, "    mov rax, qword [rbp-%d]\n    mov rdx, 0x%llx\n    bt rdx, rax\n    jnc L%d\n", h->off, mask, l);
+                } else if (si && si->form == FORM_OPT) {
+                    l = new_label(g);
+                    sb_printf(o, "    cmp qword [rbp-%d], 0\n    je L%d\n", h->off, l);
+                }
                 sb_printf(o, "    lea rcx, [rbp-%d]\n    call %s\n", h->off, release_name(g, h->mk));
+                if (l >= 0) sb_printf(o, "L%d:\n", l);
             }
         }
         sb_printf(o, "    mov rax, qword [rbp-%d]\n    movsd xmm0, qword [rbp-%d]\n", g->save_off, g->save_off - 8);
@@ -6821,7 +6952,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     int src = str_index(g, opts->source_name, (int)strlen(opts->source_name));
     StrBuf a = {0};
     sb_puts(&a, "; generated by messer (native backend, Windows x64)\ndefault rel\nbits 64\n\n");
-    if (g->threads) sb_puts(&a, "; messer: threads (link the threaded runtime)\nextern msrn_tls_slot\nextern msrn_task_retain\nextern msrn_task_release\n");
+    if (g->threads) sb_puts(&a, "; messer: threads (link the threaded runtime)\nextern msrn_tls_slot\nextern msr_mt\nextern msrn_task_retain\nextern msrn_task_release\n");
     for (size_t i = 0; i < sizeof RUNTIME_FNS / sizeof *RUNTIME_FNS; i++) {
         if (g->threads && (!strcmp(RUNTIME_FNS[i], "msrn_err") || !strcmp(RUNTIME_FNS[i], "msrn_failing"))) continue; /* per thread: no symbols */
         sb_printf(&a, "extern %s\n", RUNTIME_FNS[i]);
@@ -6864,7 +6995,9 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
             if (pos < 4) sb_printf(&a, "    mov rcx, qword [rbp-%d]\n", 8 * (pos + 1));
             else sb_printf(&a, "    mov rcx, qword [rbp+%d]\n", 16 + 8 * pos);
             if (mk == MK_LIST || mk == MK_TXT) {
-                sb_printf(&a, "    mov rax, qword [rcx%s]\n    test rax, rax\n    jz .k%d\n    %sinc qword [rax]\n.k%d:\n", mk == MK_TXT ? "+16" : "", k, g->threads ? "lock " : "", k);
+                sb_printf(&a, "    mov rax, qword [rcx%s]\n    test rax, rax\n    jz .k%d\n", mk == MK_TXT ? "+16" : "", k);
+                txt_inc(&a, g->threads, k);
+                sb_printf(&a, ".k%d:\n", k);
             } else if (mk >= MK_STRUCT) {
                 sb_printf(&a, "    call SR%d\n", mk - MK_STRUCT);
             } else {
@@ -6898,11 +7031,12 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
             }
         }
         if (nrc == 1 && ek == EK_LIST) {
-            sb_printf(&a, "\nSR%d:\n    mov rax, qword [rcx+%d]\n    test rax, rax\n    jz .n\n    %sinc qword [rax]\n.n:\n    ret\n", i, off,
-                      g->threads ? "lock " : "");
-            sb_printf(&a, "SX%d:\n    mov rax, qword [rcx+%d]\n    test rax, rax\n    jz .n\n    cmp qword [rax], 1\n    je .last\n"
-                          "    %sdec qword [rax]\n%s.n:\n    ret\n.last:\n    add rcx, %d\n    jmp msrn_list_release\n", i, off,
-                      g->threads ? "lock " : "", g->threads ? "    jnz .n\n    mov qword [rax], 1\n    jmp .last\n" : "", off);
+            sb_printf(&a, "\nSR%d:\n    mov rax, qword [rcx+%d]\n    test rax, rax\n    jz .n\n", i, off);
+            txt_inc(&a, g->threads, 0);
+            sb_puts(&a, ".n:\n    ret\n");
+            sb_printf(&a, "SX%d:\n    mov rax, qword [rcx+%d]\n    test rax, rax\n    jz .n\n    cmp qword [rax], 1\n    je .last\n", i, off);
+            txt_dec(&a, g->threads, 0, ".last", -1);
+            sb_printf(&a, ".n:\n    ret\n.last:\n    add rcx, %d\n    jmp msrn_list_release\n", off);
         } else if (nrc == 1 && ek < EK_STRUCT) {
             int mk = ek_mk(ek);
             const char *rn = mk == MK_DICT ? "msrn_dict_retain" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_retain" : "msrn_txt_retain";

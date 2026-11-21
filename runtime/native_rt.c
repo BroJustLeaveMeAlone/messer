@@ -12,6 +12,7 @@ static const char *msrn_source = "<program>";
 static void msrn_thread_init(void); /* each thread: its own error slot, found by generated code */
 static void msrn_threads_start(void);
 #define MSR_THREAD_INIT() msrn_thread_init()
+#define MSR_MT_LINK /* msr_mt: the generated code checks it before counting atomically */
 #endif
 #include "messer_rt.h"
 

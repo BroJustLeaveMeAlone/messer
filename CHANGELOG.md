@@ -5,6 +5,16 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Speed round against the hand-written C interpreter (16× workload, CPU
+  time; C 563 ms): C backend 1,203 → ~960 ms (2.1× → 1.7×), native
+  1,797 → 1,250 ms (3.2× → 2.2×). `try f()` hands its result on without
+  repacking it, `return try f()` returns the result whole, enum counting
+  tests the tag before calling out (both backends; native also zeroes only
+  the tag of such slots on entry), dict `get` is inlined, and native looks
+  up `frames[i].get(k)` in place. Counts in a program that spawns are atomic
+  only while another thread runs: its single-threaded parts cost 2-4% more
+  instead of 16%. Tried and dropped: passing wide read-only parameters by
+  address (3% slower).
 - Threads: `t = spawn f(args)` runs f on a thread of its own and `t.wait()`
   gives its result (an error arrives there too). Values are copies, so
   threads can't race on anything; big data is shared between threads, not

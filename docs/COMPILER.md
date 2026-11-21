@@ -499,7 +499,15 @@ lambda uses it, or a given line keeps it (so it couldn't go on the stack).
     `max`, `contains`, `starts_with`, `ends_with` and `get` (they change
     nothing and can't panic).
 12. `try f()` passed on owned (`gen_owned`) moves the value out of the
-    call's result instead of retaining it. `for i, x in enumerate(xs)` (xs a
+    call's result instead of retaining it. `EX_TRY` takes the call's result
+    temporary off the release list: on failure its error moves out (no
+    retain, no release of the result), on success `(r).val` becomes the
+    statement's temporary. `return try f()` whose result type is the
+    function's returns f's result whole (`ST_RETURN`). A managed enum where
+    only some variants hold counted data gets `__retain` / `__release` as
+    inline tag tests (`enum_rc_mask`) calling `__retain_slow` /
+    `__release_slow`; result retain/release are inline; a dict's `get` is
+    always inlined (the optional is built in place). `for i, x in enumerate(xs)` (xs a
     list variable or field; checker `check_for`) loops over xs and sets
     `for_.index` from the loop's counter, with no list of pairs.
 
@@ -535,7 +543,10 @@ frees.
   `msr_taskp` (a counted pointer). `wait` joins and retains a copy of the
   result.
 - Runtime (`MSR_THREADS`): `MSR_RC_INC` / `MSR_RC_ADD` / `MSR_RC_DROP` /
-  `MSR_RC_DROPN` are atomic (a count of 1 is still freed without a write),
+  `MSR_RC_DROPN` are atomic while another thread runs (`msr_mt` counts the
+  started threads that haven't finished: up before `msr_task_start`
+  creates the thread, down as the thread's last step; at 0 the counts are
+  plain), and a count of 1 is still freed without a write;
   `MSR_LIVE` too; `MSR_TLS` makes regions, chunk pools, a C call's error and
   the random state per thread; `MSR_SET_LAST` writes a dict's lookup cache
   only while unshared; the hash seed is made in `msr_rt_init`. Generated
@@ -553,8 +564,10 @@ frees.
   then `fail_check`s like any failing call. In a program that spawns
   (`g->threads`; the assembly says `; messer: threads`, and the compiler
   then links `native_rt_mt*.o`, built with `MSR_THREADS`): inline counts
-  use `lock inc` / `lock dec` (a decrement that reaches 0 sets the count
-  back to 1 and takes the freeing path), and the error state is per thread,
+  test `msr_mt` (the runtime's count of running threads) and use `lock inc` /
+  `lock dec` out of line only when it isn't 0 (`emit_inc`, `dec_or_last`,
+  `txt_inc` / `txt_dec` in stubs; a locked decrement that reaches 0 sets the
+  count back to 1 and takes the freeing path), and the error state is per thread,
   found at `gs:[0x1480 + 8 * msrn_tls_slot]` (a Windows TLS slot each thread
   points at its own `{failing, err}` block).
 
@@ -759,7 +772,13 @@ handle yet (`u8`, an optional...) makes the whole struct unsupported.
   structs included (`msrn_val_*`, `msrn_put_val`). Two stubs per struct,
   `SR<i>` / `SX<i>`, load the descriptor and jump to the runtime, so generated
   code retains or releases any managed value with `rcx` = its address. A
-  struct of plain numbers needs no stubs and no calls at all.
+  struct of plain numbers needs no stubs and no calls at all. For an enum
+  where only some variants hold counted data (`enum_rc_mask`), call sites
+  and the epilogue test the tag (`bt` against the mask) and skip the call,
+  the stub returns before making a frame, and a home of it starts with only
+  its tag zeroed when variant 0 holds nothing counted; an optional skips
+  the call when empty. `frames[i].get(k)` and `k in frames[i]` look the
+  dict up where it is when the key runs no code (`dict_in_place`).
 - **Fields.** `field_root` follows a chain like `a.b.c` (or a field of self
   named alone) to the value it starts from and the total offset. Rooted at a
   local, the field is read in place: an int or float field of a struct local

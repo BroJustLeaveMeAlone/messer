@@ -49,11 +49,21 @@ static int64_t msr_live_bufs; /* live text buffers, for the leak check */
    caller frees). A count of 1 means nobody else holds it, so no other
    thread can be changing it. */
 #ifdef MSR_THREADS
+/* Counts are atomic only while a second thread is running: msr_mt counts
+   the started threads that haven't finished. It goes up before a thread
+   starts (so the new thread and its starter both see it) and down as the
+   thread's last step, after every count change it made; a thread that sees
+   0 is the only one, and its plain changes can't race with anything. */
+#ifndef MSR_MT_LINK
+#define MSR_MT_LINK static /* the native runtime makes it visible to the generated code */
+#endif
+MSR_MT_LINK int msr_mt;
+#define MSR_MT() __builtin_expect(__atomic_load_n(&msr_mt, __ATOMIC_ACQUIRE) != 0, 0)
 #define MSR_TLS _Thread_local
-#define MSR_RC_INC(x) ((void)__atomic_add_fetch(&(x), 1, __ATOMIC_RELAXED))
-#define MSR_RC_ADD(x, n) ((void)__atomic_add_fetch(&(x), (n), __ATOMIC_RELAXED))
-#define MSR_RC_DROP(x) ((x) == 1 || __atomic_sub_fetch(&(x), 1, __ATOMIC_ACQ_REL) == 0)
-#define MSR_RC_DROPN(x, n) ((x) == (n) || __atomic_sub_fetch(&(x), (n), __ATOMIC_ACQ_REL) == 0)
+#define MSR_RC_INC(x) (MSR_MT() ? (void)__atomic_add_fetch(&(x), 1, __ATOMIC_RELAXED) : (void)((x)++))
+#define MSR_RC_ADD(x, n) (MSR_MT() ? (void)__atomic_add_fetch(&(x), (n), __ATOMIC_RELAXED) : (void)((x) += (n)))
+#define MSR_RC_DROP(x) ((x) == 1 || (MSR_MT() ? __atomic_sub_fetch(&(x), 1, __ATOMIC_ACQ_REL) == 0 : ((x)--, 0)))
+#define MSR_RC_DROPN(x, n) ((x) == (n) || (MSR_MT() ? __atomic_sub_fetch(&(x), (n), __ATOMIC_ACQ_REL) == 0 : ((x) -= (n), 0)))
 #define MSR_LIVE(d) ((void)__atomic_add_fetch(&msr_live_bufs, (d), __ATOMIC_RELAXED))
 #define MSR_SET_LAST(b, x) ((b)->rc == 1 ? ((b)->last = (x)) : (x)) /* a dict's lookup cache: only while unshared */
 #else
@@ -1442,9 +1452,11 @@ static unsigned long __stdcall msr_task_main(void *p) {
     MSR_THREAD_INIT();
     msr_task *t = p;
     t->run(t);
+    __atomic_sub_fetch(&msr_mt, 1, __ATOMIC_RELEASE); /* the last thing this thread does with values */
     return 0;
 }
 MSR_FN void msr_task_start(msr_task *t) {
+    __atomic_add_fetch(&msr_mt, 1, __ATOMIC_SEQ_CST);
     t->thread = CreateThread(NULL, (size_t)8 << 20, msr_task_main, t, 0x00010000 /* the size reserves the stack */, NULL);
     if (!t->thread) msr_panic("can't start a thread", 0);
 }
@@ -1455,9 +1467,11 @@ static void *msr_task_main(void *p) {
     MSR_THREAD_INIT();
     msr_task *t = p;
     t->run(t);
+    __atomic_sub_fetch(&msr_mt, 1, __ATOMIC_RELEASE);
     return NULL;
 }
 MSR_FN void msr_task_start(msr_task *t) {
+    __atomic_add_fetch(&msr_mt, 1, __ATOMIC_SEQ_CST);
     pthread_attr_t a;
     pthread_attr_init(&a);
     pthread_attr_setstacksize(&a, (size_t)8 << 20);

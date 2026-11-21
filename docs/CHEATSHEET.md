@@ -686,9 +686,10 @@ for t in parts:
 - `spawn` takes a call of a named function (not a method, a function value
   or a C function), without `var` arguments, and can't be used in `with
   arena` or a `defer`.
-- A program that spawns makes its reference counts atomic and keeps the
-  runtime's memory regions per thread; its single-threaded parts run about
-  15% slower. Programs without `spawn` pay nothing.
+- A program that spawns keeps the runtime's memory regions per thread and
+  makes its reference counts atomic while another thread is running; its
+  parts where only one thread runs are about 2-4% slower. Programs without
+  `spawn` pay nothing.
 
 ## 16. Modules
 

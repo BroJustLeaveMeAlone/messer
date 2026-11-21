@@ -4587,7 +4587,7 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     for (int i = 0; i < option_type_count(); i++)
         if (option_type_at(i)->elem == vt) ot = option_type_at(i);
     if (ot) {
-        emit(g, "static %s %s__get(%s d, %s k) {", ctype(g, ot), D, D, K);
+        emit(g, "static inline __attribute__((always_inline)) %s %s__get(%s d, %s k) {", ctype(g, ot), D, D, K); /* the optional is built in place */
         emit(g, "    int64_t x = %s__find(d, k);", D);
         emit(g, "    if (x < 0) return (%s){0};", ctype(g, ot));
         emit(g, "    return (%s){ true, d.b->e[x].val };", ctype(g, ot));

@@ -179,6 +179,24 @@ machine varies too much):
 | before | 109 ms | 250 ms (2.3×) | 438 ms (4.0×) |
 | one allocation per dict, smaller results, borrowed lookups, native by address | 109 ms | 188 ms (1.7×) | 297 ms (2.7×) |
 
+A 16× longer run (the timer here ticks every 15.6 ms), CPU time, best of 5:
+
+| | C (`-O2`) | Messer C backend | Messer `--native` |
+|---|---:|---:|---:|
+| before | 563 ms | 1,203 ms (2.1×) | 1,797 ms (3.2×) |
+| `try` hands results on, `return try f()` whole, inline enum counting | 563 ms | 1,030 ms | 1,797 ms |
+| native: enum tag tested before calling, at exits too | 563 ms | | 1,469 ms |
+| native: slots of such enums start with only the tag zeroed | 563 ms | | 1,297 ms |
+| dict `get` inlined (C); `frames[i].get(k)` in place (native) | 563 ms | ~960 ms (1.7×) | 1,250 ms (2.2×) |
+
+Tried and dropped: passing read-only text, enum and optional parameters by
+address (3% slower: gcc reloads through the pointer).
+
+Programs that spawn, run single-threaded: atomic counts only while a second
+thread runs took the cost from 16% to 1-3% (C) and 4% (native). Four 4×
+programs at once: 368 ms (C backend), 481 ms (native), against 682 ms for
+the C version run 4 times.
+
 With threads (`tiny_par.msr`), 4 programs at once take 336 ms of wall time,
 against 1,068 ms for Messer one after another and 595 ms for the C version
 run 4 times.
