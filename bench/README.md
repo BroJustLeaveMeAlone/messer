@@ -170,6 +170,19 @@ builds, best of 5-7:
 | matches in place, fixed names, enumerate, `try` hands its value on | 105 ms | 232 ms | 1.25 M |
 | native: retain/release per type, places by address | 105 ms | ~240 ms (−23% on a 4× longer run) | 1.25 M |
 
+Against a hand-written C version of the same interpreter
+(`examples/tiny/tiny_ref.c`), CPU time on a 4× longer run (wall time on this
+machine varies too much):
+
+| | C (`-O2`) | Messer C backend | Messer `--native` |
+|---|---:|---:|---:|
+| before | 109 ms | 250 ms (2.3×) | 438 ms (4.0×) |
+| one allocation per dict, smaller results, borrowed lookups, native by address | 109 ms | 188 ms (1.7×) | 297 ms (2.7×) |
+
+With threads (`tiny_par.msr`), 4 programs at once take 336 ms of wall time,
+against 1,068 ms for Messer one after another and 595 ms for the C version
+run 4 times.
+
 What's left of the count changes is real sharing (a variable's value read
 into an expression, keys stored in new scopes). Native's remaining gap is
 the optimizer it doesn't have yet (no inlining; `match` and method calls

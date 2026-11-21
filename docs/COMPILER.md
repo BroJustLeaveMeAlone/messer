@@ -518,6 +518,31 @@ counting once, and frees counted apart (§8): binarytrees 0 changes (7.4 M
 frees), strbuild 6, the test programs 173 thousand changes and 245 thousand
 frees.
 
+## 7a1. Threads (`spawn`, `wait()`)
+
+- Checker: `EX_SPAWN` takes a `CALL_FN` of a non-extern function without
+  var arguments; its type is `task_of(R)` (`TY_TASK`, R = the call's type,
+  possibly `R!` or void). It spoils every enclosing loop region, is refused
+  in arenas and defers, and sets `Module.uses_threads`. `t.wait()` is
+  `BI_WAIT`, typed R, so an `R!` must be handled like any failing call. A
+  `spawn` statement on its own is an error.
+- C backend: the program gets `#define MSR_THREADS 1` before the runtime.
+  Per R, `task_struct` emits `TK_<R> { msr_task h; R res; }` and its drop;
+  per site, `gen_spawn` emits `SP<n> { TK k; args... }` and `SP<n>__run`
+  (calls the function, stores the result, releases the arguments that
+  aren't kept parameters), then at the site allocates the block, stores
+  the arguments owned, and `msr_task_start`s it. A task value is
+  `msr_taskp` (a counted pointer). `wait` joins and retains a copy of the
+  result.
+- Runtime (`MSR_THREADS`): `MSR_RC_INC` / `MSR_RC_ADD` / `MSR_RC_DROP` /
+  `MSR_RC_DROPN` are atomic (a count of 1 is still freed without a write),
+  `MSR_LIVE` too; `MSR_TLS` makes regions, chunk pools, a C call's error and
+  the random state per thread; `MSR_SET_LAST` writes a dict's lookup cache
+  only while unshared; the hash seed is made in `msr_rt_init`. Generated
+  helpers always go through these macros (plain when not threaded);
+  copy on write releases the old buffer through the type's release.
+- Native: `spawn` and task types are refused ("can't compile ... yet").
+
 ## 7a0. Regions for loops (inferred)
 
 - Checker: every `for`/`while` body (not the hidden loops of comprehensions)

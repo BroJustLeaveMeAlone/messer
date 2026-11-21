@@ -657,6 +657,40 @@ c = Shape(Circle(3.0))                              # or explicitly
 
 ---
 
+## 15b. Threads — `spawn` and `wait()`
+
+```msr
+fn count_primes(lo: int, hi: int) -> int:
+    ...
+
+var parts: list[task[int]] = []
+for k in 0..4:
+    parts.append(spawn count_primes(k * 5000, (k + 1) * 5000))   # 4 threads
+var total = 0
+for t in parts:
+    total += t.wait()                     # waits for that thread, gives its result
+```
+
+- `spawn f(args)` runs a function of yours on a new thread and gives a
+  `task[R]` right away (R is f's return type). `t.wait()` waits for it and
+  gives the result; waiting again gives the same result.
+- If `f` can fail (`-> R!`), the error arrives with `wait()`: handle it
+  with `try t.wait()` or `t.wait() except e: ...`.
+- **No data races, nothing to lock:** values are copies, so a thread can't
+  change anything another thread sees. Passing a big list to several
+  threads doesn't copy it; they all read the same one, and a thread that
+  changes its copy gets its own first.
+- A task is waited for, at the latest, when the last variable holding it
+  goes away, so no thread is left running behind your back. A `spawn` on
+  its own line is an error (keep the task and wait for it).
+- `spawn` takes a call of a named function (not a method, a function value
+  or a C function), without `var` arguments, and can't be used in `with
+  arena` or a `defer`.
+- A program that spawns makes its reference counts atomic and keeps the
+  runtime's memory regions per thread; its single-threaded parts run about
+  15% slower. Programs without `spawn` pay nothing.
+- The native backend doesn't compile `spawn` yet.
+
 ## 16. Modules
 
 ```msr
@@ -1123,7 +1157,7 @@ The C backend stays the default.
 ## 21. Keywords
 
 `and as break const continue defer elif else enum except extern false fn for from if
-import in interface match none not or pass raise return struct true try unsafe
+import in interface match none not or pass raise return spawn struct true try unsafe
 var while with`
 
 (`with` is used by `with arena`; `unsafe:` opens an unsafe block, §20a.)

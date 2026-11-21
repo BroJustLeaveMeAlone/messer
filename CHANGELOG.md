@@ -5,6 +5,21 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Threads: `t = spawn f(args)` runs f on a thread of its own and `t.wait()`
+  gives its result (an error arrives there too). Values are copies, so
+  threads can't race on anything; big data is shared between threads, not
+  copied. Programs that spawn count references atomically (about 15% on
+  their single-threaded parts); others pay nothing. C backend only for now.
+  New test `threads.msr`; `examples/tiny/tiny_par.msr` runs several tiny
+  programs at once (4 at once: 336 ms, against 595 ms for the hand-written
+  C version run 4 times).
+- A hand-written C version of the tiny interpreter (`tiny_ref.c`) as the
+  baseline. Messer's C backend went from 2.3× to 1.7× its CPU time and
+  native from 4.0× to 2.7×: one allocation per new dict, results that
+  share the space of their value and error, borrowed dict lookups, native
+  arguments by address and packed temporaries, and the interpreter passing
+  arguments straight into the new scope. `MESSER_PROFILE=1` works for both
+  backends.
 - A real program: `examples/tiny`, an interpreter for a small scripting
   language (lexer, parser, evaluator), part of `mingw32-make test` on both
   backends. Writing it found and fixed:

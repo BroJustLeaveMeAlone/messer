@@ -138,7 +138,9 @@ than Python**.
 
 [examples/tiny](examples/tiny) is an interpreter for a small scripting
 language (functions, recursion, lists, text), about 700 lines of Messer in
-four modules. It runs as part of the tests on both backends:
+four modules, with a hand-written C version beside it as the baseline. It runs
+as part of the tests on both backends, and `tiny_par.msr` runs several programs
+at once with threads (`spawn` / `wait()`):
 
 ```
 messer run examples/tiny/tiny.msr -- examples/tiny/bench.tiny
