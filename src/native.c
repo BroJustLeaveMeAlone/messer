@@ -74,6 +74,8 @@ typedef struct {
     double weight;
     int reg; /* -1: a stack slot */
     int off; /* the slot: [rbp - off] */
+    bool bits; /* own.c's borrowed x = d.get(k): the optional holds a copy of the value without a
+                  reference of its own (made on the spot, never released) */
 } Home;
 
 /* Managed values: txt, lists and structs (MK_STRUCT + the struct's number).
@@ -3862,6 +3864,34 @@ static void store_address(N *g, Home *h, Expr *place) {
     emit(g, "mov qword [rbp-%d], rax", h->off);
 }
 
+/* d.get(k) with one argument, on a dict */
+static bool is_dict_get(Expr *e) {
+    return e && e->kind == EX_CALL && e->as.call.kind == CALL_BUILTIN && e->as.call.builtin == BI_GET && e->as.call.receiver &&
+           is_dict(e->as.call.receiver->type) && e->as.call.args.len == 1;
+}
+
+static void dict_find(N *g, Expr *get);
+/* x = d.get(k), borrowed (own.c): nothing writes d while x is in use, so x's
+   optional copies the value's bytes without counting them (h->bits). */
+static bool store_bits(N *g, Local *l, Expr *init) {
+    Home *h = l ? home_of(g, l) : NULL;
+    if (!h || !h->bits) return false;
+    int none = new_label(g), done = new_label(g), vsize = mk_size(h->mk) - 8;
+    dict_find(g, init);
+    emit(g, "test rax, rax");
+    emit(g, "jz L%d", none);
+    for (int k = 0; k < vsize; k += 8) {
+        emit(g, "mov r11, qword [rax+%d]", k);
+        emit(g, "mov qword [rbp-%d], r11", h->off - 8 - k);
+    }
+    emit(g, "mov qword [rbp-%d], 1", h->off);
+    emit(g, "jmp L%d", done);
+    put_label(g, none);
+    emit(g, "mov qword [rbp-%d], 0", h->off);
+    put_label(g, done);
+    return true;
+}
+
 /* var l = place, taken out (own.c: l->take): the value moves into l's home
    and its place is left empty until l is put back, so changing l doesn't
    copy it. For d.get(k) ?? <empty>, a missing key gives the default. */
@@ -4773,12 +4803,7 @@ static TV gen_safe_field(N *g, Expr *e) {
     return t;
 }
 
-/* d.get(k) as an optional value */
-static bool is_dict_get(Expr *e) {
-    return e->kind == EX_CALL && e->as.call.kind == CALL_BUILTIN && e->as.call.builtin == BI_GET && e->as.call.receiver &&
-           is_dict(e->as.call.receiver->type) && e->as.call.args.len == 1;
-}
-static void dict_find(N *g, Expr *get);
+/* d.get(k) as an optional value (is_dict_get: above) */
 static TV gen_dict_get(N *g, Expr *e) {
     TV t = new_temp(g, mkind(e->type));
     int skip = new_label(g);
@@ -5101,6 +5126,7 @@ static void gen_assign(N *g, Stmt *s) {
         store_address(g, bh, v);
         return;
     }
+    if (store_bits(g, s->as.assign.declares, v)) return;
     if (store_taken(g, s->as.assign.declares, v)) return;
     int lfo = elem_kind(t->type) == EK_INT || elem_kind(t->type) == EK_U64 || elem_kind(t->type) == EK_FLOAT ? local_field_off(g, t) : 0;
     if (lfo) { /* p.x = v for a struct local: its slot works like a variable's */
@@ -5330,7 +5356,7 @@ static struct NRegion *region_of(N *g, Stmt *loop) {
 static void region_leave(N *g, struct NRegion *r) {
     for (int k = 0; k < r->keys.len; k++) {
         Home *h = home_of(g, r->keys.items[k]);
-        if (!h || !h->mk || h->ptr || !mk_rc(h->mk)) continue;
+        if (!h || !h->mk || h->ptr || h->bits || !mk_rc(h->mk)) continue;
         emit(g, "lea rcx, [rbp-%d]", h->off);
         call_release(g, h->mk);
         for (int b = 0; b < mk_size(h->mk); b += 8) emit(g, "mov qword [rbp-%d], 0", h->off - b);
@@ -5862,6 +5888,7 @@ static void gen_stmt_inner(N *g, Stmt *s) {
             store_address(g, bh, s->as.let.init);
             return;
         }
+        if (store_bits(g, s->as.let.local, s->as.let.init)) return;
         if (store_taken(g, s->as.let.local, s->as.let.init)) return;
         Home *h = need_home(g, s->as.let.local, s->line);
         if (h) store(g, h, s->as.let.init);
@@ -6482,6 +6509,9 @@ static bool fn_quiet(FnDecl *fn) {
 static void scan_borrow(N *g, Local *l, Expr *init) {
     Home *h = home_of(g, l);
     if (l->borrowed && h && h->mk && read_place_ok(g, init, 0)) h->ptr = true;
+    else if (l->borrowed && h && h->mk >= MK_STRUCT && sts.items[h->mk - MK_STRUCT].form == FORM_OPT &&
+             sts.items[h->mk - MK_STRUCT].managed && is_dict_get(init))
+        h->bits = true;
 }
 
 static void scan_body(N *g, Stmt *loop, Block *b) {
@@ -6770,7 +6800,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         Home *h = &g->homes.items[i];
         bool kept = false; /* a kept parameter already holds its value */
         for (int k = 0; k < fn->params.len; k++) kept |= h->key == fn->params.items[k].local && fn->params.items[k].local->sink;
-        if (h->mk && !h->ptr && !kept) {
+        if (h->mk && !h->ptr && !h->bits && !kept) {
             /* an enum whose variant 0 holds nothing counted is empty by its tag
                alone (releasing looks at the tag first) */
             SInfo *si = h->mk >= MK_STRUCT ? &sts.items[h->mk - MK_STRUCT] : NULL;
@@ -6836,7 +6866,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         sb_printf(o, "    mov qword [rbp-%d], rax\n    movsd qword [rbp-%d], xmm0\n", g->save_off, g->save_off - 8);
         for (int i = 0; i < nh; i++) {
             Home *h = &g->homes.items[i];
-            if (!h->mk || h->ptr || !mk_rc(h->mk)) continue;
+            if (!h->mk || h->ptr || h->bits || !mk_rc(h->mk)) continue;
             if (h->mk == MK_LIST) { /* inline unless it's the last reference */
                 int l = new_label(g), last = new_label(g);
                 if (g->threads) { /* atomic only while another thread runs (out of line) */

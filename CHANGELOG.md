@@ -14,7 +14,9 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   up `frames[i].get(k)` in place. Counts in a program that spawns are atomic
   only while another thread runs: its single-threaded parts cost 2-4% more
   instead of 16%. Tried and dropped: passing wide read-only parameters by
-  address (3% slower).
+  address (3% slower). Then native: a borrowed `x = d.get(k)` copies the
+  value without counting it (1,242 → 1,164 ms, 2.1× C); new test
+  `borrowed_get.msr`.
 - Threads: `t = spawn f(args)` runs f on a thread of its own and `t.wait()`
   gives its result (an error arrives there too). Values are copies, so
   threads can't race on anything; big data is shared between threads, not

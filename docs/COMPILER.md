@@ -778,7 +778,11 @@ handle yet (`u8`, an optional...) makes the whole struct unsupported.
   the stub returns before making a frame, and a home of it starts with only
   its tag zeroed when variant 0 holds nothing counted; an optional skips
   the call when empty. `frames[i].get(k)` and `k in frames[i]` look the
-  dict up where it is when the key runs no code (`dict_in_place`).
+  dict up where it is when the key runs no code (`dict_in_place`). A
+  borrowed `x = d.get(k)` (own.c) of counted values gets a `bits` home:
+  `store_bits` copies the found value's bytes into the optional without a
+  count, and the home is never zeroed, released or emptied by a region (a
+  copy out of it, like `return x`, retains as usual).
 - **Fields.** `field_root` follows a chain like `a.b.c` (or a field of self
   named alone) to the value it starts from and the total offset. Rooted at a
   local, the field is read in place: an int or float field of a struct local

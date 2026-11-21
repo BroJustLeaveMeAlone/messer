@@ -1,0 +1,57 @@
+# x = d.get(k) that nothing changes while x is in use reads the value in
+# place (no reference of its own): text, lists and enums, found or not, in a
+# loop, inside a list of dicts, returned and stored.
+
+enum Val:
+    Num(v: float)
+    Str(s: txt)
+    Items(xs: list[txt])
+    Nil
+
+fn find(scopes: list[dict[txt, Val]], name: txt) -> Val:
+    if len(scopes) > 0:
+        v = scopes[len(scopes) - 1].get(name)
+        if v:
+            return v
+    return Val.Nil
+
+fn show(v: Val) -> txt:
+    match v:
+        Num(x): return "num {x}"
+        Str(s): return "str {s}"
+        Items(xs): return "items {xs}"
+        Nil: return "nil"
+
+var scopes: list[dict[txt, Val]] = [{}]
+scopes[0]["a"] = Val.Num(1.5)
+scopes[0]["b"] = Val.Str("bee" + "!")
+scopes[0]["c"] = Val.Items(["x", "y"])
+for name in ["a", "b", "c", "zz"]:
+    print(name, show(find(scopes, name)))
+
+names: dict[txt, txt] = {"k": "v" + "1"}
+var kept: list[txt] = []
+for i in 0..3:
+    t = names.get("k")
+    if t:
+        kept.append(t)
+    u = names.get("missing")
+    if not u:
+        kept.append("none{i}")
+print(kept, names)
+
+lists: dict[int, list[int]] = {1: [1, 2], 2: [3]}
+var total = 0
+for k in 1..4:
+    xs = lists.get(k)
+    if xs:
+        for x in xs:
+            total += x
+print(total, lists)
+
+# expect: a num 1.5
+# expect: b str bee!
+# expect: c items ["x", "y"]
+# expect: zz nil
+# expect: ["v1", "none0", "v1", "none1", "v1", "none2"] {"k": "v1"}
+# expect: 6 {1: [1, 2], 2: [3]}

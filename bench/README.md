@@ -188,6 +188,7 @@ A 16× longer run (the timer here ticks every 15.6 ms), CPU time, best of 5:
 | native: enum tag tested before calling, at exits too | 563 ms | | 1,469 ms |
 | native: slots of such enums start with only the tag zeroed | 563 ms | | 1,297 ms |
 | dict `get` inlined (C); `frames[i].get(k)` in place (native) | 563 ms | ~960 ms (1.7×) | 1,250 ms (2.2×) |
+| native: a borrowed `x = d.get(k)` holds the value without a count | 563 ms | | 1,164 ms (2.1×) |
 
 Tried and dropped: passing read-only text, enum and optional parameters by
 address (3% slower: gcc reloads through the pointer).
