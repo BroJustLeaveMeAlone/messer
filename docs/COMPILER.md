@@ -170,7 +170,7 @@ order), prototypes, per-type helpers, functions, constant setup, and `main`.
 | field `hp` | `m_hp` |
 | enum `Shape` | `E_Shape` (`tag` + union) |
 | `list[int]`, `dict[txt, int]` | `L_i64`, `D_txt__i64` |
-| `int?`, `int!` | `O_i64`, `R_i64` |
+| `int?`, `int!` | `O_i64`, `R_i64` (a function that can fail and is called by name returns `int64_t`; see below) |
 | interface `Shape` | `I_Shape` (`box` + `vt`) |
 | temporaries | `_t1`, `_t2`... |
 
@@ -1146,6 +1146,21 @@ both backends, in debug and release.
 
 ## 8. Runtime (`runtime/messer_rt.h`)
 
+- Failures (C backend): a function that can fail (`T!`) and is called by
+  name (`flagged`: not a lambda or a C function) returns `T` (`void` for
+  `!`); `raise` and a passed-on failure (`gen_fail`) run the cleanup and
+  deferred blocks, then `msr_fail(err)` and `return (T){0}`. The caller
+  checks `MSR_FAILING()` after the call: `try` takes the error
+  (`msr_take_err`) and fails in turn, `except` takes it into its name (or
+  releases it). `return try f()` with the same type returns f's value with
+  the error left in the block (not when a deferred block is pending). The
+  block (`msr_errblk {failing, err}`) is `msr_eb` without threads; with
+  threads on Windows each thread's own, found through a TLS slot read
+  from the TEB (`gs:[0x1480 + 8 * slot]`, `msr_eb_get`), set up by
+  `msr_eb_init` / `MSR_THREAD_INIT`; elsewhere a `__thread` block. Results
+  (`R_T`) remain the values of lambdas, C functions, function values,
+  interface methods and tasks: `thunk__` wrappers, vtable thunks, spawn's
+  `SP<n>__run` and `main` build one from the flag (`flag_to_result`).
 - Memory: `msr_alloc` gives every block a 16-byte header `{size,
   in_region}`. Region blocks (`in_region` 1) come from the open region's
   chunks. Other blocks of at most 512 bytes (header included) belong to a

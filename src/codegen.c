@@ -605,12 +605,39 @@ static void scope_pop(Gen *g, bool emit_releases) {
 
 /* Leave the function with an error: free every pending temporary and every
    variable, then return the failure (or, in main, print it and exit). */
+/* Functions that can fail (T!) and are called by name return T; a failure
+   puts the error in the thread's error block (msr_fail) and the caller checks
+   MSR_FAILING() right after the call. Lambdas, C functions and calls through
+   function values or interfaces keep the result struct (R_T); wrappers turn
+   one into the other where they meet (thunks, vtables, spawn, main). */
+static bool flagged(const FnDecl *fn) { return fn && fn->ret && fn->ret->kind == TY_RESULT && !fn->is_extern && !fn->is_lambda; }
+static bool flag_call(const Expr *e) {
+    return e && e->kind == EX_CALL && (e->as.call.kind == CALL_FN || e->as.call.kind == CALL_METHOD) && flagged(e->as.call.fn);
+}
+static const char *ret_ctype(Gen *g, FnDecl *fn) {
+    if (!flagged(fn)) return ctype(g, fn->ret);
+    return fn->ret->elem->kind == TY_VOID ? "void" : ctype(g, fn->ret->elem);
+}
+/* return; / return (T){0}; for a flagged function that failed */
+static const char *ret_zero(Gen *g, FnDecl *fn) {
+    return fn->ret->elem->kind == TY_VOID ? "return;" : F("return (%s){0};", ctype(g, fn->ret->elem));
+}
+/* A flagged call has just run: R_T from it (code: its value, NULL for !) */
+static const char *flag_to_result(Gen *g, Type *rt, const char *code) {
+    if (rt->elem->kind == TY_VOID)
+        return F("(MSR_FAILING() ? (%s){ .ok = false, .err = msr_take_err() } : (%s){ .ok = true })", ctype(g, rt), ctype(g, rt));
+    return F("(MSR_FAILING() ? (%s){ .ok = false, .err = msr_take_err() } : (%s){ .ok = true, .val = %s })", ctype(g, rt), ctype(g, rt), code);
+}
+
 static void gen_fail(Gen *g, const char *err, int line) {
     flush_writebacks(g, 0, false); /* a method that failed halfway keeps its changes, as with any other layout */
     for (int i = g->temps.len - 1; i >= 0; i--) emit_release(g, g->temps.items[i].type, g->temps.items[i].name);
     unwind_to(g, 0);
     Type *rt = g->fn ? g->fn->ret : NULL;
-    if (rt && rt->kind == TY_RESULT) emit(g, "return (%s){ .ok = false, .err = %s };", ctype(g, rt), err);
+    if (flagged(g->fn)) { /* after the deferred blocks, which may handle failures of their own */
+        emit(g, "msr_fail(%s);", err);
+        emit(g, "%s", ret_zero(g, g->fn));
+    } else if (rt && rt->kind == TY_RESULT) emit(g, "return (%s){ .ok = false, .err = %s };", ctype(g, rt), err);
     else emit(g, "msr_fail_exit(%s, %d);", err, line);
 }
 
@@ -1022,11 +1049,13 @@ static CVal gen_user_call(Gen *g, Expr *e) {
     }
     const char *call = F("%s(%s)", callee ? callee : fn_name(g, fn), sb_cstr(&args));
     sb_free(&args);
-    if (fn->ret->kind == TY_VOID) {
+    Type *rt = fn->ret;
+    if (e->as.call.kind != CALL_IFACE && flagged(fn)) rt = rt->elem; /* T: a failure is in the error block */
+    if (rt->kind == TY_VOID) {
         emit(g, "%s;", call);
         return val("", true);
     }
-    return hoist(g, fn->ret, call, true);
+    return hoist(g, rt, call, true);
 }
 
 /* "{ .m_a = x, .m_b = y }" for a constructor's fields, evaluated in field
@@ -1194,7 +1223,13 @@ static CVal gen_spawn(Gen *g, Expr *e) {
         for (int i = 0; i < n; i++)
             sb_printf(&args, "%s%ss->a%d", i ? ", " : "", fn->params.items[i].local->by_ref ? "&" : "", i);
         if (fn->ret->kind == TY_VOID) emit(g, "%s(%s);", fn_name(g, fn), sb_cstr(&args));
-        else emit(g, "s->k.res = %s(%s);", fn_name(g, fn), sb_cstr(&args));
+        else if (flagged(fn) && fn->ret->elem->kind == TY_VOID) {
+            emit(g, "%s(%s);", fn_name(g, fn), sb_cstr(&args));
+            emit(g, "s->k.res = %s;", flag_to_result(g, fn->ret, NULL));
+        } else if (flagged(fn)) {
+            emit(g, "%s v = %s(%s);", ctype(g, fn->ret->elem), fn_name(g, fn), sb_cstr(&args));
+            emit(g, "s->k.res = %s;", flag_to_result(g, fn->ret, "v"));
+        } else emit(g, "s->k.res = %s(%s);", fn_name(g, fn), sb_cstr(&args));
         sb_free(&args);
         for (int i = 0; i < n; i++) { /* the thread's copies of the arguments, done with */
             Local *p = fn->params.items[i].local;
@@ -1790,6 +1825,18 @@ static CVal gen_expr(Gen *g, Expr *e) {
     case EX_SPAWN: return gen_spawn(g, e);
     case EX_TRY: { /* try f(): pass a failure up, otherwise use the value */
         Expr *x = e->as.try_.operand;
+        if (flag_call(x)) { /* try f(): f returned its value; a failure is in the error block */
+            CVal r = gen_expr(g, x);
+            emit(g, "if (MSR_FAILING()) {");
+            g->indent++;
+            const char *err = new_tmp(g);
+            emit(g, "msr_txt %s = msr_take_err();", err);
+            gen_fail(g, err, e->line);
+            g->indent--;
+            emit(g, "}");
+            if (e->type->kind == TY_VOID) return val("", true);
+            return r;
+        }
         CVal r = gen_expr(g, x);
         /* the result is a temporary of this statement: its error moves out on
            failure, and on success its value becomes the temporary instead (no
@@ -3078,19 +3125,26 @@ static void gen_except_stmt(Gen *g, Stmt *s) {
     }
     temps_to_scope(g, m);
     bool fresh = decl != NULL;
+    bool fl = flag_call(value); /* the call returned its value; a failure is in the error block */
 
-    emit(g, "if ((%s).ok) {", r.code);
+    emit(g, fl ? "if (!MSR_FAILING()) {" : "if ((%s).ok) {", r.code);
     g->indent++;
-    if (target && u->kind != TY_VOID) except_store(g, dbase, dkey, dt, target, tt, F("(%s).val", r.code), u, false, fresh);
+    if (target && u->kind != TY_VOID) except_store(g, dbase, dkey, dt, target, tt, fl ? r.code : F("(%s).val", r.code), u, false, fresh);
     g->indent--;
     emit(g, "} else {");
     g->indent++;
     scope_push(g);
     if (ex->local) {
         const char *en = local_name(g, ex->local);
-        emit(g, "msr_txt %s = (%s).err;", en, r.code);
-        emit(g, "msr_txt_retain(%s);", en);
+        if (fl) {
+            emit(g, "msr_txt %s = msr_take_err();", en);
+        } else {
+            emit(g, "msr_txt %s = (%s).err;", en, r.code);
+            emit(g, "msr_txt_retain(%s);", en);
+        }
         add_local(g, en, &type_errval);
+    } else if (fl) {
+        emit(g, "msr_txt_release(msr_take_err());");
     }
     Block *b = &ex->body;
     for (int i = 0; i < b->len - (ex->value ? 1 : 0); i++) gen_stmt(g, b->items[i]);
@@ -3267,29 +3321,51 @@ static void gen_stmt_inner(Gen *g, Stmt *s) {
         Expr *v = s->as.ret.value;
         if (!v) {
             unwind_to(g, 0);
-            if (g->fn->ret->kind == TY_RESULT) emit(g, "return (%s){ .ok = true };", ctype(g, g->fn->ret));
+            if (flagged(g->fn)) emit(g, "return;");
+            else if (g->fn->ret->kind == TY_RESULT) emit(g, "return (%s){ .ok = true };", ctype(g, g->fn->ret));
             else emit(g, "return;");
             break;
         }
         int m = stmt_begin(g);
         Type *rt = g->fn->ret;
+        bool fl = flagged(g->fn);
         if (v->kind == EX_TRY && v->as.try_.operand->kind == EX_CALL && rt->kind == TY_RESULT &&
-            !strcmp(ctype(g, v->as.try_.operand->type), ctype(g, rt))) {
+            !strcmp(ctype(g, v->as.try_.operand->type), ctype(g, rt)) && fl == flag_call(v->as.try_.operand) &&
+            (!fl || g->defers.len == 0)) {
             /* return try f(): f's result is already this function's result, failure
-               or value: handed on whole, not opened and built again */
+               or value: handed on whole, not opened and built again (flagged: the
+               error stays in the block, unless a deferred block could change it) */
             CVal c = gen_expr(g, v->as.try_.operand);
+            Type *ct = fl ? rt->elem : rt;
+            if (fl && ct->kind == TY_VOID) {
+                stmt_end(g, m);
+                unwind_to(g, 0);
+                emit(g, "return;");
+                break;
+            }
             const char *r = new_tmp(g);
-            emit(g, "%s %s = %s;", ctype(g, rt), r, c.code);
+            emit(g, "%s %s = %s;", ctype(g, ct), r, c.code);
             if (c.owned) take_temp(g, c.code);
-            else if (type_is_managed(rt)) emit(g, "%s__retain(&%s);", ctype(g, rt), r);
+            else if (type_is_managed(ct)) emit_retain(g, ct, r);
             stmt_end(g, m);
             unwind_to(g, 0);
             emit(g, "return %s;", r);
             break;
         }
-        const char *code = cast(g, type_is_managed(rt) ? gen_owned(g, v) : gen_expr(g, v).code, v->type, rt);
+        Type *vt = fl ? rt->elem : rt;
+        if (fl && v->type->kind == TY_RESULT) { /* return t.wait() (a result value): opened like try */
+            Expr *tr = arena_alloc(g->arena, sizeof(Expr));
+            memset(tr, 0, sizeof *tr);
+            tr->kind = EX_TRY;
+            tr->line = v->line;
+            tr->col = v->col;
+            tr->type = v->type->elem;
+            tr->as.try_.operand = v;
+            v = tr;
+        }
+        const char *code = cast(g, type_is_managed(vt) ? gen_owned(g, v) : gen_expr(g, v).code, v->type, vt);
         const char *r = new_tmp(g);
-        emit(g, "%s %s = %s;", ctype(g, rt), r, code);
+        emit(g, "%s %s = %s;", ctype(g, vt), r, code);
         stmt_end(g, m);
         unwind_to(g, 0); /* deferred blocks run after the value is computed */
         emit(g, "return %s;", r);
@@ -3306,7 +3382,7 @@ static void gen_stmt_inner(Gen *g, Stmt *s) {
 
 static const char *fn_signature(Gen *g, FnDecl *fn) {
     StrBuf sb = {0};
-    sb_printf(&sb, "%s %s(", ctype(g, fn->ret), fn_name(g, fn));
+    sb_printf(&sb, "%s %s(", ret_ctype(g, fn), fn_name(g, fn));
     bool any = false;
     if (fn->owner) {
         sb_printf(&sb, "%s *self", struct_name(g, fn->owner));
@@ -3354,7 +3430,7 @@ static void gen_fn(Gen *g, FnDecl *fn) {
     for (int i = 0; i < fn->body.len; i++) gen_stmt(g, fn->body.items[i]);
     scope_pop(g, !ends_with_jump(&fn->body));
     if (fn->ret->kind == TY_RESULT && fn->ret->elem->kind == TY_VOID) {
-        if (!ends_with_jump(&fn->body)) emit(g, "return (R_void){ .ok = true };");
+        if (!ends_with_jump(&fn->body) && !flagged(fn)) emit(g, "return (R_void){ .ok = true };");
     } else if (fn->ret->kind != TY_VOID && !ends_with_jump(&fn->body)) emit(g, "msr_panic(\"reached the end of %s without returning\", %d);", fn->name, fn->line);
     g->indent--;
     emit(g, "}");
@@ -4766,8 +4842,15 @@ static void emit_impl(Gen *g, StructDecl *sd, IfaceDecl *id) {
         sb_printf(&call, "%s(&((%s *)box)->val", fn_name(g, have), B);
         for (int i = 0; i < m->params.len; i++) sb_printf(&call, ", p%d", i);
         sb_putc(&call, ')');
-        emit(g, "static %s %s(%s) { %s%s; }", ctype(g, m->ret), thunk, iface_params(g, m, true),
-             m->ret->kind == TY_VOID ? "" : "return ", sb_cstr(&call));
+        if (flagged(have) && have->ret->elem->kind == TY_VOID)
+            emit(g, "static %s %s(%s) { %s; return %s; }", ctype(g, m->ret), thunk, iface_params(g, m, true), sb_cstr(&call),
+                 flag_to_result(g, m->ret, NULL));
+        else if (flagged(have))
+            emit(g, "static %s %s(%s) { %s v = %s; return %s; }", ctype(g, m->ret), thunk, iface_params(g, m, true),
+                 ctype(g, have->ret->elem), sb_cstr(&call), flag_to_result(g, m->ret, "v"));
+        else
+            emit(g, "static %s %s(%s) { %s%s; }", ctype(g, m->ret), thunk, iface_params(g, m, true),
+                 m->ret->kind == TY_VOID ? "" : "return ", sb_cstr(&call));
         sb_free(&call);
         sb_printf(&vt, ", %s", thunk);
     }
@@ -5035,7 +5118,14 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
             Local *p = fn->params.items[k].local;
             if (p && p->sink) emit_retain(g, p->type, local_name(g, p));
         }
-        emit(g, "%s%s(%s);", fn->ret->kind == TY_VOID ? "" : "return ", fn_name(g, fn), sb_cstr(&args));
+        if (flagged(fn) && fn->ret->elem->kind == TY_VOID) {
+            emit(g, "%s(%s);", fn_name(g, fn), sb_cstr(&args));
+            emit(g, "return %s;", flag_to_result(g, fn->ret, NULL));
+        } else if (flagged(fn)) {
+            emit(g, "%s v = %s(%s);", ctype(g, fn->ret->elem), fn_name(g, fn), sb_cstr(&args));
+            emit(g, "return %s;", flag_to_result(g, fn->ret, "v"));
+        } else
+            emit(g, "%s%s(%s);", fn->ret->kind == TY_VOID ? "" : "return ", fn_name(g, fn), sb_cstr(&args));
         g->indent--;
         emit(g, "}");
         sb_free(&args);
@@ -5080,9 +5170,15 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     emit(g, "msr_rt_init(argc, argv);");
     emit(g, "msr_init_consts();");
     if (m->main && m->main->ret && m->main->ret->kind == TY_RESULT) {
-        emit(g, "R_void r = %s();", fn_name(g, m->main));
-        emit(g, "msr_fini_consts();");
-        emit(g, "if (!r.ok) msr_fail_exit(r.err, 0);");
+        if (flagged(m->main)) {
+            emit(g, "%s();", fn_name(g, m->main));
+            emit(g, "msr_fini_consts();");
+            emit(g, "if (MSR_FAILING()) msr_fail_exit(msr_take_err(), 0);");
+        } else {
+            emit(g, "R_void r = %s();", fn_name(g, m->main));
+            emit(g, "msr_fini_consts();");
+            emit(g, "if (!r.ok) msr_fail_exit(r.err, 0);");
+        }
         emit(g, "return msr_rt_exit(0);");
     } else if (m->main && m->main->ret && m->main->ret->kind == TY_INT) {
         emit(g, "int code = (int)%s();", fn_name(g, m->main));

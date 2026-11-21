@@ -362,6 +362,61 @@ typedef struct {
 
 #define MSR_LIT(s, n) ((msr_txt){(s), (n), NULL})
 
+/* The C backend's failures: a function that can fail (T!) returns T and,
+   when it fails, puts the error here; the caller checks the flag right after
+   the call. One block per thread: a global without threads; with threads on
+   Windows a block of each thread's own, found through a TLS slot read
+   straight from the thread's TEB (gs:[0x1480 + 8 * slot]: two loads, where
+   this compiler's thread-locals cost a call); elsewhere a __thread block.
+   (The native backend has its own, set up by its runtime.) */
+typedef struct {
+    int64_t failing;
+    msr_txt err;
+} msr_errblk;
+#if !defined(MSR_THREADS) || defined(MSR_THREAD_INIT)
+static msr_errblk msr_eb;
+#define MSR_EB() (&msr_eb)
+#define MSR_EB_INIT() ((void)0)
+#elif defined(_WIN32)
+__declspec(dllimport) unsigned long __stdcall TlsAlloc(void);
+__declspec(dllimport) int __stdcall TlsSetValue(unsigned long, void *);
+static MSR_TLS msr_errblk msr_eb_own;
+static uintptr_t msr_eb_at; /* 0x1480 + 8 * the slot */
+static inline msr_errblk *msr_eb_get(void) {
+    msr_errblk *b;
+    __asm__("movq %%gs:(%1), %0" : "=r"(b) : "r"(msr_eb_at));
+    return b;
+}
+#define MSR_EB() msr_eb_get()
+static void msr_eb_thread_init(void) { TlsSetValue((unsigned long)((msr_eb_at - 0x1480) / 8), &msr_eb_own); }
+static void msr_eb_init(void) {
+    unsigned long slot = TlsAlloc();
+    if (slot >= 64) {
+        fputs("panic: too many thread-local slots in use\n", stderr);
+        exit(101);
+    }
+    msr_eb_at = 0x1480 + 8 * (uintptr_t)slot;
+    msr_eb_thread_init();
+}
+#define MSR_EB_INIT() msr_eb_init()
+#define MSR_THREAD_INIT() msr_eb_thread_init()
+#else
+static __thread msr_errblk msr_eb_own;
+#define MSR_EB() (&msr_eb_own)
+#define MSR_EB_INIT() ((void)0)
+#endif
+#define MSR_FAILING() __builtin_expect(MSR_EB()->failing != 0, 0)
+static inline void msr_fail(msr_txt e) {
+    msr_errblk *b = MSR_EB();
+    b->err = e;
+    b->failing = 1;
+}
+static inline msr_txt msr_take_err(void) {
+    msr_errblk *b = MSR_EB();
+    b->failing = 0;
+    return b->err;
+}
+
 MSR_FN void msr_txt_retain(msr_txt s) {
     if (s.buf) { MSR_RC_TICK(); MSR_RC_INC(s.buf->rc); }
 }
@@ -1718,6 +1773,7 @@ MSR_FN void msr_chan_close(msr_chan *c) {
 }
 
 MSR_FN void msr_rt_init(int argc, char **argv) {
+    MSR_EB_INIT();
     msr_argc = argc;
     msr_argv = argv;
 #ifdef MSR_THREADS

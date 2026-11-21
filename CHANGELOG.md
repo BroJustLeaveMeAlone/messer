@@ -5,6 +5,10 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- C backend: functions that can fail return their value and report a
+  failure through a per-thread flag (as native does) instead of a result
+  struct. Interpreter (16× workload): ~898 → 766 ms, 1.36× hand-written C;
+  threaded build run single-threaded 922 → 813 ms.
 - Messer's own free lists for small heap blocks (16-byte size classes up
   to 512 bytes; per thread while threads run). Interpreter (16× workload):
   C backend ~977 → ~900 ms (1.6× hand-written C), native 1,172 → ~1,100
