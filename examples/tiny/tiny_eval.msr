@@ -1,0 +1,355 @@
+# tiny_eval: runs a tree of Nodes.
+import math
+import text
+from tiny_parse import Node
+
+enum Value:
+    Num(v: float)
+    Str(s: txt)
+    Bool(b: bool)
+    Nil
+    List(items: list[Value])
+
+struct Func:
+    params: list[txt]
+    body: list[Node]
+
+fn kind(v: Value) -> txt:
+    match v:
+        Num: return "a number"
+        Str: return "text"
+        Bool: return "a bool"
+        Nil: return "nil"
+        List: return "a list"
+
+fn show(v: Value) -> txt:
+    match v:
+        Num(x):
+            if x == math.floor(x) and abs(x) < 1e15:
+                return txt(int(x))
+            return txt(x)
+        Str(s): return s
+        Bool(b): return "true" if b else "false"
+        Nil: return "nil"
+        List(items):
+            var out = "["
+            for i, it in enumerate(items):
+                if i > 0:
+                    out += ", "
+                match it:
+                    Str(s): out += "\"{s}\""
+                    _: out += show(it)
+            return out + "]"
+
+fn truthy(v: Value) -> bool:
+    match v:
+        Num(x): return x != 0.0
+        Str(s): return s != ""
+        Bool(b): return b
+        Nil: return false
+        List(items): return len(items) > 0
+
+fn num_op(op: txt, x: float, y: float, line: int) -> Value!:
+    match op:
+        "+": return Value.Num(x + y)
+        "-": return Value.Num(x - y)
+        "*": return Value.Num(x * y)
+        "/":
+            if y == 0.0:
+                raise "line {line}: division by zero"
+            return Value.Num(x / y)
+        "%":
+            if y == 0.0:
+                raise "line {line}: division by zero"
+            return Value.Num(x - y * math.floor(x / y))
+        "<": return Value.Bool(x < y)
+        "<=": return Value.Bool(x <= y)
+        ">": return Value.Bool(x > y)
+        ">=": return Value.Bool(x >= y)
+        _: raise "line {line}: can't use '{op}' on numbers"
+
+fn txt_op(op: txt, a: txt, b: txt, line: int) -> Value!:
+    match op:
+        "<": return Value.Bool(a < b)
+        "<=": return Value.Bool(a <= b)
+        ">": return Value.Bool(a > b)
+        ">=": return Value.Bool(a >= b)
+        _: raise "line {line}: can't use '{op}' on text"
+
+fn binop(op: txt, a: Value, b: Value, line: int) -> Value!:
+    if op == "==":
+        return Value.Bool(a == b)
+    if op == "!=":
+        return Value.Bool(a != b)
+    match a:
+        Num(x):
+            match b:
+                Num(y): return try num_op(op, x, y, line)
+                _: pass
+        Str(s):
+            if op == "+":
+                return Value.Str(s + show(b))
+            match b:
+                Str(t): return try txt_op(op, s, t, line)
+                _: pass
+        List(items):
+            if op == "+":
+                match b:
+                    List(more): return Value.List(items + more)
+                    _: pass
+        _: pass
+    raise "line {line}: can't use '{op}' on {kind(a)} and {kind(b)}"
+
+fn index(obj: Value, idx: Value, line: int) -> Value!:
+    match idx:
+        Num(x):
+            i = int(x)
+            match obj:
+                List(items):
+                    if i < 0 or i >= len(items):
+                        raise "line {line}: index {i} is out of range (length {len(items)})"
+                    return items[i]
+                Str(s):
+                    if i < 0 or i >= len(s):
+                        raise "line {line}: index {i} is out of range (length {len(s)})"
+                    return Value.Str(s[i])
+                _: pass
+        _: pass
+    raise "line {line}: can't index {kind(obj)} with {kind(idx)}"
+
+struct Interp:
+    funcs: dict[txt, Func]
+    globals: dict[txt, Value]
+    frames: list[dict[txt, Value]]
+    returning: bool = false
+    breaking: int = 0           # 1: break, 2: continue
+    ret: Value = Value.Nil
+    calls: int = 0
+
+    fn lookup(vname: txt, line: int) -> Value!:
+        if len(frames) > 0:
+            v = frames[len(frames) - 1].get(vname)
+            if v:
+                return v
+        g = globals.get(vname)
+        if g:
+            return g
+        raise "line {line}: '{vname}' is not defined"
+
+    fn define(vname: txt, v: Value):
+        if len(frames) > 0:
+            frames[len(frames) - 1][vname] = v
+        else:
+            globals[vname] = v
+
+    fn assign(vname: txt, v: Value, line: int) -> !:
+        if len(frames) > 0 and vname in frames[len(frames) - 1]:
+            frames[len(frames) - 1][vname] = v
+            return
+        if vname in globals:
+            globals[vname] = v
+            return
+        raise "line {line}: '{vname}' is not defined (use let)"
+
+    # xs.push(v) and xs[i] = v change the list where the variable keeps it
+    fn push(vname: txt, v: Value, line: int) -> !:
+        top = len(frames) - 1
+        if top >= 0 and vname in frames[top]:
+            match frames[top][vname]:
+                List(var items):
+                    items.append(v)
+                    return
+                _: pass
+        elif vname in globals:
+            match globals[vname]:
+                List(var items):
+                    items.append(v)
+                    return
+                _: pass
+        cur = try lookup(vname, line)
+        raise "line {line}: '{vname}' is {kind(cur)}, not a list"
+
+    fn set_index(vname: txt, idx: Value, v: Value, line: int) -> !:
+        i = match_index(idx)
+        top = len(frames) - 1
+        if top >= 0 and vname in frames[top]:
+            match frames[top][vname]:
+                List(var items):
+                    if i < 0 or i >= len(items):
+                        raise "line {line}: index {i} is out of range (length {len(items)})"
+                    items[i] = v
+                    return
+                _: pass
+        elif vname in globals:
+            match globals[vname]:
+                List(var items):
+                    if i < 0 or i >= len(items):
+                        raise "line {line}: index {i} is out of range (length {len(items)})"
+                    items[i] = v
+                    return
+                _: pass
+        cur = try lookup(vname, line)
+        raise "line {line}: '{vname}' is {kind(cur)}, not a list"
+    fn eval(n: Node) -> Value!:
+        match n:
+            Num(x): return Value.Num(x)
+            Str(s): return Value.Str(s)
+            Bool(b): return Value.Bool(b)
+            Nil: return Value.Nil
+            Name(vname, line): return try lookup(vname, line)
+            ListLit(items):
+                var vals: list[Value] = []
+                for it in items:
+                    vals.append(try eval(it))
+                return Value.List(vals)
+            Index(kids, line):
+                obj = try eval(kids[0])
+                idx = try eval(kids[1])
+                return try index(obj, idx, line)
+            Unary(op, kids, line):
+                x = try eval(kids[0])
+                if op == "not":
+                    return Value.Bool(not truthy(x))
+                match x:
+                    Num(v): return Value.Num(-v)
+                    _: raise "line {line}: can't negate {kind(x)}"
+            Binary(op, kids, line):
+                if op == "and":
+                    a = try eval(kids[0])
+                    if not truthy(a):
+                        return a
+                    return try eval(kids[1])
+                if op == "or":
+                    a = try eval(kids[0])
+                    if truthy(a):
+                        return a
+                    return try eval(kids[1])
+                a = try eval(kids[0])
+                b = try eval(kids[1])
+                return try binop(op, a, b, line)
+            Call(fname, args, line): return try call(fname, args, line)
+            _: raise "this isn't a value"
+
+    fn call(fname: txt, args: list[Node], line: int) -> Value!:
+        var vals: list[Value] = []
+        for a in args:
+            vals.append(try eval(a))
+        if fname == "print":
+            var out = ""
+            for i, v in enumerate(vals):
+                if i > 0:
+                    out += " "
+                out += show(v)
+            print(out)
+            return Value.Nil
+        if fname == "len":
+            if len(vals) == 1:
+                match vals[0]:
+                    List(items): return Value.Num(float(len(items)))
+                    Str(s): return Value.Num(float(len(s)))
+                    _: pass
+            raise "line {line}: len() takes one list or text"
+        if fname == "range":
+            if len(vals) == 1:
+                match vals[0]:
+                    Num(x):
+                        var out: list[Value] = []
+                        for i in 0..int(x):
+                            out.append(Value.Num(float(i)))
+                        return Value.List(out)
+                    _: pass
+            raise "line {line}: range() takes one number"
+        if fname == "str":
+            if len(vals) == 1:
+                return Value.Str(show(vals[0]))
+            raise "line {line}: str() takes one value"
+        f = funcs.get(fname)
+        if not f:
+            raise "line {line}: no function '{fname}'"
+        if f:
+            if len(vals) != len(f.params):
+                raise "line {line}: {fname}() takes {len(f.params)} values, got {len(vals)}"
+            var frame: dict[txt, Value] = {}
+            for i, p in enumerate(f.params):
+                frame[p] = vals[i]
+            frames.append(frame)
+            calls += 1
+            try exec_block(f.body)
+            frames.pop()
+            if returning:
+                returning = false
+                r = ret
+                ret = Value.Nil
+                return r
+        return Value.Nil
+
+    fn exec_block(body: list[Node]) -> !:
+        for st in body:
+            try exec(st)
+            if returning or breaking != 0:
+                return
+
+    fn exec(st: Node) -> !:
+        match st:
+            FnDef(fname, params, body): funcs[fname] = Func(params, body)
+            Let(vname, kids): define(vname, try eval(kids[0]))
+            Assign(vname, op, kids, line):
+                v = try eval(kids[0])
+                if op == "=":
+                    try assign(vname, v, line)
+                else:
+                    old = try lookup(vname, line)
+                    try assign(vname, try binop(op[0], old, v, line), line)
+            SetIndex(vname, kids, line):
+                idx = try eval(kids[0])
+                v = try eval(kids[1])
+                try set_index(vname, idx, v, line)
+            Push(vname, kids, line):
+                v = try eval(kids[0])
+                try push(vname, v, line)
+            If(kids, then, els):
+                c = try eval(kids[0])
+                if truthy(c):
+                    try exec_block(then)
+                else:
+                    try exec_block(els)
+            While(kids, body):
+                while truthy(try eval(kids[0])):
+                    try exec_block(body)
+                    if returning:
+                        return
+                    if breaking == 1:
+                        breaking = 0
+                        break
+                    breaking = 0
+            For(vname, kids, body, line):
+                seq = try eval(kids[0])
+                match seq:
+                    List(items):
+                        for it in items:
+                            define(vname, it)
+                            try exec_block(body)
+                            if returning:
+                                return
+                            if breaking == 1:
+                                breaking = 0
+                                break
+                            breaking = 0
+                    _: raise "line {line}: can't loop over {kind(seq)}"
+            Return(kids):
+                ret = Value.Nil if len(kids) == 0 else try eval(kids[0])
+                returning = true
+            Break: breaking = 1
+            Continue: breaking = 2
+            ExprStmt(kids): try eval(kids[0])
+            _: raise "this isn't a statement"
+
+fn match_index(idx: Value) -> int:
+    match idx:
+        Num(x): return int(x)
+        _: return -1
+
+fn run(prog: list[Node]) -> int!:
+    var it = Interp({}, {}, [])
+    try it.exec_block(prog)
+    return it.calls

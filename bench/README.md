@@ -157,6 +157,24 @@ The others make almost none. Grouping 300,000 numbers into 100 lists with
 `var l = d.get(k) ?? []; l.append(x); d[k] = l` went from 231 ms to 100 ms
 (the list is changed in place instead of copied on each append).
 
+## A real program: examples/tiny
+
+An interpreter for a small language, written the natural way, running
+`examples/tiny/bench.tiny` (recursion, a sieve, sorting, text). Release
+builds, best of 5-7:
+
+| Step | C backend | `--native` | Count changes (C) |
+|---|---:|---:|---:|
+| first version (lists inside variables copied on every change) | 7,417 ms | (didn't compile) | - |
+| `var` names in patterns: lists changed in place | 262 ms | - | 14.1 M |
+| matches in place, fixed names, enumerate, `try` hands its value on | 105 ms | 232 ms | 1.25 M |
+| native: retain/release per type, places by address | 105 ms | ~240 ms (−23% on a 4× longer run) | 1.25 M |
+
+What's left of the count changes is real sharing (a variable's value read
+into an expression, keys stored in new scopes). Native's remaining gap is
+the optimizer it doesn't have yet (no inlining; `match` and method calls
+cost a call each).
+
 ## Speed round (what helped, measured A/B)
 
 | Change | Effect |

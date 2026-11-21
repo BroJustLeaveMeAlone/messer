@@ -1,0 +1,26 @@
+# tiny: an interpreter for a small scripting language, written in Messer.
+#   messer run tiny.msr -- program.tiny
+import fs
+import sys
+import tiny_lex
+import tiny_parse
+import tiny_eval
+
+fn run(src: txt) -> int!:
+    toks = try tiny_lex.lex(src)
+    prog = try tiny_parse.parse(toks)
+    return try tiny_eval.run(prog)
+
+fn main() -> int:
+    args = sys.args()
+    if len(args) != 1:
+        print("usage: tiny <program.tiny>")
+        return 2
+    src = fs.read(args[0]) except e:
+        print("can't read {args[0]}: {e}")
+        return 2
+    calls = run(src) except e:
+        print("error: {e}")
+        return 1
+    print("({calls} calls)")
+    return 0

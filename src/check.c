@@ -13,6 +13,7 @@
  */
 
 #include "check.h"
+#include "own.h"
 #include "consteval.h"
 
 #include <math.h>
@@ -2608,6 +2609,20 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
         }
         case TOK_NOT: {
             Type *t = check_expr(c, x, &type_bool);
+            bool lam = false; /* checked again below: a lambda in it would be made twice */
+            if (x->kind == EX_CALL)
+                for (int i = 0; i < x->as.call.args.len; i++) lam |= x->as.call.args.items[i].value->kind == EX_LAMBDA;
+            if (t->kind == TY_OPTIONAL && !lam && x->kind != EX_LAMBDA && x->kind != EX_COMP) { /* not p: p has no value (the other side of `if p:`) -> p == none */
+                Expr *n = arena_new(c->arena, Expr);
+                n->kind = EX_NONE;
+                n->line = e->line;
+                n->col = e->col;
+                e->kind = EX_BINARY;
+                e->as.binary.op = TOK_EQEQ;
+                e->as.binary.left = x;
+                e->as.binary.right = n;
+                return check_expr(c, e, expected);
+            }
             if (!is_error(t) && t->kind != TY_BOOL) {
                 err(c, e->line, e->col, "'not' needs a bool, got %s", t->name);
                 return set(e, &type_error);
@@ -3114,6 +3129,28 @@ static void check_match(Checker *c, Stmt *s) {
     bool *covered = ed ? arena_alloc(c->arena, sizeof(bool) * (size_t)(ed->variants.len + 1)) : NULL;
     bool wildcard = false, seen_true = false, seen_false = false;
 
+    /* var names (List(var items)) change the subject where it is: it must be
+       a place the program may change, and nothing else may reach it while a
+       case runs */
+    Local *var_root = NULL;
+    bool var_self = false;
+    for (int a = 0; a < s->as.match.arms.len && !s->as.match.by_ref; a++)
+        for (int k = 0; k < s->as.match.arms.items[a].patterns.len; k++)
+            for (int b = 0; b < s->as.match.arms.items[a].patterns.items[k].var_binds.len; b++)
+                if (s->as.match.arms.items[a].patterns.items[k].var_binds.items[b]) s->as.match.by_ref = true;
+    if (s->as.match.by_ref) {
+        const char *rname;
+        Mutability m = mutability(c, subj, &var_root, &var_self, &rname);
+        if (m != MUT_YES) {
+            explain_immutable(c, m, rname ? rname : "", subj->line, subj->col, "match with var names on");
+            s->as.match.by_ref = false;
+        } else {
+            region_escape(c, var_root, var_self, NULL);
+            if (arena_outer(c, var_root, var_self)) arena_error(c, rname, subj->line, subj->col, "match with var names on");
+            if (var_self && c->fn) c->fn->writes_self = true;
+        }
+    }
+
     for (int a = 0; a < s->as.match.arms.len; a++) {
         MatchArm *arm = &s->as.match.arms.items[a];
         if (wildcard) err(c, arm->line, arm->col, "this case can never run: an earlier _ matches everything");
@@ -3162,7 +3199,15 @@ static void check_match(Checker *c, Stmt *s) {
                         if (arm->patterns.len > 1) {
                             err(c, p->line, p->col, "a case with several patterns can't name values; use _");
                         } else if (can_declare(c, bn, p->line, p->col)) {
-                            l = new_local(c, bn, var->fields.items[b].type, false, p->line, p->col);
+                            bool vb = b < p->var_binds.len && p->var_binds.items[b];
+                            Type *ft = var->fields.items[b].type;
+                            if (vb && !type_is_managed(ft)) {
+                                err(c, p->line, p->col, "'var %s' needs text, a list, a dict or a value holding one; %s is a plain %s, so build a new %s.%s instead",
+                                    bn, bn, ft->name, ed->name, p->variant);
+                                vb = false;
+                            }
+                            l = new_local(c, bn, ft, vb, p->line, p->col); /* var even when the subject was refused: one error, not two */
+                            if (vb && s->as.match.by_ref) l->by_ref = true; /* points into the subject */
                         }
                     }
                     vec_push(&p->bind_locals, l);
@@ -3189,6 +3234,12 @@ static void check_match(Checker *c, Stmt *s) {
             }
         }
         check_block(c, &arm->body);
+        if (s->as.match.by_ref && (var_root || var_self)) {
+            Expr *u = own_mentions(&arm->body, var_root, var_self);
+            if (u)
+                err(c, u->line, u->col, "'%s' can't be used here: this case's var names change it in place (use them instead)",
+                    var_self ? "self" : var_root->name);
+        }
         pop_scope(c);
     }
 
@@ -3398,6 +3449,25 @@ static void check_assign(Checker *c, Stmt *s) {
 }
 
 static void check_for(Checker *c, Stmt *s) {
+    /* for i, x in enumerate(xs), xs a list variable or field: loop over xs and
+       count i (no list of pairs is built, and no element is copied) */
+    Expr *en = s->as.for_.iter;
+    if (s->as.for_.vars.len == 2 && en->kind == EX_CALL && !en->as.call.receiver && en->as.call.callee &&
+        en->as.call.callee->kind == EX_NAME && en->as.call.callee->as.name.name == intern_cstr("enumerate") &&
+        en->as.call.args.len == 1 && !en->as.call.args.items[0].name) {
+        Expr *xs = en->as.call.args.items[0].value;
+        Expr *root = xs;
+        while (root->kind == EX_FIELD) root = root->as.field.object;
+        if (resolve(c, intern_cstr("enumerate")).ref == REF_BUILTIN && root->kind == EX_NAME) {
+            Type *xt = check_expr(c, xs, NULL);
+            if (xt->kind == TY_LIST) {
+                s->as.for_.iter = xs;
+                s->as.for_.index_name = s->as.for_.vars.items[0];
+                s->as.for_.var = s->as.for_.vars.items[1];
+                s->as.for_.vars.len = 0;
+            }
+        }
+    }
     if (s->as.for_.vars.len > 1) {
         static int counter;
         Stmt *un = arena_new(c->arena, Stmt);
@@ -3484,12 +3554,18 @@ static void check_for(Checker *c, Stmt *s) {
     Local *l = new_local(c, s->as.for_.var, t, false, s->as.for_.var_line, s->as.for_.var_col);
     s->as.for_.local = l;
     vec_push(&c->loopvars, l);
+    s->as.for_.index = NULL;
+    if (s->as.for_.index_name && s->as.for_.index_name != intern_cstr("_") &&
+        can_declare(c, s->as.for_.index_name, s->as.for_.var_line, s->as.for_.var_col)) {
+        s->as.for_.index = new_local(c, s->as.for_.index_name, &type_i64, false, s->as.for_.var_line, s->as.for_.var_col);
+        vec_push(&c->loopvars, s->as.for_.index);
+    }
     c->loop_depth++;
     region_open(c, s);
     check_block(c, &s->as.for_.body);
     region_close(c, s);
     c->loop_depth--;
-    c->loopvars.len--;
+    c->loopvars.len -= s->as.for_.index ? 2 : 1;
     pop_scope(c);
 }
 
@@ -3571,7 +3647,7 @@ static void check_stmt(Checker *c, Stmt *s) {
         if (c->arenas.len && v && type_is_managed(core))
             err(c, s->line, s->col, "can't return %s from inside 'with arena': its memory is freed when the block ends", core->name);
         if (!v) {
-            if (ret->kind != TY_VOID && !is_error(ret))
+            if (ret->kind != TY_VOID && !is_error(ret) && !(ret->kind == TY_RESULT && ret->elem->kind == TY_VOID)) /* -> !: success */
                 err(c, s->line, s->col, "'%s' must return a %s value", fn->name, ret->name);
             break;
         }

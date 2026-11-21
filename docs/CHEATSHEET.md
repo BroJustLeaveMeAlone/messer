@@ -542,6 +542,22 @@ fn area(s: Shape) -> float:
 | `1 \| 2 \| 3` | any of them (no names bound) |
 | `_` | anything |
 
+**Changing the data inside a variant:** write `var` before a name to change
+that value where it is, through the match:
+
+```msr
+var vars: dict[txt, Value] = {"xs": Value.List([])}
+match vars["xs"]:
+    List(var items): items.append(Value.Num(1.0))   # vars["xs"] changes, no copy
+    _: pass
+```
+
+- The thing matched must be a place you may change (a `var` variable, a
+  field or element of one, a field of `self` in a method).
+- Inside such a case, use the `var` names, not the variable they come from.
+- `var` names need text, a list, a dict, or a struct/enum holding one; for a
+  plain number, build a new variant instead (`Count(n + 1)`).
+
 - A `match` must handle every variant (or have `_`); duplicates and unreachable
   cases are errors. A match on numbers or txt needs `_`.
 - `break` / `continue` / `return` inside a case work as expected.
@@ -570,6 +586,7 @@ hp = p?.hp ?? 0            # field if present, else a default
 | `x == none` / `x != none` | check |
 | `x?.field` | the field as an optional |
 | `x ?? default` | the value, or the default (evaluated only if needed) |
+| `if not x:` | x has no value (the other side of `if x:`) |
 
 ---
 
@@ -606,6 +623,9 @@ fn register(age: int) -> !:
 - `try` works in functions declared to fail (`-> T!`, `-> !`) and in top-level code /
   `main`, where an unhandled error prints `error: ...` and exits with code 1.
 - An `except` block ends with a fallback value, or leaves (`return`, `raise`, `break`, `continue`).
+- `except` ends a statement (`x = f() except e: 0`); it can't sit inside a
+  bigger expression yet: store the value first.
+- In a `-> !` function a bare `return` means success.
 - `T!` is only allowed as a return type.
 
 ---
@@ -871,6 +891,11 @@ A test also fails if the program leaks memory.
   its own reference instead of borrowing: 'p' changes at line 12 while 'n' is
   in use`, or `'key' is built on the heap, not the stack: line 20 keeps it`.
   Change that line (or read the value later) and the copy goes away.
+- **`for i, x in enumerate(xs)`** over a list variable or field loops over the
+  list itself and counts `i` (no list of pairs, no copies of the elements).
+- **`match` reads in place:** matching a parameter, an immutable variable, or
+  a place no case changes doesn't copy the value; its names borrow from it.
+  `messer explain` says when a match had to copy, and why.
 - **Text and number lists that are only read live on the stack:** an
   f-string, `a + b` of text, `txt(x)`, or a list of numbers like
   `[i - 1, i, i + 1]` that you only look at (loop over it, index it, `sum` it,

@@ -386,20 +386,35 @@ static bool take_temp(Gen *g, const char *code) {
     return false;
 }
 
+static bool has_call(Expr *e);
 /* A variable nothing in a call can change or free: an immutable local (it
    holds its value until its block ends; a borrowed one only while nothing
-   writes its source, own.c), or a parameter outside a method that changes
-   self (callers' variables are out of reach, except fields of self). Its
-   value needs no copy of its own around the call. */
+   writes its source, own.c), or a parameter. A parameter's value lives in
+   the caller, out of this function's reach: a caller passing anything that
+   a call could change (a field of self or of the receiver, a var argument's
+   variable) to a method that changes its receiver copies it first
+   (has_var_arg; the same rule, one call up). Its value needs no copy of its
+   own around the call. */
 static bool fixed_name(Gen *g, Expr *e) {
-    if (!e || e->kind != EX_NAME || e->as.name.ref != REF_LOCAL) return false;
+    if (!e) return false;
+    /* a part of a fixed value: a struct field, a tuple part, a list element */
+    if (e->kind == EX_FIELD && e->as.field.object->type && e->as.field.object->type->kind == TY_STRUCT)
+        return fixed_name(g, e->as.field.object);
+    if (e->kind == EX_INDEX && e->as.index.index->kind != EX_RANGE && e->as.index.object->type &&
+        (e->as.index.object->type->kind == TY_LIST || e->as.index.object->type->kind == TY_TUPLE) && !has_call(e->as.index.index))
+        return fixed_name(g, e->as.index.object);
+    /* self and its fields in a method that doesn't change self */
+    if (e->kind == EX_NAME && (e->as.name.ref == REF_SELF || e->as.name.ref == REF_FIELD))
+        return g->fn && g->fn->owner && !g->fn->is_mutating;
+    if (e->kind != EX_NAME || e->as.name.ref != REF_LOCAL) return false;
     Local *l = e->as.name.local;
     if (!l || l->is_var || l->by_ref || l->take) return false;
-    if (l->is_param && (l->sink || !g->fn || g->fn->is_mutating)) return false;
+    if (l->is_param && l->sink) return false;
     vec_push(&g->fixed_now, l);
     return true;
 }
 
+static bool has_call(Expr *e);
 /* materialize, unless e is a name nothing can change (fixed_name). */
 static CVal materialize(Gen *g, CVal v, Type *t);
 static CVal guard(Gen *g, Expr *e, CVal v) { return fixed_name(g, e) ? v : materialize(g, v, e->type); }
@@ -508,7 +523,15 @@ static const char *gen_init(Gen *g, Local *l, Expr *init, bool *owns) {
 
 /* Evaluate e to a +1 value that the caller will store. */
 static const char *gen_owned(Gen *g, Expr *e) {
-    if (e->kind == EX_NAME && e->as.name.ref == REF_LOCAL && type_is_managed(e->type)) {
+    if (e->kind == EX_TRY && type_is_managed(e->type) && e->as.try_.operand->kind == EX_CALL) {
+        /* try f(): the value moves out of the call's result (its own temporary,
+           released at the end of the statement: emptied here, so it frees nothing) */
+        CVal v = gen_expr(g, e);
+        const char *t = new_tmp(g);
+        emit(g, "%s %s = %s;", ctype(g, e->type), t, v.code);
+        emit(g, "%s = (%s){0};", v.code, ctype(g, e->type));
+        return t;
+    }    if (e->kind == EX_NAME && e->as.name.ref == REF_LOCAL && type_is_managed(e->type)) {
         Local *l = e->as.name.local;
         const char *why = no_move_reason(g, l, e);
         if (!why) { /* the last use: take the value and leave an empty one behind */
@@ -602,7 +625,18 @@ static void add_local(Gen *g, const char *name, Type *t) {
 static bool has_call(Expr *e) {
     if (!e) return false;
     switch (e->kind) {
-    case EX_CALL: return true;
+    case EX_CALL:
+        if (e->as.call.kind == CALL_BUILTIN) {
+            switch (e->as.call.builtin) { /* change nothing, print nothing, can't panic */
+            case BI_LEN: case BI_ABS: case BI_MIN: case BI_MAX: case BI_CONTAINS: case BI_STARTS_WITH: case BI_ENDS_WITH: case BI_GET:
+                if (has_call(e->as.call.receiver)) return true;
+                for (int i = 0; i < e->as.call.args.len; i++)
+                    if (has_call(e->as.call.args.items[i].value)) return true;
+                return false;
+            default: break;
+            }
+        }
+        return true;
     case EX_UNARY: return has_call(e->as.unary.operand);
     case EX_BINARY: return has_call(e->as.binary.left) || has_call(e->as.binary.right);
     case EX_COND: return has_call(e->as.cond.cond) || has_call(e->as.cond.then) || has_call(e->as.cond.els);
@@ -2530,6 +2564,7 @@ static void gen_for_each(Gen *g, Stmt *s) {
         emit(g, "for (int64_t %s = 0; %s < %s__len(%s); %s++) {", i, i, list_name(g, it->type), snap, i);
         g->indent++;
         emit(g, "%s %s = %s__get(%s, %s);", ctype(g, l->type), var, list_name(g, it->type), snap, i);
+        if (s->as.for_.index) emit(g, "int64_t %s = %s;", local_name(g, s->as.for_.index), i); /* for i, x in enumerate(xs) */
         g->indent--;
     } else {
         const char *n = new_tmp(g);
@@ -2735,11 +2770,32 @@ static void gen_match(Gen *g, Stmt *s) {
     g->indent++;
     scope_push(g);
     int m = stmt_begin(g);
-    const char *src = type_is_managed(t) ? gen_owned(g, subj) : gen_expr(g, subj).code;
     const char *snap = new_tmp(g);
-    emit(g, "%s %s = %s;", ctype(g, t), snap, src);
-    stmt_end(g, m);
-    add_local(g, snap, t);
+    if (s->as.match.by_ref) { /* var names: the subject itself, made unshared on the way (no copy) */
+        const char *sp = new_tmp(g);
+        emit(g, "%s *%s = &%s;", ctype(g, t), sp, gen_lvalue(g, subj));
+        stmt_end(g, m);
+        snap = F("(*%s)", sp);
+        if (explaining(g)) note(g, subj->line, "match with var names: changes the value where it is (no copy)");
+    } else if (type_is_managed(t) && (s->as.match.in_place || fixed_name(g, subj))) { /* nothing can change it: matched where it is, no copy */
+        CVal v = gen_expr(g, subj);
+        if (explaining(g) && subj->kind != EX_NAME) note(g, subj->line, "match reads its value in place (no case changes it): no copy, no reference count");
+        if (subj->kind == EX_NAME) {
+            snap = v.code;
+        } else { /* the place's address, found once */
+            const char *sp = new_tmp(g);
+            emit(g, "%s *%s = &%s;", ctype(g, t), sp, v.code);
+            snap = F("(*%s)", sp);
+        }
+        stmt_end(g, m);
+    } else {
+        const char *src = type_is_managed(t) ? gen_owned(g, subj) : gen_expr(g, subj).code;
+        emit(g, "%s %s = %s;", ctype(g, t), snap, src);
+        stmt_end(g, m);
+        add_local(g, snap, t);
+        if (explaining(g) && type_is_managed(t) && (subj->kind == EX_NAME || subj->kind == EX_FIELD || subj->kind == EX_INDEX))
+            note(g, subj->line, "match copies its value (+1 reference): a case changes or may move the variable it comes from");
+    }
 
     bool first = true;
     for (int a = 0; a < s->as.match.arms.len; a++) {
@@ -2764,8 +2820,12 @@ static void gen_match(Gen *g, Stmt *s) {
             for (int b = 0; b < p->bind_locals.len; b++) {
                 Local *l = p->bind_locals.items[b];
                 if (!l) continue;
-                emit(g, "%s %s = %s.u.%s.%s;", ctype(g, l->type), local_name(g, l), snap, variant_member(g, v),
-                     field_name(g, v->fields.items[b].name));
+                if (l->by_ref) /* var name: points at the field in the subject */
+                    emit(g, "%s *%s = &%s.u.%s.%s;", ctype(g, l->type), local_name(g, l), snap, variant_member(g, v),
+                         field_name(g, v->fields.items[b].name));
+                else
+                    emit(g, "%s %s = %s.u.%s.%s;", ctype(g, l->type), local_name(g, l), snap, variant_member(g, v),
+                         field_name(g, v->fields.items[b].name));
             }
         }
         gen_block_body(g, &arm->body);

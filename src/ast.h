@@ -404,6 +404,7 @@ typedef struct {
     const char *qualifier; /* PAT_VARIANT: "Shape" in Shape.Circle, or NULL */
     const char *variant;   /* PAT_VARIANT */
     NameList binds;        /* PAT_VARIANT: names for the payload fields ("_" skips) */
+    Vec(bool) var_binds;   /* parallel to binds: `var name` changes the payload where it is */
     bool has_parens;
     Expr *literal;         /* PAT_LITERAL */
     /* set by the checker */
@@ -475,6 +476,8 @@ struct Stmt {
             Expr *lo, *hi, *step;
             bool inclusive;
             bool borrow_iter; /* set by own.c: the body never changes what it loops over, so no snapshot */
+            const char *index_name; /* for i, x in enumerate(xs): the checker loops over xs and counts i itself */
+            Local *index;           /* i (NULL for _ or a plain loop): 0, 1, 2... set by the loop */
         } for_;
         struct {
             Expr *value;
@@ -483,6 +486,8 @@ struct Stmt {
             Expr *subject;
             Vec(MatchArm) arms;
             bool exhaustive; /* set by the checker */
+            bool by_ref;     /* set by the checker: a pattern has var names, so the subject is matched where it is */
+            bool in_place;   /* set by own.c: nothing in the cases changes or moves the subject's variable: no copy */
         } match;
         struct {
             Expr *value;

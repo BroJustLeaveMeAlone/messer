@@ -945,9 +945,11 @@ static bool parse_pattern(Parser *p, Pattern *pat) {
             pat->has_parens = true;
             if (!check(p, TOK_RPAREN)) {
                 do {
+                    bool is_var = accept(p, TOK_VAR); /* var name: changes the value where it is */
                     Token *b = expect(p, TOK_IDENT, "a name for the variant's value (or _)");
                     if (!b) return false;
                     vec_push(&pat->binds, tok_name(b));
+                    vec_push(&pat->var_binds, is_var);
                 } while (accept(p, TOK_COMMA));
             }
             if (!expect(p, TOK_RPAREN, "')' to close the pattern")) return false;

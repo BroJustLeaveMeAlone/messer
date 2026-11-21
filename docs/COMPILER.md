@@ -478,6 +478,31 @@ set by `try_borrow` and `only_read`; printed by `explain_why` in
 codegen.c): its source changes or may be moved at a given line, a defer or
 lambda uses it, or a given line keeps it (so it couldn't go on the stack).
 
+10. **Matches in place** (`ST_MATCH`, `match.in_place`): a match whose
+    subject is a place no case writes or may move (`Writes`, `Uses.moves`,
+    as for borrowing) reads it where it is. The C backend takes the place's
+    address once (`gen_match`), native keeps it in the subject's home (a ptr
+    home, `store_address`); a parameter or another fixed name needs no
+    analysis. Pattern names borrow from the subject. A match with `var`
+    names (checker: `match.by_ref`, `Pattern.var_binds`) works on the
+    subject through `gen_lvalue` / `lvalue_addr`, which unshare it; its
+    names are by_ref locals pointing at the payload, and the checker refuses
+    any other use of the subject's variable inside such a case
+    (`own_mentions`). `Writes` counts it as a write.
+11. **Fixed names** (C, `fixed_name`): an immutable local, a parameter,
+    self or its fields in a method that doesn't change self, and struct
+    fields, tuple parts and list elements of those. Callers protect what
+    they pass to a method that changes its receiver (`has_var_arg`:
+    anything not fixed is copied first), so a parameter's value is out of
+    the callee's reach. `guard` copies an operand around later code only
+    when it isn't fixed; `has_call` doesn't count `len`, `abs`, `min`,
+    `max`, `contains`, `starts_with`, `ends_with` and `get` (they change
+    nothing and can't panic).
+12. `try f()` passed on owned (`gen_owned`) moves the value out of the
+    call's result instead of retaining it. `for i, x in enumerate(xs)` (xs a
+    list variable or field; checker `check_for`) loops over xs and sets
+    `for_.index` from the loop's counter, with no list of pairs.
+
 Two runtime changes go with these. `text.split` makes its pieces with
 `msr_txt_view` (a view not yet counted) and counts all of them at the end
 with `msr_txt_share(s, len(parts))`. Lists of txt retain and release their
@@ -1051,7 +1076,13 @@ both backends, in debug and release.
   `-O0 -fno-inline -g -Wl,--disable-dynamicbase`), each change is recorded
   by the address it was called from and the 40 busiest are printed as
   `site <count> <function> <address>`; `addr2line` maps an address to a line
-  of the generated C. This is how the remaining changes were found.
+  of the generated C. This is how the remaining changes were found; the
+  caller's caller is printed too, so a change inside a type's retain
+  helper is pinned on the code that copied the value.
+- Profiling native programs: with `MESSER_PROFILE=1`, a native program
+  samples where it is about every 0.1 ms (a thread that pauses the main
+  one, `native_rt.c`) and prints the busiest addresses at exit, relative
+  to where the program was loaded; `nm` names them.
 - `msr_sb`: the text builder behind `print`, interpolation and `txt(x)`.
   `msr_sb_on(area, size)` starts it in a stack area (`stack`): it moves to
   the heap if the text outgrows the area, and `msr_sb_finish_on` returns a

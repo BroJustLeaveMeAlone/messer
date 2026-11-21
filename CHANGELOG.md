@@ -5,6 +5,24 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- A real program: `examples/tiny`, an interpreter for a small scripting
+  language (lexer, parser, evaluator), part of `mingw32-make test` on both
+  backends. Writing it found and fixed:
+  - `var` names in `match` patterns: `List(var items): items.append(v)`
+    changes the value where it is. The interpreter's list pushes went from
+    copying the whole list each time to in place (7.4 s → 262 ms).
+  - a bare `return` in a `-> !` function, and `not p` for an optional p.
+  - matches read their value in place when nothing in them changes it, and
+    values that can't change aren't copied around calls; `try f()` hands its
+    value on; `for i, x in enumerate(xs)` no longer builds a list of pairs.
+    The interpreter's reference count changes went from 14.1 M to 1.25 M,
+    its time to 105 ms (C backend).
+  - native: `xs.pop()` on its own for lists of text, lists or dicts;
+    retain and release per type instead of a runtime walk; places passed by
+    address; short text literals compared inline; `MESSER_PROFILE=1`
+    samples where a native program spends its time.
+  - `messer explain` says when a match had to copy its value, and why a
+    value stored from a match or loop is shared.
 - `messer explain` says why a variable kept a reference of its own: which
   variable changes (or may move) at which line while it's in use, or which
   line keeps text that could otherwise be on the stack. Functions used as

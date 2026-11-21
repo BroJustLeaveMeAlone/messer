@@ -1,0 +1,54 @@
+# var names in match patterns change the value where it is; also not p for
+# optionals, a bare return in a -> ! function, and enumerate loops.
+enum Value:
+    Num(v: float)
+    List(items: list[Value])
+    Name(s: txt)
+
+var scope: dict[txt, Value] = {"xs": Value.List([]), "n": Value.Num(1.0), "w": Value.Name("a")}
+for i in 0..5:
+    match scope["xs"]:
+        List(var items): items.append(Value.Num(float(i)))
+        _: pass
+match scope["w"]:
+    Name(var s): s += "bc"
+    _: pass
+var vals = [Value.List([Value.Num(9.0)])]
+copy = vals
+match vals[0]:
+    List(var items):
+        items[0] = Value.Num(7.0)
+        items.append(Value.Name("z"))
+    _: pass
+print(scope, vals, copy)
+fn check(n: int) -> !:
+    if n > 5:
+        return
+    if n < 0:
+        raise "negative"
+    print("small", n)
+for n in [3, 9, -1]:
+    check(n) except e: print("failed:", e)
+fn find(xs: list[int], x: int) -> int?:
+    for i, v in enumerate(xs):
+        if v == x:
+            return i
+    return none
+p = find([4, 5, 6], 5)
+q = find([4, 5, 6], 9)
+if not q:
+    print("q missing")
+print(not p, not q)
+struct Bag:
+    items: list[txt]
+    fn tag_all(t: txt):
+        for i, it in enumerate(items):
+            items[i] = "{t}{i}:{it}"
+var bag = Bag(["a", "b"])
+bag.tag_all("#")
+print(bag.items)# expect: {"xs": Value.List(items=[Value.Num(v=0.0), Value.Num(v=1.0), Value.Num(v=2.0), Value.Num(v=3.0), Value.Num(v=4.0)]), "n": Value.Num(v=1.0), "w": Value.Name(s="abc")} [Value.List(items=[Value.Num(v=7.0), Value.Name(s="z")])] [Value.List(items=[Value.Num(v=9.0)])]
+# expect: small 3
+# expect: failed: negative
+# expect: q missing
+# expect: false true
+# expect: ["#0:a", "#1:b"]

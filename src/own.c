@@ -167,6 +167,7 @@ static void w_stmt(Writes *w, Stmt *s) {
         break;
     case ST_RETURN: w_expr(w, s->as.ret.value); break;
     case ST_MATCH:
+        if (s->as.match.by_ref && hits(w, s->as.match.subject)) w->found = true; /* var names change it in place */
         w_expr(w, s->as.match.subject);
         for (int i = 0; i < s->as.match.arms.len; i++) w_block(w, &s->as.match.arms.items[i].body);
         break;
@@ -409,9 +410,29 @@ static void own_stmt(Own *o, Stmt *s) {
         s->as.for_.borrow_iter = !w.found;
         break;
     }
-    case ST_MATCH:
+    case ST_MATCH: {
         for (int i = 0; i < s->as.match.arms.len; i++) own_block(o, &s->as.match.arms.items[i].body);
+        /* match on a place nothing in the cases writes or moves: read where it
+           is (no copy); its names borrow from it */
+        s->as.match.in_place = false;
+        Expr *subj = s->as.match.subject;
+        if (s->as.match.by_ref || !subj->type || !type_is_managed(subj->type) || !is_place(subj)) break;
+        bool self = false;
+        Local *r = place_root(subj, &self);
+        if (!root_ok(o, r, self)) break;
+        Writes w = {self ? NULL : r, self, false};
+        w_expr(&w, subj);
+        for (int i = 0; i < s->as.match.arms.len && !w.found; i++) w_block(&w, &s->as.match.arms.items[i].body);
+        if (w.found) break;
+        if (r) {
+            Uses ru = {r, 0, 0, false, false};
+            for (int i = 0; i < s->as.match.arms.len && !ru.moves; i++)
+                for (int k = 0; k < s->as.match.arms.items[i].body.len && !ru.moves; k++) u_stmt(&ru, s->as.match.arms.items[i].body.items[k]);
+            if (ru.moves) break;
+        }
+        s->as.match.in_place = true;
         break;
+    }
     case ST_DEFER: own_block(o, &s->as.defer.body); break;
     case ST_ARENA: own_block(o, &s->as.arena.body); break;
     case ST_UNSAFE: own_block(o, &s->as.unsafe.body); break;
@@ -782,7 +803,7 @@ int own_count_uses(Local *l, Expr *e) {
 const char *own_no_move(Local *l, Expr *e) {
     if ((l->is_param && !l->sink) || l->by_ref) return "a parameter: borrowed from the caller";
     if (l->borrowed) return "it reads another variable in place";
-    if (l->narrowed_from || !l->movable) return "a loop or pattern variable";
+    if (l->narrowed_from || !l->movable) return "it is part of another value (a list being looped over, a matched value or an unwrapped optional), which keeps it too";
     if (l->no_move) return "used by a defer or a lambda";
     if (!e->as.name.overwritten_next && !e->as.name.path_last) {
         if (l->last_use != e) return "used again later";
@@ -1647,4 +1668,31 @@ int own_stack_layout(FnDecl *fn, int (*size)(Expr *e)) {
     slot_size = size;
     slot_block(&fn->body, &n);
     return n;
+}
+
+/* ---- for the checker: a match with var names ----
+   The first expression in b that uses variable l (or self, when self is
+   set), or NULL. While a case's var names point into the subject, nothing
+   else may reach it. */
+typedef struct {
+    Local *l;
+    bool self;
+    Expr *found;
+} Mention;
+
+static void mention_expr(Expr *e, void *ctx) {
+    Mention *m = ctx;
+    if (m->found || (e->kind != EX_NAME && e->kind != EX_CALL)) return;
+    if (e->kind == EX_NAME) {
+        if (m->l && e->as.name.ref == REF_LOCAL && e->as.name.local == m->l) m->found = e;
+        if (m->self && (e->as.name.ref == REF_SELF || e->as.name.ref == REF_FIELD)) m->found = e;
+    } else if (m->self && e->as.call.kind == CALL_METHOD && !e->as.call.receiver) {
+        m->found = e; /* a method of self, called on self */
+    }
+}
+
+Expr *own_mentions(Block *b, Local *l, bool self) {
+    Mention m = {l, self, NULL};
+    each_block(b, mention_expr, &m);
+    return m.found;
 }

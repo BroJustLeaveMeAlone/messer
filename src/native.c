@@ -182,6 +182,7 @@ typedef struct {
     Vec(struct NRegion *) loop_rg; /* per loop being generated: its region, or NULL */
     Vec(int) loop_tt;              /* per loop being generated: the temporaries in use before its body */
     const bool *sink_of;           /* the next pass_args: which arguments go to kept parameters (own.c) */
+    bool borrow_args;              /* the next pass_args: the callee changes nothing of the caller's, so places pass by address */
     Vec(TV) sinks;                 /* arguments passed owned, to empty right after their call */
 
     /* x = f() except e: ...  while its statement is generated: the call whose
@@ -691,6 +692,66 @@ static TV txt_lit(N *g, const char *s, int n) {
     return v;
 }
 
+/* One counted field at [rbx+off] (kind k): retained or released. Labels are
+   local to the stub (.f<n>). */
+static void stub_field(StrBuf *a, int k, int off, bool retain, int *lbl) {
+    int l = (*lbl)++;
+    if (k == EK_TXT || k == EK_LIST) {
+        int at = k == EK_TXT ? off + 16 : off; /* a txt's count is in its buffer */
+        sb_printf(a, "    mov rax, qword [rbx+%d]\n    test rax, rax\n    jz .f%d\n", at, l);
+        if (retain) {
+            sb_printf(a, "    inc qword [rax]\n.f%d:\n", l);
+        } else {
+            sb_printf(a, "    cmp qword [rax], 1\n    je .g%d\n    dec qword [rax]\n    jmp .f%d\n.g%d:\n", l, l, l);
+            sb_printf(a, "    lea rcx, [rbx+%d]\n    call %s\n.f%d:\n", off, k == EK_TXT ? "msrn_txt_release" : "msrn_list_release", l);
+        }
+        return;
+    }
+    const char *fn;
+    if (k >= EK_STRUCT) fn = NULL;
+    else if (k == EK_DICT) fn = retain ? "msrn_dict_retain" : "msrn_dict_release";
+    else fn = retain ? "msrn_fn_retain" : "msrn_fn_release"; /* EK_FN, EK_BOX */
+    sb_printf(a, "    lea rcx, [rbx+%d]\n", off);
+    if (fn) sb_printf(a, "    call %s\n", fn);
+    else sb_printf(a, "    call S%c%d\n", retain ? 'R' : 'X', k - EK_STRUCT);
+}
+
+/* SR<i> / SX<i>: retain / release the struct, tuple, enum or optional i at rcx. */
+static void stub_rc(N *g, StrBuf *a, int i, bool retain) {
+    (void)g;
+    SInfo *si = &sts.items[i];
+    int lbl = 0;
+    sb_printf(a, "\nS%c%d:\n    push rbx\n    sub rsp, 32\n    mov rbx, rcx\n", retain ? 'R' : 'X', i);
+    if (si->form == FORM_STRUCT || si->form == FORM_TUPLE) {
+        int nf = si->form == FORM_STRUCT ? ((StructDecl *)si->t->decl)->fields.len : si->t->nelems;
+        for (int f = 0; f < nf; f++) {
+            int k = elem_kind(si->form == FORM_STRUCT ? ((StructDecl *)si->t->decl)->fields.items[f].type : si->t->elems[f]);
+            if (ek_rc(k)) stub_field(a, k, si->off[f], retain, &lbl);
+        }
+    } else if (si->form == FORM_OPT) {
+        int k = elem_kind(si->t->elem);
+        if (ek_rc(k)) {
+            sb_puts(a, "    cmp qword [rbx], 0\n    je .done\n");
+            stub_field(a, k, 8, retain, &lbl);
+        }
+    } else if (si->form == FORM_ENUM) {
+        EnumDecl *ed = si->t->enum_decl;
+        sb_puts(a, "    mov rax, qword [rbx]\n");
+        for (int v = 0; v < si->nv; v++) {
+            FieldList *fl = &ed->variants.items[v].fields;
+            bool any = false;
+            for (int f = 0; f < fl->len; f++) any |= ek_rc(elem_kind(fl->items[f].type));
+            if (!any) continue;
+            sb_printf(a, "    cmp rax, %d\n    jne .v%d\n", v, v);
+            for (int f = 0; f < fl->len; f++) {
+                int k = elem_kind(fl->items[f].type);
+                if (ek_rc(k)) stub_field(a, k, si->voff[v][f], retain, &lbl);
+            }
+            sb_printf(a, "    jmp .done\n.v%d:\n    mov rax, qword [rbx]\n", v);
+        }
+    }
+    sb_puts(a, ".done:\n    add rsp, 32\n    pop rbx\n    ret\n");
+}
 static const char *release_name(N *g, int mk) {
     if (mk >= MK_STRUCT) return F(g, "SX%d", mk - MK_STRUCT);
     return mk == MK_LIST ? "msrn_list_release" : mk == MK_DICT ? "msrn_dict_release" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_release" : "msrn_txt_release";
@@ -1015,11 +1076,42 @@ static void txt_pair(N *g, Expr *a, Expr *b) {
     tv_addr(g, y, "rdx");
 }
 
+/* A text literal short enough to compare inline (length, then each byte). */
+static bool short_lit(Expr *e) {
+    return e && e->kind == EX_STRING && e->as.str.len <= 8;
+}
+
+/* The txt at [reg] equals the literal: falls through if it does, jumps to
+   L<miss> if not (clobbers rax, rdx). */
+static void lit_eq(N *g, const char *reg, Expr *lit, int miss) {
+    emit(g, "cmp qword [%s+8], %d", reg, lit->as.str.len);
+    emit(g, "jne L%d", miss);
+    if (lit->as.str.len == 0) return;
+    emit(g, "mov rdx, qword [%s]", reg);
+    for (int k = 0; k < lit->as.str.len; k++) {
+        emit(g, "cmp byte [rdx+%d], %d", k, (unsigned char)lit->as.str.bytes[k]);
+        emit(g, "jne L%d", miss);
+    }
+}
+
 /* rax = (l <op> r) for txt operands, as 0 or 1 */
 static void txt_compare(N *g, TokenKind op, Expr *l, Expr *r) {
     if (op == TOK_IN) { /* "ab" in s */
         txt_pair(g, r, l);
         emit(g, "call msrn_txt_contains");
+        return;
+    }
+    if ((op == TOK_EQEQ || op == TOK_BANGEQ) && (short_lit(folded(r)) || short_lit(folded(l)))) { /* s == "+": inline */
+        Expr *lit = short_lit(folded(r)) ? folded(r) : folded(l), *other = lit == folded(r) ? l : r;
+        TV v = gen_txt(g, other);
+        tv_addr(g, v, "rcx");
+        int miss = new_label(g), done = new_label(g);
+        lit_eq(g, "rcx", lit, miss);
+        emit(g, "mov eax, %d", op == TOK_EQEQ ? 1 : 0);
+        emit(g, "jmp L%d", done);
+        put_label(g, miss);
+        emit(g, "mov eax, %d", op == TOK_EQEQ ? 0 : 1);
+        put_label(g, done);
         return;
     }
     txt_pair(g, l, r);
@@ -1829,9 +1921,14 @@ typedef struct {
 
 static void place_read_addr(N *g, Expr *e);
 
+static void read_place_addr(N *g, Expr *place);
+static bool read_place_ok(N *g, Expr *e, int depth);
+
 static int pass_args(N *g, Expr **args, Type **types, const bool *var, int n, const TV *out, const Recv *recv) {
     const bool *sink = g->sink_of; /* kept parameters: their arguments are passed owned */
     g->sink_of = NULL;
+    bool borrow = g->borrow_args;
+    g->borrow_args = false;
     const char **src = arena_alloc(g->arena, sizeof(char *) * (size_t)(n + 1));
     memset(src, 0, sizeof(char *) * (size_t)(n + 1));
     TV *tv = arena_alloc(g->arena, sizeof(TV) * (size_t)(n + 1));
@@ -1875,6 +1972,17 @@ static int pass_args(N *g, Expr **args, Type **types, const bool *var, int n, co
             pushed++;
             src[i] = tmp_op(g, t);
             emit(g, "mov %s, rax", src[i]);
+            continue;
+        }
+        if (mkind(types[i]) && borrow && !(sink && sink[i]) && args[i]->kind != EX_NAME && args[i]->type == types[i] &&
+            read_place_ok(g, args[i], 0)) { /* xs[i], p.f: passed where it is (the callee only reads it), as C does */
+            read_place_addr(g, args[i]);
+            int t = push_tmp(g);
+            pushed++;
+            emit(g, "mov %s, rax", tmp_op(g, t));
+            TV b = {TV_PARAM, g->locals_top + 8 * t, 0, false, mkind(types[i]), 0, false};
+            tv[i] = b;
+            for (int j = i + 1; j < n; j++) tv[i] = stable(g, tv[i], args[j]);
             continue;
         }
         if (mkind(types[i])) {
@@ -2202,9 +2310,12 @@ static TV gen_fn_call(N *g, Expr *e) {
         }
     }
     int sm = g->sinks.len;
+    bool lends = !fn->is_mutating; /* nothing of the caller's can change during the call */
+    for (int i = 0; i < n; i++) lends &= !var[i];
     if (mkind(ret_of(fn))) {
         TV r = new_temp(g, mkind(ret_of(fn)));
         g->sink_of = sink;
+        g->borrow_args = lends;
         int nwb = pass_args(g, args, types, var, n, &r, recv);
         emit(g, "call %s", sym);
         for (int k = sm; k < g->sinks.len; k++) moved(g, g->sinks.items[k]);
@@ -2214,6 +2325,7 @@ static TV gen_fn_call(N *g, Expr *e) {
         return r;
     }
     g->sink_of = sink;
+    g->borrow_args = lends;
     int nwb = pass_args(g, args, types, var, n, NULL, recv);
     emit(g, "call %s", sym);
     for (int k = sm; k < g->sinks.len; k++) moved(g, g->sinks.items[k]);
@@ -3413,6 +3525,14 @@ static void read_walk(N *g, Expr *t, Indices *ix) {
 }
 
 /* A home that borrows (own.c) gets the place's address. */
+/* rax = the address of a place read_place_ok accepts (no copy, no unsharing). */
+static void read_place_addr(N *g, Expr *place) {
+    Indices ix = {0};
+    read_indices(g, place, &ix);
+    read_walk(g, place, &ix);
+    indices_done(g, &ix);
+}
+
 static void store_address(N *g, Home *h, Expr *place) {
     Indices ix = {0};
     read_indices(g, place, &ix);
@@ -3722,7 +3842,12 @@ static bool gen_list_builtin(N *g, Expr *e) {
         emit(g, "call %s", b == BI_CLEAR ? "msrn_list_clear" : b == BI_REVERSE ? "msrn_list_reverse" : "msrn_list_sort");
         return true;
     case BI_POP: { /* the element comes back through an 8-byte slot */
-        if (ek_mk(ek)) return false; /* gen_managed handles these */
+        if (ek_mk(ek)) { /* a managed element: as a value through gen_managed; dropped here (xs.pop() on its own) */
+            int m = g->tt;
+            gen_managed(g, e);
+            release_temps(g, m);
+            return true;
+        }
         int pushed = 0;
         const char *i = a0 ? int_src(g, a0, &pushed) : "0";
         int out = push_tmp(g);
@@ -4978,6 +5103,11 @@ static void gen_for_list(N *g, Stmt *s) {
         load_ek(g, ek, "[rax]");
         emit(g, ek_flt(ek) ? "movsd %s, xmm0" : "mov %s, rax", home_op(g, v));
     }
+    Home *ih = s->as.for_.index ? home_of(g, s->as.for_.index) : NULL;
+    if (ih) { /* for i, x in enumerate(xs): i is the position */
+        emit(g, "mov rax, %s", home_op(g, ix));
+        emit(g, "mov %s, rax", home_op(g, ih));
+    }
     gen_loop_body(g, s, &s->as.for_.body, end, cont);
     put_label(g, cont);
     emit(g, "add %s, 1", home_op(g, ix));
@@ -5193,7 +5323,24 @@ static void gen_match(N *g, Stmt *s) {
         return;
     }
     int mark = g->tt;
-    store(g, h, subj);
+    const char *at = NULL; /* var names: the subject's own address, made unshared on the way */
+    Local *pl = subj->kind == EX_NAME && subj->as.name.ref == REF_LOCAL ? subj->as.name.local : NULL;
+    Home *ph = pl && pl->is_param && !pl->sink && !pl->is_var && is_enum(t) && h->mk ? home_of(g, pl) : NULL;
+    if (s->as.match.by_ref) {
+        if (!lvalue_addr(g, subj)) return;
+        at = tmp_op(g, push_tmp(g));
+        emit(g, "mov %s, rax", at);
+    } else if (h->ptr) { /* own.c: in place (nothing in the cases changes it) */
+        mark = g->tt;
+        store_address(g, h, subj);
+        at = home_op(g, h);
+    } else if (ph && ph->mk) { /* a parameter: nothing can change it, so it's matched where it is (no copy) */
+        at = tmp_op(g, push_tmp(g));
+        home_addr(g, ph, "rax");
+        emit(g, "mov %s, rax", at);
+    } else {
+        store(g, h, subj);
+    }
     release_temps(g, mark);
     int end = new_label(g);
     for (int a = 0; a < s->as.match.arms.len && !g->why; a++) {
@@ -5204,8 +5351,19 @@ static void gen_match(N *g, Stmt *s) {
             if (p->kind == PAT_WILD) {
                 emit(g, "jmp L%d", body);
             } else if (p->kind == PAT_VARIANT) {
-                emit(g, "cmp qword [rbp-%d], %d", h->off, p->variant_index);
+                if (at) {
+                    emit(g, "mov rax, %s", at);
+                    emit(g, "cmp qword [rax], %d", p->variant_index);
+                } else {
+                    emit(g, "cmp qword [rbp-%d], %d", h->off, p->variant_index);
+                }
                 emit(g, "je L%d", body);
+            } else if (is_txt(t) && short_lit(folded(p->literal))) { /* a short literal: compared inline */
+                int miss = new_label(g);
+                emit(g, "lea rcx, [rbp-%d]", h->off);
+                lit_eq(g, "rcx", folded(p->literal), miss);
+                emit(g, "jmp L%d", body);
+                put_label(g, miss);
             } else if (is_txt(t)) {
                 int m = g->tt;
                 TV lit = gen_txt(g, p->literal);
@@ -5241,7 +5399,8 @@ static void gen_match(N *g, Stmt *s) {
                     unsupported(g, p->line, "binding values of type %s", l->type->name);
                     return;
                 }
-                emit(g, "lea r10, [rbp-%d]", h->off);
+                if (at) emit(g, "mov r10, %s", at);
+                else emit(g, "lea r10, [rbp-%d]", h->off);
                 bind_value(g, bh, "r10", si->voff[p->variant_index][b], elem_kind(var->fields.items[b].type));
             }
         }
@@ -5250,6 +5409,11 @@ static void gen_match(N *g, Stmt *s) {
         put_label(g, next);
     }
     put_label(g, end);
+    if (at && h->ptr) return;
+    if (at) {
+        g->tmp--;
+        return;
+    }
     if (h->mk && mk_rc(h->mk)) { /* the copy is done with */
         emit(g, "lea rcx, [rbp-%d]", h->off);
         call_release(g, h->mk);
@@ -6005,6 +6169,11 @@ static void scan_stmt(N *g, Stmt *s) {
         break;
     case ST_MATCH:
         add_home(g, &s->as.match.subject, s->as.match.subject->type);
+        { /* own.c: nothing in the cases changes the subject: its home keeps the place's address */
+            Home *mh = home_of(g, &s->as.match.subject);
+            if (s->as.match.in_place && mh && mh->mk && is_enum(s->as.match.subject->type) && read_place_ok(g, s->as.match.subject, 0))
+                mh->ptr = true;
+        }
         scan_expr(g, s->as.match.subject);
         for (int a = 0; a < s->as.match.arms.len; a++) {
             MatchArm *arm = &s->as.match.arms.items[a];
@@ -6037,6 +6206,7 @@ static void scan_stmt(N *g, Stmt *s) {
                 add_home(g, s->as.for_.local, s->as.for_.local->type);
                 add_home(g, &s->as.for_.iter, s->as.for_.iter->type);
                 add_home(g, &s->as.for_.step, &type_i64);
+                if (s->as.for_.index) add_home(g, s->as.for_.index, &type_i64); /* for i, x in enumerate(xs) */
                 /* for x in xs: a managed x borrows its element from the loop's
                    own snapshot (x can't change, and nothing can write to the
                    snapshot's buffer: anyone else holding it copies on write) */
@@ -6051,6 +6221,7 @@ static void scan_stmt(N *g, Stmt *s) {
         g->weight = w * 8 > 1e12 ? 1e12 : w * 8;
         if (s->as.for_.iter_kind == FOR_RANGE) plan_versions(g, s);
         use(g, s->as.for_.local, 2);
+        if (s->as.for_.index) use(g, s->as.for_.index, 2);
         use(g, &s->as.for_.hi, 1);
         use(g, &s->as.for_.step, 2);
         scan_body(g, s, &s->as.for_.body);
@@ -6443,10 +6614,11 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     for (int i = 0; i < sts.len; i++) {
         SInfo *si = &sts.items[i];
         if (si->state != 1 || !si->managed) continue;
-        /* a struct (or tuple) with one counted field: that field's own
-           retain / release, a list's inline; otherwise the runtime walks the
-           struct's descriptor */
-        int nrc = 0, off = 0, ek = 0;
+        /* the type's own code (no descriptor walk): each counted field
+           retained / released in turn, a txt's or list's inline; an enum's
+           fields only for the variant it holds, an optional's only when it
+           has a value */
+        int nrc = 0, off = 0, ek = 0; /* a struct or tuple with one counted field: that field's own code, no frame */
         if (si->form == FORM_STRUCT || si->form == FORM_TUPLE) {
             int nf = si->form == FORM_STRUCT ? ((StructDecl *)si->t->decl)->fields.len : si->t->nelems;
             for (int f = 0; f < nf; f++) {
@@ -6468,8 +6640,8 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
             sb_printf(&a, "\nSR%d:\n    add rcx, %d\n    jmp %s\n", i, off, rn);
             sb_printf(&a, "SX%d:\n    add rcx, %d\n    jmp %s\n", i, off, release_name(g, mk));
         } else {
-            sb_printf(&a, "\nSR%d:\n    lea rdx, [rel SD%d]\n    jmp msrn_val_retain\n", i, i);
-            sb_printf(&a, "SX%d:\n    lea rdx, [rel SD%d]\n    jmp msrn_val_release\n", i, i);
+            stub_rc(g, &a, i, true);
+            stub_rc(g, &a, i, false);
         }
     }
 

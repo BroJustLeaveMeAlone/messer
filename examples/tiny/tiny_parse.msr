@@ -1,0 +1,242 @@
+# tiny_parse: tokens -> a tree of Nodes (expressions and statements).
+import text
+from tiny_lex import Token
+
+enum Node:
+    Num(v: float)
+    Str(s: txt)
+    Bool(b: bool)
+    Nil
+    Name(name: txt, line: int)
+    ListLit(items: list[Node])
+    Index(kids: list[Node], line: int)              # kids: object, index
+    Unary(op: txt, kids: list[Node], line: int)
+    Binary(op: txt, kids: list[Node], line: int)    # kids: left, right
+    Call(name: txt, args: list[Node], line: int)
+    FnDef(name: txt, params: list[txt], body: list[Node])
+    Let(name: txt, kids: list[Node])                # kids: the value
+    Assign(name: txt, op: txt, kids: list[Node], line: int)
+    SetIndex(name: txt, kids: list[Node], line: int)  # kids: index, value
+    Push(name: txt, kids: list[Node], line: int)    # name.push(value)
+    If(kids: list[Node], then: list[Node], els: list[Node])
+    While(kids: list[Node], body: list[Node])
+    For(name: txt, kids: list[Node], body: list[Node], line: int)
+    Return(kids: list[Node])
+    Break
+    Continue
+    ExprStmt(kids: list[Node])
+
+fn level_ops(level: int) -> list[txt]:
+    if level == 0:
+        return ["or"]
+    if level == 1:
+        return ["and"]
+    if level == 2:
+        return ["==", "!=", "<", "<=", ">", ">="]
+    if level == 3:
+        return ["+", "-"]
+    return ["*", "/", "%"]
+
+struct Parser:
+    toks: list[Token]
+    pos: int = 0
+
+    fn at(t: txt) -> bool:
+        tok = toks[pos]
+        return (tok.kind == "op" or tok.kind == "kw") and tok.text == t
+
+    fn fail(what: txt) -> !:
+        tok = toks[pos]
+        found = "the end" if tok.kind == "eof" else "'{tok.text}'"
+        raise "line {tok.line}: expected {what}, found {found}"
+
+    fn expect(t: txt) -> !:
+        if not at(t):
+            try fail("'{t}'")
+        pos += 1
+
+    fn name() -> txt!:
+        tok = toks[pos]
+        if tok.kind != "name":
+            try fail("a name")
+        pos += 1
+        return tok.text
+
+    fn program() -> list[Node]!:
+        var out: list[Node] = []
+        while toks[pos].kind != "eof":
+            out.append(try statement())
+        return out
+
+    fn block() -> list[Node]!:
+        try expect("{{")
+        var out: list[Node] = []
+        while not at("}}"):
+            if toks[pos].kind == "eof":
+                try fail("'}}'")
+            out.append(try statement())
+        pos += 1
+        return out
+
+    fn statement() -> Node!:
+        tok = toks[pos]
+        line = tok.line
+        if tok.kind == "kw":
+            if tok.text == "fn":
+                pos += 1
+                fname = try name()
+                try expect("(")
+                var params: list[txt] = []
+                while not at(")"):
+                    params.append(try name())
+                    if not at(")"):
+                        try expect(",")
+                pos += 1
+                body = try block()
+                return Node.FnDef(fname, params, body)
+            if tok.text == "let":
+                pos += 1
+                vname = try name()
+                try expect("=")
+                return Node.Let(vname, [try expr()])
+            if tok.text == "if":
+                return try if_rest()
+            if tok.text == "while":
+                pos += 1
+                cond = try expr()
+                return Node.While([cond], try block())
+            if tok.text == "for":
+                pos += 1
+                vname = try name()
+                try expect("in")
+                seq = try expr()
+                return Node.For(vname, [seq], try block(), line)
+            if tok.text == "return":
+                pos += 1
+                if at("}}"):
+                    return Node.Return([])
+                return Node.Return([try expr()])
+            if tok.text == "break":
+                pos += 1
+                return Node.Break
+            if tok.text == "continue":
+                pos += 1
+                return Node.Continue
+        if tok.kind == "name":
+            nxt = toks[pos + 1]
+            if nxt.kind == "op" and (nxt.text == "=" or nxt.text == "+=" or nxt.text == "-="):
+                pos += 2
+                return Node.Assign(tok.text, nxt.text, [try expr()], line)
+            if nxt.kind == "op" and nxt.text == "." and toks[pos + 2].text == "push":
+                pos += 3
+                try expect("(")
+                v = try expr()
+                try expect(")")
+                return Node.Push(tok.text, [v], line)
+            if nxt.kind == "op" and nxt.text == "[":
+                save = pos
+                pos += 2
+                idx = try expr()
+                try expect("]")
+                if at("="):
+                    pos += 1
+                    return Node.SetIndex(tok.text, [idx, try expr()], line)
+                pos = save
+        return Node.ExprStmt([try expr()])
+
+    fn if_rest() -> Node!:
+        pos += 1
+        cond = try expr()
+        then = try block()
+        var els: list[Node] = []
+        if at("else"):
+            pos += 1
+            if at("if"):
+                els.append(try if_rest())
+            else:
+                els = try block()
+        return Node.If([cond], then, els)
+
+    fn expr() -> Node!:
+        return try binary(0)
+
+    fn binary(level: int) -> Node!:
+        if level == 5:
+            return try unary()
+        var left = try binary(level + 1)
+        ops = level_ops(level)
+        while true:
+            tok = toks[pos]
+            if (tok.kind == "op" or tok.kind == "kw") and tok.text in ops:
+                pos += 1
+                right = try binary(level + 1)
+                left = Node.Binary(tok.text, [left, right], tok.line)
+            else:
+                break
+        return left
+
+    fn unary() -> Node!:
+        tok = toks[pos]
+        if at("-") or at("not"):
+            pos += 1
+            x = try unary()
+            return Node.Unary(tok.text, [x], tok.line)
+        return try postfix()
+
+    fn postfix() -> Node!:
+        var x = try primary()
+        while at("["):
+            line = toks[pos].line
+            pos += 1
+            idx = try expr()
+            try expect("]")
+            x = Node.Index([x, idx], line)
+        return x
+
+    fn primary() -> Node!:
+        tok = toks[pos]
+        pos += 1
+        if tok.kind == "num":
+            v = text.parse_float(tok.text) except e:
+                raise "line {tok.line}: bad number '{tok.text}'"
+            return Node.Num(v)
+        if tok.kind == "str":
+            return Node.Str(tok.text)
+        if tok.kind == "name":
+            if at("("):
+                pos += 1
+                var args: list[Node] = []
+                while not at(")"):
+                    args.append(try expr())
+                    if not at(")"):
+                        try expect(",")
+                pos += 1
+                return Node.Call(tok.text, args, tok.line)
+            return Node.Name(tok.text, tok.line)
+        if tok.kind == "kw":
+            if tok.text == "true":
+                return Node.Bool(true)
+            if tok.text == "false":
+                return Node.Bool(false)
+            if tok.text == "nil":
+                return Node.Nil
+        if tok.kind == "op":
+            if tok.text == "(":
+                x = try expr()
+                try expect(")")
+                return x
+            if tok.text == "[":
+                var items: list[Node] = []
+                while not at("]"):
+                    items.append(try expr())
+                    if not at("]"):
+                        try expect(",")
+                pos += 1
+                return Node.ListLit(items)
+        pos -= 1
+        try fail("a value")
+        return Node.Nil
+
+fn parse(toks: list[Token]) -> list[Node]!:
+    var p = Parser(toks)
+    return try p.program()

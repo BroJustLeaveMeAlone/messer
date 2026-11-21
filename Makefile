@@ -15,11 +15,16 @@ CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/loader.c 
 HDR  = $(wildcard src/*.h)
 
 MESSER  = build/messer$(EXE)
+ifeq ($(OS),Windows_NT)
+    SHELL_MESSER = build\messer$(EXE)
+else
+    SHELL_MESSER = $(MESSER)
+endif
 EMBED   = build/embed$(EXE)
 RUNTIME = build/runtime_embed.c
 TESTS   = build/test_lexer$(EXE)
 
-.PHONY: all test test-lexer test-programs test-native clean
+.PHONY: all test test-lexer test-programs test-native test-examples clean
 
 NATIVE_RT = build/native_rt.o build/native_rt_release.o
 
@@ -45,7 +50,7 @@ $(EMBED): tools/embed.c | build
 $(TESTS): src/token.c src/lexer.c tests/test_lexer.c $(HDR) | build
 	$(CC) $(CFLAGS) -Isrc -o $@ src/token.c src/lexer.c tests/test_lexer.c
 
-test: test-lexer test-programs test-native
+test: test-lexer test-programs test-native test-examples
 
 test-lexer: $(TESTS)
 	$(TESTS)
@@ -55,6 +60,12 @@ test-programs: $(MESSER)
 
 test-native: $(MESSER) $(NATIVE_RT)
 	$(MESSER) test tests/programs --native
+
+# A real program (examples/tiny: an interpreter for a small language), with both backends.
+test-examples: $(MESSER) $(NATIVE_RT)
+	$(SHELL_MESSER) run examples/tiny/tiny.msr -- examples/tiny/bench.tiny > build/tiny_c.out
+	$(SHELL_MESSER) run examples/tiny/tiny.msr --native -- examples/tiny/bench.tiny > build/tiny_n.out
+	$(MESSER) run tools/same.msr -- examples/tiny/bench.expected build/tiny_c.out build/tiny_n.out
 
 build:
 	mkdir build

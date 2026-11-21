@@ -1,0 +1,17 @@
+# var names in a match: the errors.
+enum Value:
+    Num(v: float)
+    List(items: list[Value])
+fixed = Value.List([])
+match fixed:
+    List(var items): items.append(Value.Num(1.0))
+    _: pass
+var d: dict[txt, Value] = {"a": Value.List([])}
+match d["a"]:
+    List(var items):
+        d["b"] = Value.Num(2.0)
+        items.append(Value.Num(1.0))
+    Num(var v): pass
+# expect-error: can't match with var names on 'fixed': it's immutable
+# expect-error: 'd' can't be used here: this case's var names change it in place
+# expect-error: 'var v' needs text, a list, a dict or a value holding one

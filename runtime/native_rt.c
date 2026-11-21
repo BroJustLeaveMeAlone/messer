@@ -10,12 +10,72 @@ static const char *msrn_source = "<program>";
 #define MSR_SOURCE_FILE msrn_source
 #include "messer_rt.h"
 
+/* MESSER_PROFILE=1 (for measuring the compiler): a thread samples where the
+   program is about once a millisecond and prints the busiest addresses at
+   exit ("prof <count> <address>"; nm on the program names them). */
+#ifdef _WIN32
+/* declared here like the rest of the runtime's Windows calls (no windows.h) */
+__declspec(dllimport) unsigned long __stdcall SuspendThread(void *);
+__declspec(dllimport) unsigned long __stdcall ResumeThread(void *);
+__declspec(dllimport) int __stdcall GetThreadContext(void *, void *);
+__declspec(dllimport) void *__stdcall CreateThread(void *, size_t, unsigned long(__stdcall *)(void *), void *, unsigned long, unsigned long *);
+__declspec(dllimport) void *__stdcall GetCurrentProcess(void);
+__declspec(dllimport) void *__stdcall GetCurrentThread(void);
+__declspec(dllimport) int __stdcall DuplicateHandle(void *, void *, void *, void **, unsigned long, int, unsigned long);
+__declspec(dllimport) void *__stdcall GetModuleHandleA(const char *);
+static void *msrn_prof_main;
+static volatile long msrn_prof_stop;
+static struct { uintptr_t at; uint64_t n; } msrn_prof[16384];
+static unsigned long __stdcall msrn_prof_thread(void *unused) {
+    (void)unused;
+    static _Alignas(16) unsigned char ctx[1232]; /* CONTEXT (x64): flags at 0x30, Rip at 0xF8 */
+    while (!msrn_prof_stop) {
+        for (volatile int k = 0; k < 100000; k++) /* about 0.1 ms (Sleep(1) waits ~15 ms on Windows) */
+            ;
+        if (SuspendThread(msrn_prof_main) == (unsigned long)-1) continue;
+        *(uint32_t *)(ctx + 0x30) = 0x100001; /* CONTEXT_CONTROL */
+        if (GetThreadContext(msrn_prof_main, ctx)) {
+            uintptr_t at = *(uint64_t *)(ctx + 0xF8);
+            size_t h = (at >> 2) * 0x9E3779B97F4A7C15ull >> 50;
+            while (msrn_prof[h].at && msrn_prof[h].at != at) h = (h + 1) & 16383;
+            msrn_prof[h].at = at;
+            msrn_prof[h].n++;
+        }
+        ResumeThread(msrn_prof_main);
+    }
+    return 0;
+}
+static int msrn_prof_cmp(const void *a, const void *b) {
+    uint64_t x = ((const uint64_t *)a)[1], y = ((const uint64_t *)b)[1];
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+#endif
+
 void msrn_start(int argc, char **argv, const char *source) {
     msrn_source = source;
     msr_rt_init(argc, argv);
+#ifdef _WIN32
+    if (getenv("MESSER_PROFILE")) {
+        DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &msrn_prof_main, 0, 0,
+                        2 /* DUPLICATE_SAME_ACCESS */);
+        CreateThread(NULL, 0, msrn_prof_thread, NULL, 0, NULL);
+    }
+#endif
 }
 
-int msrn_exit(int64_t code) { return msr_rt_exit((int)code); }
+int msrn_exit(int64_t code) {
+#ifdef _WIN32
+    if (msrn_prof_main) {
+        msrn_prof_stop = 1;
+        Sleep(5);
+        qsort(msrn_prof, 16384, sizeof msrn_prof[0], msrn_prof_cmp);
+        uintptr_t base = (uintptr_t)GetModuleHandleA(NULL); /* addresses relative to where the program was loaded */
+        for (int i = 0; i < 2000 && msrn_prof[i].n; i++)
+            fprintf(stderr, "prof %llu %llx\n", (unsigned long long)msrn_prof[i].n, (unsigned long long)(msrn_prof[i].at - base));
+    }
+#endif
+    return msr_rt_exit((int)code);
+}
 
 void msrn_panic(const char *msg, int64_t line) { msr_panic(msg, (int)line); }
 

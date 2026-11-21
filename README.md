@@ -134,6 +134,16 @@ Measured against C, Node and Python on 8 benchmarks (details in
 on allocation-heavy code, faster than Node on all 8, and about **15× faster
 than Python**.
 
+## A real program
+
+[examples/tiny](examples/tiny) is an interpreter for a small scripting
+language (functions, recursion, lists, text), about 700 lines of Messer in
+four modules. It runs as part of the tests on both backends:
+
+```
+messer run examples/tiny/tiny.msr -- examples/tiny/bench.tiny
+```
+
 ## How memory works
 
 Numbers, bools, optionals and structs of them live on the stack. Text, lists

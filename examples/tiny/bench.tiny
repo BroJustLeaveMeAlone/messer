@@ -1,0 +1,66 @@
+# A workload for the tiny interpreter: recursion, loops, text, lists.
+fn fib(n) {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn primes(limit) {
+    let sieve = []
+    let i = 0
+    while i < limit { sieve.push(true)  i += 1 }
+    let out = []
+    let p = 2
+    while p < limit {
+        if sieve[p] {
+            out.push(p)
+            let m = p * p
+            while m < limit { sieve[m] = false  m += p }
+        }
+        p += 1
+    }
+    return out
+}
+
+fn qsort(xs) {
+    if len(xs) < 2 { return xs }
+    let pivot = xs[0]
+    let lo = []
+    let hi = []
+    for x in xs {
+        if x < pivot { lo.push(x) } else if x > pivot { hi.push(x) }
+    }
+    let same = []
+    for x in xs { if x == pivot { same.push(x) } }
+    return qsort(lo) + same + qsort(hi)
+}
+
+fn words(n) {
+    let out = []
+    let seed = 7
+    for i in range(n) {
+        seed = (seed * 1103 + 12345) % 65536
+        let w = "w" + str(seed % 97)
+        out.push(w)
+    }
+    return out
+}
+
+fn count(ws, target) {
+    let c = 0
+    for w in ws { if w == target { c += 1 } }
+    return c
+}
+
+print("fib(22) =", fib(22))
+let ps = primes(20000)
+print("primes:", len(ps), "last", ps[len(ps) - 1])
+let ws = words(3000)
+let sorted = qsort(ws)
+print("sorted", len(sorted), sorted[0], sorted[len(sorted) - 1], "w5 x", count(ws, "w5"))
+let line = ""
+for i in range(400) { line += str(i % 10) }
+print("line", len(line), line[0], line[399])
+let nums = []
+for i in range(2000) { nums.push((i * 7919) % 1000) }
+let s = qsort(nums)
+print("nums", s[0], s[1999], len(s))

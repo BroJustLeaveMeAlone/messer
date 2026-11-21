@@ -46,15 +46,16 @@ static int64_t msr_live_bufs; /* live text buffers, for the leak check */
 static uint64_t msr_rc_ops, msr_frees;
 #ifdef MSR_COUNT_RC_SITES
 /* -DMSR_COUNT_RC_SITES too (build with -O0 -fno-inline -g): each change is
-   also recorded by the address it was called from, and the busiest sites are
-   printed at exit as "count function address" (addr2line turns the address
+   also recorded by the address it was called from (and its caller's), and the
+   busiest sites are printed at exit as "count function address caller" (addr2line turns the address
    into a line of the generated C). */
-static struct { void *at; const char *fn; uint64_t n; } msr_rc_sites[8192];
-static void msr_rc_site(void *at, const char *fn) {
+static struct { void *at; const char *fn; uint64_t n; void *up; } msr_rc_sites[8192];
+static void msr_rc_site(void *at, void *up, const char *fn) {
     msr_rc_ops++;
     size_t h = ((uintptr_t)at >> 2) * 0x9E3779B97F4A7C15ull >> 51;
     while (msr_rc_sites[h].at && (msr_rc_sites[h].at != at || msr_rc_sites[h].fn != fn)) h = (h + 1) & 8191;
     msr_rc_sites[h].at = at;
+    msr_rc_sites[h].up = up;
     msr_rc_sites[h].fn = fn;
     msr_rc_sites[h].n++;
 }
@@ -65,9 +66,9 @@ static int msr_rc_site_cmp(const void *a, const void *b) {
 static void msr_rc_sites_print(void) {
     qsort(msr_rc_sites, 8192, sizeof msr_rc_sites[0], msr_rc_site_cmp);
     for (int i = 0; i < 40 && msr_rc_sites[i].n; i++)
-        fprintf(stderr, "site %llu %s %p\n", (unsigned long long)msr_rc_sites[i].n, msr_rc_sites[i].fn, msr_rc_sites[i].at);
+        fprintf(stderr, "site %llu %s %p %p\n", (unsigned long long)msr_rc_sites[i].n, msr_rc_sites[i].fn, msr_rc_sites[i].at, msr_rc_sites[i].up);
 }
-#define MSR_RC_TICK() msr_rc_site(__builtin_return_address(0), __func__)
+#define MSR_RC_TICK() msr_rc_site(__builtin_return_address(0), __builtin_return_address(1), __func__)
 #else
 #define MSR_RC_TICK() (msr_rc_ops++)
 #endif

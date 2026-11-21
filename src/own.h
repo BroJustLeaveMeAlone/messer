@@ -51,4 +51,7 @@ int own_stack_layout(FnDecl *fn, int (*size)(Expr *e));
 /* The count a static list starts with: it never comes down to 1. */
 #define OWN_STATIC_RC "4611686018427387904"
 
+/* The first use of l (or of self, when self is set) in b, or NULL. */
+Expr *own_mentions(Block *b, Local *l, bool self);
+
 #endif
