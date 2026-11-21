@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Speed against C, benchmark by benchmark: native divides by constants
+  with a multiply (or a shift) instead of a divide instruction and matches
+  enums through a jump table; both backends do `d[k] = (d.get(k) ?? 0) + 1`
+  with one lookup. wordfreq (10× run): native 1,438 → 828 ms, C backend
+  703 → 641 ms (hand-written C 469). New tests `const_div.msr`,
+  `dict_update.msr`.
 - Text values are 16 bytes instead of 24 (a text is at most 2 GB): lists
   of text, dict keys and enums holding text take a third less memory;
   native about 3% faster on the interpreter, the rest unchanged.

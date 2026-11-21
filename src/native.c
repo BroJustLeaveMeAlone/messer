@@ -214,6 +214,8 @@ typedef struct {
     StrBuf vts;
     StrBuf kls; /* constant lists (own.c): static buffers in .data, labels KL<n> */
     int nkl;
+    Expr *subst;          /* gen_int / gen_flt give subst_op for this node (d[k] = f(d.get(k) ?? x)) */
+    const char *subst_op;
 } N;
 
 /* ------------------------------------------------------------------ */
@@ -1589,6 +1591,86 @@ static void cond_jump(N *g, Expr *e, int label, bool when) {
     emit(g, "j%s L%d", when ? "nz" : "z", label);
 }
 
+/* Signed division by a constant d >= 2 (not a power of two) as a multiply:
+   q = (n * M) >> (64 + s), plus n when M came out negative, plus one for a
+   negative n (Hacker's Delight, 10-1). */
+static void magic_s64(int64_t d, int64_t *m, int *shift) {
+    const uint64_t two63 = 1ull << 63;
+    uint64_t ad = (uint64_t)d, t = two63, anc = t - 1 - t % ad;
+    int p = 63;
+    uint64_t q1 = two63 / anc, r1 = two63 - q1 * anc, q2 = two63 / ad, r2 = two63 - q2 * ad, delta;
+    do {
+        p++;
+        q1 *= 2;
+        r1 *= 2;
+        if (r1 >= anc) {
+            q1++;
+            r1 -= anc;
+        }
+        q2 *= 2;
+        r2 *= 2;
+        if (r2 >= ad) {
+            q2++;
+            r2 -= ad;
+        }
+        delta = ad - r2;
+    } while (q1 < delta || (q1 == delta && r1 == 0));
+    *m = (int64_t)(q2 + 1);
+    *shift = p - 64;
+}
+
+/* rax = rax // d or rax % d (rounding toward minus infinity, like Python)
+   for a constant d > 0. Clobbers rcx, rdx, r8. */
+static void div_by_const(N *g, int64_t d, bool mod) {
+    if ((d & (d - 1)) == 0) { /* a power of two: an arithmetic shift floors, a mask gives the floored remainder */
+        int k = 0;
+        while ((1ll << k) != d) k++;
+        if (mod) {
+            if (fits32(d - 1)) emit(g, "and rax, %lld", (long long)(d - 1));
+            else {
+                emit(g, "mov rcx, %lld", (long long)(d - 1));
+                emit(g, "and rax, rcx");
+            }
+        } else if (k) {
+            emit(g, "sar rax, %d", k);
+        }
+        return;
+    }
+    int64_t m;
+    int s;
+    magic_s64(d, &m, &s);
+    emit(g, "mov rcx, rax");
+    emit(g, "mov rax, %lld", (long long)m);
+    emit(g, "imul rcx"); /* rdx = the high half of n * M */
+    if (m < 0) emit(g, "add rdx, rcx");
+    if (s) emit(g, "sar rdx, %d", s);
+    emit(g, "mov rax, rcx");
+    emit(g, "shr rax, 63");
+    emit(g, "add rdx, rax"); /* rdx = n / d, rounded toward zero */
+    if (fits32(d)) emit(g, "imul r8, rdx, %lld", (long long)d);
+    else {
+        emit(g, "mov r8, %lld", (long long)d);
+        emit(g, "imul r8, rdx");
+    }
+    int ok = new_label(g);
+    if (mod) {
+        emit(g, "mov rax, rcx");
+        emit(g, "sub rax, r8"); /* n - q * d */
+        emit(g, "jns L%d", ok);
+        if (fits32(d)) emit(g, "add rax, %lld", (long long)d);
+        else {
+            emit(g, "mov r8, %lld", (long long)d);
+            emit(g, "add rax, r8");
+        }
+    } else {
+        emit(g, "mov rax, rdx");
+        emit(g, "cmp rcx, r8"); /* a negative remainder: one less */
+        emit(g, "jge L%d", ok);
+        emit(g, "dec rax");
+    }
+    put_label(g, ok);
+}
+
 static void int_div(N *g, Expr *e) {
     TokenKind op = e->as.binary.op;
     Expr *l = e->as.binary.left, *r = e->as.binary.right;
@@ -1604,6 +1686,11 @@ static void int_div(N *g, Expr *e) {
     }
     int64_t c;
     bool positive = lit_int(r, &c) && c > 0; /* no zero / -1 / sign checks needed */
+    if (positive) { /* a constant divisor: no divide instruction (about 40 cycles) */
+        gen_int(g, l);
+        div_by_const(g, c, mod);
+        return;
+    }
     load2(g, l, r);
     int done = new_label(g);
     if (!positive) {
@@ -1801,6 +1888,10 @@ static void gen_int_binary(N *g, Expr *e) {
 }
 
 static void gen_int(N *g, Expr *e) {
+    if (g->subst && e == g->subst) {
+        emit(g, "mov rax, %s", g->subst_op);
+        return;
+    }
     if (is_value_comp(e)) {
         value_comp_scalar(g, e);
         return;
@@ -1885,6 +1976,10 @@ static void gen_int(N *g, Expr *e) {
 }
 
 static void gen_flt(N *g, Expr *e) {
+    if (g->subst && e == g->subst) {
+        emit(g, "movsd xmm0, %s", g->subst_op);
+        return;
+    }
     if (is_value_comp(e)) {
         value_comp_scalar(g, e);
         return;
@@ -5244,6 +5339,100 @@ static bool index_chain_calls(Expr *t) {
     }
 }
 
+/* has_call, not counting the subexpression skip (the d.get(k) ?? x being replaced). */
+static bool has_call_but(Expr *e, Expr *skip) {
+    if (!e || e == skip) return false;
+    switch (e->kind) {
+    case EX_BINARY: return has_call_but(e->as.binary.left, skip) || has_call_but(e->as.binary.right, skip);
+    case EX_UNARY: return has_call_but(e->as.unary.operand, skip);
+    case EX_COND: return has_call_but(e->as.cond.cond, skip) || has_call_but(e->as.cond.then, skip) || has_call_but(e->as.cond.els, skip);
+    default: return has_call(e);
+    }
+}
+/* The same variable or field chain (a.b.c), named twice. */
+static bool same_place(Expr *a, Expr *b) {
+    if (!a || !b || a->kind != b->kind) return false;
+    if (a->kind == EX_NAME)
+        return a->as.name.ref == b->as.name.ref && (a->as.name.ref == REF_LOCAL ? a->as.name.local == b->as.name.local : a->as.name.name == b->as.name.name);
+    if (a->kind == EX_FIELD) return a->as.field.name == b->as.field.name && same_place(a->as.field.object, b->as.field.object);
+    return false;
+}
+/* The one `d.get(k) ?? x` inside e (count says how many there are). */
+static Expr *find_get_or(Expr *e, Expr *d, Expr *k, int *count) {
+    if (!e) return NULL;
+    if (is_get_or(e) && same_place(e->as.binary.left->as.call.receiver, d) && same_place(e->as.binary.left->as.call.args.items[0].value, k)) {
+        (*count)++;
+        return e;
+    }
+    Expr *r = NULL, *x;
+    switch (e->kind) {
+    case EX_BINARY:
+        if ((x = find_get_or(e->as.binary.left, d, k, count))) r = x;
+        if ((x = find_get_or(e->as.binary.right, d, k, count))) r = x;
+        return r;
+    case EX_UNARY: return find_get_or(e->as.unary.operand, d, k, count);
+    case EX_COND:
+        if ((x = find_get_or(e->as.cond.cond, d, k, count))) r = x;
+        if ((x = find_get_or(e->as.cond.then, d, k, count))) r = x;
+        if ((x = find_get_or(e->as.cond.els, d, k, count))) r = x;
+        return r;
+    default: return NULL;
+    }
+}
+/* d[k] = f(d.get(k) ?? x) for a dict of numbers or bools (the counting
+   idiom): one runtime call finds the key's slot (putting the key in when
+   it's new), then the value is computed and stored there. Only when
+   nothing in f can change d (no calls) and k and d are variables. */
+static bool gen_upsert(N *g, Stmt *s) {
+    Expr *t = s->as.assign.target, *value = s->as.assign.value;
+    if (s->as.assign.op != TOK_EQ || !is_dict_index(t)) return false;
+    Expr *d = t->as.index.object, *k = t->as.index.index;
+    Type *dt = d->type;
+    if (!is_scalar(dt->elem) || !(k->kind == EX_NAME && k->as.name.ref == REF_LOCAL) || k->type != dt->key) return false;
+    if (!(d->kind == EX_NAME || d->kind == EX_FIELD)) return false;
+    int count = 0;
+    Expr *go = find_get_or(value, d, k, &count);
+    if (!go || count != 1 || has_call(go->as.binary.right) || has_call_but(value, go)) return false;
+    int vek = elem_kind(dt->elem), pushed = 0;
+    KeySrc ks = key_src(g, k, &pushed);
+    int found = push_tmp(g), addr = push_tmp(g), old = push_tmp(g);
+    if (!lvalue_addr(g, d)) return true;
+    if (g->stack_args < 5) g->stack_args = 5;
+    emit(g, "mov rcx, rax");
+    key_to(g, &ks, "rdx");
+    kind_to(g, "r8", elem_kind(dt->key));
+    kind_to(g, "r9", vek);
+    emit(g, "lea rax, %s", tmp_op(g, found) + 6);
+    emit(g, "mov qword [rsp+32], rax");
+    emit(g, "call msrn_dict_upsert");
+    emit(g, "mov %s, rax", tmp_op(g, addr));
+    int miss = new_label(g), have = new_label(g);
+    emit(g, "cmp %s, 0", tmp_op(g, found));
+    emit(g, "je L%d", miss);
+    load_ek(g, vek, "[rax]"); /* the value that was there */
+    emit(g, ek_flt(vek) ? "movsd %s, xmm0" : "mov %s, rax", tmp_op(g, old));
+    emit(g, "jmp L%d", have);
+    put_label(g, miss);
+    gen_as(g, go->as.binary.right, dt->elem);
+    emit(g, ek_flt(vek) ? "movsd %s, xmm0" : "mov %s, rax", tmp_op(g, old));
+    put_label(g, have);
+    Expr *saved = g->subst;
+    const char *saved_op = g->subst_op;
+    g->subst = go;
+    g->subst_op = tmp_op(g, old);
+    gen_as(g, value, dt->elem);
+    g->subst = saved;
+    g->subst_op = saved_op;
+    emit(g, "mov r11, %s", tmp_op(g, addr));
+    if (ek_flt(vek)) store_ek(g, vek, "[r11]");
+    else {
+        emit(g, "mov rcx, rax");
+        store_ek(g, vek, "[r11]");
+    }
+    g->tmp -= 3 + pushed;
+    return true;
+}
+
 static void gen_assign(N *g, Stmt *s) {
     Expr *t = s->as.assign.target, *v = s->as.assign.value;
     Home fake, *h;
@@ -5261,6 +5450,7 @@ static void gen_assign(N *g, Stmt *s) {
         h = &fake;
         goto scalar;
     }
+    if (gen_upsert(g, s)) return;
     if (is_dict_index(t) && s->as.assign.op == TOK_EQ) { /* d[k] = v inserts or replaces: value, key, then the dict */
         ElemVal ev = elem_value(g, v, t->type);
         dict_put(g, t->as.index.object, NULL, t->as.index.index, &ev, t->as.index.object->type);
@@ -5814,6 +6004,8 @@ static void bind_value(N *g, Home *h, const char *base, int disp, int ek) {
    may change the variable it came from), then compared with each arm's
    patterns in order, like the C backend's if / else chain. A variant
    pattern's names are bound to the fields of that copy. */
+static void gen_arm(N *g, Stmt *s, MatchArm *arm, Type *t, const char *at, Home *h);
+static void match_done(N *g, const char *at, Home *h);
 static void gen_match(N *g, Stmt *s) {
     Expr *subj = s->as.match.subject;
     Type *t = subj->type;
@@ -5843,8 +6035,53 @@ static void gen_match(N *g, Stmt *s) {
     }
     release_temps(g, mark);
     int end = new_label(g);
+    /* An enum with several variants, matched only by variant (and _): one
+       jump through a table indexed by the tag, instead of a compare per arm. */
+    int nvar = is_enum(t) ? t->enum_decl->variants.len : 0, *bodies = NULL;
+    if (nvar >= 4) {
+        bool ok = true;
+        for (int a = 0; a < s->as.match.arms.len && ok; a++)
+            for (int k = 0; k < s->as.match.arms.items[a].patterns.len; k++) {
+                PatternKind pk = s->as.match.arms.items[a].patterns.items[k].kind;
+                if (pk != PAT_VARIANT && pk != PAT_WILD) ok = false;
+            }
+        if (ok) {
+            bodies = arena_alloc(g->arena, sizeof(int) * (size_t)(s->as.match.arms.len + 1));
+            int *target = arena_alloc(g->arena, sizeof(int) * (size_t)nvar);
+            for (int v = 0; v < nvar; v++) target[v] = end;
+            for (int a = s->as.match.arms.len - 1; a >= 0; a--) { /* the first arm naming a variant wins */
+                bodies[a] = new_label(g);
+                MatchArm *arm = &s->as.match.arms.items[a];
+                for (int k = arm->patterns.len - 1; k >= 0; k--) {
+                    Pattern *p = &arm->patterns.items[k];
+                    if (p->kind == PAT_WILD)
+                        for (int v = 0; v < nvar; v++) target[v] = bodies[a];
+                    else
+                        target[p->variant_index] = bodies[a];
+                }
+            }
+            int jt = new_label(g);
+            sb_printf(&g->kls, "align 8\nJT%d:", jt);
+            for (int v = 0; v < nvar; v++) sb_printf(&g->kls, "%s L%d", v ? "," : " dq", target[v]);
+            sb_puts(&g->kls, "\n");
+            if (at) {
+                emit(g, "mov rax, %s", at);
+                emit(g, "mov rax, qword [rax]");
+            } else {
+                emit(g, "mov rax, qword [rbp-%d]", h->off);
+            }
+            emit(g, "lea r11, [rel JT%d]", jt);
+            emit(g, "jmp qword [r11+rax*8]");
+        }
+    }
     for (int a = 0; a < s->as.match.arms.len && !g->why; a++) {
         MatchArm *arm = &s->as.match.arms.items[a];
+        if (bodies) { /* reached through the table */
+            put_label(g, bodies[a]);
+            gen_arm(g, s, arm, t, at, h);
+            emit(g, "jmp L%d", end);
+            continue;
+        }
         int body = new_label(g), next = new_label(g);
         for (int k = 0; k < arm->patterns.len; k++) {
             Pattern *p = &arm->patterns.items[k];
@@ -5887,40 +6124,48 @@ static void gen_match(N *g, Stmt *s) {
         }
         emit(g, "jmp L%d", next);
         put_label(g, body);
-        if (is_enum(t) && arm->patterns.len == 1 && arm->patterns.items[0].kind == PAT_VARIANT) {
-            Pattern *p = &arm->patterns.items[0];
-            Variant *var = &t->enum_decl->variants.items[p->variant_index];
-            SInfo *si = sinfo(t);
-            for (int b = 0; b < p->bind_locals.len; b++) {
-                Local *l = p->bind_locals.items[b];
-                if (!l) continue;
-                Home *bh = home_of(g, l);
-                if (!bh) {
-                    unsupported(g, p->line, "binding values of type %s", l->type->name);
-                    return;
-                }
-                if (at) emit(g, "mov r10, %s", at);
-                else emit(g, "lea r10, [rbp-%d]", h->off);
-                bind_value(g, bh, "r10", si->voff[p->variant_index][b], elem_kind(var->fields.items[b].type));
-            }
-        }
-        gen_block(g, &arm->body);
+        gen_arm(g, s, arm, t, at, h);
         emit(g, "jmp L%d", end);
         put_label(g, next);
     }
     put_label(g, end);
+    match_done(g, at, h);
+}
+/* A match arm's body: its variant's values bound (to names in the pattern), then its block. */
+static void gen_arm(N *g, Stmt *s, MatchArm *arm, Type *t, const char *at, Home *h) {
+    (void)s;
+    if (is_enum(t) && arm->patterns.len == 1 && arm->patterns.items[0].kind == PAT_VARIANT) {
+        Pattern *p = &arm->patterns.items[0];
+        Variant *var = &t->enum_decl->variants.items[p->variant_index];
+        SInfo *si = sinfo(t);
+        for (int b = 0; b < p->bind_locals.len; b++) {
+            Local *l = p->bind_locals.items[b];
+            if (!l) continue;
+            Home *bh = home_of(g, l);
+            if (!bh) {
+                unsupported(g, p->line, "binding values of type %s", l->type->name);
+                return;
+            }
+            if (at) emit(g, "mov r10, %s", at);
+            else emit(g, "lea r10, [rbp-%d]", h->off);
+            bind_value(g, bh, "r10", si->voff[p->variant_index][b], elem_kind(var->fields.items[b].type));
+        }
+    }
+    gen_block(g, &arm->body);
+}
+/* After a match: the subject's copy (if it made one) is done with. */
+static void match_done(N *g, const char *at, Home *h) {
     if (at && h->ptr) return;
     if (at) {
         g->tmp--;
         return;
     }
-    if (h->mk && mk_rc(h->mk)) { /* the copy is done with */
+    if (h->mk && mk_rc(h->mk)) {
         emit(g, "lea rcx, [rbp-%d]", h->off);
         call_release(g, h->mk);
         for (int k = 0; k < mk_size(h->mk); k += 8) emit(g, "mov qword [rbp-%d], 0", h->off - k);
     }
 }
-
 /* A versioned while loop (see while_shape): checked once (v >= 0, the step
    positive, each list not empty, hi within its length, unshared if
    written), then run with xs[v] through a pointer that moves on with each
@@ -7049,7 +7294,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_list_sum_i64", "msrn_list_sum_f64", "msrn_val_retain", "msrn_val_release", "msrn_val_eq", "msrn_put_val",
     "msrn_dict_retain", "msrn_dict_release", "msrn_dict_put", "msrn_dict_at", "msrn_dict_at_mut", "msrn_dict_contains",
     "msrn_dict_remove", "msrn_dict_clear", "msrn_dict_list", "msrn_dict_next", "msrn_dict_eq", "msrn_put_dict",
-    "msrn_dict_find", "msrn_chan_new", "msrn_chan_send", "msrn_chan_recv", "msrn_chan_close", "msrn_chan_retain", "msrn_chan_release", "msrn_err", "msrn_failing", "msrn_err_take", "msrn_err_clear", "msrn_fail_exit",
+    "msrn_dict_find", "msrn_dict_upsert", "msrn_chan_new", "msrn_chan_send", "msrn_chan_recv", "msrn_chan_close", "msrn_chan_retain", "msrn_chan_release", "msrn_err", "msrn_failing", "msrn_err_take", "msrn_err_clear", "msrn_fail_exit",
     "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release", "msrn_err_stash", "msrn_err_unstash", "msrn_box_new", "msrn_put_u64", "msrn_put_f32", "msrn_int_from_i64",
     "msrn_int_from_u64", "msrn_int_from_f64", "msrn_pow_int", "msrn_div_u64", "msrn_u64_to_f64", "msrn_u64_to_f32",
     "msrn_floordiv_f32", "msrn_mod_f32", "msrn_pow_f32", "msrn_list_sum_int", "msrn_list_sum_f32", "msrn_region_begin", "msrn_region_end", "msrn_list_new", "msrn_dict_take_at", "msrn_finish_on",

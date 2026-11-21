@@ -802,6 +802,22 @@ handle yet (`u8`, an optional...) makes the whole struct unsupported.
   `store_bits` copies the found value's bytes into the optional without a
   count, and the home is never zeroed, released or emptied by a region (a
   copy out of it, like `return x`, retains as usual).
+- **Division by a constant** (`int_div` → `div_by_const`): `x // c` and
+  `x % c` for a literal c > 0 use no divide instruction. A power of two is
+  `sar` (floor division) or `and` (the floored remainder); any other c a
+  multiply by a magic number (`magic_s64`, Hacker's Delight 10-1) giving
+  the truncated quotient, then the remainder `n - q * c`, then the
+  Python-style fix-up (a negative remainder: add c, or take one from q).
+- **Jump tables** (`gen_match`): a match on an enum of four or more
+  variants whose patterns are all variants or `_` jumps through a table
+  of arm labels (`JT<n>`, in the data section) indexed by the tag.
+- **`d[k] = f(d.get(k) ?? x)`** for a dict of numbers or bools (`gen_upsert`,
+  both backends; k and d variables or fields, no other calls in f): one
+  lookup. C: `__unique`, `__find_h` with the hash (skipping the last-key
+  cache), the old value or x, then the value stored in place or `__setb`.
+  Native: `msrn_dict_upsert` gives the value's slot (inserting the key)
+  and whether it was there; the `get` node reads the old value through
+  `g->subst` while f is computed.
 - **Peephole** (`peephole`, run on the finished text by `codegen_native`):
   exact whole-line rewrites only: `jcc A / jmp B / A:` becomes `jncc B / A:`,
   `jmp A / A:` loses the jump, a `jmp` right after a `jmp` goes (it can't be

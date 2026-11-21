@@ -61,6 +61,8 @@ typedef struct {
     Vec(Type *) soa;       /* list[Struct] types stored as struct-of-arrays */
     Vec(struct WriteBack { const char *code; int mark; }) wbs; /* xs[i] copied out for a method: store it back at the statement's end */
     struct NoteList *notes; /* --explain: what the compiler decided, or NULL */
+    Expr *subst;            /* gen_expr gives subst_code for this node (d[k] = f(d.get(k) ?? x): the value found) */
+    const char *subst_code;
 } Gen;
 
 typedef struct {
@@ -1813,6 +1815,7 @@ static CVal gen_interp(Gen *g, Expr *e) {
 
 static void gen_except_stmt(Gen *g, Stmt *s);
 static CVal gen_expr(Gen *g, Expr *e) {
+    if (g->subst && e == g->subst) return val(g->subst_code, true);
     switch (e->kind) {
     case EX_INT:
         return val(int_literal(g, e->as.int_lit.value, false, e->type), true);
@@ -2889,6 +2892,75 @@ static bool gen_append_into(Gen *g, Stmt *s, const char *lv) {
     return true;
 }
 
+/* The same variable or field chain (a.b.c), named twice. */
+static bool same_place(Expr *a, Expr *b) {
+    if (!a || !b || a->kind != b->kind) return false;
+    if (a->kind == EX_NAME)
+        return a->as.name.ref == b->as.name.ref && (a->as.name.ref == REF_LOCAL ? a->as.name.local == b->as.name.local : a->as.name.name == b->as.name.name);
+    if (a->kind == EX_FIELD) return a->as.field.name == b->as.field.name && same_place(a->as.field.object, b->as.field.object);
+    return false;
+}
+/* The one `d.get(k) ?? x` inside e (NULL if none, or more than one). */
+static Expr *find_get_or(Expr *e, Expr *d, Expr *k, int *count) {
+    if (!e) return NULL;
+    if (e->kind == EX_BINARY && e->as.binary.op == TOK_QQ) {
+        Expr *c = e->as.binary.left;
+        if (c->kind == EX_CALL && c->as.call.kind == CALL_BUILTIN && c->as.call.builtin == BI_GET && c->as.call.args.len == 1 &&
+            same_place(c->as.call.receiver, d) && same_place(c->as.call.args.items[0].value, k)) {
+            (*count)++;
+            return e;
+        }
+    }
+    Expr *r = NULL, *x;
+    switch (e->kind) {
+    case EX_BINARY:
+        if ((x = find_get_or(e->as.binary.left, d, k, count))) r = x;
+        if ((x = find_get_or(e->as.binary.right, d, k, count))) r = x;
+        return r;
+    case EX_UNARY: return find_get_or(e->as.unary.operand, d, k, count);
+    case EX_COND:
+        if ((x = find_get_or(e->as.cond.cond, d, k, count))) r = x;
+        if ((x = find_get_or(e->as.cond.then, d, k, count))) r = x;
+        if ((x = find_get_or(e->as.cond.els, d, k, count))) r = x;
+        return r;
+    default: return NULL;
+    }
+}
+/* d[k] = f(d.get(k) ?? x) for a dict of numbers or bools (the counting
+   idiom): one lookup, then the value changes where it is, or the key goes
+   in. Only when nothing in f can change d (no calls) and k and d are
+   variables (or fields). */
+static bool gen_upsert(Gen *g, Stmt *s) {
+    Expr *target = s->as.assign.target, *value = s->as.assign.value;
+    if (s->as.assign.op != TOK_EQ || target->kind != EX_INDEX || target->as.index.object->type->kind != TY_DICT) return false;
+    Expr *d = target->as.index.object, *k = target->as.index.index;
+    Type *dt = d->type;
+    if (type_is_managed(dt->elem) || !(k->kind == EX_NAME && k->as.name.ref == REF_LOCAL) || k->type != dt->key) return false;
+    if (!(d->kind == EX_NAME || d->kind == EX_FIELD) || has_call(value)) return false;
+    int count = 0;
+    Expr *go = find_get_or(value, d, k, &count);
+    if (!go || count != 1 || has_call(go->as.binary.right)) return false;
+    const char *D = ctype(g, dt), *dp = new_tmp(g), *x = new_tmp(g), *old = new_tmp(g);
+    emit(g, "%s *%s = &%s;", D, dp, gen_lvalue(g, d));
+    emit(g, "%s__unique(%s);", D, dp);
+    const char *kc = local_ref(g, k->as.name.local);
+    /* straight to the hash: the last-key cache rarely holds the key a counting loop wants next */
+    emit(g, "int64_t %s = %s->b ? %s__find_h(*%s, %s, %s__hash(%s->b, %s)) : -1;", x, dp, D, dp, kc, D, dp, kc);
+    CVal dflt = gen_expr(g, go->as.binary.right);
+    emit(g, "%s %s = %s >= 0 ? %s->b->e[%s].val : %s;", ctype(g, dt->elem), old, x, dp, x, cast(g, dflt.code, go->as.binary.right->type, dt->elem));
+    Expr *saved = g->subst;
+    const char *saved_code = g->subst_code;
+    g->subst = go;
+    g->subst_code = old;
+    CVal nv = gen_expr(g, value);
+    g->subst = saved;
+    g->subst_code = saved_code;
+    const char *nc = cast(g, nv.code, value->type, dt->elem);
+    emit(g, "if (%s >= 0) %s->b->e[%s].val = %s;", x, dp, x, nc);
+    emit(g, "else %s__setb(%s, %s, %s);", D, dp, kc, nc);
+    return true;
+}
+
 static void gen_assign(Gen *g, Stmt *s) {
     Expr *target = s->as.assign.target, *value = s->as.assign.value;
     int m = stmt_begin(g);
@@ -2904,6 +2976,10 @@ static void gen_assign(Gen *g, Stmt *s) {
         return;
     }
 
+    if (gen_upsert(g, s)) {
+        stmt_end(g, m);
+        return;
+    }
     if (s->as.assign.op == TOK_EQ && target->kind == EX_INDEX && target->as.index.object->type->kind == TY_DICT) {
         /* d[k] = v inserts or replaces */
         Type *dt = target->as.index.object->type;

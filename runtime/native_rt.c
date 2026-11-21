@@ -881,11 +881,12 @@ static void nd_unique(ND **d) {
 
 /* d[k] = v: the value's slot, for the caller to fill (owned). An existing
    value is released first; a new key is copied in (+1). */
-void *msrn_dict_put(ND **d, const void *k, int64_t kk, int64_t vk) {
+static void *nd_put(ND **d, const void *k, int64_t kk, int64_t vk, int64_t *found) {
     if (*d && (*d)->rc != 1) nd_unique(d);
     if (!*d) *d = nd_alloc(kk, vk, 4);
     ND *b = *d;
     int64_t x = nd_find(b, k);
+    *found = x >= 0;
     if (x >= 0) {
         if (ek_rc(vk)) ev_release(vk, ND_VAL(b, x));
         return ND_VAL(b, x);
@@ -916,6 +917,13 @@ void *msrn_dict_put(ND **d, const void *k, int64_t kk, int64_t vk) {
     if (nd_index_put(b, n) > MSR_PROBE_LIMIT && !b->strong) nd_harden(b);
     return ND_VAL(b, n);
 }
+void *msrn_dict_put(ND **d, const void *k, int64_t kk, int64_t vk) {
+    int64_t found;
+    return nd_put(d, k, kk, vk, &found);
+}
+/* d[k] = f(d.get(k) ?? x) with a number or bool value: the value's slot
+   (a new key's is zero), and whether the key was there. One lookup. */
+void *msrn_dict_upsert(ND **d, const void *k, int64_t kk, int64_t vk, int64_t *found) { return nd_put(d, k, kk, vk, found); }
 
 /* var l = d.get(k) ?? ... about to be put back (own.c's take): the value's
    slot in the (now unshared) dict, for the caller to take out, or NULL when

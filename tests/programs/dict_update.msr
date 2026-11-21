@@ -1,0 +1,36 @@
+# d[k] = f(d.get(k) ?? x): one lookup, the value changed where it is (or
+# the key added). A dict shared with another variable is copied first.
+struct Tally:
+    seen: dict[txt, int]
+
+var counts: dict[txt, int] = {}
+for w in ["the", "cat", "and", "the", "hat", "and", "the", "bat"]:
+    counts[w] = (counts.get(w) ?? 0) + 1
+print(counts)
+
+snapshot = counts
+counts["the"] = (counts.get("the") ?? 0) * 10
+w = "new"
+counts[w] = (counts.get(w) ?? 100) - 1
+print(counts, snapshot)
+
+var totals: dict[int, float] = {}
+for i in 0..10:
+    k = i % 3
+    totals[k] = (totals.get(k) ?? 0.5) + float(i) / 2.0
+print(totals)
+
+var flags: dict[txt, bool] = {}
+for s in ["a", "b", "a"]:
+    flags[s] = not (flags.get(s) ?? false)
+print(flags)
+
+var t = Tally({})
+for name in ["x", "y", "x", "x"]:
+    t.seen[name] = (t.seen.get(name) ?? 0) + 2
+print(t.seen)
+# expect: {"the": 3, "cat": 1, "and": 2, "hat": 1, "bat": 1}
+# expect: {"the": 30, "cat": 1, "and": 2, "hat": 1, "bat": 1, "new": 99} {"the": 3, "cat": 1, "and": 2, "hat": 1, "bat": 1}
+# expect: {0: 9.5, 1: 6.5, 2: 8.0}
+# expect: {"a": false, "b": true}
+# expect: {"x": 6, "y": 2}
