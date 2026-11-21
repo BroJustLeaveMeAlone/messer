@@ -1,0 +1,82 @@
+# `except` inside an expression: (value except e: fallback) in brackets, call
+# arguments, a lambda body or a return value. At the start of a statement it
+# still takes a block (x = f() except e: ...).
+
+fn parse_num(s: txt) -> int!:
+    if s == "":
+        raise "not a number: ''"
+    var n = 0
+    for ch in s:
+        d = {"0": 0, "1": 1, "2": 2, "3": 3, "4": 4, "5": 5, "6": 6, "7": 7, "8": 8, "9": 9}.get(ch) ?? -1
+        if d < 0:
+            raise "not a number: '{s}'"
+        n = n * 10 + d
+    return n
+
+fn half(n: int) -> float!:
+    if n % 2 == 1:
+        raise "{n} is odd"
+    return float(n) / 2.0
+
+fn greet(name: txt) -> txt!:
+    if name == "":
+        raise "no name"
+    return "hi " + name
+
+fn noisy(tag: txt) -> int:
+    print("ran", tag)
+    return 1
+
+fn first_or(xs: list[int]) -> list[int]!:
+    if len(xs) == 0:
+        raise "empty"
+    return [xs[0]]
+
+fn safe(s: txt) -> int:
+    return parse_num(s) except: -1
+
+# in call arguments, with and without the error's name
+print(parse_num("42") except: 0, parse_num("x") except: 0)
+print(greet("ann") except e: "error: {e}", greet("") except e: "error: {e}")
+
+# in arithmetic and comparisons
+total = (parse_num("7") except: 0) + (parse_num("?") except: 100)
+print(total, (half(3) except: -0.5) < 0.0)
+
+# evaluated in order, and only when reached
+print(noisy("a") + (parse_num("1") except: noisy("fallback")), noisy("b"))
+ok = false and (parse_num("z") except: noisy("never")) > 0
+print(ok)
+
+# lists, lambdas, return values
+nums = [parse_num(w) except: 0 for w in ["1", "two", "3"]]
+lists = [first_or([5, 6]) except: [], first_or([]) except: [-1]]
+f = fn(s: txt) => parse_num(s) except: 99
+print(nums, lists, f("8"), f("eight"), safe("12"), safe("no"))
+
+# in a while condition: evaluated on every round
+var words = ["3", "2", "x", "5"]
+var i = 0
+var sum = 0
+while (parse_num(words[i]) except: -1) >= 0:
+    sum += parse_num(words[i]) except: 0
+    i += 1
+print(sum, i)
+
+# the statement form is unchanged
+v = parse_num("oops") except e:
+    print("handled:", e)
+    0
+print(v)
+
+# expect: 42 0
+# expect: hi ann error: no name
+# expect: 107 true
+# expect: ran a
+# expect: ran b
+# expect: 2 1
+# expect: false
+# expect: [1, 0, 3] [[5], [-1]] 8 99 12 -1
+# expect: 5 2
+# expect: handled: not a number: 'oops'
+# expect: 0

@@ -5,6 +5,13 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- `except` inside expressions: `print(parse(s) except: 0)`,
+  `total += parse(s) except: 0`, `return load(p) except e: "failed: {e}"`
+  (in brackets, arguments, list items, lambda bodies, return values, after
+  `+=`). It runs in order and only when reached. New test `except_expr.msr`.
+- Channels: `ch = channel[T]()`, `ch.send(v)`, `ch.recv()` (`T?`),
+  `ch.close()`, `for v in ch:`; a recv that could only wait forever panics
+  with a message instead of hanging. Both backends; new test `channels.msr`.
 - Speed round against the hand-written C interpreter (16× workload, CPU
   time; C 563 ms): C backend 1,203 → ~960 ms (2.1× → 1.7×), native
   1,797 → 1,250 ms (3.2× → 2.2×). `try f()` hands its result on without

@@ -61,6 +61,11 @@ Type *task_of(Type *result);
 int task_type_count(void);
 Type *task_type_at(int i);
 
+/* channel[T] types. */
+Type *chan_of(Type *elem);
+int chan_type_count(void);
+Type *chan_type_at(int i);
+
 /* T! types (T may be the void type, for functions declared `-> !`). */
 Type *result_of(Type *inner);
 int result_type_count(void);

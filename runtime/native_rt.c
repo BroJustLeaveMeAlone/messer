@@ -197,7 +197,7 @@ int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
    variable (NL **) and reads elements in place at data + i * size. */
 
 enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN, EK_BOX,
-       EK_I8, EK_I16, EK_I32, EK_U8, EK_U16, EK_U32, EK_U64, EK_F32, EK_TASK }; /* the sized numbers: their own size in lists */
+       EK_I8, EK_I16, EK_I32, EK_U8, EK_U16, EK_U32, EK_U64, EK_F32, EK_TASK, EK_CHAN }; /* the sized numbers: their own size in lists */
 
 /* A kind is one of the numbers above, or the address of a descriptor made by
    the compiler in read-only data: the value's size, its form, its fields,
@@ -253,7 +253,7 @@ static int64_t ek_int(int64_t k, const void *p) {
     default: return *(const int64_t *)p;
     }
 }
-static bool ek_rc(int64_t k) { return k == EK_TXT || k == EK_LIST || k == EK_DICT || k == EK_FN || k == EK_BOX || k == EK_TASK || (IS_SD(k) && SD_OF(k)->managed); }
+static bool ek_rc(int64_t k) { return k == EK_TXT || k == EK_LIST || k == EK_DICT || k == EK_FN || k == EK_BOX || k == EK_TASK || k == EK_CHAN || (IS_SD(k) && SD_OF(k)->managed); }
 #define NL_AT(b, i) ((b)->data + (i) * ek_size((b)->kind))
 
 void msrn_list_release(NL **l);
@@ -326,6 +326,8 @@ static void ev_retain(int64_t k, void *p) {
     } else if (k == EK_TASK) {
         msr_task_retain((msr_task **)p);
 #endif
+    } else if (k == EK_CHAN) {
+        msr_chan_retain((msr_chan **)p);
     } else if (IS_SD(k) && SD_OF(k)->managed) {
         const SDesc *d = SD_OF(k);
         if (d->form == SD_ENUM) ev_retain(d->f[TAG(p)].kind, p);
@@ -348,6 +350,8 @@ static void ev_release(int64_t k, void *p) {
     } else if (k == EK_TASK) {
         msr_task_release((msr_task **)p);
 #endif
+    } else if (k == EK_CHAN) {
+        msr_chan_release((msr_chan **)p);
     } else if (IS_SD(k) && SD_OF(k)->managed) {
         const SDesc *d = SD_OF(k);
         if (d->form == SD_ENUM) ev_release(d->f[TAG(p)].kind, p);
@@ -582,6 +586,7 @@ static bool ev_eq(int64_t k, const void *a, const void *b) {
     case EK_DICT: return nd_eq(*(ND *const *)a, *(ND *const *)b);
     case EK_FN:
     case EK_TASK:
+    case EK_CHAN:
     case EK_BOX: return *(NF *const *)a == *(NF *const *)b;
     case EK_F32: return *(const float *)a == *(const float *)b;
     case EK_I8: case EK_I16: case EK_I32: case EK_U8: case EK_U16: case EK_U32: case EK_U64: return ek_int(k, a) == ek_int(k, b);
@@ -655,6 +660,7 @@ static void ev_repr(msr_sb *sb, int64_t k, const void *p) {
     case EK_I8: case EK_I16: case EK_I32: case EK_U8: case EK_U16: case EK_U32: msr_sb_i64(sb, ek_int(k, p)); break;
     case EK_BOX: ev_repr(sb, (int64_t)(intptr_t)(*(NF *const *)p)->caps, (*(NF *const *)p)->data); break;
     case EK_TASK: msr_sb_cstr(sb, "<task>"); break;
+    case EK_CHAN: msr_sb_cstr(sb, "<channel>"); break;
     default: nl_repr(sb, *(NL *const *)p); break;
     }
 }
@@ -1195,3 +1201,23 @@ static void msrn_threads_start(void) {
     msrn_thread_init();
 }
 #endif
+
+/* ---- channels (messer_rt.h's msr_chan): each element is stored as its
+   kind's own layout, at least a word (numbers keep their full 64-bit
+   value, as in a home); the kind tells the drop function how to release
+   what's left when the channel goes away. ---- */
+static int64_t nchan_esz(int64_t kind) {
+    int64_t s = ek_size(kind);
+    return s < 8 ? 8 : s;
+}
+static void nchan_drop(msr_chan *c, void *p) { ev_release(c->kind, p); }
+msr_chan *msrn_chan_new(int64_t kind) {
+    msr_chan *c = msr_chan_new(nchan_esz(kind), ek_rc(kind) ? nchan_drop : NULL);
+    c->kind = kind;
+    return c;
+}
+void msrn_chan_send(msr_chan **c, const void *v, int64_t line) { msr_chan_send(*c, v, (int)line); }
+int64_t msrn_chan_recv(msr_chan **c, void *out, int64_t line) { return msr_chan_recv(*c, out, (int)line) ? 1 : 0; }
+void msrn_chan_close(msr_chan **c) { msr_chan_close(*c); }
+void msrn_chan_retain(msr_chan **c) { msr_chan_retain(c); }
+void msrn_chan_release(msr_chan **c) { msr_chan_release(c); }

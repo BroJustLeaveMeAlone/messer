@@ -55,6 +55,7 @@ typedef enum {
     TY_FN,    /* fn(int, txt) -> bool: parameter types in elems, result in elem */
     TY_PTR,   /* ptr[T]: a raw pointer to T (inside unsafe only); T in elem */
     TY_TASK,  /* task[R]: a running spawn f(...); R (f's return type, possibly R! or nothing) in elem */
+    TY_CHAN,  /* channel[T]: a shared queue of T values between threads; T in elem */
 } TypeKind;
 
 struct Type {
@@ -221,6 +222,10 @@ typedef enum {
     BI_NONE,
     BI_PRINT,
     BI_WAIT,  /* task.wait() */
+    BI_CHAN_NEW, /* channel[T]() */
+    BI_SEND,  /* ch.send(v) */
+    BI_RECV,  /* ch.recv() -> T? */
+    BI_CLOSE, /* ch.close() */
     BI_LEN,
     BI_ABS,
     BI_MIN,
@@ -311,6 +316,7 @@ struct Expr {
         struct {
             Expr *callee;
             Vec(Arg) args;
+            TypeExpr *type_arg; /* channel[T](): the type written in the brackets */
             /* set by the checker */
             CallKind kind;
             FnDecl *fn;         /* CALL_FN, CALL_METHOD */
@@ -362,6 +368,8 @@ struct Expr {
         } lambda;
         struct {
             bool is_dict;
+            bool is_value; /* value except e: fallback inside an expression: elem is the value */
+            struct ExceptClause *except;
             Expr *key;  /* dict comprehensions */
             Expr *elem; /* the element (or the dict value) */
             Vec(CompClause) clauses;
@@ -426,7 +434,7 @@ typedef struct {
 } MatchArm;
 
 /* ... except e: handles a T! failure right where the call is */
-typedef struct {
+typedef struct ExceptClause {
     const char *name; /* the error's name, or NULL */
     int line, col;
     Block body;

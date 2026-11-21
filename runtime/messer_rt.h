@@ -1504,6 +1504,150 @@ MSR_FN void msr_task_release(msr_task **t) {
 }
 #endif
 
+/* ---- channels: channel[T](), send, recv, close, for v in ch ----
+   A counted handle to a queue of values with no size limit, so send never
+   waits; a value sent is the channel's (the generated code passes it owned)
+   until recv hands it on. recv waits for a value and gives false once the
+   channel is closed and empty. A recv that could only wait forever (nothing
+   queued, not closed, and no other thread running that could send) panics
+   instead: it rechecks every 50 ms while it waits, so it also notices the
+   last other thread finishing without closing the channel. The queue's
+   memory is plain malloc (it outlives any region). */
+#ifdef _WIN32
+__declspec(dllimport) void __stdcall InitializeSRWLock(void *);
+__declspec(dllimport) void __stdcall AcquireSRWLockExclusive(void *);
+__declspec(dllimport) void __stdcall ReleaseSRWLockExclusive(void *);
+__declspec(dllimport) void __stdcall InitializeConditionVariable(void *);
+__declspec(dllimport) int __stdcall SleepConditionVariableSRW(void *, void *, unsigned long, unsigned long);
+__declspec(dllimport) void __stdcall WakeAllConditionVariable(void *);
+typedef struct { void *p; } msr_lock_t;
+typedef struct { void *p; } msr_cond_t;
+#define msr_lock_init(l) InitializeSRWLock(l)
+#define msr_lock_free(l) ((void)0)
+#define msr_lock(l) AcquireSRWLockExclusive(l)
+#define msr_unlock(l) ReleaseSRWLockExclusive(l)
+#define msr_cond_init(c) InitializeConditionVariable(c)
+#define msr_cond_free(c) ((void)0)
+#define msr_cond_wait_ms(c, l, ms) ((void)SleepConditionVariableSRW((c), (l), (ms), 0))
+#define msr_cond_wake(c) WakeAllConditionVariable(c)
+#else
+#include <pthread.h>
+typedef pthread_mutex_t msr_lock_t;
+typedef pthread_cond_t msr_cond_t;
+#define msr_lock_init(l) pthread_mutex_init((l), NULL)
+#define msr_lock_free(l) pthread_mutex_destroy(l)
+#define msr_lock(l) pthread_mutex_lock(l)
+#define msr_unlock(l) pthread_mutex_unlock(l)
+#define msr_cond_init(c) pthread_cond_init((c), NULL)
+#define msr_cond_free(c) pthread_cond_destroy(c)
+static void msr_cond_wait_ms(msr_cond_t *c, msr_lock_t *l, long ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_nsec += ms * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec++;
+        ts.tv_nsec -= 1000000000L;
+    }
+    pthread_cond_timedwait(c, l, &ts);
+}
+#define msr_cond_wake(c) pthread_cond_broadcast(c)
+#endif
+
+typedef struct msr_chan {
+    int64_t rc;
+    msr_lock_t lock;
+    msr_cond_t cond;
+    char *buf;                /* a ring of cap elements of esz bytes; n of them from head on */
+    int64_t esz, cap, head, n;
+    int closed;
+    int64_t kind;             /* the native runtime's element kind (unused by C code) */
+    void (*drop)(struct msr_chan *, void *); /* releases one element (NULL: plain numbers) */
+} msr_chan;
+typedef msr_chan *msr_chanp; /* channel[T] values */
+
+MSR_FN msr_chan *msr_chan_new(int64_t esz, void (*drop)(msr_chan *, void *)) {
+    msr_chan *c = calloc(1, sizeof(msr_chan));
+    if (!c) msr_panic("out of memory", 0);
+    c->rc = 1;
+    c->esz = esz ? esz : 1;
+    c->drop = drop;
+    msr_lock_init(&c->lock);
+    msr_cond_init(&c->cond);
+    MSR_LIVE(1);
+    return c;
+}
+MSR_FN void msr_chan_retain(msr_chan **c) {
+    if (*c) MSR_RC_INC((*c)->rc);
+}
+MSR_FN void msr_chan_release(msr_chan **cp) {
+    msr_chan *c = *cp;
+    if (!c || !MSR_RC_DROP(c->rc)) return;
+    if (c->drop)
+        for (int64_t i = 0; i < c->n; i++) c->drop(c, c->buf + ((c->head + i) % c->cap) * c->esz);
+    free(c->buf);
+    msr_cond_free(&c->cond);
+    msr_lock_free(&c->lock);
+    free(c);
+    MSR_LIVE(-1);
+}
+/* Can another thread still send? (A spawned thread counts itself in msr_mt,
+   so 0 means the caller is the only thread.) */
+static inline bool msr_others_running(void) {
+#ifdef MSR_THREADS
+    return __atomic_load_n(&msr_mt, __ATOMIC_ACQUIRE) != 0;
+#else
+    return false;
+#endif
+}
+MSR_FN void msr_chan_send(msr_chan *c, const void *v, int line) {
+    msr_lock(&c->lock);
+    if (c->closed) {
+        msr_unlock(&c->lock);
+        msr_panic("send() on a closed channel", line);
+    }
+    if (c->n == c->cap) { /* grow, keeping the order */
+        int64_t cap = c->cap ? c->cap * 2 : 8;
+        char *b = malloc((size_t)(cap * c->esz));
+        if (!b) msr_panic("out of memory", line);
+        for (int64_t i = 0; i < c->n; i++) memcpy(b + i * c->esz, c->buf + ((c->head + i) % c->cap) * c->esz, (size_t)c->esz);
+        free(c->buf);
+        c->buf = b;
+        c->cap = cap;
+        c->head = 0;
+    }
+    memcpy(c->buf + ((c->head + c->n) % c->cap) * c->esz, v, (size_t)c->esz);
+    c->n++;
+    msr_cond_wake(&c->cond);
+    msr_unlock(&c->lock);
+}
+MSR_FN bool msr_chan_recv(msr_chan *c, void *out, int line) {
+    msr_lock(&c->lock);
+    while (c->n == 0 && !c->closed) {
+        if (!msr_others_running()) {
+            msr_unlock(&c->lock);
+            msr_panic("recv() would wait forever: the channel is empty, not closed, and no other thread is running "
+                      "(close() it when the senders are done)",
+                      line);
+        }
+        msr_cond_wait_ms(&c->cond, &c->lock, 50);
+    }
+    if (c->n == 0) {
+        msr_unlock(&c->lock);
+        return false;
+    }
+    memcpy(out, c->buf + c->head * c->esz, (size_t)c->esz);
+    c->head = (c->head + 1) % c->cap;
+    c->n--;
+    msr_unlock(&c->lock);
+    return true;
+}
+MSR_FN void msr_chan_close(msr_chan *c) {
+    msr_lock(&c->lock);
+    c->closed = 1;
+    msr_cond_wake(&c->cond);
+    msr_unlock(&c->lock);
+}
+
 MSR_FN void msr_rt_init(int argc, char **argv) {
     msr_argc = argc;
     msr_argv = argv;

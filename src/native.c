@@ -80,7 +80,7 @@ typedef struct {
 
 /* Managed values: txt, lists and structs (MK_STRUCT + the struct's number).
    They live in memory and are passed by address. */
-enum { MK_NONE, MK_TXT, MK_LIST, MK_DICT, MK_FN, MK_BOX, MK_TASK, MK_STRUCT };
+enum { MK_NONE, MK_TXT, MK_LIST, MK_DICT, MK_FN, MK_BOX, MK_TASK, MK_CHAN, MK_STRUCT };
 
 /* Where a managed value is. Owned temporaries are released at the end of the
    statement unless something takes them over (moved). */
@@ -300,6 +300,8 @@ static bool is_txt(const Type *t) { return t && (t->kind == TY_TXT || t->kind ==
 static bool is_fnv(const Type *t) { return t && t->kind == TY_FN; } /* a function value: a pointer to a closure */
 static bool is_task(const Type *t) { return t && t->kind == TY_TASK; } /* spawn: a pointer to the runtime's task block */
 static bool is_iface(const Type *t) { return t && t->kind == TY_INTERFACE; } /* a pointer to a box: a struct and its vtable */
+static int elem_kind(const Type *t);
+static bool is_chan(const Type *t) { return t && t->kind == TY_CHAN && elem_kind(t->elem) >= 0; } /* a pointer to the runtime's msr_chan */
 
 /* What a function gives back when it succeeds: T for T!, nothing for !. */
 static Type *ret_of(const FnDecl *fn) { return fn->ret && fn->ret->kind == TY_RESULT ? fn->ret->elem : fn->ret; }
@@ -309,7 +311,7 @@ static bool can_fail(const FnDecl *fn) { return fn->ret && fn->ret->kind == TY_R
    EK_STRUCT + i is the struct with registry number i (the runtime gets the
    address of its descriptor SD<i> instead). -1: not handled yet. */
 enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN, EK_BOX,
-       EK_I8, EK_I16, EK_I32, EK_U8, EK_U16, EK_U32, EK_U64, EK_F32, EK_TASK, EK_STRUCT };
+       EK_I8, EK_I16, EK_I32, EK_U8, EK_U16, EK_U32, EK_U64, EK_F32, EK_TASK, EK_CHAN, EK_STRUCT };
 
 /* Structs, enums and optionals live in memory, laid out by the registry
    (per program). A struct: its fields in declaration order, each at a
@@ -432,6 +434,7 @@ static int elem_kind(const Type *t) {
     if (is_fnv(t)) return EK_FN;
     if (is_iface(t)) return EK_BOX;
     if (is_task(t)) return EK_TASK;
+    if (is_chan(t)) return EK_CHAN;
     if (t && t->kind == TY_LIST && elem_kind(t->elem) >= 0) return EK_LIST;
     if (t && t->kind == TY_DICT && (is_i64(t->key) || is_bool(t->key) || is_txt(t->key)) && elem_kind(t->elem) >= 0) return EK_DICT;
     if (t && (t->kind == TY_STRUCT || t->kind == TY_ENUM || t->kind == TY_OPTIONAL || t->kind == TY_TUPLE)) {
@@ -462,6 +465,7 @@ static int ek_mk(int ek) {
            : ek == EK_FN   ? MK_FN
            : ek == EK_BOX  ? MK_BOX
            : ek == EK_TASK ? MK_TASK
+           : ek == EK_CHAN ? MK_CHAN
            : ek >= EK_STRUCT ? MK_STRUCT + (ek - EK_STRUCT)
                              : MK_NONE;
 }
@@ -472,6 +476,7 @@ static int mkind(const Type *t) {
     if (is_fnv(t)) return MK_FN;
     if (is_iface(t)) return MK_BOX;
     if (is_task(t)) return MK_TASK;
+    if (is_chan(t)) return MK_CHAN;
     if (is_agg(t)) return MK_STRUCT + struct_id((Type *)t);
     return MK_NONE;
 }
@@ -751,6 +756,7 @@ static void stub_field(StrBuf *a, int k, int off, bool retain, int *lbl, bool th
     if (k >= EK_STRUCT) fn = NULL;
     else if (k == EK_DICT) fn = retain ? "msrn_dict_retain" : "msrn_dict_release";
     else if (k == EK_TASK) fn = retain ? "msrn_task_retain" : "msrn_task_release";
+    else if (k == EK_CHAN) fn = retain ? "msrn_chan_retain" : "msrn_chan_release";
     else fn = retain ? "msrn_fn_retain" : "msrn_fn_release"; /* EK_FN, EK_BOX */
     sb_printf(a, "    lea rcx, [rbx+%d]\n", off);
     if (fn) sb_printf(a, "    call %s\n", fn);
@@ -803,7 +809,7 @@ static void stub_rc(N *g, StrBuf *a, int i, bool retain) {
 }
 static const char *release_name(N *g, int mk) {
     if (mk >= MK_STRUCT) return F(g, "SX%d", mk - MK_STRUCT);
-    return mk == MK_LIST ? "msrn_list_release" : mk == MK_DICT ? "msrn_dict_release" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_release" : mk == MK_TASK ? "msrn_task_release" : "msrn_txt_release";
+    return mk == MK_LIST ? "msrn_list_release" : mk == MK_DICT ? "msrn_dict_release" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_release" : mk == MK_TASK ? "msrn_task_release" : mk == MK_CHAN ? "msrn_chan_release" : "msrn_txt_release";
 }
 
 /* Retaining and releasing a managed value whose address is in rcx. Structs
@@ -901,7 +907,7 @@ static void call_retain(N *g, int mk) {
         return;
     }
     if (mk >= MK_STRUCT) call_stub(g, mk, true);
-    else emit(g, "call %s", mk == MK_LIST ? "msrn_list_retain" : mk == MK_DICT ? "msrn_dict_retain" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_retain" : mk == MK_TASK ? "msrn_task_retain" : "msrn_txt_retain");
+    else emit(g, "call %s", mk == MK_LIST ? "msrn_list_retain" : mk == MK_DICT ? "msrn_dict_retain" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_retain" : mk == MK_TASK ? "msrn_task_retain" : mk == MK_CHAN ? "msrn_chan_retain" : "msrn_txt_retain");
 }
 static void call_release(N *g, int mk) {
     if (!mk_rc(mk)) return;
@@ -1199,6 +1205,39 @@ static void copy_val(N *g, int ek);
 static TV gen_value_call(N *g, Expr *e);
 static TV gen_map(N *g, Expr *e);
 static TV gen_iface_call(N *g, Expr *e);
+
+/* (f() except e: fallback): the checker made it __exN = f() except e:
+   fallback (comp.loop); run that statement, then take its variable's value:
+   numbers into rax / xmm0, managed values moved into a temporary. */
+static void gen_stmt(N *g, Stmt *s);
+static bool is_value_comp(Expr *e) { return e && e->kind == EX_COMP && e->as.comp.is_value; }
+static void value_comp_scalar(N *g, Expr *e) {
+    gen_stmt(g, e->as.comp.loop->items[0]);
+    Home *h = home_of(g, e->as.comp.result);
+    if (!h) {
+        unsupported(g, e->line, "except here");
+        return;
+    }
+    if (h->isf) emit(g, "movsd xmm0, %s", home_op(g, h));
+    else emit(g, "mov rax, %s", home_op(g, h));
+}
+static TV value_comp_tv(N *g, Expr *e) {
+    TV none = {TV_STATIC, 0, 0, false, MK_TXT, 0, false};
+    gen_stmt(g, e->as.comp.loop->items[0]);
+    Home *h = home_of(g, e->as.comp.result);
+    if (!h || !h->mk || h->ptr || h->bits) {
+        unsupported(g, e->line, "except here");
+        return none;
+    }
+    TV t = new_temp(g, h->mk);
+    emit(g, "lea r11, %s", temp_addr(g, t.k));
+    for (int k = 0; k < mk_size(h->mk); k += 8) {
+        emit(g, "mov rax, qword [rbp-%d]", h->off - k);
+        emit(g, "mov qword [r11+%d], rax", k);
+        emit(g, "mov qword [rbp-%d], 0", h->off - k);
+    }
+    return t;
+}
 
 /* Two txt operands, then rcx = &a, rdx = &b. */
 static void txt_pair(N *g, Expr *a, Expr *b) {
@@ -1748,6 +1787,10 @@ static void gen_int_binary(N *g, Expr *e) {
 }
 
 static void gen_int(N *g, Expr *e) {
+    if (is_value_comp(e)) {
+        value_comp_scalar(g, e);
+        return;
+    }
     if (g->why) return;
     if (!is_intlike(e->type)) {
         if (is_flt(e->type)) unsupported(g, e->line, "a float where an int is needed");
@@ -1828,6 +1871,10 @@ static void gen_int(N *g, Expr *e) {
 }
 
 static void gen_flt(N *g, Expr *e) {
+    if (is_value_comp(e)) {
+        value_comp_scalar(g, e);
+        return;
+    }
     if (g->why) return;
     if (is_intlike(e->type)) { /* an int where a float is needed: convert */
         int64_t v;
@@ -2562,6 +2609,7 @@ static bool fn_type_ok(N *g, Type *ft, int line) {
 }
 
 static TV gen_fnv(N *g, Expr *e) {
+    if (is_value_comp(e)) return value_comp_tv(g, e);
     TV none = {TV_STATIC, 0, 0, false, MK_FN, 0, false};
     if (g->why) return none;
     if (!fn_type_ok(g, e->type, e->line)) return none;
@@ -2774,6 +2822,7 @@ static const char *vtable(N *g, Type *st, IfaceDecl *id, int line) {
 
 /* Circle -> Shape: a new box holding a copy of the struct. */
 static TV gen_box(N *g, Expr *e) {
+    if (is_value_comp(e)) return value_comp_tv(g, e);
     TV none = {TV_STATIC, 0, 0, false, MK_BOX, 0, false};
     Expr *x = e->as.box.operand;
     if (!is_struct(x->type)) {
@@ -2922,8 +2971,8 @@ static void emit_pieces(N *g, Pieces *ps, int *pushed) {
         Type *t = p->e->type;
         if (p->kind == 2) {
             tv_addr(g, p->tv, "rcx");
-            if (p->tv.mk >= MK_STRUCT || p->tv.mk == MK_FN || p->tv.mk == MK_BOX || p->tv.mk == MK_TASK) {
-                kind_to(g, "rdx", p->tv.mk == MK_FN ? EK_FN : p->tv.mk == MK_BOX ? EK_BOX : p->tv.mk == MK_TASK ? EK_TASK : EK_STRUCT + (p->tv.mk - MK_STRUCT));
+            if (p->tv.mk >= MK_STRUCT || p->tv.mk == MK_FN || p->tv.mk == MK_BOX || p->tv.mk == MK_TASK || p->tv.mk == MK_CHAN) {
+                kind_to(g, "rdx", p->tv.mk == MK_FN ? EK_FN : p->tv.mk == MK_BOX ? EK_BOX : p->tv.mk == MK_TASK ? EK_TASK : p->tv.mk == MK_CHAN ? EK_CHAN : EK_STRUCT + (p->tv.mk - MK_STRUCT));
                 emit(g, "call msrn_put_val");
             } else {
                 emit(g, "call %s", p->tv.mk == MK_LIST ? "msrn_put_list" : p->tv.mk == MK_DICT ? "msrn_put_dict" : "msrn_put_txt");
@@ -3009,6 +3058,7 @@ static TV gen_built_txt_at(N *g, Expr *x, Expr *site) {
 }
 
 /* Builtins with an int, float or bool result (or none). */
+static void chan_send(N *g, Expr *e);
 static void gen_builtin(N *g, Expr *e) {
     int n = e->as.call.args.len;
     Expr *recv = e->as.call.receiver;
@@ -3029,6 +3079,13 @@ static void gen_builtin(N *g, Expr *e) {
         return;
     }
     case BI_PRINT: gen_print(g, e); return;
+    case BI_CLOSE: {
+        TV ch = gen_managed(g, recv);
+        tv_addr(g, ch, "rcx");
+        emit(g, "call msrn_chan_close");
+        return;
+    }
+    case BI_SEND: chan_send(g, e); return;
     case BI_ALLOC: { /* alloc[T](n): n zeroed T values; the runtime panics on a negative count, as in C */
         int ek = elem_kind(e->as.call.conv);
         if (ek < 0 || ek_rc(ek)) {
@@ -3214,6 +3271,24 @@ static TV gen_managed_call(N *g, Expr *e) {
         gen_call(g, e); /* reports what isn't supported */
         return none;
     }
+    if (e->as.call.builtin == BI_CHAN_NEW) { /* channel[T](): the runtime knows T's kind (its size, how to release one) */
+        TV t = new_temp(g, MK_CHAN);
+        kind_to(g, "rcx", elem_kind(e->type->elem));
+        emit(g, "call msrn_chan_new");
+        emit(g, "mov qword %s, rax", temp_addr(g, t.k));
+        return t;
+    }
+    if (e->as.call.builtin == BI_RECV) { /* ch.recv(): the optional's value is written in place, rax = whether there was one */
+        TV ch = gen_managed(g, recv);
+        TV t = new_temp(g, mkind(e->type));
+        tv_addr(g, ch, "rcx");
+        emit(g, "lea rdx, %s", temp_addr(g, t.k));
+        emit(g, "add rdx, 8");
+        emit(g, "mov r8d, %d", e->line);
+        emit(g, "call msrn_chan_recv");
+        emit(g, "mov qword %s, rax", temp_addr(g, t.k));
+        return t;
+    }
     if (e->as.call.builtin == BI_WAIT) { /* t.wait() with a managed result: into a new temporary */
         Type *vt = recv->type->elem->kind == TY_RESULT ? recv->type->elem->elem : recv->type->elem;
         TV r = new_temp(g, mkind(vt));
@@ -3322,6 +3397,7 @@ static TV gen_managed_call(N *g, Expr *e) {
 }
 
 static TV gen_txt(N *g, Expr *e) {
+    if (is_value_comp(e)) return value_comp_tv(g, e);
     TV none = {TV_STATIC, 0, 0, false, MK_TXT, 0, false};
     if (g->why) return none;
     if (!is_txt(e->type)) {
@@ -3558,7 +3634,8 @@ static void wait_call(N *g, Expr *e, const char *out_lea) {
 }
 
 static TV gen_task(N *g, Expr *e) {
-    TV none = {TV_STATIC, 0, 0, false, MK_TASK, 0, false};
+    if (is_value_comp(e)) return value_comp_tv(g, e);
+    TV none = {TV_STATIC, 0, 0, false, mkind(e->type), 0, false}; /* a task or a channel: a counted pointer */
     Expr *x = folded(e);
     switch (x->kind) {
     case EX_SPAWN: return gen_spawn(g, x);
@@ -3574,7 +3651,7 @@ static TV gen_task(N *g, Expr *e) {
     case EX_INDEX:
         if (is_elem_index(x)) {
             elem_read_addr(g, x);
-            return elem_to_temp(g, MK_TASK);
+            return elem_to_temp(g, mkind(x->type));
         }
         break;
     case EX_CALL:
@@ -3586,7 +3663,7 @@ static TV gen_task(N *g, Expr *e) {
 }
 
 static TV gen_managed(N *g, Expr *e) {
-    if (is_task(e->type)) return gen_task(g, e);
+    if (is_task(e->type) || is_chan(e->type)) return gen_task(g, e);
     if (is_fnv(e->type)) return gen_fnv(g, e);
     if (is_iface(e->type)) return e->kind == EX_BOX ? gen_box(g, e) : gen_struct(g, e);
     if (is_list(e->type)) return gen_list(g, e);
@@ -4049,6 +4126,38 @@ static void put_elem(N *g, ElemVal *v) {
     v->pushed = 0;
 }
 
+/* ch.send(v): v, owned, goes into a word-aligned slot the runtime copies from */
+static void chan_send(N *g, Expr *e) {
+    Expr *recv = e->as.call.receiver, *a0 = e->as.call.args.items[0].value;
+    {
+        Type *et = recv->type->elem;
+        TV ch = gen_managed(g, recv);
+        if (has_call(a0)) ch = stable(g, ch, a0);
+        int mk = mkind(et);
+        if (mk) {
+            ElemVal ev = elem_value(g, a0, et);
+            TV slot = new_temp(g, mk);
+            emit(g, "lea rax, %s", temp_addr(g, slot.k));
+            put_elem(g, &ev);
+            tv_addr(g, ch, "rcx");
+            emit(g, "lea rdx, %s", temp_addr(g, slot.k));
+            emit(g, "mov r8d, %d", e->line);
+            emit(g, "call msrn_chan_send");
+            emit(g, "lea r11, %s", temp_addr(g, slot.k)); /* the channel has it now */
+            for (int k = 0; k < mk_size(mk); k += 8) emit(g, "mov qword [r11+%d], 0", k);
+        } else {
+            gen_as(g, a0, et);
+            int s = push_tmp(g);
+            emit(g, is_flt(et) ? "movsd %s, xmm0" : "mov %s, rax", tmp_op(g, s));
+            tv_addr(g, ch, "rcx");
+            emit(g, "lea rdx, %s", tmp_op(g, s) + 6);
+            emit(g, "mov r8d, %d", e->line);
+            emit(g, "call msrn_chan_send");
+            g->tmp--;
+        }
+    }
+}
+
 /* Store over an existing element at the address in rax: a managed old
    value is released first. */
 static void replace_elem(N *g, ElemVal *v) {
@@ -4263,6 +4372,7 @@ static void list_compare(N *g, TokenKind op, Expr *l, Expr *r) {
 }
 
 static TV gen_list(N *g, Expr *e) {
+    if (is_value_comp(e)) return value_comp_tv(g, e);
     TV none = {TV_STATIC, 0, 0, false, MK_LIST, 0, false};
     if (g->why) return none;
     if (!is_list(e->type)) {
@@ -4569,6 +4679,7 @@ static void dict_compare(N *g, TokenKind op, Expr *l, Expr *r) {
 }
 
 static TV gen_dict(N *g, Expr *e) {
+    if (is_value_comp(e)) return value_comp_tv(g, e);
     TV none = {TV_STATIC, 0, 0, false, MK_TXT, 0, false};
     if (g->why) return none;
     if (!is_dict(e->type)) {
@@ -4863,6 +4974,7 @@ static void gen_coalesce_scalar(N *g, Expr *e) {
 }
 
 static TV gen_struct(N *g, Expr *e) {
+    if (is_value_comp(e)) return value_comp_tv(g, e);
     TV none = {TV_STATIC, 0, 0, false, MK_TXT, 0, false};
     if (g->why) return none;
     if (!is_agg(e->type) && !is_fnv(e->type) && !is_iface(e->type)) {
@@ -6923,7 +7035,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_list_sum_i64", "msrn_list_sum_f64", "msrn_val_retain", "msrn_val_release", "msrn_val_eq", "msrn_put_val",
     "msrn_dict_retain", "msrn_dict_release", "msrn_dict_put", "msrn_dict_at", "msrn_dict_at_mut", "msrn_dict_contains",
     "msrn_dict_remove", "msrn_dict_clear", "msrn_dict_list", "msrn_dict_next", "msrn_dict_eq", "msrn_put_dict",
-    "msrn_dict_find", "msrn_err", "msrn_failing", "msrn_err_take", "msrn_err_clear", "msrn_fail_exit",
+    "msrn_dict_find", "msrn_chan_new", "msrn_chan_send", "msrn_chan_recv", "msrn_chan_close", "msrn_chan_retain", "msrn_chan_release", "msrn_err", "msrn_failing", "msrn_err_take", "msrn_err_clear", "msrn_fail_exit",
     "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release", "msrn_err_stash", "msrn_err_unstash", "msrn_box_new", "msrn_put_u64", "msrn_put_f32", "msrn_int_from_i64",
     "msrn_int_from_u64", "msrn_int_from_f64", "msrn_pow_int", "msrn_div_u64", "msrn_u64_to_f64", "msrn_u64_to_f32",
     "msrn_floordiv_f32", "msrn_mod_f32", "msrn_pow_f32", "msrn_list_sum_int", "msrn_list_sum_f32", "msrn_region_begin", "msrn_region_end", "msrn_list_new", "msrn_dict_take_at", "msrn_finish_on",

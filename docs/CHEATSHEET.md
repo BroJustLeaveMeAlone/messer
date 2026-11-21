@@ -623,8 +623,14 @@ fn register(age: int) -> !:
 - `try` works in functions declared to fail (`-> T!`, `-> !`) and in top-level code /
   `main`, where an unhandled error prints `error: ...` and exits with code 1.
 - An `except` block ends with a fallback value, or leaves (`return`, `raise`, `break`, `continue`).
-- `except` ends a statement (`x = f() except e: 0`); it can't sit inside a
-  bigger expression yet: store the value first.
+- Inside an expression, `except` takes a fallback value instead of a block:
+  in brackets, call arguments, list items, a lambda body, a `return` value
+  or after `+=` and friends:
+  `print(parse(s) except: 0)`, `total += parse(s) except: 0`,
+  `n = (parse(a) except: 0) + (parse(b) except: 0)`,
+  `return load(p) except e: "failed: {e}"`. It runs where it stands, in
+  order, and only when reached (`ok and (f() except: false)`).
+  At the start of a statement (`x = f() except e:`) it still takes a block.
 - In a `-> !` function a bare `return` means success.
 - `T!` is only allowed as a return type.
 
@@ -690,6 +696,42 @@ for t in parts:
   makes its reference counts atomic while another thread is running; its
   parts where only one thread runs are about 2-4% slower. Programs without
   `spawn` pay nothing.
+
+### Channels — `channel[T]`
+
+```msr
+fn square_all(jobs: channel[int], results: channel[int]):
+    for n in jobs:                 # until jobs is closed and empty
+        results.send(n * n)
+
+jobs = channel[int]()
+results = channel[int]()
+workers = [spawn square_all(jobs, results) for _ in 0..3]
+for n in 1..11:
+    jobs.send(n)
+jobs.close()                       # no more jobs: the workers' loops end
+for w in workers:
+    w.wait()
+results.close()
+for r in results:
+    print(r)
+```
+
+| | |
+|---|---|
+| `channel[T]()` | a new, empty channel of T values |
+| `ch.send(v)` | adds a copy of v (never waits; there's no size limit) |
+| `ch.recv()` | waits for a value: `T?`, `none` once closed and empty |
+| `ch.close()` | no more values; `send` after it panics |
+| `for v in ch:` | each value until the channel is closed and empty |
+
+- A channel is shared, not copied: pass it to the threads that use it.
+  The values in it are copies, as always.
+- A `recv` (or `for v in ch`) that could only wait forever panics instead
+  of hanging: nothing queued, not closed, and no other thread running.
+  That catches the usual mistake, a sender that finished without
+  `close()`.
+- `for v in ch` needs a channel variable (or field): `ch = make(); for v in ch:`.
 
 ## 16. Modules
 

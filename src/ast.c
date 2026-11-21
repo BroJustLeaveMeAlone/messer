@@ -118,6 +118,13 @@ static Expr *clone_expr(Arena *a, const Expr *e) {
         CLONE_VEC(a, c->as.comp.clauses);
         for (int i = 0; i < c->as.comp.clauses.len; i++)
             c->as.comp.clauses.items[i].expr = clone_expr(a, c->as.comp.clauses.items[i].expr);
+        if (e->as.comp.except) {
+            c->as.comp.except = arena_new(a, ExceptClause);
+            *c->as.comp.except = *e->as.comp.except;
+            c->as.comp.except->local = NULL;
+            c->as.comp.except->value = NULL;
+            c->as.comp.except->body = clone_block(a, &e->as.comp.except->body);
+        }
         c->as.comp.loop = NULL;
         c->as.comp.result = NULL;
         break;
@@ -367,7 +374,7 @@ static void dump_expr(const Expr *e, FILE *out) {
         fputc(')', out);
         break;
     case EX_COMP:
-        fputs(e->as.comp.is_dict ? "(dict-comp " : "(list-comp ", out);
+        fputs(e->as.comp.is_value ? "(except " : e->as.comp.is_dict ? "(dict-comp " : "(list-comp ", out);
         if (e->as.comp.key) {
             dump_expr(e->as.comp.key, out);
             fputc(':', out);

@@ -571,6 +571,25 @@ frees.
   found at `gs:[0x1480 + 8 * msrn_tls_slot]` (a Windows TLS slot each thread
   points at its own `{failing, err}` block).
 
+- **Channels** (`channel[T]`, `TY_CHAN` via `chan_of`). The parser reads
+  `channel[T](` as a call with `call.type_arg` (the brackets hold a type
+  when a call follows them); the checker makes it `BI_CHAN_NEW`, and
+  `send` / `recv` / `close` are `BI_SEND` / `BI_RECV` (gives `T?`) /
+  `BI_CLOSE`. A `send` spoils every open region candidate (the value leaves
+  for another thread). `for v in ch` is rewritten by `for_channel` into
+  `while true: v = ch.recv(); if v: body else: break` (ch must be a name or
+  field). Runtime: `msr_chan` (counted, a lock and a condition variable, a
+  ring of esz-byte elements in plain malloc memory, `drop(chan, elem)` for
+  what's left); `msr_chan_recv` waits in 50 ms steps and panics when
+  nothing is queued, it isn't closed and `msr_mt` is 0 (no other thread can
+  send). C: `msr_chanp`, `CH_<T>__drop` per channel type of counted values,
+  `send` passes a temporary owned by address. Native: `MK_CHAN` / `EK_CHAN`
+  (a counted pointer, handled where tasks are: `gen_task` serves both),
+  `msrn_chan_new(kind)` (elements at least a word, so numbers keep their
+  64-bit form), `chan_send` hands an owned value from a temporary that is
+  then zeroed, `recv` writes into an optional temporary at +8 and stores
+  the flag.
+
 ## 7a0. Regions for loops (inferred)
 
 - Checker: every `for`/`while` body (not the hidden loops of comprehensions)
@@ -887,6 +906,15 @@ releases, so one slot is enough, like `errno`.
   the flag after main returns.
 - **`try f()`** is just the call with its result typed as `T` (the type is
   swapped while it's generated); the call checks for failure itself.
+- **`(f() except e: v)` inside an expression** is parsed (`parse_except_expr`,
+  wherever `p->nest > 0`: brackets, call arguments, list items, a lambda
+  body, a `return` value, after `+=`) as an `EX_COMP` with `is_value`, the
+  value and the clause; the checker gives it a block of one statement,
+  `__exN = f() except e: v`, and its result is `__exN`. Every pass already
+  walks a comprehension's block, so nothing else needed teaching: the C
+  backend runs `gen_except_stmt` in place and hands `__exN` to the
+  statement as a temporary; native runs the statement and takes the
+  variable (`value_comp_scalar` / `value_comp_tv`).
 - **`x = f() except e: ...`** (`gen_except`) generates the statement as
   usual with `f()` typed `T`, recording `f()` as the call to watch
   (`g->except_call`). At that call, `fail_check` records which temporaries

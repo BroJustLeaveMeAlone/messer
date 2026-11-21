@@ -22,6 +22,7 @@ typedef struct {
     Diags *diags;
     bool panicking;
     int fn_depth; /* > 0 inside a function body */
+    int nest;     /* > 0 inside brackets, call arguments, a lambda body or a return value: `except` there belongs to the expression */
     ModuleInfo *mod; /* stamped on every declaration */
 } Parser;
 
@@ -338,6 +339,7 @@ static Expr *error_expr(Parser *p, Token *t) {
     return e;
 }
 
+static Expr *parse_inner(Parser *p);
 static void parse_args(Parser *p, Expr *call) {
     /* the '(' is already consumed */
     if (!check(p, TOK_RPAREN)) {
@@ -352,7 +354,7 @@ static void parse_args(Parser *p, Expr *call) {
                 advance(p);
                 advance(p);
             }
-            a.value = parse_expr(p);
+            a.value = parse_inner(p);
             vec_push(&call->as.call.args, a);
         } while (accept(p, TOK_COMMA));
     }
@@ -468,16 +470,37 @@ static Expr *parse_primary(Parser *p) {
         advance(p);
         e = new_expr(p, EX_NAME, t->line, t->col);
         e->as.name.name = tok_name(t);
+        if (e->as.name.name == intern_cstr("channel") && check(p, TOK_LBRACKET)) {
+            /* channel[T](): the brackets hold a type when a call follows them */
+            int k = 0, depth = 0;
+            for (;; k++) {
+                TokenKind tk = peek_n(p, k)->kind;
+                if (tk == TOK_EOF || tk == TOK_NEWLINE) break;
+                if (tk == TOK_LBRACKET) depth++;
+                if (tk == TOK_RBRACKET && --depth == 0) break;
+            }
+            if (peek_n(p, k)->kind == TOK_RBRACKET && peek_n(p, k + 1)->kind == TOK_LPAREN) {
+                advance(p); /* [ */
+                TypeExpr *te = parse_type(p);
+                expect(p, TOK_RBRACKET, "']' after the channel's element type");
+                Token *lp = expect(p, TOK_LPAREN, "'(' (channel[T]() makes a channel)");
+                Expr *call = new_expr(p, EX_CALL, lp ? lp->line : t->line, lp ? lp->col : t->col);
+                call->as.call.callee = e;
+                call->as.call.type_arg = te;
+                if (lp) parse_args(p, call);
+                return call;
+            }
+        }
         return e;
     case TOK_LPAREN: {
         advance(p);
-        e = parse_expr(p);
+        e = parse_inner(p);
         if (check(p, TOK_COMMA)) { /* (a, b) */
             Expr *tup = new_expr(p, EX_TUPLE, t->line, t->col);
             vec_push(&tup->as.list.items, e);
             while (accept(p, TOK_COMMA)) {
                 if (check(p, TOK_RPAREN)) break;
-                vec_push(&tup->as.list.items, parse_expr(p));
+                vec_push(&tup->as.list.items, parse_inner(p));
             }
             e = tup;
         }
@@ -488,7 +511,7 @@ static Expr *parse_primary(Parser *p) {
         advance(p);
         e = new_expr(p, EX_LIST, t->line, t->col);
         if (!check(p, TOK_RBRACKET)) {
-            Expr *first = parse_expr(p);
+            Expr *first = parse_inner(p);
             if (check(p, TOK_FOR)) { /* [x * 2 for x in xs] */
                 e->kind = EX_COMP;
                 memset(&e->as, 0, sizeof e->as);
@@ -500,7 +523,7 @@ static Expr *parse_primary(Parser *p) {
             vec_push(&e->as.list.items, first);
             while (accept(p, TOK_COMMA)) {
                 if (check(p, TOK_RBRACKET)) break;
-                vec_push(&e->as.list.items, parse_expr(p));
+                vec_push(&e->as.list.items, parse_inner(p));
             }
         }
         expect(p, TOK_RBRACKET, "']' to close the list");
@@ -555,7 +578,7 @@ static Expr *parse_primary(Parser *p) {
         }
         expect(p, TOK_RPAREN, "')' after the parameters");
         if (!expect(p, TOK_FAT_ARROW, "'=>' and an expression (a lambda is fn(x) => expression)")) return e;
-        e->as.lambda.body = parse_expr(p);
+        e->as.lambda.body = parse_inner(p);
         return e;
     }
     default:
@@ -591,7 +614,7 @@ static Expr *parse_postfix(Parser *p, Expr *e) {
                 r->as.range.hi = check(p, TOK_RBRACKET) ? NULL : parse_expr(p);
                 ix->as.index.index = r;
             } else {
-                ix->as.index.index = parse_expr(p);
+                ix->as.index.index = parse_inner(p);
             }
             expect(p, TOK_RBRACKET, "']'");
             e = ix;
@@ -708,6 +731,28 @@ static Expr *parse_value(Parser *p) {
     return tup;
 }
 
+/* value except e: fallback, inside an expression: a value comprehension (the
+   checker gives it a block with one statement, __exN = value except e:
+   fallback, so every later pass handles it like the statement form). */
+static Stmt *new_stmt(Parser *p, StmtKind kind, int line, int col);
+static Expr *parse_except_expr(Parser *p, Expr *value) {
+    Token *t = advance(p); /* except */
+    Expr *e = new_expr(p, EX_COMP, t->line, t->col);
+    e->as.comp.is_value = true;
+    e->as.comp.elem = value;
+    ExceptClause *ex = arena_new(p->arena, ExceptClause);
+    ex->line = t->line;
+    ex->col = t->col;
+    if (check(p, TOK_IDENT) && peek_n(p, 1)->kind == TOK_COLON) ex->name = tok_name(advance(p));
+    if (!expect(p, TOK_COLON, "':' after except (value except e: fallback)")) return value;
+    Expr *fallback = parse_expr(p);
+    Stmt *s = new_stmt(p, ST_EXPR, fallback->line, fallback->col);
+    s->as.expr.expr = fallback;
+    vec_push(&ex->body, s);
+    e->as.comp.except = ex;
+    return e;
+}
+
 static Expr *parse_expr(Parser *p) {
     Expr *e = parse_binary(p, PREC_OR);
     if (check(p, TOK_IF)) { /* a if cond else b */
@@ -719,8 +764,17 @@ static Expr *parse_expr(Parser *p) {
             c->as.cond.els = parse_expr(p);
         else
             c->as.cond.els = new_expr(p, EX_NONE, t->line, t->col);
-        return c;
+        e = c;
     }
+    if (p->nest > 0 && check(p, TOK_EXCEPT)) e = parse_except_expr(p, e);
+    return e;
+}
+
+/* An expression where `except` belongs to it rather than to the statement. */
+static Expr *parse_inner(Parser *p) {
+    p->nest++;
+    Expr *e = parse_expr(p);
+    p->nest--;
     return e;
 }
 
@@ -829,7 +883,11 @@ static Stmt *parse_simple(Parser *p) {
     case TOK_RETURN: {
         advance(p);
         Stmt *s = new_stmt(p, ST_RETURN, t->line, t->col);
-        if (!check(p, TOK_NEWLINE)) s->as.ret.value = parse_value(p);
+        if (!check(p, TOK_NEWLINE)) {
+            p->nest++; /* return f() except e: fallback */
+            s->as.ret.value = parse_value(p);
+            p->nest--;
+        }
         return s;
     }
     case TOK_VAR:
@@ -865,7 +923,9 @@ static Stmt *parse_simple(Parser *p) {
         Stmt *s = new_stmt(p, ST_ASSIGN, e->line, e->col);
         s->as.assign.target = e;
         s->as.assign.op = op->kind;
+        if (op->kind != TOK_EQ) p->nest++; /* total += f() except: 0 (a block can't follow +=) */
         s->as.assign.value = parse_value(p);
+        if (op->kind != TOK_EQ) p->nest--;
         parse_except(p, s);
         return s;
     }

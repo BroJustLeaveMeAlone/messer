@@ -1,0 +1,69 @@
+# Channels: ch = channel[T]() is a queue of values shared between threads.
+# ch.send(v) adds a copy (never waits), ch.recv() waits for one and gives T?
+# (none once the channel is closed and empty), ch.close() says no more are
+# coming, and `for v in ch:` takes values until then.
+
+fn square_all(jobs: channel[int], results: channel[int]):
+    for n in jobs:
+        results.send(n * n)
+
+fn shout(words: channel[txt], out: channel[list[txt]]):
+    var batch: list[txt] = []
+    for w in words:
+        batch.append(w.upper())
+        if len(batch) == 2:
+            out.send(batch)
+            batch = []
+    if len(batch) > 0:
+        out.send(batch)
+    out.close()
+
+# workers share one queue of jobs and one of results
+jobs = channel[int]()
+results = channel[int]()
+workers = [spawn square_all(jobs, results) for _ in 0..3]
+for n in 1..11:
+    jobs.send(n)
+jobs.close()
+for w in workers:
+    w.wait()
+results.close()
+var total = 0
+var count = 0
+for r in results:
+    total += r
+    count += 1
+print("sum of squares", total, "from", count, "results")
+
+# text and lists travel as values; the sender keeps its own copy
+words = channel[txt]()
+batches = channel[list[txt]]()
+t = spawn shout(words, batches)
+mine = ["red", "green", "blue"]
+for w in mine:
+    words.send(w)
+words.close()
+for b in batches:
+    print(b)
+t.wait()
+print(mine)
+
+# without threads a channel is a queue; recv after close gives none
+q = channel[(txt, int)]()
+q.send(("a", 1))
+q.send(("b", 2))
+q.close()
+print(q.recv(), q.recv(), q.recv())
+left = channel[txt]()
+left.send("never received" + "!")   # released with the channel
+
+# a recv that could only wait forever panics instead
+empty = channel[int]()
+print(empty.recv())
+
+# expect: sum of squares 385 from 10 results
+# expect: ["RED", "GREEN"]
+# expect: ["BLUE"]
+# expect: ["red", "green", "blue"]
+# expect: ("a", 1) ("b", 2) none
+# expect-panic: recv() would wait forever

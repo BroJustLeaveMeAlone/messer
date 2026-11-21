@@ -184,6 +184,7 @@ static const char *ctype(Gen *g, Type *t) {
     case TY_INTERFACE: return type_tag(g, t);
     case TY_PTR: return F("%s *", ctype(g, t->elem));
     case TY_TASK: return "msr_taskp"; /* a typedef: `const E *` must mean a pointer to a const handle */
+    case TY_CHAN: return "msr_chanp";
     case TY_ERRVAL: return "msr_txt";
     case TY_VOID: return "void";
     case TY_BOOL: return "bool";
@@ -218,6 +219,7 @@ static const char *type_tag(Gen *g, Type *t) {
     case TY_ERRVAL: return "err";
     case TY_PTR: return F("P_%s", type_tag(g, t->elem));
     case TY_TASK: return t->elem->kind == TY_VOID ? "TK_void" : F("TK_%s", type_tag(g, t->elem));
+    case TY_CHAN: return F("CH_%s", type_tag(g, t->elem));
     case TY_DICT: return F("D_%s__%s", type_tag(g, t->key), type_tag(g, t->elem));
     case TY_INTERFACE: return mangle(g, "I_", qual(g, t->iface->mod, t->iface->name));
     case TY_FN: { /* fn(int) -> bool -> F1_i64__bool */
@@ -309,6 +311,7 @@ static const char *c_string(Gen *g, const char *s, int n) {
 static void emit_retain(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT || t->kind == TY_ERRVAL) emit(g, "msr_txt_retain(%s);", lv);
     else if (t->kind == TY_TASK) emit(g, "msr_task_retain(&%s);", lv);
+    else if (t->kind == TY_CHAN) emit(g, "msr_chan_retain(&%s);", lv);
     else if (t->kind == TY_FN) emit(g, "msr_env_retain((%s).env);", lv);
     else if (t->kind == TY_RESULT || t->kind == TY_DICT || t->kind == TY_INTERFACE || (t->kind == TY_TUPLE && type_is_managed(t)))
         emit(g, "%s__retain(&%s);", ctype(g, t), lv);
@@ -321,6 +324,7 @@ static void emit_retain(Gen *g, Type *t, const char *lv) {
 static void emit_release(Gen *g, Type *t, const char *lv) {
     if (t->kind == TY_TXT || t->kind == TY_ERRVAL) emit(g, "msr_txt_release(%s);", lv);
     else if (t->kind == TY_TASK) emit(g, "msr_task_release(&%s);", lv);
+    else if (t->kind == TY_CHAN) emit(g, "msr_chan_release(&%s);", lv);
     else if (t->kind == TY_FN) emit(g, "msr_env_release((%s).env);", lv);
     else if (t->kind == TY_RESULT || t->kind == TY_DICT || t->kind == TY_INTERFACE || (t->kind == TY_TUPLE && type_is_managed(t)))
         emit(g, "%s__release(&%s);", ctype(g, t), lv);
@@ -913,6 +917,7 @@ static void gen_append(Gen *g, const char *sbp, const char *code, Type *t, const
     case TY_INTERFACE: emit(g, "%s__repr(%s, &%s);", ctype(g, t), sbp, code); break;
     case TY_FN: emit(g, "msr_sb_cstr(%s, \"<fn>\");", sbp); break;
     case TY_TASK: emit(g, "msr_sb_cstr(%s, \"<task>\");", sbp); break;
+    case TY_CHAN: emit(g, "msr_sb_cstr(%s, \"<channel>\");", sbp); break;
     case TY_OPTIONAL:
         emit(g, "if ((%s).has) {", code);
         g->indent++;
@@ -1229,6 +1234,39 @@ static CVal gen_builtin(Gen *g, Expr *e) {
     int line = e->line;
 
     switch (e->as.call.builtin) {
+    case BI_CHAN_NEW: { /* channel[T](): elements of T's size; the drop function releases what's left at the end */
+        Type *et = e->type->elem;
+        return hoist(g, e->type, F("msr_chan_new((int64_t)sizeof(%s), %s)", ctype(g, et), type_is_managed(et) ? F("%s__drop", type_tag(g, e->type)) : "NULL"), true);
+    }
+    case BI_SEND: { /* ch.send(v): v goes to the channel owned */
+        Expr *ch = e->as.call.receiver, *v = e->as.call.args.items[0].value;
+        CVal c = gen_expr(g, ch);
+        if (has_call(v)) c = guard(g, ch, c);
+        const char *code = type_is_managed(v->type) ? gen_owned(g, v) : gen_expr(g, v).code;
+        const char *tmp = new_tmp(g);
+        emit(g, "%s %s = %s;", ctype(g, ch->type->elem), tmp, cast(g, code, v->type, ch->type->elem));
+        emit(g, "msr_chan_send(%s, &%s, %d);", c.code, tmp, e->line);
+        return val("", true);
+    }
+    case BI_RECV: { /* ch.recv(): waits; none once closed and empty */
+        Expr *ch = e->as.call.receiver;
+        CVal c = gen_expr(g, ch);
+        const char *r = new_tmp(g);
+        emit(g, "%s %s = {0};", ctype(g, e->type), r);
+        emit(g, "%s.has = msr_chan_recv(%s, &%s.val, %d);", r, c.code, r, e->line);
+        CVal v = val(r, true);
+        if (type_is_managed(e->type)) {
+            Owned ow = {r, e->type};
+            vec_push(&g->temps, ow);
+            v.owned = true;
+        }
+        return v;
+    }
+    case BI_CLOSE: {
+        CVal c = gen_expr(g, e->as.call.receiver);
+        emit(g, "msr_chan_close(%s);", c.code);
+        return val("", true);
+    }
     case BI_WAIT: { /* t.wait(): once the thread is done, a copy of its result */
         Type *tt = e->as.call.receiver->type;
         const char *K = task_struct(g, tt);
@@ -1738,6 +1776,7 @@ static CVal gen_interp(Gen *g, Expr *e) {
     return hoist(g, &type_txt, F(stack ? "msr_sb_finish_on(&%s)" : "msr_sb_finish(&%s)", sb), true);
 }
 
+static void gen_except_stmt(Gen *g, Stmt *s);
 static CVal gen_expr(Gen *g, Expr *e) {
     switch (e->kind) {
     case EX_INT:
@@ -1831,6 +1870,16 @@ static CVal gen_expr(Gen *g, Expr *e) {
         return r;
     }
     case EX_COMP: { /* the checker made the loop; run it into the hidden result */
+        if (e->as.comp.is_value) { /* (f() except e: fallback): the except statement, then its variable */
+            gen_except_stmt(g, e->as.comp.loop->items[0]);
+            const char *r = local_name(g, e->as.comp.result);
+            if (!type_is_managed(e->type)) return val(r, true);
+            if (g->locals.len && !strcmp(g->locals.items[g->locals.len - 1].name, r)) g->locals.len--; /* the statement's now */
+            Owned o = {r, e->type};
+            vec_push(&g->temps, o);
+            CVal v = {r, true, true};
+            return v;
+        }
         Local *res = e->as.comp.result;
         const char *r = local_name(g, res);
         emit(g, "%s %s = {NULL};", ctype(g, e->type), r);
@@ -4961,6 +5010,18 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     }
     vec_free(&boxed);
     emit(g, "");
+
+    /* channels of counted values: release one element (what's left when the channel goes away) */
+    for (int i = 0; i < chan_type_count(); i++) {
+        Type *ct = chan_type_at(i);
+        if (!type_is_managed(ct->elem)) continue;
+        emit(g, "static void %s__drop(msr_chan *c, void *p) {", type_tag(g, ct));
+        emit(g, "    (void)c;");
+        g->indent++;
+        emit_release(g, ct->elem, F("(*(%s *)p)", ctype(g, ct->elem)));
+        g->indent--;
+        emit(g, "}");
+    }
 
     /* wrappers so named functions can be used as values */
     for (int i = 0; i < fn_value_count(); i++) {

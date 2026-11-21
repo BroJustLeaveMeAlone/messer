@@ -712,6 +712,7 @@ static Value eval(Eval *ev, Expr *e) {
         return r;
     }
     case EX_COMP: {
+        if (e->as.comp.is_value) FAILV(ev, e->line, "except");
         if (e->as.comp.is_dict) FAILV(ev, e->line, "dict comprehensions");
         set_local(ev, e->as.comp.result, v_list(ev, e->type));
         if (exec_block(ev, e->as.comp.loop) == X_FAIL) return v_void();

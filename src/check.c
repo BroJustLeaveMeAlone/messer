@@ -48,7 +48,7 @@ bool type_is_managed(const Type *t) {
     return t->kind == TY_TXT || t->kind == TY_LIST || (t->kind == TY_STRUCT && t->decl->is_managed) ||
            (t->kind == TY_ENUM && t->enum_decl->is_managed) || (t->kind == TY_OPTIONAL && type_is_managed(t->elem)) ||
            t->kind == TY_RESULT || t->kind == TY_ERRVAL || t->kind == TY_DICT || t->kind == TY_INTERFACE ||
-           (t->kind == TY_TUPLE && tuple_managed(t)) || t->kind == TY_FN || t->kind == TY_TASK;
+           (t->kind == TY_TUPLE && tuple_managed(t)) || t->kind == TY_FN || t->kind == TY_TASK || t->kind == TY_CHAN;
 }
 
 static bool tuple_managed(const Type *t) {
@@ -302,6 +302,24 @@ Type *task_of(Type *result) {
     return t;
 }
 int task_type_count(void) { return task_types.len; }
+
+static Vec(Type *) chan_types;
+Type *chan_of(Type *elem) {
+    for (int i = 0; i < chan_types.len; i++)
+        if (chan_types.items[i]->elem == elem) return chan_types.items[i];
+    Type *t = xmalloc(sizeof(Type));
+    memset(t, 0, sizeof *t);
+    t->kind = TY_CHAN;
+    t->elem = elem;
+    size_t n = strlen(elem->name) + 10;
+    char *name = xmalloc(n);
+    snprintf(name, n, "channel[%s]", elem->name);
+    t->name = name;
+    vec_push(&chan_types, t);
+    return t;
+}
+int chan_type_count(void) { return chan_types.len; }
+Type *chan_type_at(int i) { return chan_types.items[i]; }
 Type *task_type_at(int i) { return task_types.items[i]; }
 
 /* A raw pointer inside a list, dict, optional, result, tuple or function
@@ -834,6 +852,15 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
         Type *elem = resolve_value_type(c, te->args.items[0]);
         if (elem->kind == TY_ERROR) return &type_error;
         return list_of(elem);
+    }
+    if (te->name == intern_cstr("channel")) { /* channel[T]: values of T, sent between threads */
+        if (te->args.len != 1) {
+            err(c, te->line, te->col, "channel needs one element type, e.g. channel[int]");
+            return &type_error;
+        }
+        Type *elem = resolve_value_type(c, te->args.items[0]);
+        if (elem->kind == TY_ERROR) return &type_error;
+        return chan_of(elem);
     }
     if (te->name == intern_cstr("task")) { /* task[R]: R may be R! (the function can fail) */
         if (te->args.len != 1) {
@@ -2276,6 +2303,15 @@ static Type *check_alloc(Checker *c, Expr *e) {
 
 static Type *check_call(Checker *c, Expr *e) {
     Expr *callee = e->as.call.callee;
+    if (e->as.call.type_arg) { /* channel[T](): a new, empty channel */
+        callee->type = &type_void;
+        Type *elem = resolve_value_type(c, e->as.call.type_arg);
+        if (e->as.call.args.len) err(c, e->line, e->col, "channel[T]() takes no arguments");
+        if (is_error(elem)) return &type_error;
+        e->as.call.kind = CALL_BUILTIN;
+        e->as.call.builtin = BI_CHAN_NEW;
+        return chan_of(elem);
+    }
     qualify(c, callee); /* geometry.area(...) */
 
     if (callee->kind == EX_NAME) {
@@ -2407,6 +2443,30 @@ static Type *check_call(Checker *c, Expr *e) {
             e->as.call.builtin = BI_WAIT;
             e->as.call.receiver = obj;
             return ot->elem;
+        }
+        if (ot->kind == TY_CHAN) { /* ch.send(v), ch.recv(), ch.close() */
+            e->as.call.kind = CALL_BUILTIN;
+            e->as.call.receiver = obj;
+            int n = e->as.call.args.len;
+            if (name == intern_cstr("send")) {
+                e->as.call.builtin = BI_SEND;
+                check_args_count(c, e, 1, 1, "send()");
+                if (n == 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, ot->elem), ot->elem), "value sent");
+                region_spoil_all(c); /* the value leaves the loop's memory for another thread */
+                return &type_void;
+            }
+            if (name == intern_cstr("recv")) {
+                e->as.call.builtin = BI_RECV;
+                check_args_count(c, e, 0, 0, "recv()");
+                return option_of(ot->elem);
+            }
+            if (name == intern_cstr("close")) {
+                e->as.call.builtin = BI_CLOSE;
+                check_args_count(c, e, 0, 0, "close()");
+                return &type_void;
+            }
+            err(c, callee->line, callee->col, "channels have send(v), recv() and close(), not '%s'", name);
+            return &type_error;
         }
         if (ot->kind == TY_LIST || ot->kind == TY_DICT) {
             bool is_dict = ot->kind == TY_DICT;
@@ -2979,6 +3039,27 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
         return set(e, tuple_of(elems, n));
     }
     case EX_COMP: {
+        if (e->as.comp.is_value) { /* (f() except e: fallback): __exN = f() except e: fallback, then __exN */
+            static int ex_counter;
+            Stmt *s = arena_new(c->arena, Stmt);
+            s->kind = ST_LET;
+            s->line = e->line;
+            s->col = e->col;
+            s->as.let.name = intern_cstr(arena_printf(c->arena, "__ex%d", ++ex_counter));
+            s->as.let.name_line = e->line;
+            s->as.let.name_col = e->col;
+            s->as.let.init = e->as.comp.elem;
+            s->except = e->as.comp.except;
+            Block *loop = arena_new(c->arena, Block);
+            vec_push(loop, s);
+            push_scope(c);
+            check_block(c, loop);
+            pop_scope(c);
+            e->as.comp.loop = loop;
+            e->as.comp.result = s->as.let.local;
+            if (!s->as.let.local || !s->as.let.local->type) return set(e, &type_error);
+            return set(e, s->as.let.local->type);
+        }
         /* [elem for x in xs if c] is checked (and later compiled) as a loop that
            adds each element to a hidden result variable */
 
@@ -3516,6 +3597,74 @@ static void check_assign(Checker *c, Stmt *s) {
     }
 }
 
+/* for v in ch (a channel): values until it is closed and empty. Checked as
+       while true:
+           v = ch.recv()
+           if v: <body>       (v is the value inside)
+           else: break
+   so every later pass sees a plain loop. ch is read each round, so it must
+   be a variable or a field (no call that would run again). */
+static void check_stmt(Checker *c, Stmt *s);
+static void for_channel(Checker *c, Stmt *s) {
+    Expr *ch = s->as.for_.iter;
+    Expr *root = ch;
+    while (root->kind == EX_FIELD) root = root->as.field.object;
+    if (root->kind != EX_NAME || s->as.for_.vars.len || s->as.for_.index_name) {
+        err(c, ch->line, ch->col, "a for loop over a channel needs one name and a channel variable: ch = ...; for v in ch:");
+        return;
+    }
+    int line = s->line, col = s->col;
+    Expr *field = arena_new(c->arena, Expr);
+    field->kind = EX_FIELD;
+    field->line = ch->line;
+    field->col = ch->col;
+    field->as.field.object = ch;
+    field->as.field.name = intern_cstr("recv");
+    Expr *recv = arena_new(c->arena, Expr);
+    recv->kind = EX_CALL;
+    recv->line = ch->line;
+    recv->col = ch->col;
+    recv->as.call.callee = field;
+    Stmt *let = arena_new(c->arena, Stmt);
+    let->kind = ST_LET;
+    let->line = s->as.for_.var_line;
+    let->col = s->as.for_.var_col;
+    let->as.let.name = s->as.for_.var;
+    let->as.let.name_line = s->as.for_.var_line;
+    let->as.let.name_col = s->as.for_.var_col;
+    let->as.let.init = recv;
+    Expr *has = arena_new(c->arena, Expr);
+    has->kind = EX_NAME;
+    has->line = let->line;
+    has->col = let->col;
+    has->as.name.name = s->as.for_.var;
+    Stmt *brk = arena_new(c->arena, Stmt);
+    brk->kind = ST_BREAK;
+    brk->line = line;
+    brk->col = col;
+    Stmt *iff = arena_new(c->arena, Stmt);
+    iff->kind = ST_IF;
+    iff->line = line;
+    iff->col = col;
+    vec_push(&iff->as.if_.conds, has);
+    vec_push(&iff->as.if_.blocks, s->as.for_.body);
+    vec_push(&iff->as.if_.else_block, brk);
+    iff->as.if_.has_else = true;
+    Expr *yes = arena_new(c->arena, Expr);
+    yes->kind = EX_BOOL;
+    yes->line = line;
+    yes->col = col;
+    yes->as.bool_lit = true;
+    Block body = {0};
+    vec_push(&body, let);
+    vec_push(&body, iff);
+    memset(&s->as, 0, sizeof s->as);
+    s->kind = ST_WHILE;
+    s->as.while_.cond = yes;
+    s->as.while_.body = body;
+    check_stmt(c, s);
+}
+
 static void check_for(Checker *c, Stmt *s) {
     /* for i, x in enumerate(xs), xs a list variable or field: loop over xs and
        count i (no list of pairs is built, and no element is copied) */
@@ -3587,6 +3736,9 @@ static void check_for(Checker *c, Stmt *s) {
         } else if (it_t->kind == TY_TXT) {
             s->as.for_.iter_kind = FOR_TXT;
             t = &type_txt;
+        } else if (it_t->kind == TY_CHAN) {
+            for_channel(c, s);
+            return;
         } else if (!is_error(it_t)) {
             err(c, it->line, it->col, "for loops go over ranges (0..n), lists, dicts or txt, not %s", it_t->name);
         }
@@ -4229,6 +4381,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     result_types.len = 0;
     ptr_types.len = 0;
     task_types.len = 0;
+    chan_types.len = 0;
     dict_types.len = 0;
     iface_impls.len = 0;
     tuple_types.len = 0;
