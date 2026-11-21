@@ -531,6 +531,7 @@ static const char *gen_owned(Gen *g, Expr *e) {
         /* try f(): the value moves out of the call's result (its own temporary,
            released at the end of the statement: emptied here, so it frees nothing) */
         CVal v = gen_expr(g, e);
+        if (v.owned && take_temp(g, v.code)) return v.code;
         const char *t = new_tmp(g);
         emit(g, "%s %s = %s;", ctype(g, e->type), t, v.code);
         emit(g, "%s = (%s){0};", v.code, ctype(g, e->type));
@@ -1751,16 +1752,28 @@ static CVal gen_expr(Gen *g, Expr *e) {
     case EX_TRY: { /* try f(): pass a failure up, otherwise use the value */
         Expr *x = e->as.try_.operand;
         CVal r = gen_expr(g, x);
+        /* the result is a temporary of this statement: its error moves out on
+           failure, and on success its value becomes the temporary instead (no
+           release of the whole result, no copy of the error) */
+        bool took = r.owned && take_temp(g, r.code);
         emit(g, "if (!(%s).ok) {", r.code);
         g->indent++;
         const char *err = new_tmp(g);
         emit(g, "msr_txt %s = (%s).err;", err, r.code);
-        emit(g, "msr_txt_retain(%s);", err);
+        if (!took) emit(g, "msr_txt_retain(%s);", err);
         gen_fail(g, err, e->line);
         g->indent--;
         emit(g, "}");
         if (e->type->kind == TY_VOID) return val("", true);
-        return val(F("(%s).val", r.code), true); /* borrowed from the result temporary */
+        const char *v = F("(%s).val", r.code);
+        if (took && type_is_managed(e->type)) {
+            Owned o = {v, e->type};
+            vec_push(&g->temps, o);
+            CVal c = val(v, true);
+            c.owned = true;
+            return c;
+        }
+        return val(v, true); /* borrowed from the result temporary */
     }
     case EX_LAMBDA: { /* a closure: { lam<N>, an environment with copies of the captured variables } */
         gen_lambda_fn(g, e);
@@ -3211,6 +3224,20 @@ static void gen_stmt_inner(Gen *g, Stmt *s) {
         }
         int m = stmt_begin(g);
         Type *rt = g->fn->ret;
+        if (v->kind == EX_TRY && v->as.try_.operand->kind == EX_CALL && rt->kind == TY_RESULT &&
+            !strcmp(ctype(g, v->as.try_.operand->type), ctype(g, rt))) {
+            /* return try f(): f's result is already this function's result, failure
+               or value: handed on whole, not opened and built again */
+            CVal c = gen_expr(g, v->as.try_.operand);
+            const char *r = new_tmp(g);
+            emit(g, "%s %s = %s;", ctype(g, rt), r, c.code);
+            if (c.owned) take_temp(g, c.code);
+            else if (type_is_managed(rt)) emit(g, "%s__retain(&%s);", ctype(g, rt), r);
+            stmt_end(g, m);
+            unwind_to(g, 0);
+            emit(g, "return %s;", r);
+            break;
+        }
         const char *code = cast(g, type_is_managed(rt) ? gen_owned(g, v) : gen_expr(g, v).code, v->type, rt);
         const char *r = new_tmp(g);
         emit(g, "%s %s = %s;", ctype(g, rt), r, code);
@@ -3462,7 +3489,7 @@ static void emit_result_helpers(Gen *g, Type *t, bool protos_only) {
             emit(g, "static void %s__%s(%s *r);", rn, ops[k], rn);
             continue;
         }
-        emit(g, "static void %s__%s(%s *r) {", rn, ops[k], rn);
+        emit(g, "static inline void %s__%s(%s *r) {", rn, ops[k], rn);
         g->indent++;
         if (t->elem->kind != TY_VOID && type_is_managed(t->elem)) {
             emit(g, "if (r->ok) {");
@@ -3571,11 +3598,35 @@ static void emit_option_helpers(Gen *g, Type *t) {
     }
 }
 
+/* The variants of a managed enum that hold counted data, as a bit mask; 0
+   when every variant does (or there are too many for a mask): then the
+   retain / release functions are called directly. */
+static unsigned long long enum_rc_mask(EnumDecl *ed) {
+    if (ed->variants.len > 64) return 0;
+    unsigned long long m = 0;
+    bool all = true;
+    for (int v = 0; v < ed->variants.len; v++) {
+        Variant *var = &ed->variants.items[v];
+        bool any = false;
+        for (int f = 0; f < var->fields.len; f++) any |= type_is_managed(var->fields.items[f].type);
+        if (any) m |= 1ull << v;
+        else all = false;
+    }
+    return all ? 0 : m;
+}
+
 static void emit_enum_protos(Gen *g, EnumDecl *ed) {
     const char *en = enum_name(g, ed);
     if (ed->is_managed) {
-        emit(g, "static void %s__retain(%s *p);", en, en);
-        emit(g, "static void %s__release(%s *p);", en, en);
+        if (enum_rc_mask(ed)) {
+            emit(g, "static void %s__retain_slow(%s *p);", en, en);
+            emit(g, "static void %s__release_slow(%s *p);", en, en);
+            emit(g, "static inline void %s__retain(%s *p);", en, en);
+            emit(g, "static inline void %s__release(%s *p);", en, en);
+        } else {
+            emit(g, "static void %s__retain(%s *p);", en, en);
+            emit(g, "static void %s__release(%s *p);", en, en);
+        }
     }
     emit(g, "static void %s__repr(msr_sb *sb, const %s *p);", en, en);
     if (type_is_comparable(ed->type)) emit(g, "static bool %s__eq(const %s *a, const %s *b);", en, en, en);
@@ -3585,8 +3636,15 @@ static void emit_enum_helpers(Gen *g, EnumDecl *ed) {
     const char *en = enum_name(g, ed);
     if (ed->is_managed) {
         const char *ops[2] = {"retain", "release"};
+        unsigned long long mask = enum_rc_mask(ed);
         for (int k = 0; k < 2; k++) {
-            emit(g, "static void %s__%s(%s *p) {", en, ops[k], en);
+            if (mask) { /* only some variants hold counted data: test the tag inline */
+                emit(g, "static inline void %s__%s(%s *p) { if ((0x%llxull >> p->tag) & 1) %s__%s_slow(p); }", en,
+                     ops[k], en, mask, en, ops[k]);
+                emit(g, "static void %s__%s_slow(%s *p) {", en, ops[k], en);
+            } else {
+                emit(g, "static void %s__%s(%s *p) {", en, ops[k], en);
+            }
             g->indent++;
             emit(g, "switch (p->tag) {");
             for (int v = 0; v < ed->variants.len; v++) {
