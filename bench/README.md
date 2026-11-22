@@ -340,3 +340,21 @@ run, CPU time:
 Building a 400,000-key dict and reading it back measured the same as before.
 The rest of the gap to hand C is the insertion-ordered dict's extra index
 step.
+
+### Two elements at a time (decision 139)
+
+gcc pairs up arrays' element loops with SSE2 instructions; the native
+backend now does too, for `for i in a..b` loops that only set float elements
+(or, without overflow checks, int elements) from elements at `i`, constants
+and unchanged variables. The results are the same bits. 10× run, CPU time:
+
+| arrays (10×) | before | after |
+|---|---:|---:|
+| hand C | ~655 ms | ~655 ms |
+| native | 938 ms | ~670 ms |
+
+nbody (10×) stays at ~600 ms against 438. Its inner loop is not held up by
+checks (removing them by hand gained nothing) but by instruction count: gcc
+inlines `advance` into its caller (no registers saved per call) and pairs
+the x and y parts of each body. Both are bigger changes (an inliner, pairing
+struct fields).

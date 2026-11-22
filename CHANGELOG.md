@@ -5,6 +5,13 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native loops over list elements two at a time (decision 139): a
+  `for i in a..b` loop that only sets float elements (or int elements in
+  `--release`) from elements at `i`, constants and unchanged variables
+  computes two elements per SSE2 instruction, with the same results bit for
+  bit. arrays 10× run: native 938 → ~670 ms (hand C ~655). New test
+  `native_pairs.msr`.
+
 - Native text-key dict stores on a lean path (decision 138): counting
   updates (`d[k] = (d.get(k) ?? 0) + 1`) and `d[k] = v` with text keys run a
   short runtime path for the usual case (an unshared dict), and inserting a

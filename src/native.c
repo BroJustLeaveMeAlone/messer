@@ -155,6 +155,7 @@ typedef struct {
     Vec(FnDecl *) fns;
     Vec(const char *) externs;
     Vec(uint64_t) floats;
+    Vec(uint64_t) vcs; /* packed constants: both halves the same */
     Vec(Bytes) strs;
 
     /* the current function */
@@ -6235,6 +6236,215 @@ static void gen_for_list(N *g, Stmt *s) {
     put_label(g, end);
 }
 
+/* ------------------------------------------------------------------ */
+/* Two elements at a time (SSE2) in a versioned for-range loop whose   */
+/* body only sets elements: every statement is xs[i] = e or xs[i] op= e */
+/* over float (or, without overflow checks, int) elements, and e reads */
+/* only elements at i, constants and variables the body doesn't set.   */
+/* Each element is computed exactly as in the one-at-a-time loop (the  */
+/* same operations in the same order), so the results are the same     */
+/* bits; the ordinary fast loop does an odd last element.              */
+/* ------------------------------------------------------------------ */
+
+static int vconst(N *g, uint64_t bits) {
+    for (int i = 0; i < g->vcs.len; i++)
+        if (g->vcs.items[i] == bits) return i;
+    vec_push(&g->vcs, bits);
+    return g->vcs.len - 1;
+}
+
+/* An int constant multiplier done with shifts: 2^a, or 2^a + 2^b */
+static bool vmul_shifts(int64_t c, int *a, int *b) {
+    if (c <= 0) return false;
+    int n = __builtin_popcountll((unsigned long long)c);
+    if (n > 2) return false;
+    *a = 63 - __builtin_clzll((unsigned long long)c);
+    *b = n == 2 ? __builtin_ctzll((unsigned long long)c) : -1;
+    return true;
+}
+
+static bool vtype_ok(const Type *t, bool flt) { return flt ? is_flt(t) && !is_f32(t) : is_i64(t); }
+
+/* Can e be computed into xmm<d> (using xmm<d>..xmm5)? */
+static bool vec_ok(N *g, Expr *e, bool flt, int d, Local *iv) {
+    if (d > 5) return false;
+    int64_t c;
+    double f;
+    if (flt ? (lit_flt(e, &f) || (is_intlike(e->type) && lit_int(e, &c))) : lit_int(e, &c)) return true;
+    if (!vtype_ok(e->type, flt)) return false;
+    VList *v = fast_of(e);
+    if (v) return elem_kind(v->list->type->elem) == (flt ? EK_FLOAT : EK_INT);
+    if (e->kind == EX_NAME) {
+        if (e->as.name.ref != REF_LOCAL || e->as.name.local == iv) return false;
+        Home *h = home_of(g, e->as.name.local);
+        return h && !h->ptr && !h->bits && !h->mk;
+    }
+    switch (e->kind) {
+    case EX_UNARY: return e->as.unary.op == TOK_MINUS && vec_ok(g, e->as.unary.operand, flt, d, iv) && (flt || d < 5);
+    case EX_CALL: return flt && is_sqrt_call(e) && vec_ok(g, e->as.call.args.items[0].value, flt, d, iv);
+    case EX_BINARY: {
+        TokenKind o = e->as.binary.op;
+        Expr *l = e->as.binary.left, *r = e->as.binary.right;
+        if (!vtype_ok(e->as.binary.operand_type, flt) || !vtype_ok(l->type, flt)) return false;
+        if (flt) {
+            if (!ftree_ins(o)) return false;
+        } else if (o == TOK_STAR) {
+            int a, b;
+            Expr *x = lit_int(r, &c) ? l : lit_int(l, &c) ? r : NULL;
+            return x && vmul_shifts(c, &a, &b) && vec_ok(g, x, flt, d, iv) && (b < 0 || d < 5);
+        } else if (o == TOK_SHL) {
+            return lit_int(r, &c) && c >= 0 && c < 64 && vec_ok(g, l, flt, d, iv);
+        } else if (o != TOK_PLUS && o != TOK_MINUS && o != TOK_AMP && o != TOK_PIPE && o != TOK_CARET) {
+            return false;
+        }
+        return vec_ok(g, l, flt, d, iv) && vec_ok(g, r, flt, d + 1, iv);
+    }
+    default: return false;
+    }
+}
+
+static const char *vins(TokenKind o, bool flt) {
+    if (flt) return o == TOK_PLUS ? "addpd" : o == TOK_MINUS ? "subpd" : o == TOK_STAR ? "mulpd" : "divpd";
+    return o == TOK_PLUS ? "paddq" : o == TOK_MINUS ? "psubq" : o == TOK_AMP ? "pand" : o == TOK_PIPE ? "por" : "pxor";
+}
+
+static void vec_into(N *g, Expr *e, bool flt, int d) {
+    int64_t c;
+    double f;
+    if (flt ? (lit_flt(e, &f) || (lit_int(e, &c) && ((f = (double)c), true))) : lit_int(e, &c)) {
+        uint64_t bits;
+        if (flt) memcpy(&bits, &f, 8);
+        else bits = (uint64_t)c;
+        emit(g, "movapd xmm%d, [rel VC%d]", d, vconst(g, bits));
+        return;
+    }
+    VList *v = fast_of(e);
+    if (v) {
+        emit(g, "movupd xmm%d, %s", d, fast_mem(g, v, 0));
+        return;
+    }
+    if (e->kind == EX_NAME) {
+        const char *op = home_op(g, home_of(g, e->as.name.local));
+        if (flt) {
+            if (!strncmp(op, "xmm", 3)) emit(g, "movapd xmm%d, %s", d, op);
+            else emit(g, "movsd xmm%d, %s", d, op);
+            emit(g, "unpcklpd xmm%d, xmm%d", d, d);
+        } else {
+            emit(g, "movq xmm%d, %s", d, op);
+            emit(g, "punpcklqdq xmm%d, xmm%d", d, d);
+        }
+        return;
+    }
+    switch (e->kind) {
+    case EX_UNARY:
+        if (flt) {
+            vec_into(g, e->as.unary.operand, flt, d);
+            emit(g, "xorpd xmm%d, [rel NEG2]", d);
+        } else {
+            vec_into(g, e->as.unary.operand, flt, d + 1);
+            emit(g, "pxor xmm%d, xmm%d", d, d);
+            emit(g, "psubq xmm%d, xmm%d", d, d + 1);
+        }
+        return;
+    case EX_CALL:
+        vec_into(g, e->as.call.args.items[0].value, flt, d);
+        emit(g, "sqrtpd xmm%d, xmm%d", d, d);
+        return;
+    case EX_BINARY: {
+        TokenKind o = e->as.binary.op;
+        Expr *l = e->as.binary.left, *r = e->as.binary.right;
+        if (!flt && o == TOK_STAR) {
+            int a = 0, b = -1;
+            Expr *x = lit_int(r, &c) ? l : r;
+            if (x == r) lit_int(l, &c);
+            vmul_shifts(c, &a, &b);
+            vec_into(g, x, flt, d);
+            if (b >= 0) {
+                emit(g, "movdqa xmm%d, xmm%d", d + 1, d);
+                emit(g, "psllq xmm%d, %d", d + 1, a);
+                if (b) emit(g, "psllq xmm%d, %d", d, b);
+                emit(g, "paddq xmm%d, xmm%d", d, d + 1);
+            } else if (a) {
+                emit(g, "psllq xmm%d, %d", d, a);
+            }
+            return;
+        }
+        if (!flt && o == TOK_SHL) {
+            lit_int(r, &c);
+            vec_into(g, l, flt, d);
+            if (c) emit(g, "psllq xmm%d, %d", d, (int)c);
+            return;
+        }
+        bool llit = flt ? (lit_flt(l, &f) || lit_int(l, &c)) : lit_int(l, &c);
+        if (llit && (o == TOK_PLUS || o == TOK_STAR || (!flt && o != TOK_MINUS))) { /* commutative: the constant as the operand */
+            Expr *x = l;
+            l = r;
+            r = x;
+        }
+        vec_into(g, l, flt, d);
+        bool lit = flt ? (lit_flt(r, &f) || lit_int(r, &c)) : lit_int(r, &c);
+        if (lit) {
+            uint64_t bits;
+            if (flt) {
+                if (!lit_flt(r, &f)) f = (double)c;
+                memcpy(&bits, &f, 8);
+            } else {
+                bits = (uint64_t)c;
+            }
+            emit(g, "%s xmm%d, [rel VC%d]", vins(o, flt), d, vconst(g, bits));
+        } else {
+            vec_into(g, r, flt, d + 1);
+            emit(g, "%s xmm%d, xmm%d", vins(o, flt), d, d + 1);
+        }
+        return;
+    }
+    default: return;
+    }
+}
+
+/* Is every statement of the loop's body an element store we can pair? *flt:
+   whether they are float (else int). Called with the loop's lists in fast_on. */
+static bool vec_body(N *g, Stmt *s, bool *flt) {
+    if (s->region || !s->as.for_.body.len) return false;
+    Local *iv = s->as.for_.local;
+    for (int k = 0; k < s->as.for_.body.len; k++) {
+        Stmt *st = s->as.for_.body.items[k];
+        if (st->kind != ST_ASSIGN || st->except || st->as.assign.declares) return false;
+        Expr *t = st->as.assign.target;
+        VList *v = fast_of(t);
+        if (!v) return false;
+        int ek = elem_kind(v->list->type->elem);
+        bool f = ek == EK_FLOAT;
+        if (!f && (ek != EK_INT || checks(g))) return false;
+        if (k == 0) *flt = f;
+        else if (f != *flt) return false;
+        TokenKind o = st->as.assign.op;
+        if (o != TOK_EQ) {
+            o = compound_op(o);
+            bool fine = f ? ftree_ins(o) != NULL : (o == TOK_PLUS || o == TOK_MINUS || o == TOK_AMP || o == TOK_PIPE || o == TOK_CARET);
+            if (!fine || !vec_ok(g, st->as.assign.value, f, 1, iv)) return false;
+        } else if (!vec_ok(g, st->as.assign.value, f, 0, iv)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void vec_stmts(N *g, Stmt *s, bool flt) {
+    for (int k = 0; k < s->as.for_.body.len; k++) {
+        Stmt *st = s->as.for_.body.items[k];
+        Expr *t = st->as.assign.target;
+        VList *v = fast_of(t);
+        if (st->as.assign.op == TOK_EQ) {
+            vec_into(g, st->as.assign.value, flt, 0);
+        } else {
+            emit(g, "movupd xmm0, %s", fast_mem(g, v, 0));
+            vec_into(g, st->as.assign.value, flt, 1);
+            emit(g, "%s xmm0, xmm1", vins(compound_op(st->as.assign.op), flt));
+        }
+        emit(g, "movupd %s, xmm0", fast_mem(g, v, 0));
+    }
+}
 static void gen_for(N *g, Stmt *s) {
     if (s->as.for_.iter_kind == FOR_TXT) {
         gen_for_txt(g, s);
@@ -6339,6 +6549,26 @@ static void gen_for(N *g, Stmt *s) {
         int ftop = new_label(g), fcont = new_label(g), fend = new_label(g);
         int mark = fast_on.len;
         for (int k = 0; k < nv; k++) vec_push(&fast_on, vl[k]);
+        bool vflt = false;
+        if (!incl && vec_body(g, s, &vflt)) { /* pairs first, while two are left */
+            int vtop = new_label(g), vend = new_label(g);
+            emit(g, "mov rax, %s", home_op(g, hi));
+            emit(g, "sub rax, %s", home_op(g, v));
+            emit(g, "cmp rax, 2");
+            emit(g, "jl L%d", vend);
+            put_loop_label(g, vtop);
+            vec_stmts(g, s, vflt);
+            emit(g, "add %s, 2", home_op(g, v));
+            for (int k = 0; k < nv; k++)
+                emit(g, "add %s, %d", home_op(g, home_of(g, vl[k])), 2 * elem_size(elem_kind(vl[k]->list->type->elem)));
+            emit(g, "mov rax, %s", home_op(g, hi));
+            emit(g, "sub rax, %s", home_op(g, v));
+            emit(g, "cmp rax, 2");
+            emit(g, "jge L%d", vtop);
+            put_label(g, vend);
+            cmp_homes(g, v, hi);
+            emit(g, "jge L%d", fend);
+        }
         put_loop_label(g, ftop); /* not empty: the test comes after the body */
         gen_loop_body(g, s, &s->as.for_.body, fend, fcont);
         put_label(g, fcont);
@@ -8182,6 +8412,8 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
 
     sb_puts(&a, "\nsection .rdata rdata align=16\n");
     sb_puts(&a, "NEGMASK: dq 0x8000000000000000, 0\nABSMASK: dq 0x7fffffffffffffff, 0\n");
+    sb_puts(&a, "NEG2: dq 0x8000000000000000, 0x8000000000000000\n");
+    for (int i = 0; i < g->vcs.len; i++) sb_printf(&a, "VC%d: dq 0x%016llx, 0x%016llx\n", i, (unsigned long long)g->vcs.items[i], (unsigned long long)g->vcs.items[i]);
     for (int i = 0; i < g->floats.len; i++) sb_printf(&a, "F%d: dq 0x%016llx\n", i, (unsigned long long)g->floats.items[i]);
     for (int i = 0; i < g->tslits.len; i++) { /* txt literals: {ptr, len, buf = NULL} */
         int k = g->tslits.items[i];

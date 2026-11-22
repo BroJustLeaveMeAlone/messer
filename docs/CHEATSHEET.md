@@ -1196,7 +1196,9 @@ stay in memory, but a borrowed one (a parameter, `self`, the `x` of
 A `for i in a..b` loop, or a `while i < n:` loop that ends
 with `i += step`, whose lists are only indexed in its body (not resized,
 replaced or shared there) checks them once before the loop and then reads
-`xs[i]` and `ps[i].x` with a single instruction; if a check fails, the
+`xs[i]` and `ps[i].x` with a single instruction (a loop that only sets
+float elements, or int elements with `--release`, from elements at `i`,
+constants and unchanged variables does two elements per instruction); if a check fails, the
 ordinary loop runs, with its checks and the same panics. Loops get a memory
 region per iteration exactly as with the C backend (§20). The dict is one
 generic table for every key type (text and int keys are compared inline);

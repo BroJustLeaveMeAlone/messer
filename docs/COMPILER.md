@@ -1145,6 +1145,18 @@ While an entry is on `fast_on`, `fast_of` recognizes `xs[i]`: `calls()`
 says it calls nothing (so operands wait in scratch registers),
 `fast_op` / `fast_mem` give `[reg+disp]` operands for it and its fields,
 and assignments store into it directly.
+**Pairs.** Before the fast loop, `vec_body` asks whether every statement of
+the body is `xs[i] = e` or `xs[i] op= e` on versioned float lists (or int
+lists when `checks()` is off), with e built (`vec_ok`) from elements at `i`,
+literals, locals other than `i` (the body sets none) and `+ - * /`, unary
+minus and `sqrt` (floats) or `+ - & | ^`, `<<` by a constant and `*` by a
+constant of one or two set bits (ints). If so, a loop that runs while two
+elements are left computes each statement with `vec_into` in xmm0-5
+(`movupd` loads and stores, packed constants `VC<n>`, `NEG2` for negation,
+a variable broadcast with `unpcklpd` / `punpcklqdq`) and moves `i` and the
+element homes on by two; the fast loop then does the odd last element.
+Every access is at index `i` and each lane runs the same operations in the
+same order, so the results equal the one-at-a-time loop's.
 Two peepholes live in `emit`: a register-to-register `movsd` becomes
 `movapd` (no dependency on the destination's old value), and `cvtsi2sd`
 is preceded by `xorps` on its destination. `push_slot` appends inline when
