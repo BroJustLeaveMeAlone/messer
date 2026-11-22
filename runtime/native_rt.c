@@ -728,27 +728,31 @@ double msrn_list_sum_f64(NL **l) {
    open-addressing index (a slot is 0 empty, 1 removed, or the top half of
    the key's hash with the entry's position + 2). One implementation for
    every key and value kind; a dict is a pointer to its buffer (NULL when
-   empty), copied on write like a list. An entry is {hash, alive, key, value},
-   key and value each rounded up to 8 bytes. */
+   empty), copied on write like a list. An entry is {hash, key, value}, key
+   and value each rounded up to 8 bytes; a live entry's hash has its top bit
+   set and a removed one's is 0, so a text-to-number entry is 32 bytes (the
+   128-byte header keeps a big dict's entries inside cache lines). */
 
 struct ND {
     int64_t rc, len; /* same places as a list's, so len() is the same code */
     int64_t n, cap, icap, last, strong, kk, vk, ksz, vsz, esz;
     uint64_t *index;
+    int64_t pad[3]; /* the entries start 128 bytes in */
     _Alignas(8) char e[];
 };
 #define ND_E(b, i) ((b)->e + (i) * (b)->esz)
-#define ND_KEY(b, i) (ND_E(b, i) + 16)
-#define ND_VAL(b, i) (ND_E(b, i) + 16 + (b)->ksz)
-#define ND_ALIVE(b, i) (*(int64_t *)(ND_E(b, i) + 8))
+#define ND_KEY(b, i) (ND_E(b, i) + 8)
+#define ND_VAL(b, i) (ND_E(b, i) + 8 + (b)->ksz)
+#define ND_ALIVE(b, i) (ND_HASH(b, i) != 0)
 #define ND_HASH(b, i) (*(uint64_t *)ND_E(b, i))
 
 static int64_t round8(int64_t n) { return (n + 7) & ~(int64_t)7; }
 
+#define ND_LIVE_BIT 0x8000000000000000ull
 static uint64_t nd_hash(const ND *b, const void *k) {
-    if (b->kk == EK_TXT) return b->strong ? msr_hash_txt_strong(*(const T *)k) : msr_hash_txt(*(const T *)k);
+    if (b->kk == EK_TXT) return (b->strong ? msr_hash_txt_strong(*(const T *)k) : msr_hash_txt(*(const T *)k)) | ND_LIVE_BIT;
     uint64_t x = b->kk == EK_BOOL ? (uint64_t) * (const bool *)k : *(const uint64_t *)k;
-    return b->strong ? msr_hash_u64_strong(x) : msr_hash_u64(x);
+    return (b->strong ? msr_hash_u64_strong(x) : msr_hash_u64(x)) | ND_LIVE_BIT;
 }
 
 /* A new dict's index sits right after its entries (one allocation); one
@@ -758,7 +762,7 @@ static inline uint64_t *nd_inl(ND *b) { return (uint64_t *)((char *)b + sizeof(N
 static ND *nd_alloc(int64_t kk, int64_t vk, int64_t cap) {
     if (cap < 4) cap = 4;
     if (!msr_hash_ready) msr_hash_init();
-    int64_t ksz = round8(ek_size(kk)), vsz = round8(ek_size(vk)), esz = 16 + ksz + vsz;
+    int64_t ksz = round8(ek_size(kk)), vsz = round8(ek_size(vk)), esz = 8 + ksz + vsz;
     int64_t icap = 8;
     while (icap < cap * 2) icap *= 2;
     ND *b = msr_alloc(sizeof(ND) + (size_t)(cap * esz) + (size_t)icap * sizeof(uint64_t));
@@ -826,9 +830,11 @@ static int64_t nd_find_h(ND *b, const void *k, uint64_t h) {
 
 /* Text keys (most dicts): the same steps without asking the key kind at
    every comparison, the hash computed here. */
-static int64_t nd_find_txt(ND *b, const T *k) {
-    if (b->last >= 0 && b->last < b->n && ND_ALIVE(b, b->last) && msr_txt_eq(*(const T *)ND_KEY(b, b->last), *k)) return b->last;
-    uint64_t h = b->strong ? msr_hash_txt_strong(*k) : msr_hash_txt(*k);
+static inline __attribute__((always_inline)) int64_t nd_find_txt(ND *b, const T *k) {
+    uint64_t h = (b->strong ? msr_hash_txt_strong(*k) : msr_hash_txt(*k)) | ND_LIVE_BIT;
+    /* the key found last time (a variable read twice in a row), tried only when
+       its hash matches: a miss costs one compare, not a text comparison */
+    if (b->last >= 0 && b->last < b->n && ND_HASH(b, b->last) == h && msr_txt_eq(*(const T *)ND_KEY(b, b->last), *k)) return b->last;
     uint64_t mask = (uint64_t)b->icap - 1, tag = h & 0xFFFFFFFF00000000ull;
     for (uint64_t i = h & mask;; i = (i + 1) & mask) {
         uint64_t s = b->index[i];
@@ -840,7 +846,7 @@ static int64_t nd_find_txt(ND *b, const T *k) {
     }
 }
 
-static int64_t nd_find(ND *b, const void *k) {
+static inline __attribute__((always_inline)) int64_t nd_find(ND *b, const void *k) {
     if (!b) return -1;
     if (b->kk == EK_TXT) return nd_find_txt(b, (const T *)k);
     if (b->last >= 0 && b->last < b->n && ND_ALIVE(b, b->last) && nd_key_eq(b->kk, ND_KEY(b, b->last), k)) return b->last;
@@ -937,7 +943,6 @@ static void *nd_put(ND **d, const void *k, int64_t kk, int64_t vk, int64_t *foun
     memcpy(ND_KEY(b, n), k, (size_t)ek_size(kk));
     ev_retain(kk, ND_KEY(b, n));
     ND_HASH(b, n) = nd_hash(b, k);
-    ND_ALIVE(b, n) = 1;
     b->len++;
     if (nd_index_put(b, n) > MSR_PROBE_LIMIT && !b->strong) nd_harden(b);
     return ND_VAL(b, n);
@@ -1002,7 +1007,7 @@ int64_t msrn_dict_remove(ND **d, const void *k) {
         }
     ev_release(b->kk, ND_KEY(b, x));
     ev_release(b->vk, ND_VAL(b, x));
-    ND_ALIVE(b, x) = 0;
+    ND_HASH(b, x) = 0;
     b->len--;
     return 1;
 }

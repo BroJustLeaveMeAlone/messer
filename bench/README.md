@@ -303,3 +303,21 @@ clearing a temporary), and `x = f(...)` has `f` write into `x` directly.
 What's left in the interpreter is mostly the runtime: text-keyed dict
 lookups (17% of samples) and counting references on the values it passes
 around.
+
+### Text keys: hashing 8 bytes at a time (decision 137)
+
+wordfreq's lookups were a quarter hashing: FNV-1a does a multiply per byte,
+one after another. Text is now hashed 8 bytes per step (a 128-bit multiply
+with its halves folded; short keys with two overlapping loads), in both
+backends. Natively, the "same key as last time" check now compares hashes
+before text, and entries lost their `alive` word. 10× run, CPU time:
+
+| wordfreq (10×) | before | after |
+|---|---:|---:|
+| hand C | 484 ms | 484 ms |
+| C backend | 641 ms | 531 ms |
+| native | 813 ms | 672 ms |
+
+Probe lengths on six key families match ideal linear probing. What's left
+natively is the call into the runtime (the C backend inlines the lookup) and
+the extra index step an insertion-ordered dict takes.

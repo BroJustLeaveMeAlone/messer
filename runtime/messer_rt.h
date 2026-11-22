@@ -809,10 +809,43 @@ MSR_FN uint64_t msr_mix64(uint64_t x) { /* splitmix64 finalizer */
 
 /* The fast hashes (every dict starts with these). */
 MSR_FN uint64_t msr_hash_u64(uint64_t x) { return msr_mix64(x ^ msr_hash_seed); }
-MSR_FN uint64_t msr_hash_txt(msr_txt s) { /* FNV-1a from a seeded start, its high half folded into the low */
-    uint64_t h = 1469598103934665603ull ^ msr_hash_seed;
-    for (int64_t i = 0; i < s.len; i++) h = (h ^ (unsigned char)s.ptr[i]) * 1099511628211ull;
-    return h ^ (h >> 32);
+/* Text: 8 bytes at a time, each step a 64x64 -> 128-bit multiply whose
+   halves are folded (as wyhash does), seeded per run. Short text (most
+   keys) is read with overlapping loads that stay inside it: one or two steps
+   instead of a multiply per byte. */
+static inline __attribute__((always_inline, unused)) uint64_t msr_fold_mul(uint64_t a, uint64_t b) {
+    __uint128_t r = (__uint128_t)a * b;
+    return (uint64_t)r ^ (uint64_t)(r >> 64);
+}
+MSR_FN uint64_t msr_hash_txt(msr_txt s) {
+    const unsigned char *p = (const unsigned char *)s.ptr;
+    uint64_t n = (uint64_t)s.len, a, b;
+    uint64_t h = msr_hash_seed ^ (n * 0x9E3779B97F4A7C15ull);
+    if (n <= 16) {
+        if (n >= 8) {
+            memcpy(&a, p, 8);
+            memcpy(&b, p + n - 8, 8);
+        } else if (n >= 4) {
+            uint32_t x, y;
+            memcpy(&x, p, 4);
+            memcpy(&y, p + n - 4, 4);
+            a = x;
+            b = y;
+        } else {
+            a = n ? (uint64_t)p[0] | (uint64_t)p[n >> 1] << 8 | (uint64_t)p[n - 1] << 16 : 0;
+            b = 0;
+        }
+    } else {
+        uint64_t i = 0;
+        for (; i + 16 < n; i += 16) {
+            memcpy(&a, p + i, 8);
+            memcpy(&b, p + i + 8, 8);
+            h = msr_fold_mul(a ^ 0xA0761D6478BD642Full, b ^ h);
+        }
+        memcpy(&a, p + n - 16, 8);
+        memcpy(&b, p + n - 8, 8);
+    }
+    return msr_fold_mul(a ^ 0xE7037ED1A0B428DBull ^ h, b ^ 0x8EBC6AF09C88C6E3ull ^ (h >> 17) ^ n);
 }
 
 /* SipHash-1-3 (Aumasson and Bernstein; the variant Rust uses for its maps). */

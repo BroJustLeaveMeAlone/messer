@@ -245,8 +245,11 @@ tag is the top half of the key's hash, so a probe skips almost every
 non-matching slot without touching the entries or the key. Entries keep their
 hash, so growing never rehashes. `find` is always inlined, and the dict
 remembers its last successful lookup (`last`), so `d[k] = d.get(k) + 1`
-hashes once. Text keys use FNV-1a with the high half folded into the low;
-integer keys go through the splitmix64 finalizer. Both start from a secret
+hashes once. Text keys are hashed 8 bytes at a time (`msr_hash_txt`): each
+step multiplies two 64-bit words into 128 bits and folds the halves
+together (as wyhash does), and text of up to 16 bytes is read with two
+overlapping loads that stay inside it, so a typical key is one multiply
+instead of one per byte. Integer keys go through the splitmix64 finalizer. Both start from a secret
 seed (`msr_hash_seed`), made when the first dict is created (`msr_hash_init`:
 the CPU's RDRAND, else `rand_s` / `/dev/urandom`; `MESSER_HASH_SEED` fixes
 it). `index_put` counts the occupied slots it steps over; past
@@ -897,10 +900,14 @@ handle yet (`u8`, an optional...) makes the whole struct unsupported.
 empty) with `rc` and `len` at the same offsets as a list's, so `len()` and
 the ownership rules are shared (`MK_DICT`, element kind `EK_DICT`). The
 buffer is the C backend's design, written once for every key and value
-kind in `runtime/native_rt.c`: entries `{hash, alive, key, value}` in
-insertion order, an open-addressing index whose slots carry the top half of
-the hash, the last-found entry cached, copy on write, and a switch to SipHash
-when a probe runs past `MSR_PROBE_LIMIT`. Keys (`int`, `bool`, `txt`) go to
+kind in `runtime/native_rt.c`: entries `{hash, key, value}` in insertion
+order (a live entry's hash has its top bit set, a removed one's is 0; the
+header is 128 bytes, so a big dict's 32-byte text-to-number entries never
+straddle a cache line), an open-addressing index whose slots carry the top
+half of the hash, the last-found entry tried first but only when its stored
+hash equals the key's (a miss costs one compare, not a text comparison),
+copy on write, and a switch to SipHash when a probe runs past
+`MSR_PROBE_LIMIT`. Keys (`int`, `bool`, `txt`) go to
 the runtime by address (`key_src`: a txt where it is, a number in a stack
 slot).
 - `d[k]` calls `msrn_dict_at`, which returns the value's address or panics

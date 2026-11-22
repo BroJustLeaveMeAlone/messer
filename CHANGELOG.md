@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Faster text keys (decision 137): text is hashed 8 bytes at a time instead
+  of one byte at a time (both backends), and native dicts drop a word from
+  every entry and skip the "same key as last time" text comparison unless
+  the hashes already match. wordfreq 10× run: native 813 → 672 ms, C
+  backend 641 → 531 (hand C 484).
+
 - Native: managed values out of the stack where they can be (decision
   136). A borrowed text, list or struct (a parameter, `self`, a
   `for x in xs` element, a matched value) keeps its address in a register;
