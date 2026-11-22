@@ -910,18 +910,11 @@ static void nd_unique(ND **d) {
     msrn_dict_release(&b);
 }
 
-/* d[k] = v: the value's slot, for the caller to fill (owned). An existing
-   value is released first; a new key is copied in (+1). */
-static void *nd_put(ND **d, const void *k, int64_t kk, int64_t vk, int64_t *found) {
-    if (*d && (*d)->rc != 1) nd_unique(d);
-    if (!*d) *d = nd_alloc(kk, vk, 4);
+/* A key that isn't there yet, put in with hash h (unshared dict): the new
+   value's slot (zeroed). Apart from nd_put, so the found-key paths stay
+   small. */
+static __attribute__((noinline)) void *nd_insert(ND **d, const void *k, int64_t kk, uint64_t h) {
     ND *b = *d;
-    int64_t x = nd_find(b, k);
-    *found = x >= 0;
-    if (x >= 0) {
-        if (ek_rc(vk)) ev_release(vk, ND_VAL(b, x));
-        return ND_VAL(b, x);
-    }
     if (b->n == b->cap) {
         if (b->len < b->cap / 2) {
             nd_rebuild(b);
@@ -942,12 +935,52 @@ static void *nd_put(ND **d, const void *k, int64_t kk, int64_t vk, int64_t *foun
     memset(ND_E(b, n), 0, (size_t)b->esz);
     memcpy(ND_KEY(b, n), k, (size_t)ek_size(kk));
     ev_retain(kk, ND_KEY(b, n));
-    ND_HASH(b, n) = nd_hash(b, k);
+    ND_HASH(b, n) = h;
     b->len++;
     if (nd_index_put(b, n) > MSR_PROBE_LIMIT && !b->strong) nd_harden(b);
     return ND_VAL(b, n);
 }
+
+/* d[k] = v: the value's slot, for the caller to fill (owned). An existing
+   value is released first; a new key is copied in (+1). */
+static __attribute__((noinline)) void *nd_put(ND **d, const void *k, int64_t kk, int64_t vk, int64_t *found) {
+    if (*d && (*d)->rc != 1) nd_unique(d);
+    if (!*d) *d = nd_alloc(kk, vk, 4);
+    ND *b = *d;
+    int64_t x = nd_find(b, k);
+    *found = x >= 0;
+    if (x >= 0) {
+        if (ek_rc(vk)) ev_release(vk, ND_VAL(b, x));
+        return ND_VAL(b, x);
+    }
+    return nd_insert(d, k, kk, nd_hash(b, k));
+}
+
+/* The text-key lookup of an unshared dict with the hash known: the entry, or
+   -1. The last-found entry first (a key read and then written), then the
+   index. */
+static inline __attribute__((always_inline)) int64_t nd_find_txt_h(ND *b, const T *k, uint64_t h) {
+    if (b->last >= 0 && b->last < b->n && ND_HASH(b, b->last) == h && msr_txt_eq(*(const T *)ND_KEY(b, b->last), *k)) return b->last;
+    uint64_t mask = (uint64_t)b->icap - 1, tag = h & 0xFFFFFFFF00000000ull;
+    for (uint64_t i = h & mask;; i = (i + 1) & mask) {
+        uint64_t s = b->index[i];
+        if (s == 0) return -1;
+        if ((s & 0xFFFFFFFF00000000ull) == tag && (uint32_t)s >= 2) {
+            int64_t x = (int64_t)(uint32_t)s - 2;
+            if (msr_txt_eq(*(const T *)ND_KEY(b, x), *k)) return b->last = x;
+        }
+    }
+}
+
 void *msrn_dict_put(ND **d, const void *k, int64_t kk, int64_t vk) {
+    ND *b = *d;
+    if (__builtin_expect(b && b->rc == 1 && kk == EK_TXT, 1)) { /* most puts: no copy, no new buffer */
+        uint64_t h = nd_hash(b, k);
+        int64_t x = nd_find_txt_h(b, (const T *)k, h);
+        if (x < 0) return nd_insert(d, k, kk, h);
+        if (ek_rc(vk)) ev_release(vk, ND_VAL(b, x));
+        return ND_VAL(b, x);
+    }
     int64_t found;
     return nd_put(d, k, kk, vk, &found);
 }
@@ -955,6 +988,31 @@ void *msrn_dict_put(ND **d, const void *k, int64_t kk, int64_t vk) {
    (a new key's is zero), and whether the key was there. One lookup. */
 void *msrn_dict_upsert(ND **d, const void *k, int64_t kk, int64_t vk, int64_t *found) { return nd_put(d, k, kk, vk, found); }
 
+/* The same for a text key (every number or bool value is 8 bytes, so an
+   entry is 32): only the common path here, with few registers to save. An
+   empty or shared dict goes to nd_put. */
+void *msrn_dict_upsert_t8(ND **d, const T *k, int64_t vk, int64_t *found) {
+    ND *b = *d;
+    if (__builtin_expect(!b || b->rc != 1, 0)) return nd_put(d, k, EK_TXT, vk, found);
+    uint64_t h = (__builtin_expect(b->strong, 0) ? msr_hash_txt_strong(*k) : msr_hash_txt(*k)) | ND_LIVE_BIT;
+    uint64_t mask = (uint64_t)b->icap - 1, tag = h & 0xFFFFFFFF00000000ull;
+    for (uint64_t i = h & mask;; i = (i + 1) & mask) {
+        uint64_t s = b->index[i];
+        if (s == 0) {
+            *found = 0;
+            return nd_insert(d, k, EK_TXT, h);
+        }
+        if ((s & 0xFFFFFFFF00000000ull) == tag && (uint32_t)s >= 2) {
+            int64_t x = (int64_t)(uint32_t)s - 2;
+            char *e = b->e + x * 32;
+            if (msr_txt_eq(*(const T *)(e + 8), *k)) {
+                b->last = x;
+                *found = 1;
+                return e + 24;
+            }
+        }
+    }
+}
 /* var l = d.get(k) ?? ... about to be put back (own.c's take): the value's
    slot in the (now unshared) dict, for the caller to take out, or NULL when
    k is missing. */

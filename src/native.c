@@ -5806,14 +5806,20 @@ static bool gen_upsert(N *g, Stmt *s) {
     KeySrc ks = key_src(g, k, &pushed);
     int found = push_tmp(g), addr = push_tmp(g), old = push_tmp(g);
     if (!lvalue_addr(g, d)) return true;
-    if (g->stack_args < 5) g->stack_args = 5;
     emit(g, "mov rcx, rax");
     key_to(g, &ks, "rdx");
-    kind_to(g, "r8", elem_kind(dt->key));
-    kind_to(g, "r9", vek);
-    emit(g, "lea rax, %s", tmp_op(g, found) + 6);
-    emit(g, "mov qword [rsp+32], rax");
-    emit(g, "call msrn_dict_upsert");
+    if (elem_kind(dt->key) == EK_TXT) { /* every scalar value is 8 bytes there */
+        kind_to(g, "r8", vek);
+        emit(g, "lea r9, %s", tmp_op(g, found) + 6);
+        emit(g, "call msrn_dict_upsert_t8");
+    } else {
+        if (g->stack_args < 5) g->stack_args = 5;
+        kind_to(g, "r8", elem_kind(dt->key));
+        kind_to(g, "r9", vek);
+        emit(g, "lea rax, %s", tmp_op(g, found) + 6);
+        emit(g, "mov qword [rsp+32], rax");
+        emit(g, "call msrn_dict_upsert");
+    }
     emit(g, "mov %s, rax", tmp_op(g, addr));
     int miss = new_label(g), have = new_label(g);
     emit(g, "cmp %s, 0", tmp_op(g, found));
@@ -7869,7 +7875,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_list_sum_i64", "msrn_list_sum_f64", "msrn_val_retain", "msrn_val_release", "msrn_val_eq", "msrn_put_val",
     "msrn_dict_retain", "msrn_dict_release", "msrn_dict_put", "msrn_dict_at", "msrn_dict_at_mut", "msrn_dict_contains",
     "msrn_dict_remove", "msrn_dict_clear", "msrn_dict_list", "msrn_dict_next", "msrn_dict_eq", "msrn_put_dict",
-    "msrn_dict_find", "msrn_dict_upsert", "msrn_chan_new", "msrn_chan_send", "msrn_chan_recv", "msrn_chan_close", "msrn_chan_retain", "msrn_chan_release", "msrn_err", "msrn_failing", "msrn_err_take", "msrn_err_clear", "msrn_fail_exit",
+    "msrn_dict_find", "msrn_dict_upsert", "msrn_dict_upsert_t8", "msrn_chan_new", "msrn_chan_send", "msrn_chan_recv", "msrn_chan_close", "msrn_chan_retain", "msrn_chan_release", "msrn_err", "msrn_failing", "msrn_err_take", "msrn_err_clear", "msrn_fail_exit",
     "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release", "msrn_err_stash", "msrn_err_unstash", "msrn_box_new", "msrn_put_u64", "msrn_put_f32", "msrn_int_from_i64",
     "msrn_int_from_u64", "msrn_int_from_f64", "msrn_pow_int", "msrn_div_u64", "msrn_u64_to_f64", "msrn_u64_to_f32",
     "msrn_floordiv_f32", "msrn_mod_f32", "msrn_pow_f32", "msrn_list_sum_int", "msrn_list_sum_f32", "msrn_region_begin", "msrn_region_end", "msrn_list_new", "msrn_dict_take_at", "msrn_finish_on",

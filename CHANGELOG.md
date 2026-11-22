@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native text-key dict stores on a lean path (decision 138): counting
+  updates (`d[k] = (d.get(k) ?? 0) + 1`) and `d[k] = v` with text keys run a
+  short runtime path for the usual case (an unshared dict), and inserting a
+  key no longer hashes it twice. wordfreq 10× run: native 672 → ~550 ms, now
+  level with the C backend (531; hand C ~480). New test `dict_txt_fast.msr`.
+
 - Faster text keys (decision 137): text is hashed 8 bytes at a time instead
   of one byte at a time (both backends), and native dicts drop a word from
   every entry and skip the "same key as last time" text comparison unless

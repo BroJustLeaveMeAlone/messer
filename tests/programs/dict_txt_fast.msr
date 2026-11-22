@@ -1,0 +1,62 @@
+# Dict stores and counting updates with text keys (the runtime's fast
+# paths): new and existing keys, shared dicts (copied first), number,
+# float, bool and text values, and keys put back after removals.
+
+fn bump(var d: dict[txt, int], w: txt):
+    d[w] = (d.get(w) ?? 0) + 1
+
+var words: list[txt] = []
+for i in 0..300:
+    words.append("w{i % 37}")
+
+var counts: dict[txt, int] = {}
+for w in words:
+    counts[w] = (counts.get(w) ?? 0) + 1
+var snap = counts
+for w in words:
+    counts[w] = (counts.get(w) ?? 10) * 2
+print(len(counts), counts["w0"], snap["w0"], counts["w36"], snap["w36"])
+
+var fs: dict[txt, float] = {}
+for w in words:
+    fs[w] = (fs.get(w) ?? 0.5) + 0.25
+print(fs["w1"], fs["w36"])
+
+var seen: dict[txt, bool] = {}
+for w in words:
+    seen[w] = not (seen.get(w) ?? false)
+print(seen["w0"], seen["w36"])
+
+var names: dict[txt, txt] = {}
+for w in words:
+    names[w] = w + "!"
+for w in words:
+    names[w] = names[w] + "?"
+var other = names
+names["w3"] = "x"
+print(names["w3"], other["w3"], names["w4"], len(names))
+
+var d: dict[txt, int] = {}
+for i in 0..1000:
+    d["k{i}"] = i
+for i in 0..1000:
+    if i % 3 != 0:
+        d.remove("k{i}")
+for i in 0..1000:
+    d["k{i}"] = (d.get("k{i}") ?? 0) + i
+var total = 0
+for k in d:
+    total += d[k]
+print(len(d), total, d["k3"], d["k4"])
+
+var e: dict[txt, int] = {}
+bump(e, "a")
+bump(e, "a")
+bump(e, "b")
+print(e["a"], e["b"], len(e))
+# expect: 37 4608 9 2048 8
+# expect: 2.75 2.5
+# expect: true false
+# expect: x w3!????????? w4!???????? 37
+# expect: 1000 666333 6 4
+# expect: 2 1 2

@@ -321,3 +321,22 @@ before text, and entries lost their `alive` word. 10× run, CPU time:
 Probe lengths on six key families match ideal linear probing. What's left
 natively is the call into the runtime (the C backend inlines the lookup) and
 the extra index step an insertion-ordered dict takes.
+
+### Native text-key stores on a lean path (decision 138)
+
+The profile said 85% of native wordfreq was inside the runtime's `nd_put`,
+and most of that was not the lookup: saving eight registers, reading the
+entry size from the header to multiply by it, calling out to hash. Counting
+updates with a text key now call a short function that knows an entry is 32
+bytes, and `d[k] = v` finds the key itself before calling out to insert. 10×
+run, CPU time:
+
+| wordfreq (10×) | before | after |
+|---|---:|---:|
+| hand C | ~480 ms | ~480 ms |
+| C backend | 531 ms | 531 ms |
+| native | 672 ms | ~550 ms |
+
+Building a 400,000-key dict and reading it back measured the same as before.
+The rest of the gap to hand C is the insertion-ordered dict's extra index
+step.

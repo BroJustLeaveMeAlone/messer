@@ -1199,7 +1199,9 @@ replaced or shared there) checks them once before the loop and then reads
 `xs[i]` and `ps[i].x` with a single instruction; if a check fails, the
 ordinary loop runs, with its checks and the same panics. Loops get a memory
 region per iteration exactly as with the C backend (§20). The dict is one
-generic table for every key type (text and int keys are compared inline).
+generic table for every key type (text and int keys are compared inline);
+storing with a text key (`d[k] = v`, `d[w] = (d.get(w) ?? 0) + 1`) takes a
+short path for the usual case, about as fast as the C backend.
 The C backend stays the default.
 
 ---

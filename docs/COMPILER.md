@@ -870,7 +870,9 @@ handle yet (`u8`, an optional...) makes the whole struct unsupported.
   lookup. C: `__unique`, `__find_h` with the hash (skipping the last-key
   cache), the old value or x, then the value stored in place or `__setb`.
   Native: `msrn_dict_upsert` gives the value's slot (inserting the key)
-  and whether it was there; the `get` node reads the old value through
+  and whether it was there (`msrn_dict_upsert_t8` for a text key: a short
+  path with 32-byte entries, falling back to `nd_put` for an empty or
+  shared dict); the `get` node reads the old value through
   `g->subst` while f is computed.
 - **Peephole** (`peephole`, run on the finished text by `codegen_native`):
   exact whole-line rewrites only: `jcc A / jmp B / A:` becomes `jncc B / A:`,
@@ -918,7 +920,9 @@ slot).
   field chains and places rooted at either work the same way.
 - `d[k] = v` computes the value, then the key, then finds the dict, as the C
   backend does; `msrn_dict_put` releases an old value or copies in a new key
-  and returns the slot to fill. Dict literals compute each key, then its
+  and returns the slot to fill. With a text key and an unshared dict it
+  finds the key itself; only a new key calls `nd_insert` (given the hash,
+  so it isn't computed twice), and `nd_put` handles the rest. Dict literals compute each key, then its
   value. Dict comprehensions put into the checker's hidden local.
 - `for k in d` loops over a snapshot; `msrn_dict_next` skips removed entries
   and hands back the key's address.
