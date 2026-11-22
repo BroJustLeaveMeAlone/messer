@@ -436,6 +436,31 @@ void *msrn_list_push(NL **l, int64_t kind) {
     return NL_AT(b, b->len++);
 }
 
+/* [v for _ in a..b] with v a constant number or bool: n copies of v (its
+   bits, as the generated code holds it) added at once */
+void msrn_list_fill(NL **l, int64_t n, int64_t bits, int64_t kind) {
+    if (n <= 0) return;
+    nl_reserve(l, kind, n);
+    NL *b = *l;
+    char *p = NL_AT(b, b->len);
+    switch (ek_size(kind)) {
+    case 1:
+        memset(p, (int)(bits & 0xff), (size_t)n);
+        break;
+    case 2:
+        for (int64_t i = 0; i < n; i++) ((int16_t *)p)[i] = (int16_t)bits;
+        break;
+    case 4:
+        for (int64_t i = 0; i < n; i++) ((int32_t *)p)[i] = (int32_t)bits;
+        break;
+    default:
+        if (bits == 0) memset(p, 0, (size_t)n * 8);
+        else for (int64_t i = 0; i < n; i++) ((int64_t *)p)[i] = bits;
+        break;
+    }
+    b->len += n;
+}
+
 void msrn_index_fail(int64_t i, int64_t len, int64_t line) {
     msr_panicf((int)line, "index %" PRId64 " is out of range (length %" PRId64 ")", i, len);
 }

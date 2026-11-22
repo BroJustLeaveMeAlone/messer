@@ -207,6 +207,29 @@ static int64_t msr_regions_open;
 #define MSR_REGIONS(d) ((void)0)
 #endif
 
+/* Big heap blocks (MSR_BIG bytes and up) start at staggered places within a
+   4 KB page. Equal-sized blocks made one after another (lists grown to the
+   same capacity) otherwise sit a near multiple of 4 KB apart, and a loop
+   reading a[i] and b[i] while writing c[i] then stalls: the processor matches
+   loads against earlier stores by their low 12 address bits only. Each block
+   gets the next of 64 cache-line offsets (in steps of 39 lines, so blocks
+   made in a row land far apart within the page); the pad
+   before its header (at most 4 KB, so under 7% of the block) is kept in
+   in_region as MSR_BIG_TAG + pad. */
+#define MSR_BIG ((size_t)60 << 10)
+#define MSR_BIG_TAG ((uint64_t)1 << 32)
+static uint32_t msr_big_color;
+static void *msr_alloc_big(size_t n) {
+    char *base = malloc(4096 + sizeof(msr_hdr) + n);
+    if (!base) msr_panic("out of memory", 0);
+    uintptr_t want = (uintptr_t)((__atomic_fetch_add(&msr_big_color, 39, __ATOMIC_RELAXED) & 63) * 64);
+    size_t pad = (size_t)((want - ((uintptr_t)base + sizeof(msr_hdr))) & 4095);
+    msr_hdr *h = (msr_hdr *)(base + pad);
+    h->size = n;
+    h->in_region = MSR_BIG_TAG + pad;
+    return h + 1;
+}
+
 static void *msr_alloc(size_t n) {
     msr_region *r = MSR_REGION_TOP();
     if (r) {
@@ -253,6 +276,7 @@ static void *msr_alloc(size_t n) {
         h->in_region = 2 + k;
         return h + 1;
     }
+    if (n >= MSR_BIG) return msr_alloc_big(n);
     h = malloc(sizeof(msr_hdr) + n);
     if (!h) msr_panic("out of memory", 0);
     h->size = n;
@@ -263,6 +287,10 @@ MSR_FN void msr_free(void *p) {
     if (!p) return;
     msr_hdr *h = (msr_hdr *)p - 1;
     if (h->in_region == 1) return;
+    if (h->in_region >= MSR_BIG_TAG) {
+        free((char *)h - (h->in_region - MSR_BIG_TAG));
+        return;
+    }
     if (h->in_region >= 2) {
         size_t k = (size_t)h->in_region - 2, need = 16 * (k + 1);
         msr_pool_list *pl = &MSR_POOL()[k];
@@ -279,7 +307,15 @@ MSR_FN void msr_free(void *p) {
 MSR_FN void *msr_realloc(void *p, size_t n) {
     if (!p) return msr_alloc(n);
     msr_hdr *h = (msr_hdr *)p - 1;
-    if (!h->in_region) { /* heap memory stays on the heap */
+    if (h->in_region >= MSR_BIG_TAG) { /* keeps its place within its 4 KB page */
+        size_t pad = (size_t)(h->in_region - MSR_BIG_TAG);
+        char *base = realloc((char *)h - pad, pad + sizeof(msr_hdr) + n);
+        if (!base) msr_panic("out of memory", 0);
+        h = (msr_hdr *)(base + pad);
+        h->size = n;
+        return h + 1;
+    }
+    if (!h->in_region && n < MSR_BIG) { /* heap memory stays on the heap */
         h = realloc(h, sizeof(msr_hdr) + n);
         if (!h) msr_panic("out of memory", 0);
         h->size = n;

@@ -5,6 +5,16 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Speed against C, second round (decision 134). Big heap blocks (60 KB
+  and up) start at staggered places within a 4 KB page, so loops over
+  several equal-sized lists no longer stall on false store-to-load matches.
+  `[x for i in a..b]` makes its room once (a constant x is written in one
+  call natively). Native: locals of loops that follow one another share
+  registers, loop heads are 16-byte aligned, and `a*a - b*b` needs one move
+  instead of three. 8-10× runs, CPU time (hand-written C in brackets):
+  arrays C backend 766 → 672 ms (641), sieve C backend 1,297 → 1,063
+  (1,109) and native 1,531 → 1,188, mandelbrot native 1,453 → 1,234
+  (1,047). New test `list_fill.msr`.
 - Speed against C, benchmark by benchmark: native divides by constants
   with a multiply (or a shift) instead of a divide instruction and matches
   enums through a jump table; both backends do `d[k] = (d.get(k) ?? 0) + 1`

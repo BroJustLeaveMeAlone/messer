@@ -63,6 +63,8 @@ typedef struct {
     struct NoteList *notes; /* --explain: what the compiler decided, or NULL */
     Expr *subst;            /* gen_expr gives subst_code for this node (d[k] = f(d.get(k) ?? x): the value found) */
     const char *subst_code;
+    Local *fill;            /* [x for i in a..b] of plain values: reserved once, pushes write fill_d[fill_k++] */
+    const char *fill_d, *fill_k;
 } Gen;
 
 typedef struct {
@@ -2824,7 +2826,27 @@ static void gen_for(Gen *g, Stmt *s) {
     stmt_end(g, m);
     const char *var = local_name(g, l);
 
+    /* [x for i in a..b] of numbers, bools...: the list's room is made once
+       (exactly b - a elements) and each element is written straight in */
+    Local *fill_saved = g->fill;
+    const char *fd_saved = g->fill_d, *fk_saved = g->fill_k;
+    Stmt *push = s->as.for_.body.len == 1 ? s->as.for_.body.items[0] : NULL;
+    bool fill = s->as.for_.synthetic && !step && !s->as.for_.inclusive && push && push->kind == ST_COMP_PUSH &&
+                !push->as.push.key && push->as.push.target->type->kind == TY_LIST &&
+                !type_is_managed(push->as.push.target->type->elem);
+    if (fill) {
+        Type *lt = push->as.push.target->type;
+        const char *L = ctype(g, lt), *r = local_name(g, push->as.push.target);
+        g->fill = push->as.push.target;
+        g->fill_d = new_tmp(g);
+        g->fill_k = new_tmp(g);
+        emit(g, "if (%s > %s) %s__reserve(&%s, (int64_t)%s - (int64_t)%s);", hi, lo, L, r, hi, lo);
+        emit(g, "%s *%s = %s.b ? %s.b->data : NULL;", ctype(g, lt->elem), g->fill_d, r, r);
+        emit(g, "int64_t %s = %s.b ? %s.b->len : 0;", g->fill_k, r, r);
+    }
     if (!step && !s->as.for_.inclusive && gen_for_fast(g, s, ct, var, lo, hi)) {
+        if (fill) emit(g, "if (%s.b) %s.b->len = %s;", local_name(g, g->fill), local_name(g, g->fill), g->fill_k);
+        g->fill = fill_saved, g->fill_d = fd_saved, g->fill_k = fk_saved;
         g->indent--;
         emit(g, "}");
         return;
@@ -2851,6 +2873,8 @@ static void gen_for(Gen *g, Stmt *s) {
     }
     gen_loop_body(g, s, &s->as.for_.body);
     emit(g, "}");
+    if (fill) emit(g, "if (%s.b) %s.b->len = %s;", local_name(g, g->fill), local_name(g, g->fill), g->fill_k);
+    g->fill = fill_saved, g->fill_d = fd_saved, g->fill_k = fk_saved;
     g->indent--;
     emit(g, "}");
 }
@@ -3322,6 +3346,7 @@ static void gen_stmt_inner(Gen *g, Stmt *s) {
         const char *vc = cast(g, type_is_managed(v->type) ? gen_owned(g, v) : gen_expr(g, v).code, v->type, t->elem);
         if (type_is_managed(t->elem)) vc = hoist(g, t->elem, vc, false).code;
         if (k) emit(g, "%s__set(&%s, %s, %s);", ctype(g, t), r, kc, vc);
+        else if (g->fill == res) emit(g, "%s[%s++] = %s;", g->fill_d, g->fill_k, vc);
         else emit(g, "%s__push(&%s, %s);", ctype(g, t), r, vc);
         stmt_end(g, m);
         break;

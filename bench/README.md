@@ -235,3 +235,34 @@ updates that skip reference counting on borrowed keys (no difference).
 | `xs[i].f -= v` looked the element up twice, with bounds and copy-on-write checks each time | nbody 316 ms | 102 ms |
 | List helpers weren't inlined, error paths weren't marked unlikely | sieve 166 ms | 125 ms |
 | A dict `get` followed by a `set` on the same key hashed twice | wordfreq 178 ms | 145 ms |
+
+## Against C, longer runs (2026-11-22)
+
+Each benchmark scaled 8-10× (the timer ticks every 15.6 ms), CPU time,
+best of 3-5. Hand-written C is `gcc -O2`.
+
+| Benchmark | C | C backend before → after | native before → after |
+|---|---:|---:|---:|
+| arrays (80,000 rounds) | 641 ms | 766 → 672 | 1,156 → ~1,125 |
+| sieve (160 M) | 1,109 ms | 1,297 → 1,063 | 1,531 → 1,188 |
+| mandelbrot (4000²) | 1,047 ms | 1,109 → 1,125 | 1,453 → 1,234 |
+| nbody (8 M steps) | 438 ms | 438 | 703 → 688 |
+| interpreter (16×) | 563 ms | 766 → 750 | ~1,050 → 1,047 |
+
+What did it:
+- **arrays:** lists grown to the same capacity sat 0x20020 bytes apart, so
+  `c[i] = a[i] + b[i] * 3` stalled on false store-to-load matches (the
+  processor compares the low 12 address bits). Hand C forced into the same
+  layout slowed from 656 to 781 ms. Big blocks now start at staggered
+  offsets within a page.
+- **sieve:** `[true for _ in 0..n + 1]` pushed 160 M bools one at a time;
+  now it reserves once (C backend: a plain store loop gcc turns into a
+  fill; native: one `msrn_list_fill`).
+- **native:** locals of loops that follow one another share registers
+  (sieve's count no longer lives on the stack); loop heads are 16-byte
+  aligned (arrays swung ~8% with where the code landed); float and int
+  operations with no calls compute the right side first, saving two moves
+  (mandelbrot).
+- **nbody:** gcc gets a global array of exactly 5 bodies and unrolls it;
+  the C backend's loop matches it. Native's gap is register allocation
+  over a real IR.

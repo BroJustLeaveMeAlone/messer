@@ -76,6 +76,8 @@ typedef struct {
     int off; /* the slot: [rbp - off] */
     bool bits; /* own.c's borrowed x = d.get(k): the optional holds a copy of the value without a
                   reference of its own (made on the spot, never released) */
+    int first, last; /* live range in statement positions (the scan's order), widened over loops */
+    int depth;       /* nesting of the statement that made it: it lives at least to that statement's end */
 } Home;
 
 /* Managed values: txt, lists and structs (MK_STRUCT + the struct's number).
@@ -179,6 +181,9 @@ typedef struct {
     Vec(int) tslits;        /* strings that need a static txt {ptr, len, NULL} (label TS<n>) */
     Home extra[4];          /* short-lived homes for values computed ahead (fixed: pointers stay valid) */
     int nextra;
+    int pos, sdepth;        /* the scan: statement position (live ranges), nesting of the statement scanned */
+    Vec(int) touched;       /* the scan: homes mentioned by the statements being scanned (they live to its end) */
+    bool no_share;          /* a deferred block runs at the way out: every local keeps its own register */
     Vec(VarWB) wbs;         /* numbers passed to var parameters, until their call returns */
     Vec(VList *) vls;       /* this function's versioned loops' lists */
     Vec(struct NRegion *) rls;     /* this function's loops with a region per iteration */
@@ -255,6 +260,10 @@ static void emit(N *g, const char *fmt, ...) {
 
 static int new_label(N *g) { return ++g->label; }
 static void put_label(N *g, int l) { sb_printf(&g->body, "L%d:\n", l); }
+/* A loop's first instruction: on a 16-byte boundary (long NOPs before it, run
+   once on the way in), so how fast a loop runs doesn't depend on where the
+   code before it happens to end. */
+static void put_loop_label(N *g, int l) { sb_printf(&g->body, "align 16\nL%d:\n", l); }
 
 static const char *F(N *g, const char *fmt, ...) {
     StrBuf sb = {0};
@@ -570,12 +579,18 @@ static Home *home_of(N *g, const void *key) {
 static void add_home(N *g, const void *key, Type *t) {
     if (!is_value(t) || home_of(g, key)) return;
     Home h = {key, is_flt(t), mkind(t), false, 0, -1, 0};
+    h.first = h.last = g->pos;
+    h.depth = g->sdepth;
     vec_push(&g->homes, h);
 }
 
 static void use(N *g, const void *key, double times) {
     Home *h = home_of(g, key);
-    if (h) h->weight += g->weight * times;
+    if (!h) return;
+    h->weight += g->weight * times;
+    if (g->pos < h->first) h->first = g->pos;
+    if (g->pos > h->last) h->last = g->pos;
+    if (h >= g->homes.items && h < g->homes.items + g->homes.len) vec_push(&g->touched, (int)(h - g->homes.items));
 }
 
 static const char *home_op(N *g, Home *h) {
@@ -1399,6 +1414,15 @@ static void load2(N *g, Expr *l, Expr *r) {
         emit(g, "mov rax, %s", lop);
         return;
     }
+    if (!calls(l) && !calls(r) && g->iscratch < 2) { /* nothing to keep in order: r first, kept aside */
+        const char *reg = g->iscratch++ ? "r11" : "r10";
+        gen_int(g, r);
+        emit(g, "mov %s, rax", reg);
+        gen_int(g, l);
+        g->iscratch--;
+        emit(g, "mov rcx, %s", reg);
+        return;
+    }
     gen_int(g, l);
     if (!calls(r) && g->iscratch < 2) {
         const char *reg = g->iscratch++ ? "r11" : "r10";
@@ -1430,6 +1454,15 @@ static void load2_flt(N *g, Expr *l, Expr *r) {
         gen_flt(g, r);
         emit(g, "movsd xmm1, xmm0");
         emit(g, "movsd xmm0, %s", lop);
+        return;
+    }
+    if (!calls(l) && !calls(r) && g->fscratch < 3) { /* nothing to keep in order: r first, kept aside */
+        int reg = 2 + g->fscratch++;
+        gen_flt(g, r);
+        emit(g, "movsd xmm%d, xmm0", reg);
+        gen_flt(g, l);
+        g->fscratch--;
+        emit(g, "movsd xmm1, xmm%d", reg);
         return;
     }
     gen_flt(g, l);
@@ -2066,6 +2099,13 @@ static void gen_flt(N *g, Expr *e) {
             } else if (lop && (op2 == TOK_PLUS || op2 == TOK_STAR)) { /* commutative: the simple side in place */
                 gen_flt(g, r);
                 emit(g, "%s xmm0, %s", ins, lop);
+            } else if (!calls(l) && !calls(r) && g->fscratch < 3) { /* nothing to keep in order: r first, kept aside */
+                int reg = 2 + g->fscratch++;
+                gen_flt(g, r);
+                emit(g, "movsd xmm%d, xmm0", reg);
+                gen_flt(g, l);
+                g->fscratch--;
+                emit(g, "%s xmm0, xmm%d", ins, reg);
             } else {
                 load2_flt(g, l, r);
                 emit(g, "%s xmm0, xmm1", ins);
@@ -2834,7 +2874,7 @@ static TV gen_map(N *g, Expr *e) {
     int top = new_label(g), next = new_label(g), end = new_label(g);
     emit(g, "mov qword %s, 0", it);
     if (b == BI_ANY || b == BI_ALL) emit(g, "mov qword %s, %d", acc, b == BI_ALL);
-    put_label(g, top);
+    put_loop_label(g, top);
     tv_addr(g, xs, "rax");
     emit(g, "mov rax, qword [rax]");
     emit(g, "test rax, rax");
@@ -5718,7 +5758,7 @@ static void gen_for_txt(N *g, Stmt *s) {
     release_temps(g, mark);
     emit(g, "mov %s, 0", home_op(g, off));
     int cond = new_label(g), end = new_label(g);
-    put_label(g, cond);
+    put_loop_label(g, cond);
     emit(g, "lea rcx, [rbp-%d]", v->off);
     home_addr(g, it, "rdx");
     emit(g, "mov r8, %s", home_op(g, off));
@@ -5749,7 +5789,7 @@ static void gen_for_list(N *g, Stmt *s) {
     release_temps(g, mark);
     emit(g, "mov %s, 0", home_op(g, ix));
     int cond = new_label(g), cont = new_label(g), end = new_label(g);
-    put_label(g, cond);
+    put_loop_label(g, cond);
     if (dict) { /* rax = the next key's address; ix = its entry */
         int k = push_tmp(g);
         home_addr(g, snap, "rcx");
@@ -5825,6 +5865,52 @@ static void gen_for(N *g, Stmt *s) {
     store(g, hi, s->as.for_.hi);
     if (step) store(g, step, s->as.for_.step);
     bool incl = s->as.for_.inclusive;
+    /* [x for i in a..b]: room for b - a elements made once; when x is a
+       constant number or bool, the elements are all written in one call */
+    Stmt *push = s->as.for_.body.len == 1 ? s->as.for_.body.items[0] : NULL;
+    if (s->as.for_.synthetic && !step && !incl && push && push->kind == ST_COMP_PUSH && !push->as.push.key &&
+        is_list(push->as.push.target->type) && home_of(g, push->as.push.target)) {
+        Type *et = push->as.push.target->type->elem;
+        Expr *x = push->as.push.value;
+        int ek = elem_kind(et), skip = new_label(g);
+        int64_t bits;
+        double d;
+        bool cst = false;
+        if (is_flt(et) && is_flt(x->type) && lit_flt(x, &d)) {
+            float f = (float)d;
+            if (is_f32(et)) {
+                uint32_t u;
+                memcpy(&u, &f, 4);
+                bits = u;
+            } else {
+                memcpy(&bits, &d, 8);
+            }
+            cst = true;
+        } else if ((is_int(et) || is_bool(et)) && x->type == et && lit_int(x, &bits)) {
+            cst = true;
+        }
+        emit(g, "mov r8, %s", home_op(g, hi));
+        if (is_mem(home_op(g, v))) {
+            emit(g, "mov rax, %s", home_op(g, v));
+            emit(g, "sub r8, rax");
+        } else {
+            emit(g, "sub r8, %s", home_op(g, v));
+        }
+        emit(g, "jle L%d", skip);
+        home_addr(g, home_of(g, push->as.push.target), "rcx");
+        if (cst) {
+            emit(g, "mov rdx, r8");
+            emit(g, "mov r8, %lld", (long long)bits);
+            emit(g, "mov r9d, %d", ek);
+            emit(g, "call msrn_list_fill");
+            put_label(g, skip);
+            return;
+        }
+        if (ek >= EK_STRUCT) emit(g, "lea rdx, [rel SD%d]", ek - EK_STRUCT);
+        else emit(g, "mov rdx, %d", ek);
+        emit(g, "call msrn_list_reserve");
+        put_label(g, skip);
+    }
     /* versioned: the lists' checks once, then the loop without them; if a
        check fails (or the loop is empty), the ordinary loop below runs */
     VList *vl[16];
@@ -5863,7 +5949,7 @@ static void gen_for(N *g, Stmt *s) {
         int ftop = new_label(g), fcont = new_label(g), fend = new_label(g);
         int mark = fast_on.len;
         for (int k = 0; k < nv; k++) vec_push(&fast_on, vl[k]);
-        put_label(g, ftop); /* not empty: the test comes after the body */
+        put_loop_label(g, ftop); /* not empty: the test comes after the body */
         gen_loop_body(g, s, &s->as.for_.body, fend, fcont);
         put_label(g, fcont);
         emit(g, "add %s, 1", home_op(g, v));
@@ -5879,7 +5965,7 @@ static void gen_for(N *g, Stmt *s) {
     int top = new_label(g), cont = new_label(g), cond = new_label(g), end = new_label(g);
     if (!step && !incl) { /* for i in a..b: i + 1 can't overflow while i < b */
         emit(g, "jmp L%d", cond);
-        put_label(g, top);
+        put_loop_label(g, top);
         gen_loop_body(g, s, &s->as.for_.body, end, cont);
         put_label(g, cont);
         emit(g, "add %s, 1", home_op(g, v));
@@ -5910,7 +5996,7 @@ static void gen_for(N *g, Stmt *s) {
         cmp_homes(g, v, hi);
         emit(g, "j%s L%d", incl ? "g" : "ge", end);
     }
-    put_label(g, top);
+    put_loop_label(g, top);
     gen_loop_body(g, s, &s->as.for_.body, end, cont);
     put_label(g, cont);
     if (step) {
@@ -6220,7 +6306,7 @@ static int gen_while_fast(N *g, Stmt *s) {
     int mark = fast_on.len;
     for (int i = 0; i < nv; i++) vec_push(&fast_on, vl[i]);
     emit(g, "jmp L%d", cond);
-    put_label(g, top);
+    put_loop_label(g, top);
     gen_loop_body(g, s, &rest, end, cond); /* continue skips the step, as before */
     fast_on.len = mark;
     gen_stmt(g, s->as.while_.body.items[s->as.while_.body.len - 1]); /* v += step */
@@ -6293,7 +6379,7 @@ static void gen_stmt_inner(N *g, Stmt *s) {
         int done = gen_while_fast(g, s);
         int top = new_label(g), cond = new_label(g), end = new_label(g);
         emit(g, "jmp L%d", cond);
-        put_label(g, top);
+        put_loop_label(g, top);
         gen_loop_body(g, s, &s->as.while_.body, end, cond);
         put_label(g, cond);
         cond_stmt(g, s->as.while_.cond, top, true);
@@ -6896,7 +6982,39 @@ static void scan_body(N *g, Stmt *loop, Block *b) {
     vec_push(&g->rls, r);
 }
 
+static void scan_stmt_in(N *g, Stmt *s);
+
+/* Live ranges: positions count statements in the order they're scanned (the
+   order they run, but for loops). A local lives from its first mention to its
+   last; one mentioned in a loop lives through the whole loop (the next
+   iteration may read it); one a compound statement made (a loop's hidden end,
+   a match's subject, a case's bound names) lives to that statement's end. */
 static void scan_stmt(N *g, Stmt *s) {
+    int start = ++g->pos, from = g->homes.len, depth = ++g->sdepth, mark = g->touched.len;
+    scan_stmt_in(g, s);
+    int end = ++g->pos;
+    g->sdepth--;
+    for (int i = from; i < g->homes.len; i++) {
+        Home *h = &g->homes.items[i];
+        if (h->depth == depth && h->last < end) h->last = end;
+    }
+    for (int i = mark; i < g->touched.len; i++) {
+        Home *h = &g->homes.items[g->touched.items[i]];
+        if (h->last < end) h->last = end;
+    }
+    g->touched.len = mark;
+    if (s->kind == ST_WHILE || s->kind == ST_FOR) {
+        for (int i = 0; i < g->homes.len; i++) {
+            Home *h = &g->homes.items[i];
+            if (h->last < start || h->first > end) continue;
+            if (h->first > start) h->first = start;
+            if (h->last < end) h->last = end;
+        }
+    }
+    if (s->kind == ST_DEFER) g->no_share = true;
+}
+
+static void scan_stmt_in(N *g, Stmt *s) {
     double w = g->weight;
     switch (s->kind) {
     case ST_EXPR: scan_expr(g, s->as.expr.expr); break;
@@ -7050,6 +7168,9 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     /* 1. every scalar local, weighted by how often it's used; a method's
        self comes first (the address of the struct it was called on) */
     g->weight = 1;
+    g->pos = g->sdepth = 0;
+    g->touched.len = 0;
+    g->no_share = false;
     if (fn->owner) {
         if (!is_struct(fn->owner->type)) {
             unsupported(g, fn->line, "methods of %s", fn->owner->name);
@@ -7084,9 +7205,15 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
             if (mkind(l->type)) home_of(g, l)->ptr = true;
         }
     }
+    int params_end = g->homes.len; /* self, parameters, the closure, captures: live throughout */
     scan_block(g, &fn->body);
+    for (int i = 0; i < params_end; i++) {
+        g->homes.items[i].first = 0;
+        g->homes.items[i].last = INT_MAX;
+    }
 
-    /* 2. registers for the most used ones */
+    /* 2. registers for the most used ones; locals whose live ranges don't
+       meet can share one */
     int nh = g->homes.len;
     Home **order = xmalloc(sizeof(Home *) * (size_t)(nh + 1));
     for (int i = 0; i < nh; i++) order[i] = &g->homes.items[i];
@@ -7095,8 +7222,20 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     for (int i = 0; i < nh; i++) {
         Home *h = order[i];
         if (h->mk) continue; /* txt values stay in memory */
-        if (h->isf && nf < N_FREGS) h->reg = nf++;
-        else if (!h->isf && ni < N_IREGS) h->reg = ni++;
+        int limit = h->isf ? N_FREGS : N_IREGS;
+        for (int r = 0; r < limit; r++) {
+            bool free_r = true;
+            for (int j = 0; free_r && j < i; j++) {
+                Home *o = order[j];
+                if (o->reg != r || o->mk || o->isf != h->isf) continue;
+                free_r = !g->no_share && (o->last < h->first || h->last < o->first);
+            }
+            if (!free_r) continue;
+            h->reg = r;
+            if (h->isf && r + 1 > nf) nf = r + 1;
+            if (!h->isf && r + 1 > ni) ni = r + 1;
+            break;
+        }
     }
     free(order);
 
@@ -7288,7 +7427,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_txt_concat", "msrn_txt_append", "msrn_txt_eq", "msrn_txt_cmp", "msrn_txt_len", "msrn_txt_contains",
     "msrn_txt_starts_with", "msrn_txt_ends_with", "msrn_txt_upper", "msrn_txt_lower", "msrn_txt_trim",
     "msrn_txt_replace", "msrn_txt_repeat", "msrn_txt_char_at", "msrn_txt_slice", "msrn_input", "msrn_assert_fail",
-    "msrn_txt_next", "msrn_take", "msrn_list_retain", "msrn_list_release", "msrn_list_reserve", "msrn_list_push",
+    "msrn_txt_next", "msrn_take", "msrn_list_retain", "msrn_list_release", "msrn_list_reserve", "msrn_list_fill", "msrn_list_push",
     "msrn_list_at", "msrn_list_at_mut", "msrn_list_pop", "msrn_list_insert", "msrn_list_clear", "msrn_list_reverse",
     "msrn_list_sort", "msrn_list_slice", "msrn_list_concat", "msrn_list_eq", "msrn_list_contains", "msrn_put_list",
     "msrn_list_sum_i64", "msrn_list_sum_f64", "msrn_val_retain", "msrn_val_release", "msrn_val_eq", "msrn_put_val",
@@ -7430,7 +7569,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
 
     int src = str_index(g, opts->source_name, (int)strlen(opts->source_name));
     StrBuf a = {0};
-    sb_puts(&a, "; generated by messer (native backend, Windows x64)\ndefault rel\nbits 64\n\n");
+    sb_puts(&a, "; generated by messer (native backend, Windows x64)\ndefault rel\nbits 64\n%use smartalign\nalignmode p6\n\n");
     if (g->threads) sb_puts(&a, "; messer: threads (link the threaded runtime)\nextern msrn_tls_slot\nextern msr_mt\nextern msrn_task_retain\nextern msrn_task_release\n");
     for (size_t i = 0; i < sizeof RUNTIME_FNS / sizeof *RUNTIME_FNS; i++) {
         if (g->threads && (!strcmp(RUNTIME_FNS[i], "msrn_err") || !strcmp(RUNTIME_FNS[i], "msrn_failing"))) continue; /* per thread: no symbols */

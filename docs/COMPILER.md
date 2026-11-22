@@ -151,7 +151,11 @@ Runs in passes over the whole program:
   that adds to a hidden `__compN` variable. The result's type comes from the first
   element checked (or the expected type). Codegen declares the variable, registers it
   as an owned temporary, and emits the loop: everything else (scopes, `try`,
-  release on failure) is the normal machinery.
+  release on failure) is the normal machinery. A list of numbers, bools or
+  other unmanaged values made over a range with no filter (`gen_for`,
+  `g->fill`) reserves `b - a` elements once and writes `data[k++] = x`
+  (the length is set after the loop), which gcc turns into a fill or a
+  vector loop.
 
 ---
 
@@ -701,9 +705,18 @@ position, the rest on the stack above 32 bytes of shadow space; results in
 
 **Per function** (`gen_function`):
 1. `scan_block` finds every scalar local, including hidden ones (a `for`
-   loop's end and step), and weighs each use by 8 per enclosing loop.
+   loop's end and step), and weighs each use by 8 per enclosing loop. It
+   also gives each a live range in statement positions (`Home.first` /
+   `last`): from its first mention to the end of the last statement that
+   mentions it; through the whole of any loop it's mentioned in; to the end
+   of the compound statement that made it (a loop's end, a match's subject);
+   parameters, self and captures for the whole function.
 2. The heaviest get callee-saved registers: `rbx rsi rdi r12-r15` for ints and
-   bools, `xmm6-xmm15` for floats. The rest get stack slots `[rbp-n]`.
+   bools, `xmm6-xmm15` for floats, each the first register held by no
+   heavier local whose range meets its own (so the locals of loops that
+   follow one another take turns). A function with `defer` gives every local
+   a register of its own (a deferred block runs at the way out). The rest
+   get stack slots `[rbp-n]`.
 3. The body is generated into a buffer; then the frame size is known
    (saved registers, slots, temporaries, outgoing arguments, 16-byte aligned,
    pages touched in order when it's over 4 KB) and the prologue is written.
@@ -712,7 +725,9 @@ position, the rest on the stack above 32 bytes of shadow space; results in
 are used in place as operands (`add rax, rbx`, `mulsd xmm0, [rel F3]`).
 Another intermediate value waits in a scratch register (`r10-r11`,
 `xmm2-xmm4`) when the other operand can't call a function (`calls()`), else
-in a stack slot. Conditions compile to compare-and-jump (`cond_jump`), with
+in a stack slot. When neither side calls, the right side is computed first
+and waits in the scratch register while the left is computed in `rax` /
+`xmm0`, so `a*a - b*b` is two multiplies, a subtract and one move. Conditions compile to compare-and-jump (`cond_jump`), with
 `and`/`or` short-circuiting and nan comparisons false (`ucomisd` + parity).
 
 **Text (`txt`).** A txt is the runtime's 24-byte `{ptr, len, buf}` and never
@@ -767,7 +782,13 @@ ownership rules as text (they are "managed": `MK_LIST` beside `MK_TXT`).
   reference when something after it can call a function, as in the C backend.
 - **Comprehensions:** the checker already turned them into a loop that pushes
   into a hidden local; `gen_list` empties that local, runs the loop, and moves
-  the result into a temporary.
+  the result into a temporary. Over a range without a filter, `gen_for` first
+  makes room for `b - a` elements (`msrn_list_reserve`); when the element is
+  a constant number or bool, one `msrn_list_fill` writes them all and the
+  loop is skipped.
+- **Loop alignment:** each loop's first instruction is on a 16-byte
+  boundary (`put_loop_label`: `align 16` with NASM's `smartalign` long
+  NOPs), so a loop's speed doesn't depend on where the code before it ends.
 - **`for x in xs`** loops over its own reference (a snapshot), so changing
   `xs` inside the loop copies the list instead of disturbing the loop.
 - `var` list and txt parameters get the address of the caller's variable,
@@ -1186,8 +1207,15 @@ both backends, in debug and release.
   chunks. Other blocks of at most 512 bytes (header included) belong to a
   size class `k` (16-byte steps, `in_region` = 2 + k) and are recycled
   through `msr_pool[k]` (a free list, at most `MSR_POOL_MAX` bytes per
-  class); bigger ones are plain malloc (`in_region` 0). `msr_realloc` keeps
-  a pooled block while the new size still fits its class. In a program that
+  class); bigger ones are plain malloc (`in_region` 0), and from `MSR_BIG`
+  (60 KB) up `msr_alloc_big` starts the block at the next of 64 cache-line
+  offsets within a 4 KB page (steps of 39 lines; the pad before the header
+  is kept as `in_region` = `MSR_BIG_TAG` + pad). Without it, lists grown to
+  the same capacity sit a near multiple of 4 KB apart, and a loop writing
+  `c[i]` while reading `a[i]` and `b[i]` stalls on false store-to-load
+  matches (the processor compares only the low 12 address bits).
+  `msr_realloc` keeps a pooled block while the new size still fits its
+  class, and a big block's pad. In a program that
   spawns, `MSR_POOL()` picks the shared lists while `msr_mt` is 0 and the
   thread's own (`msr_tpool`, thread-local) otherwise; a thread empties its
   lists (`msr_pool_drain`) before it stops counting itself. A pooled block

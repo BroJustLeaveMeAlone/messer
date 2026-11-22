@@ -1,0 +1,92 @@
+# [x for i in a..b]: room made once; a constant x written in one go. Big
+# lists (tens of KB and up) grow, shrink and get copied like any other.
+struct P:
+    x: int
+    y: float
+
+fn fills(n: int) -> int:
+    var total = 0
+    zs = [0 for _ in 0..n]
+    ones = [1 for _ in 0..n]
+    negs = [-7 for _ in 0..n]
+    fs = [2.5 for _ in 0..n]
+    neg_fs = [-0.0 for _ in 0..n]
+    bs = [true for _ in 0..n]
+    small: list[u8] = [200 for _ in 0..n]
+    mid: list[i16] = [-300 for _ in 0..n]
+    wide: list[u32] = [4000000000 for _ in 0..n]
+    f32s: list[f32] = [0.1 for _ in 0..n]
+    for i in 0..n:
+        total += zs[i] + ones[i] + negs[i] + int(fs[i] * 2.0) + int(small[i]) + int(mid[i]) + int(wide[i] % 1000)
+        if bs[i]:
+            total += 1
+    if n > 0:
+        print(neg_fs[0], f32s[n - 1], len(f32s))
+    return total
+
+print(fills(0), fills(1), fills(5), fills(70000))
+print([5 for _ in 3..1], [5 for _ in 2..2], len([0.0 for _ in -3..4]))
+
+var sq = [i * i for i in 0..10]
+print(sq, [i + 1 for i in 5..8], [p.x for p in [P(i, 0.5) for i in 0..4]])
+grid = [[r * 3 + c for c in 0..3] for r in 0..3]
+print(grid)
+pts = [P(i, float(i) / 2.0) for i in 0..3]
+print(pts)
+words = ["w{i}" for i in 0..4]
+print(words)
+
+var big = [i for i in 0..20000]
+big.append(-1)
+copy = big
+big[0] = 99
+print(len(big), big[0], copy[0], big[20000], copy[len(copy) - 1])
+var floats = [float(i) * 0.25 for i in 0..30000]
+for _ in 0..3:
+    floats.append(1.0)
+print(len(floats), floats[29999], floats[30002])
+var acc = 0
+while len(big) > 15000:
+    acc += big.pop()
+print(acc, len(big))
+
+# many short loops in a row: their variables take turns in the same registers
+fn sequential(n: int) -> int:
+    var a = 0
+    for i in 0..n:
+        a += i
+    var b = 1
+    for j in 0..n:
+        b += j * 2
+    var c = 0
+    var k = 0
+    while k < n:
+        c += k * k
+        k += 1
+    d = [x * 3 for x in 0..n]
+    var e = 0
+    for v in d:
+        e += v
+    var f = 0.0
+    for m in 0..n:
+        f += float(m) * 0.5
+    g = a + b + c + e
+    print(a, b, c, e, f, g, [y + a for y in 0..3], [z * b for z in 0..2])
+    return g
+
+print(sequential(10), sequential(0))
+# expect: -0.0 0.1 1
+# expect: -0.0 0.1 5
+# expect: -0.0 0.1 70000
+# expect: 0 -100 -500 -7000000
+# expect: [] [] 7
+# expect: [0, 1, 4, 9, 16, 25, 36, 49, 64, 81] [6, 7, 8] [0, 1, 2, 3]
+# expect: [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
+# expect: [P(x=0, y=0.0), P(x=1, y=0.5), P(x=2, y=1.0)]
+# expect: ["w0", "w1", "w2", "w3"]
+# expect: 20001 99 0 -1 -1
+# expect: 30003 7499.75 1.0
+# expect: 87497499 15000
+# expect: 45 91 285 135 22.5 556 [45, 46, 47] [0, 91]
+# expect: 0 1 0 0 0.0 1 [0, 1, 2] [0, 1]
+# expect: 556 1
