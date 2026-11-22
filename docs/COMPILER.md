@@ -719,7 +719,14 @@ position, the rest on the stack above 32 bytes of shadow space; results in
    heavier local whose range meets its own (so the locals of loops that
    follow one another take turns). A function with `defer` gives every local
    a register of its own (a deferred block runs at the way out). The rest
-   get stack slots `[rbp-n]`.
+   get stack slots `[rbp-n]`. Managed values (text, lists, structs) stay in
+   memory, since the runtime takes their address, but a *borrowed* one
+   (`Home.ptr`: a managed parameter, `self`, a `for x in xs` element, a
+   match subject or binding read in place) only holds an address, and that
+   competes for an integer register like any int (`home_tv` then gives a
+   `TV_PARAM` with `off = -(reg + 1)`). Uses of `self` count toward its
+   weight (fields, calls of its own methods), and so do a match's arms
+   toward its subject's.
 3. The body is generated into a buffer; then the frame size is known
    (saved registers, slots, temporaries, outgoing arguments, 16-byte aligned,
    pages touched in order when it's over 4 KB) and the prologue is written.
@@ -743,12 +750,22 @@ A constant stored to `xs[i]` in a versioned loop is one `mov` with an
 immediate. Conditions compile to compare-and-jump (`cond_jump`), with
 `and`/`or` short-circuiting and nan comparisons false (`ucomisd` + parity).
 
-**Text (`txt`).** A txt is the runtime's 24-byte `{ptr, len, buf}` and never
-lives in a register: locals have 24-byte slots, literals are static
-`{ptr, len, NULL}` structs in `.rdata` (`TS<n>`), and expressions return a
-`TV` that says where the value is (a local, a borrowed parameter, a literal,
-or a temporary). Values travel by address to `msrn_txt_*` wrappers, which
-write owned results to an `out` address.
+**Text (`txt`).** A txt is the runtime's 16-byte `{ptr, int32 len, uint32
+back}` and never lives in a register itself (a borrowed one's address may):
+locals have 16-byte slots, literals are static structs in `.rdata`
+(`TS<n>`), and expressions return a `TV` that says where the value is (a
+local, a borrowed parameter, a literal, or a temporary). Values travel by
+address to `msrn_txt_*` wrappers, which write owned results to an `out`
+address. A function returning a managed value gets the caller's (empty)
+result temporary as `out`; `return E.V(a, b)` whose field values call
+nothing is written there directly, tag and fields, with the words the
+variant doesn't fill zeroed (`return_variant`), instead of through a
+temporary that's copied and then emptied. Likewise `x = f(...)` declaring
+`x` (`store_call_into`) releases and empties `x`'s slot and passes it as
+`f`'s `out` (`g->out_into`), so the result lands in place; declarations
+only, since then nothing else holds the slot's address and the call can't
+read it. The peephole pass turns a load from a slot that the previous
+instruction stored from a register into a register move.
 - Every txt local owns one reference. `store_txt` makes the new value owned
   (+1 if borrowed), releases the old one, then copies 24 bytes, so `s = s`
   and `s = s + "x"` are safe. Locals start empty and are released in the

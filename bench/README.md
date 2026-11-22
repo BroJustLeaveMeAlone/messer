@@ -285,3 +285,21 @@ the outer loop, and constant stores to list elements are one instruction.
 nbody's inner loop went from 75 to 54 instructions. What's left there is
 gcc unrolling a fixed 5-body array; arrays' is gcc vectorizing two doubles
 at a time.
+
+### Native: borrowed values in registers, results built in place (decision 136)
+
+Text, lists and structs stay in memory (the runtime takes their address),
+but a borrowed one only holds an address, and that now gets a register like
+an int: `self`, managed parameters, `for x in xs` elements, matched values.
+Enum results are written straight into the caller's result
+(`return Value.Num(x)` is four stores instead of building, copying and
+clearing a temporary), and `x = f(...)` has `f` write into `x` directly.
+
+| Benchmark | C | native before → after |
+|---|---:|---:|
+| interpreter (16×) | 563 ms | 1,047-1,078 → 984-1,016 |
+| the ten benchmarks above | | unchanged within the 15.6 ms timer |
+
+What's left in the interpreter is mostly the runtime: text-keyed dict
+lookups (17% of samples) and counting references on the values it passes
+around.

@@ -1189,7 +1189,11 @@ Build without `--native` for those programs.
 faster than plain C. Locals live in registers, chosen by how often they are
 used inside loops, and locals whose lifetimes don't overlap (the variables of
 loops that follow one another) take turns in the same register. Arithmetic
-is computed straight into the variable's register. A `for i in a..b` loop, or a `while i < n:` loop that ends
+is computed straight into the variable's register. Text, lists and structs
+stay in memory, but a borrowed one (a parameter, `self`, the `x` of
+`for x in xs`, a matched value) keeps its address in a register, and
+`return Shape.Circle(r)` writes the result straight into the caller's.
+A `for i in a..b` loop, or a `while i < n:` loop that ends
 with `i += step`, whose lists are only indexed in its body (not resized,
 replaced or shared there) checks them once before the loop and then reads
 `xs[i]` and `ps[i].x` with a single instruction; if a check fails, the

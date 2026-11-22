@@ -5,6 +5,15 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native: managed values out of the stack where they can be (decision
+  136). A borrowed text, list or struct (a parameter, `self`, a
+  `for x in xs` element, a matched value) keeps its address in a register;
+  `return Shape.Circle(r)` writes straight into the caller's result, and
+  `x = f(...)` has `f` write straight into `x`; match arms bind fields
+  straight into registers; a value stored and immediately reloaded is read
+  from its register. Native interpreter (16× run) 1,047-1,078 → ~985 ms
+  (hand C 563). New test `native_ptr_regs.msr`.
+
 - Native arithmetic in registers (decision 135): expressions are computed
   straight into the variable's register (or a free scratch register)
   instead of always in `rax` / `xmm0` and copied, `x = x * k + c` works in

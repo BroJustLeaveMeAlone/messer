@@ -177,6 +177,9 @@ typedef struct {
     int tt, tt_max;         /* txt temporaries in use / most at once */
     int tstride;            /* bytes per temporary: the largest kind this function uses */
     int out_off;            /* txt-returning function: slot with the caller's result address */
+    Expr *out_into;         /* store_call_into: this call writes its result straight into out_home */
+    Home *out_home;
+    bool out_used;
     int save_off;           /* slot that keeps rax/xmm0 while txt locals are released */
     Vec(int) tslits;        /* strings that need a static txt {ptr, len, NULL} (label TS<n>) */
     Home extra[4];          /* short-lived homes for values computed ahead (fixed: pointers stay valid) */
@@ -578,7 +581,7 @@ static Home *home_of(N *g, const void *key) {
 
 static void add_home(N *g, const void *key, Type *t) {
     if (!is_value(t) || home_of(g, key)) return;
-    Home h = {key, is_flt(t), mkind(t), false, 0, -1, 0};
+    Home h = {key, is_flt(t), mkind(t), false, 0, -1, 0, false, 0, 0, 0};
     h.first = h.last = g->pos;
     h.depth = g->sdepth;
     vec_push(&g->homes, h);
@@ -1033,6 +1036,11 @@ static void tv_addr(N *g, TV v, const char *reg) {
     switch (v.kind) {
     case TV_LOCAL: emit(g, "lea %s, [rbp-%d]", reg, v.off); return;
     case TV_PARAM:
+        if (v.off < 0) { /* the address is in a register */
+            if (v.disp) emit(g, "lea %s, [%s+%d]", reg, IREG[-v.off - 1], v.disp);
+            else if (strcmp(reg, IREG[-v.off - 1])) emit(g, "mov %s, %s", reg, IREG[-v.off - 1]);
+            return;
+        }
         emit(g, "mov %s, qword [rbp-%d]", reg, v.off);
         if (v.disp) emit(g, "add %s, %d", reg, v.disp);
         return;
@@ -1043,12 +1051,12 @@ static void tv_addr(N *g, TV v, const char *reg) {
 
 /* The address of a managed local or parameter. */
 static void home_addr(N *g, Home *h, const char *reg) {
-    if (h->ptr) emit(g, "mov %s, qword [rbp-%d]", reg, h->off);
+    if (h->ptr) emit(g, "mov %s, %s", reg, home_op(g, h));
     else emit(g, "lea %s, [rbp-%d]", reg, h->off);
 }
 
 static TV home_tv(Home *h) {
-    TV v = {h->ptr ? TV_PARAM : TV_LOCAL, h->off, 0, false, h->mk, 0, false};
+    TV v = {h->ptr ? TV_PARAM : TV_LOCAL, h->ptr && h->reg >= 0 ? -(h->reg + 1) : h->off, 0, false, h->mk, 0, false};
     return v;
 }
 
@@ -2662,9 +2670,10 @@ static int pass_args(N *g, Expr **args, Type **types, const bool *var, int n, co
         }
         bool f = is_flt(types[i]);
         src[i] = f ? (is_flt(args[i]->type) ? fop(g, args[i]) : NULL) : iop(g, args[i], false);
-        if (!src[i] && i == n - 1 && !recv && i + shift < 4) {
+        if (!src[i] && i == n - 1 && (!recv || recv->mode == RECV_SELF) && i + shift < 4) {
             /* the last argument, in a register: it can stay in rax / xmm0
-               (moving the others into place doesn't touch them) */
+               (moving the others into place doesn't touch them, and self
+               is read from its home) */
             gen_as(g, args[i], types[i]);
             src[i] = f ? "xmm0" : "rax";
             continue;
@@ -2680,7 +2689,7 @@ static int pass_args(N *g, Expr **args, Type **types, const bool *var, int n, co
     const char *self_src = NULL; /* like C, a receiver that names a place is found after the arguments */
     if (recv && !g->why) {
         if (recv->mode == RECV_SELF) {
-            self_src = F(g, "qword [rbp-%d]", home_of(g, g->fn)->off);
+            self_src = home_op(g, home_of(g, g->fn));
         } else {
             if (recv->mode == RECV_MUT) {
                 if (!lvalue_addr(g, recv->e)) return 0;
@@ -2979,7 +2988,14 @@ static TV gen_fn_call(N *g, Expr *e) {
     bool lends = !fn->is_mutating; /* nothing of the caller's can change during the call */
     for (int i = 0; i < n; i++) lends &= !var[i];
     if (mkind(ret_of(fn))) {
-        TV r = new_temp(g, mkind(ret_of(fn)));
+        TV r;
+        if (g->out_into == e) { /* the result goes straight into a new variable (store_call_into) */
+            r = home_tv(g->out_home);
+            g->out_into = NULL;
+            g->out_used = true;
+        } else {
+            r = new_temp(g, mkind(ret_of(fn)));
+        }
         g->sink_of = sink;
         g->borrow_args = lends;
         int nwb = pass_args(g, args, types, var, n, &r, recv);
@@ -4402,7 +4418,7 @@ static void store_address(N *g, Home *h, Expr *place) {
     read_indices(g, place, &ix);
     read_walk(g, place, &ix);
     indices_done(g, &ix);
-    emit(g, "mov qword [rbp-%d], rax", h->off);
+    emit(g, "mov %s, rax", home_op(g, h));
 }
 
 /* d.get(k) with one argument, on a dict */
@@ -4568,20 +4584,26 @@ static ElemVal elem_value(N *g, Expr *v, Type *et) {
     return r;
 }
 
-/* Store an ElemVal at the address in rax (a fresh slot: nothing to release). */
-static void put_elem(N *g, ElemVal *v) {
+/* Store an ElemVal at the address in rax plus disp (a fresh slot: nothing to release). */
+static void put_elem_at(N *g, ElemVal *v, int disp) {
+    const char *mem = disp ? F(g, "[rax+%d]", disp) : "[rax]";
     switch (v->ek) {
     case EK_FLOAT:
     case EK_F32:
+        if (v->ek == EK_FLOAT && v->src[0] == 'x') {
+            emit(g, "movsd qword %s, %s", mem, v->src);
+            break;
+        }
         emit(g, "movsd xmm0, %s", v->src);
-        store_ek(g, v->ek, "[rax]");
+        store_ek(g, v->ek, mem);
         break;
     case EK_INT: case EK_BOOL: case EK_I8: case EK_I16: case EK_I32: case EK_U8: case EK_U16: case EK_U32: case EK_U64:
         emit(g, "mov rcx, %s", v->src);
-        store_ek(g, v->ek, "[rax]");
+        store_ek(g, v->ek, mem);
         break;
     default:
-        emit(g, "mov r11, rax");
+        if (disp) emit(g, "lea r11, [rax+%d]", disp);
+        else emit(g, "mov r11, rax");
         copy_to_r11(g, v->tv);
         moved(g, v->tv);
         break;
@@ -4589,6 +4611,7 @@ static void put_elem(N *g, ElemVal *v) {
     g->tmp -= v->pushed;
     v->pushed = 0;
 }
+static void put_elem(N *g, ElemVal *v) { put_elem_at(g, v, 0); }
 
 /* ch.send(v): v, owned, goes into a word-aligned slot the runtime copies from */
 static void chan_send(N *g, Expr *e) {
@@ -5541,6 +5564,35 @@ static void store_managed(N *g, Home *h, Expr *e) {
     moved(g, v);
 }
 
+/* x = f(...) declaring x (text, a list, a struct): x's old value (a loop's
+   last round) is released and its slot emptied, then f writes its result
+   there directly, instead of into a temporary copied over and emptied. Only
+   for a declaration: nothing else can hold x's address yet, and the call
+   can't read x. If the call fails, x is left empty. */
+static bool store_call_into(N *g, Home *h, Expr *e) {
+    if (!h || !h->mk || h->ptr || h->bits || h->reg >= 0) return false;
+    Expr *c = e->kind == EX_TRY ? e->as.try_.operand : e;
+    if (c->kind != EX_CALL || (c->as.call.kind != CALL_FN && c->as.call.kind != CALL_METHOD) || !c->as.call.fn ||
+        c->as.call.fn->is_extern || mkind(e->type) != h->mk || mkind(ret_of(c->as.call.fn)) != h->mk)
+        return false;
+    if (mk_rc(h->mk)) {
+        home_addr(g, h, "rcx");
+        call_release(g, h->mk);
+        for (int k = 0; k < mk_size(h->mk); k += 8) emit(g, "mov qword [rbp-%d], 0", h->off - k);
+    }
+    g->out_into = c;
+    g->out_home = h;
+    g->out_used = false;
+    TV v = gen_as_mk(g, e, h->mk);
+    g->out_into = NULL;
+    if (g->why || g->out_used) return true;
+    own(g, v); /* not taken up after all: stored as usual (the slot is empty) */
+    home_addr(g, h, "r11");
+    copy_to_r11(g, v);
+    moved(g, v);
+    return true;
+}
+
 static void store(N *g, Home *h, Expr *e) {
     if (h->mk) {
         store_managed(g, h, e);
@@ -5802,7 +5854,7 @@ static void gen_assign(N *g, Stmt *s) {
     if (store_taken(g, s->as.assign.declares, v)) return;
     int lfo = elem_kind(t->type) == EK_INT || elem_kind(t->type) == EK_U64 || elem_kind(t->type) == EK_FLOAT ? local_field_off(g, t) : 0;
     if (lfo) { /* p.x = v for a struct local: its slot works like a variable's */
-        Home f = {t, is_flt(t->type), MK_NONE, false, 0, -1, lfo};
+        Home f = {t, is_flt(t->type), MK_NONE, false, 0, -1, lfo, false, 0, 0, 0};
         fake = f;
         h = &fake;
         goto scalar;
@@ -5838,7 +5890,7 @@ static void gen_assign(N *g, Stmt *s) {
                 int slot = push_tmp(g);
                 ahead = 1;
                 emit(g, is_flt(v->type) ? "movsd %s, xmm0" : "mov %s, rax", tmp_op(g, slot));
-                Home hx = {l, is_flt(v->type), MK_NONE, false, 0, -1, g->locals_top + 8 * slot};
+                Home hx = {l, is_flt(v->type), MK_NONE, false, 0, -1, g->locals_top + 8 * slot, false, 0, 0, 0};
                 g->extra[g->nextra++] = hx;
                 v = nm;
             }
@@ -5899,6 +5951,8 @@ static void gen_assign(N *g, Stmt *s) {
     if (!h) return;
 scalar:
     if (s->as.assign.op == TOK_EQ) {
+        if (h->mk && t->kind == EX_NAME && s->as.assign.declares && s->as.assign.declares == t->as.name.local && store_call_into(g, h, v))
+            return;
         store(g, h, v);
         return;
     }
@@ -6132,7 +6186,7 @@ static void gen_for_list(N *g, Stmt *s) {
         emit(g, "mov rax, %s", tmp_op(g, k));
         g->tmp--;
     } else {
-        emit(g, "mov rdx, qword [rbp-%d]", snap->off);
+        emit(g, "mov rdx, %s", home_op(g, snap));
         if (snap->ptr) emit(g, "mov rdx, qword [rdx]");
         emit(g, "test rdx, rdx");
         emit(g, "jz L%d", end);
@@ -6142,7 +6196,7 @@ static void gen_for_list(N *g, Stmt *s) {
         elem_addr(g, size);
     }
     if (v->ptr) { /* borrowed: the element's address */
-        emit(g, "mov qword [rbp-%d], rax", v->off);
+        emit(g, "mov %s, rax", home_op(g, v));
     } else if (ek_mk(ek)) { /* the variable gets its own copy (references +1) */
         int mk = ek_mk(ek);
         int t = push_tmp(g);
@@ -6362,10 +6416,49 @@ static void release_all_for_return(N *g) {
     emit(g, "movsd xmm0, qword [rbp-%d]", g->save_off - 8);
 }
 
+/* return E.V(a, b) with no calls in a or b (so nothing can fail half way):
+   the fields go straight into the caller's result, which is empty, instead
+   of into a temporary that's then copied there and emptied. Words the
+   variant doesn't fill are zeroed, as a temporary's would be. */
+static bool return_variant(N *g, Expr *v, int mk) {
+    if (mk < MK_STRUCT || mkind(v->type) != mk || mk_form(mk) != FORM_ENUM) return false;
+    bool call = v->kind == EX_CALL && v->as.call.kind == CALL_VARIANT;
+    if (!call && !(v->kind == EX_FIELD && v->as.field.variant_of)) return false;
+    int var = call ? v->as.call.variant : v->as.field.field, id = mk - MK_STRUCT, words = mk_size(mk) / 8;
+    FieldList *fl = call ? &v->as.call.enum_decl->variants.items[var].fields : NULL;
+    int nf = fl ? fl->len : 0;
+    Expr **xs = arena_alloc(g->arena, sizeof(Expr *) * (size_t)(nf + 1));
+    bool *full = arena_alloc(g->arena, (size_t)words + 1); /* words the fields fill entirely */
+    memset(full, 0, (size_t)words + 1);
+    full[0] = true; /* the tag */
+    for (int f = 0; f < nf; f++) {
+        Field *fd = &fl->items[f];
+        xs[f] = v->as.call.field_values && v->as.call.field_values[f] ? v->as.call.field_values[f] : fd->default_value;
+        if (!xs[f] || has_call(xs[f])) return false;
+        int ek = elem_kind(fd->type), off = sts.items[id].voff[var][f], size = ek_mk(ek) ? mk_size(ek_mk(ek)) : 8;
+        if (!ek_mk(ek) && elem_size(ek) < 8) continue;
+        for (int b = 0; b < size; b += 8) full[(off + b) / 8] = true;
+    }
+    ElemVal *ev = arena_alloc(g->arena, sizeof(ElemVal) * (size_t)(nf + 1));
+    for (int f = 0; f < nf && !g->why; f++) ev[f] = elem_value(g, xs[f], fl->items[f].type);
+    if (g->why) return true;
+    emit(g, "mov rax, qword [rbp-%d]", g->out_off);
+    emit(g, "mov qword [rax], %d", var);
+    for (int w = 1; w < words; w++)
+        if (!full[w]) emit(g, "mov qword [rax+%d], 0", 8 * w);
+    for (int f = nf - 1; f >= 0; f--) { /* last first: the temporaries the values took come back in order */
+        if (f < nf - 1) emit(g, "mov rax, qword [rbp-%d]", g->out_off);
+        put_elem_at(g, &ev[f], sts.items[id].voff[var][f]);
+    }
+    return true;
+}
+
 static void gen_return(N *g, Stmt *s) {
     Expr *v = s->as.ret.value;
     Type *rt = ret_of(g->fn);
-    if (v && mkind(rt)) { /* into the caller's result temporary */
+    if (v && mkind(rt) && return_variant(g, v, mkind(rt))) {
+        /* built where the caller wants it */
+    } else if (v && mkind(rt)) { /* into the caller's result temporary */
         TV r = gen_as_mk(g, v, mkind(rt));
         give(g, r, F(g, "mov r11, qword [rbp-%d]", g->out_off));
     } else if (v) {
@@ -6407,9 +6500,13 @@ static void gen_return(N *g, Stmt *s) {
    the value of kind ek at [base + disp]. Scalars are copied into the name's
    home; anything else is borrowed (the home holds its address). */
 static void bind_value(N *g, Home *h, const char *base, int disp, int ek) {
-    if (h->mk) {
+    if (h->mk && h->reg >= 0) {
+        emit(g, "lea %s, [%s+%d]", home_op(g, h), base, disp);
+    } else if (h->mk) {
         emit(g, "lea rax, [%s+%d]", base, disp);
         emit(g, "mov %s, rax", home_op(g, h));
+    } else if (h->reg >= 0 && (ek == EK_FLOAT || ek == EK_INT || ek == EK_U64)) { /* straight into its register */
+        emit(g, ek == EK_FLOAT ? "movsd %s, qword [%s+%d]" : "mov %s, qword [%s+%d]", home_op(g, h), base, disp);
     } else {
         load_ek(g, ek, F(g, "[%s+%d]", base, disp));
         emit(g, ek_flt(ek) ? "movsd %s, xmm0" : "mov %s, rax", home_op(g, h));
@@ -6562,9 +6659,11 @@ static void gen_arm(N *g, Stmt *s, MatchArm *arm, Type *t, const char *at, Home 
                 unsupported(g, p->line, "binding values of type %s", l->type->name);
                 return;
             }
-            if (at) emit(g, "mov r10, %s", at);
+            const char *base = "r10";
+            if (at && !is_mem(at)) base = at; /* the subject's address is in a register */
+            else if (at) emit(g, "mov r10, %s", at);
             else emit(g, "lea r10, [rbp-%d]", h->off);
-            bind_value(g, bh, "r10", si->voff[p->variant_index][b], elem_kind(var->fields.items[b].type));
+            bind_value(g, bh, base, si->voff[p->variant_index][b], elem_kind(var->fields.items[b].type));
         }
     }
     gen_block(g, &arm->body);
@@ -6680,7 +6779,7 @@ static void gen_stmt_inner(N *g, Stmt *s) {
         if (store_bits(g, s->as.let.local, s->as.let.init)) return;
         if (store_taken(g, s->as.let.local, s->as.let.init)) return;
         Home *h = need_home(g, s->as.let.local, s->line);
-        if (h) store(g, h, s->as.let.init);
+        if (h && !store_call_into(g, h, s->as.let.init)) store(g, h, s->as.let.init);
         return;
     }
     case ST_ASSIGN: gen_assign(g, s); return;
@@ -7209,6 +7308,7 @@ static void scan_expr(N *g, Expr *e) {
     switch (e->kind) {
     case EX_NAME:
         if (e->as.name.ref == REF_LOCAL) use(g, e->as.name.local, 1);
+        else if (e->as.name.ref == REF_SELF || e->as.name.ref == REF_FIELD) use(g, g->fn, 1); /* self (keyed by the method) */
         return;
     case EX_UNARY: scan_expr(g, e->as.unary.operand); return;
     case EX_BINARY:
@@ -7222,6 +7322,7 @@ static void scan_expr(N *g, Expr *e) {
         return;
     case EX_CALL:
         scan_expr(g, e->as.call.receiver);
+        if (e->as.call.kind == CALL_METHOD && !e->as.call.receiver) use(g, g->fn, 1); /* a method of self */
         if (e->as.call.kind == CALL_VALUE) scan_expr(g, e->as.call.callee);
         for (int i = 0; i < e->as.call.args.len; i++) scan_expr(g, e->as.call.args.items[i].value);
         return;
@@ -7382,6 +7483,7 @@ static void scan_stmt_in(N *g, Stmt *s) {
                 mh->ptr = true;
         }
         scan_expr(g, s->as.match.subject);
+        use(g, &s->as.match.subject, 1 + s->as.match.arms.len); /* tested and bound from by the arms */
         for (int a = 0; a < s->as.match.arms.len; a++) {
             MatchArm *arm = &s->as.match.arms.items[a];
             for (int k = 0; k < arm->patterns.len; k++) {
@@ -7555,13 +7657,13 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     int ni = 0, nf = 0;
     for (int i = 0; i < nh; i++) {
         Home *h = order[i];
-        if (h->mk) continue; /* txt values stay in memory */
+        if (h->mk && !h->ptr) continue; /* managed values stay in memory; a borrowed one's address can go in a register */
         int limit = h->isf ? N_FREGS : N_IREGS;
         for (int r = 0; r < limit; r++) {
             bool free_r = true;
             for (int j = 0; free_r && j < i; j++) {
                 Home *o = order[j];
-                if (o->reg != r || o->mk || o->isf != h->isf) continue;
+                if (o->reg != r || o->isf != h->isf) continue;
                 free_r = !g->no_share && (o->last < h->first || h->last < o->first);
             }
             if (!free_r) continue;
@@ -7607,7 +7709,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     int shift = ret_txt ? 1 : 0;
     if (lam) emit(g, "mov %s, r10", home_op(g, home_of(g, lam)));
     if (ret_txt) emit(g, "mov qword [rbp-%d], rcx", g->out_off);
-    if (fn->owner) emit(g, "mov qword [rbp-%d], %s", home_of(g, fn)->off, ARG_I[shift++]);
+    if (fn->owner) emit(g, "mov %s, %s", home_op(g, home_of(g, fn)), ARG_I[shift++]);
     for (int i = 0; i < fn->params.len; i++) {
         int pos = i + shift;
         Home *h = home_of(g, fn->params.items[i].local);
@@ -7659,7 +7761,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         emit(g, "mov rax, %s", home_op(g, home_of(g, lam)));
         if (h->mk) {
             emit(g, "lea rcx, [rax+%d]", off);
-            emit(g, "mov qword [rbp-%d], rcx", h->off);
+            emit(g, "mov %s, rcx", home_op(g, h));
         } else if (h->isf && h->reg >= 0) {
             emit(g, "movsd %s, qword [rax+%d]", home_op(g, h), off);
         } else {
@@ -7794,6 +7896,13 @@ static const char *inverse_jcc(const char *op) {
         if (!strcmp(op, pairs[i][0])) return pairs[i][1];
     return NULL;
 }
+static bool is_gpr64(const char *r) {
+    static const char *names[] = {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
+        if (!strcmp(r, names[i])) return true;
+    return false;
+}
+
 static char *peephole(const char *text) {
     Vec(char *) out = {0};
     const char *p = text;
@@ -7842,6 +7951,21 @@ static char *peephole(const char *text) {
                 (!strcmp(op1, "mov") || !strcmp(op1, "movapd")) && !strcmp(op1, op2) && !strchr(r1, '[') && !strchr(r2, '[') &&
                 !strcmp(r1, r4) && !strcmp(r2, r3) && strlen(s) == strlen(op2) + 1 + strlen(r3) + 2 + strlen(r4)) {
                 free(line);
+                continue;
+            }
+            /* mov [slot], reg / mov reg2, [slot]: the second reads the register
+               (the store stays: the slot may be read again later) */
+            char m1[64], v1[16], d2[16], m2[64], tail[4];
+            bool f1 = !strncmp(l, "movsd", 5), f2 = !strncmp(s, "movsd", 5);
+            if (f1 == f2 && sscanf(l, f1 ? "movsd qword %63[^,], %15s%3s" : "mov qword %63[^,], %15s%3s", m1, v1, tail) == 2 &&
+                sscanf(s, f2 ? "movsd %15[^,], qword %63s%3s" : "mov %15[^,], qword %63s%3s", d2, m2, tail) == 2 && !strcmp(m1, m2) &&
+                m1[0] == '[' && !strchr(d2, '[') &&
+                (f1 ? !strncmp(v1, "xmm", 3) && !strncmp(d2, "xmm", 3) : is_gpr64(v1) && is_gpr64(d2))) {
+                free(line);
+                if (!strcmp(v1, d2)) continue; /* already there */
+                line = xmalloc(48);
+                sprintf(line, f1 ? "    movapd %s, %s" : "    mov %s, %s", d2, v1);
+                vec_push(&out, line);
                 continue;
             }
         }
