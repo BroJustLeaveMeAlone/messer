@@ -358,3 +358,13 @@ checks (removing them by hand gained nothing) but by instruction count: gcc
 inlines `advance` into its caller (no registers saved per call) and pairs
 the x and y parts of each body. Both are bigger changes (an inliner, pairing
 struct fields).
+
+### Inlining (decision 140)
+
+The native backend now generates a small function's body in place of a
+call made inside a loop, so nbody's `advance` no longer saves and restores
+fourteen registers 8 million times. 10× run: ~610 → ~595 ms (hand C 438).
+What's left is gcc handling the x and y parts of a body in one instruction
+(~510 instructions per `advance` against ~700 here); both run at about two
+instructions per cycle. The other benchmarks didn't change: tiny's hot
+functions are methods or return text, which this first inliner leaves alone.

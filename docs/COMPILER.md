@@ -1157,6 +1157,22 @@ a variable broadcast with `unpcklpd` / `punpcklqdq`) and moves `i` and the
 element homes on by two; the fast loop then does the odd last element.
 Every access is at index `i` and each lane runs the same operations in the
 same order, so the results equal the one-at-a-time loop's.
+**Inlining.** `scan_expr` asks `inline_target` about each call: a plain
+function (no owner, lambda, extern, generic or `!` result; void or a scalar
+result) called where the scan's weight says a loop, not already inlined in
+this caller, whose body passes `inl_block_ok` (at most `INLINE_MAX_STMTS`
+statements; no defer, raise, match, unsafe, arena, except, lambdas, `try`,
+comprehensions or spawn; only range `for` loops and no loop regions; locals
+that are scalars or borrowed; returns whose value is `inl_plain`) and that
+has no stack areas. The call goes on `g->inl`, the callee's parameters get
+homes (managed ones hold the caller's address), and its body is scanned in
+place, so its locals are weighed and get registers in the caller.
+`gen_fn_call` then calls `gen_inline`: `pass_args` as for a call, each
+argument register (or outgoing stack slot) moved into the parameter's home
+as the prologue would, then `gen_block` on the callee's body with
+`g->inl_fn` / `inl_end` / `inl_tt` set. `gen_return` there goes to
+`gen_inline_return`: the value into `rax` / `xmm0`, the temporaries made
+since the body began released, and a jump to the end label.
 Two peepholes live in `emit`: a register-to-register `movsd` becomes
 `movapd` (no dependency on the destination's old value), and `cvtsi2sd`
 is preceded by `xorps` on its destination. `push_slot` appends inline when

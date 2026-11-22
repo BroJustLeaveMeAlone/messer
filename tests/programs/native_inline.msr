@@ -1,0 +1,76 @@
+# Small functions called in loops are generated in place (native
+# inlining): void and number results, early returns from inside loops,
+# var list parameters, computed arguments, more than four parameters, and
+# a function called twice in one loop.
+
+struct P:
+    x: float
+    y: float
+    vx: float
+    vy: float
+
+fn step(var ps: list[P], dt: float):
+    n = len(ps)
+    for i in 0..n:
+        ps[i].x += dt * ps[i].vx
+        ps[i].y += dt * ps[i].vy
+    for i in 0..n:
+        for j in (i + 1)..n:
+            dx = ps[i].x - ps[j].x
+            if dx > 1000.0:
+                continue
+            ps[i].vx -= dx * 0.001
+            ps[j].vx += dx * 0.001
+
+fn first_over(xs: list[int], limit: int) -> int:
+    for i in 0..len(xs):
+        if xs[i] > limit:
+            return i
+    return -1
+
+fn weigh(name: txt, w: int) -> int:
+    if name == "heavy":
+        return w * 10
+    if len(name) > 3:
+        return w + len(name)
+    return w
+
+fn mix(a: int, b: float, c: int, d: float, e: int, f: bool) -> float:
+    var t = float(a + c + e) * b - d
+    if f:
+        t = -t
+    return t
+
+fn even(k: int) -> bool:
+    return k % 2 == 0
+
+fn bump(var xs: list[int], k: int):
+    xs[k % len(xs)] += k
+    if k > 1_000_000:
+        return
+    xs[0] += 1
+
+var ps = [P(float(i), float(i * 2), 0.5, -0.25) for i in 0..6]
+for _ in 0..1000:
+    step(ps, 0.01)
+var sx = 0.0
+for p in ps:
+    sx += p.x * 3.0 + p.vx
+print("{sx:.6}")
+
+var xs = [(i * 7919) % 1000 for i in 0..500]
+var total = 0
+var names = ["a", "heavy", "light", "abc", "heavy", "zz"]
+var f = 0.0
+var evens = 0
+for k in 0..2000:
+    total += first_over(xs, k % 1000)
+    total += weigh(names[k % len(names)], k)
+    total += first_over([k, k + 1, k + 2], k)
+    f += mix(k, 0.5, k * 2, 1.25, 3, even(k))
+    if even(k) and even(k // 2):
+        evens += 1
+    bump(xs, k)
+print(total, "{f:.3}", evens, xs[0], xs[499])
+# expect: 138.000000
+# expect: 8006166 1500.000 500 5000 5577

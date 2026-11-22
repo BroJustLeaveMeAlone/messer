@@ -156,6 +156,12 @@ typedef struct {
     Vec(const char *) externs;
     Vec(uint64_t) floats;
     Vec(uint64_t) vcs; /* packed constants: both halves the same */
+    /* inlining: the calls whose callee's body goes in their place (chosen by
+       the scan), and while one is generated, its function, end label and the
+       temporaries' mark when it began */
+    Vec(Expr *) inl;
+    FnDecl *inl_fn;
+    int inl_end, inl_tt;
     Vec(Bytes) strs;
 
     /* the current function */
@@ -1247,6 +1253,9 @@ static void copy_val(N *g, int ek);
 static TV gen_value_call(N *g, Expr *e);
 static TV gen_map(N *g, Expr *e);
 static TV gen_iface_call(N *g, Expr *e);
+static bool inl_marked(N *g, Expr *e);
+static void gen_inline(N *g, Expr *e, FnDecl *fn, Expr **args, Type **types, bool *var, int n);
+static void gen_inline_return(N *g, Stmt *s);
 
 /* (f() except e: fallback): the checker made it __exN = f() except e:
    fallback (comp.loop); run that statement, then take its variable's value:
@@ -2974,6 +2983,10 @@ static TV gen_fn_call(N *g, Expr *e) {
         if (is_bool(fn->ret)) emit(g, "movzx eax, al");
         if (is_narrow(fn->ret)) fit(g, fn->ret, false, NULL, e->line);
         if (is_f32(fn->ret)) emit(g, "cvtss2sd xmm0, xmm0");
+        return none;
+    }
+    if (inl_marked(g, e) && !g->inl_fn) {
+        gen_inline(g, e, fn, args, types, var, n);
         return none;
     }
     const char *sym = fn_symbol(g, fn);
@@ -6690,6 +6703,10 @@ static bool return_variant(N *g, Expr *v, int mk) {
 }
 
 static void gen_return(N *g, Stmt *s) {
+    if (g->inl_fn) {
+        gen_inline_return(g, s);
+        return;
+    }
     Expr *v = s->as.ret.value;
     Type *rt = ret_of(g->fn);
     if (v && mkind(rt) && return_variant(g, v, mkind(rt))) {
@@ -7537,6 +7554,207 @@ static void plan_while(N *g, Stmt *s) {
     vec_free(&cands);
 }
 
+/* ------------------------------------------------------------------ */
+/* Inlining: a small plain function called in a loop has its body     */
+/* generated in place of the call. The arguments are passed as for a   */
+/* call (pass_args), then moved into the callee's homes as its prologue */
+/* would, and the body runs with those homes in the caller's frame (the */
+/* scan walks it at the call, so its locals get registers there). A     */
+/* return computes its value into rax / xmm0 and jumps to the end. Only */
+/* bodies that need nothing of a function of their own: no defer,       */
+/* errors, lambdas, regions or stack areas, locals that are numbers or  */
+/* borrowed, and returned values that make no temporaries.             */
+/* ------------------------------------------------------------------ */
+
+#define INLINE_MAX_STMTS 40
+static void scan_block(N *g, Block *b);
+
+static bool inl_expr_ok(Expr *e) {
+    if (!e) return true;
+    switch (e->kind) {
+    case EX_LAMBDA:
+    case EX_TRY:
+    case EX_COMP:
+    case EX_SPAWN: return false;
+    case EX_UNARY: return inl_expr_ok(e->as.unary.operand);
+    case EX_BINARY: return inl_expr_ok(e->as.binary.left) && inl_expr_ok(e->as.binary.right);
+    case EX_COND: return inl_expr_ok(e->as.cond.cond) && inl_expr_ok(e->as.cond.then) && inl_expr_ok(e->as.cond.els);
+    case EX_CALL:
+        if (e->as.call.kind == CALL_VALUE && !inl_expr_ok(e->as.call.callee)) return false;
+        if (e->as.call.fn && can_fail(e->as.call.fn)) return false;
+        if (!inl_expr_ok(e->as.call.receiver)) return false;
+        for (int i = 0; i < e->as.call.args.len; i++)
+            if (!inl_expr_ok(e->as.call.args.items[i].value)) return false;
+        return true;
+    case EX_FIELD:
+    case EX_SAFE_FIELD: return inl_expr_ok(e->as.field.object);
+    case EX_INDEX: return inl_expr_ok(e->as.index.object) && inl_expr_ok(e->as.index.index);
+    case EX_RANGE: return inl_expr_ok(e->as.range.lo) && inl_expr_ok(e->as.range.hi);
+    case EX_LIST:
+    case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++)
+            if (!inl_expr_ok(e->as.list.items.items[i])) return false;
+        return true;
+    case EX_DICT:
+        for (int i = 0; i < e->as.dict.keys.len; i++)
+            if (!inl_expr_ok(e->as.dict.keys.items[i]) || !inl_expr_ok(e->as.dict.values.items[i])) return false;
+        return true;
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++)
+            if (!inl_expr_ok(e->as.interp.parts.items[i].expr)) return false;
+        return true;
+    case EX_BOX: return inl_expr_ok(e->as.box.operand);
+    default: return true;
+    }
+}
+
+/* A returned value that makes no temporaries: numbers and bools read from
+   variables and places, with operators on them. */
+static bool inl_plain(Expr *e) {
+    if (!e || !is_scalar(e->type)) return false;
+    switch (e->kind) {
+    case EX_INT:
+    case EX_FLOAT:
+    case EX_BOOL:
+    case EX_NAME: return true;
+    case EX_UNARY: return inl_plain(e->as.unary.operand);
+    case EX_BINARY: return is_scalar(e->as.binary.operand_type) && inl_plain(e->as.binary.left) && inl_plain(e->as.binary.right);
+    case EX_COND: return inl_plain(e->as.cond.cond) && inl_plain(e->as.cond.then) && inl_plain(e->as.cond.els);
+    case EX_FIELD:
+    case EX_INDEX: return is_place(e) && !has_call(e);
+    default: return false;
+    }
+}
+
+static bool inl_local_ok(Local *l) { return !l || is_scalar(l->type) || (mkind(l->type) && l->borrowed); }
+
+static bool inl_block_ok(Block *b, int *count);
+static bool inl_stmt_ok(Stmt *s, int *count) {
+    if (++*count > INLINE_MAX_STMTS || s->except) return false;
+    switch (s->kind) {
+    case ST_EXPR: return inl_expr_ok(s->as.expr.expr);
+    case ST_LET: return inl_local_ok(s->as.let.local) && inl_expr_ok(s->as.let.init);
+    case ST_ASSIGN: return inl_local_ok(s->as.assign.declares) && inl_expr_ok(s->as.assign.target) && inl_expr_ok(s->as.assign.value);
+    case ST_IF:
+        for (int i = 0; i < s->as.if_.conds.len; i++) {
+            if (i < s->as.if_.narrowed.len && s->as.if_.narrowed.items[i]) return false;
+            if (!inl_expr_ok(s->as.if_.conds.items[i]) || !inl_block_ok(&s->as.if_.blocks.items[i], count)) return false;
+        }
+        return inl_block_ok(&s->as.if_.else_block, count);
+    case ST_WHILE: return !s->region && inl_expr_ok(s->as.while_.cond) && inl_block_ok(&s->as.while_.body, count);
+    case ST_FOR:
+        return s->as.for_.iter_kind == FOR_RANGE && !s->region && inl_local_ok(s->as.for_.local) && inl_expr_ok(s->as.for_.lo) &&
+               inl_expr_ok(s->as.for_.hi) && inl_expr_ok(s->as.for_.step) && inl_block_ok(&s->as.for_.body, count);
+    case ST_RETURN: return !s->as.ret.value || inl_plain(s->as.ret.value);
+    case ST_BREAK:
+    case ST_CONTINUE:
+    case ST_PASS: return true;
+    default: return false;
+    }
+}
+static bool inl_block_ok(Block *b, int *count) {
+    for (int i = 0; i < b->len; i++)
+        if (!inl_stmt_ok(b->items[i], count)) return false;
+    return true;
+}
+
+/* The function whose body can replace call e here, or NULL. */
+static FnDecl *inline_target(N *g, Expr *e) {
+    FnDecl *fn = e->as.call.fn;
+    if (g->inl_fn || g->weight <= 1 || e->as.call.kind != CALL_FN || !fn || fn == g->fn || fn->is_extern || fn->is_lambda ||
+        fn->owner || fn->is_generic || can_fail(fn))
+        return NULL;
+    Type *rt = ret_of(fn);
+    if (rt->kind != TY_VOID && !is_scalar(rt)) return NULL;
+    if (e->as.call.args.len != fn->params.len) return NULL;
+    for (int i = 0; i < g->inl.len; i++) /* one place per caller: its homes are its own */
+        if (g->inl.items[i]->as.call.fn == fn) return NULL;
+    own_fn(fn);
+    for (int i = 0; i < fn->params.len; i++) {
+        Param *p = &fn->params.items[i];
+        Type *pt = p->local ? p->local->type : NULL;
+        if (!pt || !is_value(pt) || p->local->sink || (p->is_var && !mkind(pt))) return NULL;
+    }
+    int count = 0;
+    if (!inl_block_ok(&fn->body, &count)) return NULL;
+    if (own_stack_layout(fn, stack_size) != 0) return NULL;
+    return fn;
+}
+
+static void scan_inline(N *g, Expr *e) {
+    FnDecl *fn = inline_target(g, e);
+    if (!fn) return;
+    vec_push(&g->inl, e);
+    g->inl_fn = fn;
+    for (int i = 0; i < fn->params.len; i++) {
+        Local *l = fn->params.items[i].local;
+        add_home(g, l, l->type);
+        if (mkind(l->type)) home_of(g, l)->ptr = true; /* the caller's address */
+        use(g, l, 1);
+    }
+    scan_block(g, &fn->body);
+    g->inl_fn = NULL;
+}
+
+static bool inl_marked(N *g, Expr *e) {
+    for (int i = 0; i < g->inl.len; i++)
+        if (g->inl.items[i] == e) return true;
+    return false;
+}
+
+/* The call e of fn, inlined: the arguments as for a call, into the callee's
+   homes, then its body. A result is in rax / xmm0 at the end, as after a call. */
+static void gen_inline(N *g, Expr *e, FnDecl *fn, Expr **args, Type **types, bool *var, int n) {
+    (void)e;
+    bool lends = true;
+    for (int i = 0; i < n; i++) lends &= !var[i];
+    g->borrow_args = lends;
+    pass_args(g, args, types, var, n, NULL, NULL);
+    for (int i = 0; i < n; i++) {
+        Home *h = home_of(g, fn->params.items[i].local);
+        if (!h) continue;
+        if (i < 4) {
+            if (h->isf && !h->mk) emit(g, "movsd %s, xmm%d", home_op(g, h), i);
+            else emit(g, "mov %s, %s", home_op(g, h), ARG_I[i]);
+        } else if (h->isf && !h->mk) {
+            emit(g, "movsd xmm5, qword [rsp+%d]", 8 * i);
+            emit(g, "movsd %s, xmm5", home_op(g, h));
+        } else {
+            emit(g, "mov rax, qword [rsp+%d]", 8 * i);
+            emit(g, "mov %s, rax", home_op(g, h));
+        }
+    }
+    FnDecl *saved = g->inl_fn;
+    int saved_end = g->inl_end, saved_tt = g->inl_tt;
+    g->inl_fn = fn;
+    g->inl_end = new_label(g);
+    g->inl_tt = g->tt;
+    gen_block(g, &fn->body);
+    put_label(g, g->inl_end);
+    g->inl_fn = saved;
+    g->inl_end = saved_end;
+    g->inl_tt = saved_tt;
+}
+
+/* return inside an inlined body: the temporaries made since it began (an
+   if's condition, say) are released, keeping the result, then the end. */
+static void gen_inline_return(N *g, Stmt *s) {
+    if (s->as.ret.value) gen_as(g, s->as.ret.value, ret_of(g->inl_fn));
+    bool any = false;
+    for (int k = g->inl_tt; k < g->tt; k++) any |= g->tlive.items[k] && mk_rc(g->tkind.items[k]);
+    if (any) {
+        emit(g, "mov qword [rbp-%d], rax", g->save_off);
+        emit(g, "movsd qword [rbp-%d], xmm0", g->save_off - 8);
+        for (int k = g->tt - 1; k >= g->inl_tt; k--) {
+            if (!g->tlive.items[k] || !mk_rc(g->tkind.items[k])) continue;
+            emit(g, "lea rcx, %s", temp_addr(g, k));
+            call_release(g, g->tkind.items[k]);
+        }
+        emit(g, "mov rax, qword [rbp-%d]", g->save_off);
+        emit(g, "movsd xmm0, qword [rbp-%d]", g->save_off - 8);
+    }
+    emit(g, "jmp L%d", g->inl_end);
+}
 static void scan_block(N *g, Block *b);
 
 static void scan_expr(N *g, Expr *e) {
@@ -7561,6 +7779,7 @@ static void scan_expr(N *g, Expr *e) {
         if (e->as.call.kind == CALL_METHOD && !e->as.call.receiver) use(g, g->fn, 1); /* a method of self */
         if (e->as.call.kind == CALL_VALUE) scan_expr(g, e->as.call.callee);
         for (int i = 0; i < e->as.call.args.len; i++) scan_expr(g, e->as.call.args.items[i].value);
+        scan_inline(g, e);
         return;
     case EX_LAMBDA: /* its body is a function of its own; here it reads the captured variables */
         for (int i = 0; i < e->as.lambda.captures.len; i++) use(g, e->as.lambda.captures.items[i], 1);
@@ -7827,6 +8046,8 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     for (int k = 0; k < g->rls.len; k++) vec_free(&g->rls.items[k]->keys);
     g->rls.len = g->loop_rg.len = g->loop_tt.len = 0;
     fast_on.len = 0;
+    g->inl.len = 0;
+    g->inl_fn = NULL;
     g->body.len = 0;
     g->cold.len = 0;
     if (g->body.data) g->body.data[0] = '\0';

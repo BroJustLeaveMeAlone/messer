@@ -1204,6 +1204,9 @@ region per iteration exactly as with the C backend (§20). The dict is one
 generic table for every key type (text and int keys are compared inline);
 storing with a text key (`d[k] = v`, `d[w] = (d.get(w) ?? 0) + 1`) takes a
 short path for the usual case, about as fast as the C backend.
+A small function called inside a loop (a plain function with a number,
+bool or no result and plain statements) has its body put in place of the
+call.
 The C backend stays the default.
 
 ---

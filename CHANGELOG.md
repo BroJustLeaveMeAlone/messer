@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native inlining (decision 140): a small plain function called inside a
+  loop (number, bool or no result; plain statements; numbers or borrowed
+  locals) has its body generated in place of the call, its locals in the
+  caller's registers. nbody 10× run: ~610 → ~595 ms (hand C 438). New test
+  `native_inline.msr`.
+
 - Native loops over list elements two at a time (decision 139): a
   `for i in a..b` loop that only sets float elements (or int elements in
   `--release`) from elements at `i`, constants and unchanged variables
