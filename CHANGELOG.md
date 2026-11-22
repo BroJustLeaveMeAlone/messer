@@ -5,6 +5,14 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native arithmetic in registers (decision 135): expressions are computed
+  straight into the variable's register (or a free scratch register)
+  instead of always in `rax` / `xmm0` and copied, `x = x * k + c` works in
+  place, inner loops' locals stop holding registers across the outer loop,
+  and constant stores to list elements are one instruction. Native, 8-10×
+  runs (hand-written C in brackets): arrays 1,125 → 922 ms (641), nbody
+  688 → ~630 (438), mandelbrot 1,234 → ~1,170 (1,047), sieve 1,188 → 1,141
+  (1,109). New test `native_regs.msr`.
 - Speed against C, second round (decision 134). Big heap blocks (60 KB
   and up) start at staggered places within a 4 KB page, so loops over
   several equal-sized lists no longer stall on false store-to-load matches.

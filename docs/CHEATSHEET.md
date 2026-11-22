@@ -1187,7 +1187,9 @@ Build without `--native` for those programs.
 **Speed:** 1.1× to 1.7× the time of plain C on the benchmarks
 (`bench/README.md`); making and freeing many small lists (binarytrees) is
 faster than plain C. Locals live in registers, chosen by how often they are
-used inside loops. A `for i in a..b` loop, or a `while i < n:` loop that ends
+used inside loops, and locals whose lifetimes don't overlap (the variables of
+loops that follow one another) take turns in the same register. Arithmetic
+is computed straight into the variable's register. A `for i in a..b` loop, or a `while i < n:` loop that ends
 with `i += step`, whose lists are only indexed in its body (not resized,
 replaced or shared there) checks them once before the loop and then reads
 `xs[i]` and `ps[i].x` with a single instruction; if a check fails, the

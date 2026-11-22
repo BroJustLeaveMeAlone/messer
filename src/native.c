@@ -1204,6 +1204,8 @@ static void round32(N *g) {
 
 static void gen_int(N *g, Expr *e);
 static void gen_flt(N *g, Expr *e);
+static bool flt_to(N *g, Expr *e, int d);
+static bool int_to(N *g, Expr *e, const char *d);
 static void cond_jump(N *g, Expr *e, int label, bool when);
 static void gen_call(N *g, Expr *e);
 static TV gen_txt(N *g, Expr *e);
@@ -1416,8 +1418,10 @@ static void load2(N *g, Expr *l, Expr *r) {
     }
     if (!calls(l) && !calls(r) && g->iscratch < 2) { /* nothing to keep in order: r first, kept aside */
         const char *reg = g->iscratch++ ? "r11" : "r10";
-        gen_int(g, r);
-        emit(g, "mov %s, rax", reg);
+        if (!int_to(g, r, reg)) {
+            gen_int(g, r);
+            emit(g, "mov %s, rax", reg);
+        }
         gen_int(g, l);
         g->iscratch--;
         emit(g, "mov rcx, %s", reg);
@@ -1458,8 +1462,10 @@ static void load2_flt(N *g, Expr *l, Expr *r) {
     }
     if (!calls(l) && !calls(r) && g->fscratch < 3) { /* nothing to keep in order: r first, kept aside */
         int reg = 2 + g->fscratch++;
-        gen_flt(g, r);
-        emit(g, "movsd xmm%d, xmm0", reg);
+        if (!flt_to(g, r, reg)) {
+            gen_flt(g, r);
+            emit(g, "movsd xmm%d, xmm0", reg);
+        }
         gen_flt(g, l);
         g->fscratch--;
         emit(g, "movsd xmm1, xmm%d", reg);
@@ -1920,6 +1926,160 @@ static void gen_int_binary(N *g, Expr *e) {
     }
 }
 
+/* ---- int expressions computed in any register ----
+
+   The same for i64 expressions made only of operands, + - * & | ^, shifts
+   by a constant and unary minus: partial results wait in r10/r11. */
+
+static const char *ileaf(N *g, Expr *e) {
+    if (g->subst && e == g->subst) return g->subst_op;
+    return is_i64(e->type) ? iop(g, e, false) : NULL;
+}
+
+static const char *itree_ins(TokenKind op) {
+    switch (op) {
+    case TOK_PLUS: return "add";
+    case TOK_MINUS: return "sub";
+    case TOK_AMP: return "and";
+    case TOK_PIPE: return "or";
+    case TOK_CARET: return "xor";
+    case TOK_STAR: return "imul";
+    case TOK_SHL: return "shl";
+    case TOK_SHR: return "sar";
+    default: return NULL;
+    }
+}
+
+static bool op_reads(const char *op, const char *reg) { return op && strstr(op, reg); }
+
+static bool int_tree(N *g, Expr *e, const char *d, bool *reads) {
+    if (!is_i64(e->type)) return false;
+    const char *op = ileaf(g, e);
+    if (op) {
+        if (op_reads(op, d)) *reads = true;
+        return true;
+    }
+    if (is_value_comp(e)) return false;
+    switch (e->kind) {
+    case EX_UNARY: return e->as.unary.op == TOK_MINUS && int_tree(g, e->as.unary.operand, d, reads);
+    case EX_BINARY: {
+        TokenKind o = e->as.binary.op;
+        if (!itree_ins(o) || !is_i64(e->as.binary.operand_type) || is_get_or(e) || is_coalesce(e)) return false;
+        if (o == TOK_SHL || o == TOK_SHR) {
+            int64_t c;
+            return lit_int(e->as.binary.right, &c) && c >= 0 && c < 64 && int_tree(g, e->as.binary.left, d, reads);
+        }
+        return int_tree(g, e->as.binary.left, d, reads) && int_tree(g, e->as.binary.right, d, reads);
+    }
+    default: return false;
+    }
+}
+
+static void int_check(N *g, TokenKind o, int line) {
+    if (!checks(g) || o == TOK_AMP || o == TOK_PIPE || o == TOK_CARET || o == TOK_SHL || o == TOK_SHR) return;
+    const char *msg = o == TOK_PLUS ? "integer overflow in +" : o == TOK_MINUS ? "integer overflow in -" : "integer overflow in *";
+    emit(g, "jo L%d", panic_label(g, msg, line));
+}
+
+/* One step d = d op y (y an operand), checked like gen_int_binary. */
+static void int_step(N *g, TokenKind o, const char *d, const char *y, int line) {
+    if (o == TOK_STAR && is_imm(y)) emit(g, "imul %s, %s, %s", d, d, y);
+    else emit(g, "%s %s, %s", itree_ins(o), d, y);
+    int_check(g, o, line);
+}
+
+/* Compute such an expression e, which doesn't read register d, into d. */
+static void int_into(N *g, Expr *e, const char *d) {
+    const char *op = ileaf(g, e);
+    if (op) {
+        if (!strcmp(op, "0") && !strcmp(d, "rax")) emit(g, "xor eax, eax");
+        else emit(g, "mov %s, %s", d, op);
+        return;
+    }
+    if (e->kind == EX_UNARY) {
+        int_into(g, e->as.unary.operand, d);
+        emit(g, "neg %s", d);
+        if (checks(g)) emit(g, "jo L%d", panic_label(g, "integer overflow in -", e->line));
+        return;
+    }
+    TokenKind o = e->as.binary.op;
+    Expr *l = e->as.binary.left, *r = e->as.binary.right;
+    int64_t c;
+    if (o == TOK_SHL || o == TOK_SHR) {
+        lit_int(r, &c);
+        int_into(g, l, d);
+        emit(g, "%s %s, %lld", itree_ins(o), d, (long long)c);
+        return;
+    }
+    const char *rop = ileaf(g, r), *lop = ileaf(g, l);
+    if (rop && is_imm(rop) && !fits32(atoll(rop))) rop = NULL;
+    if (lop && is_imm(lop) && !fits32(atoll(lop))) lop = NULL;
+    bool comm = o != TOK_MINUS;
+    if (o == TOK_STAR && rop && is_imm(rop) && lop && !is_imm(lop)) { /* x * 3 in one instruction */
+        emit(g, "imul %s, %s, %s", d, lop, rop);
+        int_check(g, o, e->line);
+    } else if (o == TOK_STAR && comm && lop && is_imm(lop) && rop && !is_imm(rop)) {
+        emit(g, "imul %s, %s, %s", d, rop, lop);
+        int_check(g, o, e->line);
+    } else if (rop) {
+        int_into(g, l, d);
+        int_step(g, o, d, rop, e->line);
+    } else if (lop && comm) {
+        int_into(g, r, d);
+        int_step(g, o, d, lop, e->line);
+    } else if (g->iscratch < 2) {
+        const char *s = g->iscratch++ ? "r11" : "r10";
+        int_into(g, r, s);
+        int_into(g, l, d);
+        g->iscratch--;
+        int_step(g, o, d, s, e->line);
+    } else {
+        int t = push_tmp(g);
+        int_into(g, r, d);
+        emit(g, "mov %s, %s", tmp_op(g, t), d);
+        int_into(g, l, d);
+        int_step(g, o, d, tmp_op(g, t), e->line);
+        g->tmp--;
+    }
+}
+
+/* e into register d if it is such an expression (x = x op y in place). */
+static bool int_to(N *g, Expr *e, const char *d) {
+    bool rd = false;
+    if (!int_tree(g, e, d, &rd)) return false;
+    if (!rd) {
+        int_into(g, e, d);
+        return true;
+    }
+    if (e->kind == EX_BINARY && e->as.binary.op != TOK_SHL && e->as.binary.op != TOK_SHR) {
+        TokenKind o = e->as.binary.op;
+        Expr *l = e->as.binary.left, *r = e->as.binary.right, *y = NULL;
+        bool rl = false, rr = false;
+        int_tree(g, l, d, &rl);
+        int_tree(g, r, d, &rr);
+        const char *lop = ileaf(g, l), *rop = ileaf(g, r);
+        if (lop && !strcmp(lop, d) && !rr) y = r;
+        else if (o != TOK_MINUS && rop && !strcmp(rop, d) && !rl) y = l;
+        if (y) {
+            const char *yop = ileaf(g, y);
+            if (yop && !(is_imm(yop) && !fits32(atoll(yop)))) {
+                int_step(g, o, d, yop, e->line);
+                return true;
+            }
+            if (g->iscratch < 2) {
+                const char *s = g->iscratch++ ? "r11" : "r10";
+                int_into(g, y, s);
+                g->iscratch--;
+                int_step(g, o, d, s, e->line);
+                return true;
+            }
+        }
+    }
+    int_into(g, e, "rax");
+    emit(g, "mov %s, rax", d);
+    return true;
+}
+
 static void gen_int(N *g, Expr *e) {
     if (g->subst && e == g->subst) {
         emit(g, "mov rax, %s", g->subst_op);
@@ -1939,6 +2099,11 @@ static void gen_int(N *g, Expr *e) {
     if (op) {
         if (!strcmp(op, "0")) emit(g, "xor eax, eax");
         else emit(g, "mov rax, %s", op);
+        return;
+    }
+    bool rd = false;
+    if ((e->kind == EX_BINARY || e->kind == EX_UNARY) && int_tree(g, e, "rax", &rd)) {
+        int_into(g, e, "rax");
         return;
     }
     switch (e->kind) {
@@ -2008,6 +2173,149 @@ static void gen_int(N *g, Expr *e) {
     }
 }
 
+/* ---- float expressions computed in any register ----
+
+   A float expression made only of operands (locals, literals, fields and
+   elements that are loads), + - * /, unary minus and sqrt calls nothing,
+   branches nowhere and never rounds to f32, so it can be computed straight
+   into whichever register wants it (a variable's own, a scratch register),
+   with partial results in the free scratch registers xmm2-xmm5, instead of
+   always in xmm0 and copied from there. */
+
+static const char *fleaf(N *g, Expr *e) {
+    if (g->subst && e == g->subst) return g->subst_op;
+    return is_flt(e->type) && !is_f32(e->type) ? fop(g, e) : NULL;
+}
+
+static bool is_sqrt_call(Expr *e) {
+    return e->kind == EX_CALL && e->as.call.kind == CALL_FN && e->as.call.fn && e->as.call.fn->is_extern &&
+           !strcmp(e->as.call.fn->c_name, "sqrt") && e->as.call.args.len == 1;
+}
+
+static const char *ftree_ins(TokenKind op) {
+    return op == TOK_PLUS ? "addsd" : op == TOK_MINUS ? "subsd" : op == TOK_STAR ? "mulsd" : op == TOK_SLASH ? "divsd" : NULL;
+}
+
+/* Is e such an expression? *reads: whether it reads register xmm<d>. */
+static bool flt_tree(N *g, Expr *e, int d, bool *reads) {
+    if (is_intlike(e->type)) { /* an int where a float is needed: a literal, or converted from its operand */
+        int64_t v;
+        return lit_int(e, &v) || (!is_u64(e->type) && iop(g, e, false));
+    }
+    if (!is_flt(e->type) || is_f32(e->type)) return false;
+    const char *op = fleaf(g, e);
+    if (op) {
+        char me[16];
+        snprintf(me, sizeof me, "xmm%d", d);
+        if (!strcmp(op, me)) *reads = true;
+        return true;
+    }
+    if (is_value_comp(e)) return false;
+    switch (e->kind) {
+    case EX_UNARY: return e->as.unary.op == TOK_MINUS && flt_tree(g, e->as.unary.operand, d, reads);
+    case EX_BINARY: {
+        Type *ot = e->as.binary.operand_type;
+        if (!ftree_ins(e->as.binary.op) || !is_flt(ot) || is_f32(ot) || !is_flt(e->as.binary.left->type)) return false;
+        return flt_tree(g, e->as.binary.left, d, reads) && flt_tree(g, e->as.binary.right, d, reads);
+    }
+    case EX_CALL: return is_sqrt_call(e) && is_flt(e->as.call.args.items[0].value->type) && flt_tree(g, e->as.call.args.items[0].value, d, reads);
+    default: return false;
+    }
+}
+
+/* Compute such an expression e, which doesn't read xmm<d>, into xmm<d>. */
+static void flt_into(N *g, Expr *e, int d) {
+    if (is_intlike(e->type)) {
+        int64_t v;
+        if (lit_int(e, &v)) emit(g, "movsd xmm%d, %s", d, fconst(g, is_u64(e->type) ? (double)(uint64_t)v : (double)v));
+        else emit(g, "cvtsi2sd xmm%d, %s", d, iop(g, e, false));
+        return;
+    }
+    const char *op = fleaf(g, e);
+    if (op) {
+        emit(g, "movsd xmm%d, %s", d, op);
+        return;
+    }
+    switch (e->kind) {
+    case EX_UNARY:
+        flt_into(g, e->as.unary.operand, d);
+        emit(g, "xorpd xmm%d, [rel NEGMASK]", d);
+        return;
+    case EX_CALL: /* sqrt: copied in first, so it doesn't wait for xmm<d>'s old value */
+        flt_into(g, e->as.call.args.items[0].value, d);
+        emit(g, "sqrtsd xmm%d, xmm%d", d, d);
+        return;
+    case EX_BINARY: {
+        TokenKind o = e->as.binary.op;
+        Expr *l = e->as.binary.left, *r = e->as.binary.right;
+        const char *ins = ftree_ins(o), *rop = fleaf(g, r), *lop = fleaf(g, l);
+        if (rop) {
+            flt_into(g, l, d);
+            emit(g, "%s xmm%d, %s", ins, d, rop);
+        } else if (lop && (o == TOK_PLUS || o == TOK_STAR)) { /* commutative: the simple side in place */
+            flt_into(g, r, d);
+            emit(g, "%s xmm%d, %s", ins, d, lop);
+        } else if (g->fscratch < 4) { /* r in a scratch register, l in xmm<d> */
+            int s = 2 + g->fscratch++;
+            flt_into(g, r, s);
+            flt_into(g, l, d);
+            g->fscratch--;
+            emit(g, "%s xmm%d, xmm%d", ins, d, s);
+        } else {
+            int t = push_tmp(g);
+            flt_into(g, r, d);
+            emit(g, "movsd %s, xmm%d", tmp_op(g, t), d);
+            flt_into(g, l, d);
+            emit(g, "%s xmm%d, %s", ins, d, tmp_op(g, t));
+            g->tmp--;
+        }
+        return;
+    }
+    default: return;
+    }
+}
+
+/* e into xmm<d> (d >= 6: a variable's register) if it is such an expression.
+   x = x op y works on x's register in place; anything else that reads
+   xmm<d> is computed in xmm0 first. */
+static bool flt_to(N *g, Expr *e, int d) {
+    bool rd = false;
+    if (!flt_tree(g, e, d, &rd)) return false;
+    if (!rd) {
+        flt_into(g, e, d);
+        return true;
+    }
+    if (e->kind == EX_BINARY) {
+        TokenKind o = e->as.binary.op;
+        Expr *l = e->as.binary.left, *r = e->as.binary.right, *y = NULL;
+        bool rl = false, rr = false;
+        flt_tree(g, l, d, &rl);
+        flt_tree(g, r, d, &rr);
+        char me[16];
+        snprintf(me, sizeof me, "xmm%d", d);
+        const char *lop = fleaf(g, l), *rop = fleaf(g, r);
+        if (lop && !strcmp(lop, me) && !rr) y = r;
+        else if ((o == TOK_PLUS || o == TOK_STAR) && rop && !strcmp(rop, me) && !rl) y = l;
+        if (y) {
+            const char *yop = fleaf(g, y);
+            if (yop) {
+                emit(g, "%s xmm%d, %s", ftree_ins(o), d, yop);
+                return true;
+            }
+            if (g->fscratch < 4) {
+                int s = 2 + g->fscratch++;
+                flt_into(g, y, s);
+                g->fscratch--;
+                emit(g, "%s xmm%d, xmm%d", ftree_ins(o), d, s);
+                return true;
+            }
+        }
+    }
+    flt_into(g, e, 0);
+    emit(g, "movsd xmm%d, xmm0", d);
+    return true;
+}
+
 static void gen_flt(N *g, Expr *e) {
     if (g->subst && e == g->subst) {
         emit(g, "movsd xmm0, %s", g->subst_op);
@@ -2046,6 +2354,11 @@ static void gen_flt(N *g, Expr *e) {
     const char *op = fop(g, e);
     if (op) {
         emit(g, "movsd xmm0, %s", op);
+        return;
+    }
+    bool rd = false;
+    if ((e->kind == EX_BINARY || e->kind == EX_UNARY || e->kind == EX_CALL) && flt_tree(g, e, 0, &rd)) {
+        flt_into(g, e, 0);
         return;
     }
     switch (e->kind) {
@@ -2101,8 +2414,10 @@ static void gen_flt(N *g, Expr *e) {
                 emit(g, "%s xmm0, %s", ins, lop);
             } else if (!calls(l) && !calls(r) && g->fscratch < 3) { /* nothing to keep in order: r first, kept aside */
                 int reg = 2 + g->fscratch++;
-                gen_flt(g, r);
-                emit(g, "movsd xmm%d, xmm0", reg);
+                if (!flt_to(g, r, reg)) {
+                    gen_flt(g, r);
+                    emit(g, "movsd xmm%d, xmm0", reg);
+                }
                 gen_flt(g, l);
                 g->fscratch--;
                 emit(g, "%s xmm0, xmm%d", ins, reg);
@@ -5238,6 +5553,7 @@ static void store(N *g, Home *h, Expr *e) {
             emit(g, "movsd %s, %s", dst, op);
             return;
         }
+        if (h->reg >= 0 && flt_to(g, e, 6 + h->reg)) return;
         gen_flt(g, e);
         emit(g, "movsd %s, xmm0", dst);
         return;
@@ -5247,6 +5563,7 @@ static void store(N *g, Home *h, Expr *e) {
         emit(g, "mov %s, %s", dst, op);
         return;
     }
+    if (h->reg >= 0 && int_to(g, e, dst)) return;
     gen_int(g, e);
     emit(g, "mov %s, rax", dst);
 }
@@ -5540,9 +5857,22 @@ static void gen_assign(N *g, Stmt *s) {
         VList *fv = is_scalar(t->type) ? fast_place(g, t, &fd) : NULL;
         if (fv) { /* xs[i].f = v in a versioned loop: the value goes straight in */
             int ek = elem_kind(t->type);
-            gen_as(g, value, t->type);
-            if (!ek_flt(ek)) emit(g, "mov rcx, rax");
-            store_ek(g, ek, fast_mem(g, fv, fd));
+            int64_t cv;
+            if (!ek_flt(ek) && lit_int(value, &cv) && fits32(cv)) { /* a constant: one store */
+                const char *mem = fast_mem(g, fv, fd);
+                switch (elem_size(ek)) {
+                case 1: emit(g, "mov byte %s, %d", mem, (int)(int8_t)cv); break;
+                case 2: emit(g, "mov word %s, %d", mem, (int)(int16_t)cv); break;
+                case 4: emit(g, "mov dword %s, %d", mem, (int)(int32_t)cv); break;
+                default: emit(g, "mov qword %s, %lld", mem, (long long)cv); break;
+                }
+            } else {
+                if (ek_flt(ek) || !int_to(g, value, "rcx")) {
+                    gen_as(g, value, t->type);
+                    if (!ek_flt(ek)) emit(g, "mov rcx, rax");
+                }
+                store_ek(g, ek, fast_mem(g, fv, fd));
+            }
             if (ahead) {
                 g->nextra--;
                 g->tmp--;
@@ -6315,6 +6645,8 @@ static int gen_while_fast(N *g, Stmt *s) {
         const char *p = home_op(g, home_of(g, vl[i]));
         if (lit_int(step, &k) && fits32(k * sz) && k < (1LL << 31) / sz) {
             emit(g, "add %s, %d", p, (int)(k * sz));
+        } else if (sz == 1 && iop(g, step, true) && !is_mem(iop(g, step, true))) {
+            emit(g, "add %s, %s", p, iop(g, step, true));
         } else {
             gen_int(g, step);
             if (sz > 1) emit(g, "imul rax, rax, %d", sz);
@@ -6987,7 +7319,8 @@ static void scan_stmt_in(N *g, Stmt *s);
 /* Live ranges: positions count statements in the order they're scanned (the
    order they run, but for loops). A local lives from its first mention to its
    last; one mentioned in a loop lives through the whole loop (the next
-   iteration may read it); one a compound statement made (a loop's hidden end,
+   iteration may read it) unless the loop made it (locals are block-scoped:
+   one declared in the body is set again before every read); one a compound statement made (a loop's hidden end,
    a match's subject, a case's bound names) lives to that statement's end. */
 static void scan_stmt(N *g, Stmt *s) {
     int start = ++g->pos, from = g->homes.len, depth = ++g->sdepth, mark = g->touched.len;
@@ -7006,8 +7339,9 @@ static void scan_stmt(N *g, Stmt *s) {
     if (s->kind == ST_WHILE || s->kind == ST_FOR) {
         for (int i = 0; i < g->homes.len; i++) {
             Home *h = &g->homes.items[i];
-            if (h->last < start || h->first > end) continue;
-            if (h->first > start) h->first = start;
+            /* made inside the loop (a body's local, an inner loop's own): set
+               anew each iteration before it's read, so nothing crosses the back edge */
+            if (h->last < start || h->first > start) continue;
             if (h->last < end) h->last = end;
         }
     }

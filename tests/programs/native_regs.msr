@@ -1,0 +1,77 @@
+# Expressions computed straight into a variable's register (native),
+# including ones that read that same variable, deep ones that run out of
+# scratch registers, constant stores into lists, and loop-body locals that
+# share registers between the loops of an outer loop.
+import math
+
+fn floats(a: float, b: float, c: float) -> float:
+    var x = a
+    x = x * b + c          # reads x on the left: in place
+    x = c - x              # reads x on the right of a subtraction
+    x = b * x              # commutative, x on the right
+    var y = -(a - b) * (c + x) / (a * b - c * x)
+    y = ((a + b) * (c - a)) - ((b - c) * (a + c)) + ((a * a) - (b * b)) * ((c * c) + (a * b))
+    var z = math.sqrt(a * a + b * b) + math.sqrt(x * x)
+    z = z / math.sqrt(z)
+    return x + y + z
+
+fn ints(a: int, b: int, c: int) -> int:
+    var x = a
+    x = x * 3 + b
+    x = c - x
+    x = b * x
+    var y = -(a - b) * (c + x) - (a * b - c * x)
+    y = ((a + b) * (c - a)) - ((b - c) * (a + c)) + ((a * a) - (b * b)) * ((c * c) + (a * b))
+    var s = (y << 3) + (x >> 2) + (a & b) + (b | c) + (a ^ c)
+    var big = a * 5_000_000_000 + 7_000_000_000
+    return x + y + s + big
+
+fn mixed(n: int) -> float:
+    var t = 0.0
+    for i in 0..n:
+        t = t + float(i) * 0.5 - i
+    return t
+
+fn stores(n: int):
+    var bs = [true for _ in 0..n]
+    var u: list[u8] = [7 for _ in 0..n]
+    var h: list[i16] = [-3 for _ in 0..n]
+    var w: list[i32] = [100_000 for _ in 0..n]
+    var q = [1 for _ in 0..n]
+    for i in 0..n:
+        bs[i] = false
+        u[i] = 255
+        h[i] = -32768
+        w[i] = -2_000_000_000
+        q[i] = -5
+    var j = 1
+    while j < n:
+        q[j] = j * 2 + 1
+        j += 3
+    print(bs[0], bs[n - 1], u[1], h[2], w[3], q[0], q[1], q[4], q[n - 1])
+
+fn nested(n: int) -> int:
+    var total = 0
+    for k in 0..3:
+        for i in 0..n:
+            a = i * 2
+            total += a
+        for i in 0..n:
+            b = i + k
+            total += b * 3
+    return total
+
+print("{floats(1.5, 2.25, -0.75):.6}")
+print("{floats(-3.0, 0.5, 4.0):.6}")
+print(ints(3, -4, 5))
+print(ints(-7, 11, 2))
+print("{mixed(10):.2}")
+stores(10)
+print(nested(5))
+# expect: -26.146433
+# expect: 115.572147
+# expect: 21999999814
+# expect: -27999951787
+# expect: -22.50
+# expect: false false 255 -32768 -2000000000 -5 3 9 -5
+# expect: 195

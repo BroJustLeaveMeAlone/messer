@@ -708,7 +708,10 @@ position, the rest on the stack above 32 bytes of shadow space; results in
    loop's end and step), and weighs each use by 8 per enclosing loop. It
    also gives each a live range in statement positions (`Home.first` /
    `last`): from its first mention to the end of the last statement that
-   mentions it; through the whole of any loop it's mentioned in; to the end
+   mentions it; through the whole of any loop it's mentioned in, unless the
+   loop made it (locals are block-scoped, so a body's local or an inner
+   loop's end is set again before each read and needn't cross the back
+   edge: the inner loops of one outer loop share registers); to the end
    of the compound statement that made it (a loop's end, a match's subject);
    parameters, self and captures for the whole function.
 2. The heaviest get callee-saved registers: `rbx rsi rdi r12-r15` for ints and
@@ -727,7 +730,17 @@ Another intermediate value waits in a scratch register (`r10-r11`,
 `xmm2-xmm4`) when the other operand can't call a function (`calls()`), else
 in a stack slot. When neither side calls, the right side is computed first
 and waits in the scratch register while the left is computed in `rax` /
-`xmm0`, so `a*a - b*b` is two multiplies, a subtract and one move. Conditions compile to compare-and-jump (`cond_jump`), with
+`xmm0`, so `a*a - b*b` is two multiplies, a subtract and one move.
+Expressions built only of operands, `+ - * /` (ints: `+ - * & | ^`, shifts
+by a constant) and unary minus, and for floats `sqrt`, are computed
+straight into whichever register wants them (`flt_tree`/`flt_into`,
+`int_tree`/`int_into`): a variable's own register on assignment, a scratch
+register for a value kept aside, with partial results in `xmm2-xmm5` /
+`r10-r11`. `dx = a.x - b.x` is one load and one subtract into `dx`'s
+register, and `x = x * k + c` works on `x`'s register in place; anything
+else that reads the target register is computed in `xmm0` / `rax` first.
+A constant stored to `xs[i]` in a versioned loop is one `mov` with an
+immediate. Conditions compile to compare-and-jump (`cond_jump`), with
 `and`/`or` short-circuiting and nan comparisons false (`ucomisd` + parity).
 
 **Text (`txt`).** A txt is the runtime's 24-byte `{ptr, len, buf}` and never

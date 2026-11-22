@@ -266,3 +266,22 @@ What did it:
 - **nbody:** gcc gets a global array of exactly 5 bodies and unrolls it;
   the C backend's loop matches it. Native's gap is register allocation
   over a real IR.
+
+### Native: computing into registers (decision 135)
+
+Arithmetic used to land in `rax` / `xmm0` and get copied to the variable's
+register; now it is computed in the target register, partial results in
+free scratch registers. Inner loops' locals no longer hold registers across
+the outer loop, and constant stores to list elements are one instruction.
+
+| Benchmark | C | native before → after |
+|---|---:|---:|
+| arrays | 641 ms | 1,125 → 922 |
+| sieve | 1,109 ms | 1,188 → 1,141 |
+| mandelbrot | 1,047 ms | 1,234 → 1,156-1,188 |
+| nbody | 438 ms | 688 → 625-641 |
+| interpreter (16×) | 563 ms | 1,047 → 1,047 |
+
+nbody's inner loop went from 75 to 54 instructions. What's left there is
+gcc unrolling a fixed 5-body array; arrays' is gcc vectorizing two doubles
+at a time.
