@@ -1173,6 +1173,27 @@ as the prologue would, then `gen_block` on the callee's body with
 `g->inl_fn` / `inl_end` / `inl_tt` set. `gen_return` there goes to
 `gen_inline_return`: the value into `rax` / `xmm0`, the temporaries made
 since the body began released, and a jump to the end label.
+**Field pairs.** While a loop is in its fast form, `gen_block` asks
+`pair_plan` which statements start a pair: only blocks of plain assignments
+and `x = e` lines (`plain_reads`: no calls but `sqrt`) are tried, each
+statement with the next through `gen_pair(..., false)`, and then a pair is
+dropped while one of its 16-byte loads (`ploads`) overlaps an element field
+the block stores on its own, or that a pair stores from another offset (the
+load would wait for the store instead of taking its value). Two assignments to fields of the same
+versioned element 8 bytes apart (`pfield`), with the same operator, whose
+values `pair_ok` accepts, become one statement: `pair_into` computes lane 0
+from the first value and lane 1 from the second in xmm0-5 (neighbouring
+fields with one `movupd`, two variables with `movapd`/`movsd` then
+`unpcklpd`/`movhpd`, one variable in both lanes, constant pairs `VC<n>` or
+`VP<n>`, unary minus, `sqrt`, `+ - * /`), then one `movupd` store (after an
+`op` with the old pair for `op=`). The second value may not read a field at
+the first target's offset. Two `x = e` lines making immutable float
+variables, the first in a register, pair the same way when the first value
+reads a field pair; the first variable's register is left holding both
+(`ptags`), and `ptag_reg` / `pair_operand` use that register as an operand
+until the block ends. In `gen_for`, `checked_outside` skips a versioned
+list's null, length and sharing checks when an enclosing fast loop over the
+same list (writing it if this one does) has the same end (`same_bound`).
 Two peepholes live in `emit`: a register-to-register `movsd` becomes
 `movapd` (no dependency on the destination's old value), and `cvtsi2sd`
 is preceded by `xorps` on its destination. `push_slot` appends inline when

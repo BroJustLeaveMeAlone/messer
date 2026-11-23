@@ -5,6 +5,15 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native field pairs (decision 141): in a versioned loop, two statements in
+  a row that change neighbouring float fields the same way (`p.vx -= ...`,
+  `p.vy -= ...`), or make two float variables from neighbouring fields, run
+  as one SSE2 statement with the same results bit for bit. A loop nested in
+  another over the same list with the same end reuses the outer loop's list
+  checks. nbody 10× run: ~595 → ~515 ms (hand C 438). Fixed: the C backend
+  failed to compile `[S(...) for i in a..b]` when the list is stored as
+  struct-of-arrays. New test `native_field_pairs.msr`.
+
 - Native inlining (decision 140): a small plain function called inside a
   loop (number, bool or no result; plain statements; numbers or borrowed
   locals) has its body generated in place of the call, its locals in the

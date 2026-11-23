@@ -1206,7 +1206,10 @@ storing with a text key (`d[k] = v`, `d[w] = (d.get(w) ?? 0) + 1`) takes a
 short path for the usual case, about as fast as the C backend.
 A small function called inside a loop (a plain function with a number,
 bool or no result and plain statements) has its body put in place of the
-call.
+call. In such a loop, two lines in a row that change neighbouring float
+fields the same way (`p.vx -= dx * m` then `p.vy -= dy * m`) run as one
+instruction, with the same results; a loop nested in another over the same
+list, with the same end, doesn't check the list again.
 The C backend stays the default.
 
 ---

@@ -2833,7 +2833,7 @@ static void gen_for(Gen *g, Stmt *s) {
     Stmt *push = s->as.for_.body.len == 1 ? s->as.for_.body.items[0] : NULL;
     bool fill = s->as.for_.synthetic && !step && !s->as.for_.inclusive && push && push->kind == ST_COMP_PUSH &&
                 !push->as.push.key && push->as.push.target->type->kind == TY_LIST &&
-                !type_is_managed(push->as.push.target->type->elem);
+                !type_is_managed(push->as.push.target->type->elem) && !is_soa(g, push->as.push.target->type);
     if (fill) {
         Type *lt = push->as.push.target->type;
         const char *L = ctype(g, lt), *r = local_name(g, push->as.push.target);

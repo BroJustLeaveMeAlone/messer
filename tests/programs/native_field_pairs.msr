@@ -1,0 +1,104 @@
+# Neighbouring float fields changed together (the native backend pairs them),
+# variables made together from field pairs, and loops nested over the same
+# list that reuse the outer loop's checks.
+import math
+
+struct V:
+    x: float
+    y: float
+    z: float
+    m: float
+
+fn pull(var vs: list[V], dt: float):
+    n = len(vs)
+    for i in 0..n:
+        for j in (i + 1)..n:
+            dx = vs[i].x - vs[j].x
+            dy = vs[i].y - vs[j].y
+            d2 = dx * dx + dy * dy + 1.0
+            mag = dt / (d2 * math.sqrt(d2))
+            vs[i].z -= dx * mag
+            vs[i].m -= dy * mag
+            vs[j].z += dx * mag * 0.5
+            vs[j].m += dy * mag * 0.5
+    for i in 0..n:
+        vs[i].x += dt * vs[i].z
+        vs[i].y += dt * vs[i].m
+
+# every kind of operand: constants (equal and not), negation, sqrt, division,
+# the same variable in both lanes, two variables, fields of the same element
+fn shapes(var vs: list[V], a: float, b: float):
+    for i in 0..len(vs):
+        vs[i].x = -vs[i].z * 2.0 + a
+        vs[i].y = -vs[i].m * 3.0 + b
+        vs[i].z *= 1.5
+        vs[i].m *= 0.25
+        vs[i].x /= a
+        vs[i].y /= a
+        vs[i].z = math.sqrt(vs[i].z * vs[i].z + 1.0)
+        vs[i].m = math.sqrt(vs[i].m * vs[i].m + 2.0)
+
+# the second statement reads the field the first one sets: not paired
+fn chain(var vs: list[V]):
+    for i in 0..len(vs):
+        vs[i].x = vs[i].y + 1.0
+        vs[i].y = vs[i].x * 2.0
+        vs[i].y += vs[i].x
+        vs[i].z += vs[i].y
+
+# i == j: both lanes may be the same element
+fn self_pairs(var vs: list[V]):
+    n = len(vs)
+    for i in 0..n:
+        for j in i..n:
+            ex = vs[j].x - vs[i].y
+            ey = vs[j].y - vs[i].z
+            vs[i].x += ex * 0.5
+            vs[i].y += ey * 0.5
+            vs[j].y -= ey
+            vs[j].z -= ex
+
+# the inner loop's end differs from the outer one's, or only the inner one writes
+fn bounds(var vs: list[V], k: int) -> float:
+    n = len(vs)
+    var s = 0.0
+    for i in 0..n:
+        for j in 0..k:
+            s += vs[j].x
+    for i in 0..n:
+        s += vs[i].m
+        for j in 0..n:
+            vs[j].m += 0.125
+    return s
+
+fn total(vs: list[V]) -> float:
+    var t = 0.0
+    for v in vs:
+        t += v.x * 1.0 + v.y * 10.0 + v.z * 100.0 + v.m * 1000.0
+    return t
+
+var vs = [V(float(i) * 0.75, float(i * i) * 0.5 - 3.0, 0.125 * float(i), -0.5) for i in 0..7]
+for _ in 0..200:
+    pull(vs, 0.01)
+print("{total(vs):.6}")
+shapes(vs, 1.25, -2.0)
+print("{total(vs):.6}")
+chain(vs)
+print("{total(vs):.6}")
+self_pairs(vs)
+print("{total(vs):.6}")
+print("{bounds(vs, 3):.6}", "{total(vs):.6}")
+var one = [V(1.0, 2.0, 3.0, 4.0)]
+self_pairs(one)
+shapes(one, 2.0, 3.0)
+print("{total(one):.6}")
+var empty: list[V] = []
+pull(empty, 0.5)
+print(len(empty))
+# expect: -2017.483796
+# expect: 10768.639906
+# expect: 11454.518304
+# expect: -925.686472
+# expect: 52.065161 5199.313528
+# expect: 2292.327061
+# expect: 0

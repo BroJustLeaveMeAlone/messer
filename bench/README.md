@@ -368,3 +368,22 @@ What's left is gcc handling the x and y parts of a body in one instruction
 (~510 instructions per `advance` against ~700 here); both run at about two
 instructions per cycle. The other benchmarks didn't change: tiny's hot
 functions are methods or return text, which this first inliner leaves alone.
+
+### Field pairs (decision 141)
+
+Two statements in a row that change neighbouring float fields the same way
+(`bs[i].vx -= dx * mj` then `bs[i].vy -= dy * mj`) now run as one SSE2
+statement, and `dx`, `dy` made from `bs[i].x - bs[j].x` and the `y` line are
+computed together and kept together. The inner `j` loop, nested in the `i`
+loop over the same list with the same end, also stopped repeating the list's
+checks once per `i`. The inner loop went from 54 to 49 instructions.
+A first version made particles 3.5× slower (156 → 547 ms): it stores `vy`
+alone and then loaded `vx` and `vy` as one 16-byte pair, and a load that
+overlaps a smaller store still on its way to the cache waits for it. Pairs
+whose loads overlap a field stored on its own in the same block are now
+left as two statements; particles is unchanged and the rest within noise.
+
+| nbody (10×) | before | after |
+|---|---:|---:|
+| hand C | 438 ms | 438 ms |
+| native | ~595 ms | ~515 ms |

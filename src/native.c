@@ -156,6 +156,7 @@ typedef struct {
     Vec(const char *) externs;
     Vec(uint64_t) floats;
     Vec(uint64_t) vcs; /* packed constants: both halves the same */
+    Vec(uint64_t) vps; /* packed constants with two halves, low then high, two words each */
     /* inlining: the calls whose callee's body goes in their place (chosen by
        the scan), and while one is generated, its function, end label and the
        temporaries' mark when it began */
@@ -6458,6 +6459,344 @@ static void vec_stmts(N *g, Stmt *s, bool flt) {
         emit(g, "movupd %s, xmm0", fast_mem(g, v, 0));
     }
 }
+
+/* ------------------------------------------------------------------ */
+/* Field pairs: in a versioned loop, two statements in a row that do the */
+/* same thing to neighbouring float fields of an element (p.vx then     */
+/* p.vy), or that make two float variables the same way, are done as one */
+/* SSE2 statement: lane 0 is the first statement and lane 1 the second.  */
+/* Each lane does exactly its own statement's operations in the same    */
+/* order, so the results are the same bits. Their operands are pairs    */
+/* too: neighbouring fields (one load), two variables, one variable or  */
+/* constant used by both. After two variables are made together, the   */
+/* first one's register also holds the second in its upper half, so a   */
+/* later pair of the two reads it as it is.                             */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    Local *lo, *hi;
+} PTag;
+static Vec(PTag) ptags; /* variables made together, for the block being generated */
+static Vec(int) ploads; /* while a pair is checked: the offsets of its 16-byte field loads */
+
+static bool f64t(const Type *t) { return is_flt(t) && !is_f32(t); }
+
+/* A number constant (int or float) as a double's bits */
+static bool pconst(Expr *e, uint64_t *bits) {
+    double f;
+    int64_t c;
+    if (lit_flt(e, &f)) {
+    } else if (is_intlike(e->type) && lit_int(e, &c)) {
+        f = (double)c;
+    } else {
+        return false;
+    }
+    memcpy(bits, &f, 8);
+    return true;
+}
+
+/* A float field of xs[i] in a versioned loop: its entry, with its offset in *disp. */
+static VList *pfield(N *g, Expr *e, int *disp) {
+    if (!is_field(e) || !f64t(e->type)) return NULL;
+    return fast_place(g, e, disp);
+}
+
+/* A float variable in a home of its own. */
+static Home *pvar(N *g, Expr *e) {
+    if (e->kind != EX_NAME || e->as.name.ref != REF_LOCAL || !f64t(e->type)) return NULL;
+    Home *h = home_of(g, e->as.name.local);
+    return h && h->isf && !h->ptr && !h->bits && !h->mk ? h : NULL;
+}
+
+/* The register holding the variables a and b (made together), or NULL. */
+static const char *ptag_reg(N *g, Expr *a, Expr *b) {
+    if (a->kind != EX_NAME || b->kind != EX_NAME || a->as.name.ref != REF_LOCAL || b->as.name.ref != REF_LOCAL) return NULL;
+    for (int i = 0; i < ptags.len; i++)
+        if (ptags.items[i].lo == a->as.name.local && ptags.items[i].hi == b->as.name.local) return home_op(g, home_of(g, a->as.name.local));
+    return NULL;
+}
+
+/* A pair usable as it is as the second operand of a packed operation: a
+   register made by a pair, or a constant (16-aligned). NULL: neither. */
+static const char *pair_operand(N *g, Expr *a, Expr *b) {
+    const char *r = ptag_reg(g, a, b);
+    if (r) return r;
+    uint64_t x, y;
+    if (!pconst(a, &x) || !pconst(b, &y)) return NULL;
+    if (x == y) return F(g, "[rel VC%d]", vconst(g, x));
+    for (int i = 0; i + 1 < g->vps.len; i += 2)
+        if (g->vps.items[i] == x && g->vps.items[i + 1] == y) return F(g, "[rel VP%d]", i / 2);
+    vec_push(&g->vps, x);
+    vec_push(&g->vps, y);
+    return F(g, "[rel VP%d]", g->vps.len / 2 - 1);
+}
+
+/* Can (a, b) be computed into xmm<d> (using xmm<d>..xmm5)? The second lane
+   must not read a field at offset hz (which the first statement sets). */
+static bool pair_ok(N *g, Expr *a, Expr *b, int d, int hz) {
+    if (d > 5) return false;
+    uint64_t x, y;
+    if (pconst(a, &x) && pconst(b, &y)) return true;
+    if (!f64t(a->type) || !f64t(b->type)) return false;
+    if (ptag_reg(g, a, b)) return true;
+    int da, db;
+    VList *va = pfield(g, a, &da), *vb = pfield(g, b, &db);
+    if (va || vb) {
+        if (!va || va != vb || db != da + 8 || db == hz) return false;
+        vec_push(&ploads, da);
+        return true;
+    }
+    Home *ha = pvar(g, a), *hb = pvar(g, b);
+    if (ha || hb) return ha && hb;
+    if (a->kind != b->kind) return false;
+    switch (a->kind) {
+    case EX_UNARY:
+        return a->as.unary.op == TOK_MINUS && b->as.unary.op == TOK_MINUS && pair_ok(g, a->as.unary.operand, b->as.unary.operand, d, hz);
+    case EX_CALL:
+        return is_sqrt_call(a) && is_sqrt_call(b) && pair_ok(g, a->as.call.args.items[0].value, b->as.call.args.items[0].value, d, hz);
+    case EX_BINARY: {
+        TokenKind o = a->as.binary.op;
+        if (o != b->as.binary.op || !ftree_ins(o) || !f64t(a->as.binary.operand_type) || !f64t(b->as.binary.operand_type)) return false;
+        return pair_ok(g, a->as.binary.left, b->as.binary.left, d, hz) && pair_ok(g, a->as.binary.right, b->as.binary.right, d + 1, hz);
+    }
+    default:
+        return false;
+    }
+}
+
+static void pair_into(N *g, Expr *a, Expr *b, int d) {
+    const char *op = pair_operand(g, a, b);
+    if (op) {
+        emit(g, "movapd xmm%d, %s", d, op);
+        return;
+    }
+    int da;
+    VList *va = pfield(g, a, &da);
+    if (va) {
+        emit(g, "movupd xmm%d, %s", d, fast_mem(g, va, da));
+        return;
+    }
+    Home *ha = pvar(g, a);
+    if (ha) {
+        Home *hb = pvar(g, b);
+        emit(g, ha->reg >= 0 ? "movapd xmm%d, %s" : "movsd xmm%d, %s", d, home_op(g, ha));
+        if (ha == hb || hb->reg >= 0) emit(g, "unpcklpd xmm%d, %s", d, ha == hb ? F(g, "xmm%d", d) : home_op(g, hb));
+        else emit(g, "movhpd xmm%d, %s", d, home_op(g, hb));
+        return;
+    }
+    switch (a->kind) {
+    case EX_UNARY:
+        pair_into(g, a->as.unary.operand, b->as.unary.operand, d);
+        emit(g, "xorpd xmm%d, [rel NEG2]", d);
+        return;
+    case EX_CALL:
+        pair_into(g, a->as.call.args.items[0].value, b->as.call.args.items[0].value, d);
+        emit(g, "sqrtpd xmm%d, xmm%d", d, d);
+        return;
+    case EX_BINARY: {
+        TokenKind o = a->as.binary.op;
+        Expr *al = a->as.binary.left, *ar = a->as.binary.right, *bl = b->as.binary.left, *br = b->as.binary.right;
+        if ((o == TOK_PLUS || o == TOK_STAR) && pair_operand(g, al, bl) && !pair_operand(g, ar, br)) { /* x + y == y + x, bit for bit */
+            Expr *t = al;
+            al = ar;
+            ar = t;
+            t = bl;
+            bl = br;
+            br = t;
+        }
+        pair_into(g, al, bl, d);
+        const char *rop = pair_operand(g, ar, br);
+        if (rop) {
+            emit(g, "%s xmm%d, %s", vins(o, true), d, rop);
+        } else {
+            pair_into(g, ar, br, d + 1);
+            emit(g, "%s xmm%d, xmm%d", vins(o, true), d, d + 1);
+        }
+        return;
+    }
+    default:
+        return;
+    }
+}
+
+/* x = v making a new variable: x, with v in *v. */
+static Local *pnew(Stmt *s, Expr **v) {
+    if (s->kind == ST_LET) {
+        *v = s->as.let.init;
+        return s->as.let.local;
+    }
+    if (s->kind == ST_ASSIGN && s->as.assign.declares && s->as.assign.op == TOK_EQ) {
+        *v = s->as.assign.value;
+        return s->as.assign.declares;
+    }
+    return NULL;
+}
+
+/* s1 and s2 done together, if they can be (go: generate them; else only
+   check, leaving the offsets of the 16-byte loads in ploads). */
+static bool gen_pair(N *g, Stmt *s1, Stmt *s2, bool go) {
+    ploads.len = 0;
+    if (s1->except || s2->except) return false;
+    Expr *v1, *v2;
+    Local *l1 = pnew(s1, &v1), *l2 = pnew(s2, &v2);
+    if (l1 && l2) { /* two new variables: worth it when a field pair is loaded */
+        if (!v1 || !v2 || l1->is_var || l2->is_var || !f64t(l1->type) || !f64t(l2->type)) return false;
+        Home *h1 = home_of(g, l1), *h2 = home_of(g, l2);
+        if (!h1 || !h2 || h1->reg < 0 || !h1->isf || h1->ptr || h1->bits || h1->mk || !h2->isf || h2->ptr || h2->bits || h2->mk)
+            return false;
+        if (v1->kind != EX_BINARY || mentions(v2, l1) || !pair_ok(g, v1, v2, 0, -1)) return false;
+        int da;
+        if (!pfield(g, v1->as.binary.left, &da) && !pfield(g, v1->as.binary.right, &da)) return false;
+        if (!go) return true;
+        pair_into(g, v1, v2, 0);
+        emit(g, "movapd %s, xmm0", home_op(g, h1));
+        if (h2->reg >= 0) {
+            emit(g, "movapd %s, xmm0", home_op(g, h2));
+            emit(g, "unpckhpd %s, %s", home_op(g, h2), home_op(g, h2));
+        } else {
+            emit(g, "movhpd %s, xmm0", home_op(g, h2));
+        }
+        PTag t = {l1, l2};
+        vec_push(&ptags, t);
+        return true;
+    }
+    if (s1->kind != ST_ASSIGN || s2->kind != ST_ASSIGN || s1->as.assign.declares || s2->as.assign.declares) return false;
+    TokenKind o = s1->as.assign.op;
+    if (o != s2->as.assign.op) return false;
+    v1 = s1->as.assign.value;
+    v2 = s2->as.assign.value;
+    int d1, d2;
+    VList *f1 = pfield(g, s1->as.assign.target, &d1), *f2 = pfield(g, s2->as.assign.target, &d2);
+    if (!f1 || f1 != f2 || d2 != d1 + 8) return false;
+    if (o == TOK_EQ) {
+        if (!pair_ok(g, v1, v2, 0, d1)) return false;
+        if (!go) return true;
+        pair_into(g, v1, v2, 0);
+    } else {
+        TokenKind c = compound_op(o);
+        Type *ot1 = s1->as.assign.operand_type, *ot2 = s2->as.assign.operand_type;
+        if (!ftree_ins(c) || (ot1 && !f64t(ot1)) || (ot2 && !f64t(ot2)) || !pair_ok(g, v1, v2, 1, d1)) return false;
+        vec_push(&ploads, d1);
+        if (!go) return true;
+        emit(g, "movupd xmm0, %s", fast_mem(g, f1, d1));
+        const char *op = pair_operand(g, v1, v2);
+        if (op) {
+            emit(g, "%s xmm0, %s", vins(c, true), op);
+        } else {
+            pair_into(g, v1, v2, 1);
+            emit(g, "%s xmm0, xmm1", vins(c, true));
+        }
+    }
+    emit(g, "movupd %s, xmm0", fast_mem(g, f1, d1));
+    return true;
+}
+
+/* Reads only: no calls but sqrt (nothing that could store into an element). */
+static bool plain_reads(Expr *e) {
+    switch (e->kind) {
+    case EX_INT:
+    case EX_FLOAT:
+    case EX_BOOL:
+    case EX_NAME: return true;
+    case EX_UNARY: return plain_reads(e->as.unary.operand);
+    case EX_BINARY: return plain_reads(e->as.binary.left) && plain_reads(e->as.binary.right);
+    case EX_FIELD: return !e->as.field.variant_of && plain_reads(e->as.field.object);
+    case EX_INDEX: return plain_reads(e->as.index.object) && plain_reads(e->as.index.index);
+    case EX_CALL: return is_sqrt_call(e) && plain_reads(e->as.call.args.items[0].value);
+    default: return false;
+    }
+}
+
+typedef struct {
+    int lo, hi; /* element bytes [lo, hi) */
+    bool wide;  /* by a pair's 16-byte store */
+} PSpan;
+
+/* Which statements of a block start a pair (NULL: none). A 16-byte load
+   that overlaps a field stored on its own (or by a pair at another offset)
+   can't take the value from the store and waits for it to reach the cache,
+   costing far more than the pair saves; so a pair whose loads overlap any
+   such store in the block (in this pass or the next) is left as two
+   statements. Only blocks of plain assignments are paired. */
+static bool *pair_plan(N *g, Block *b) {
+    int n = b->len;
+    for (int k = 0; k < n; k++) {
+        Stmt *s = b->items[k];
+        if (s->except) return NULL;
+        if (s->kind == ST_LET) {
+            if (!s->as.let.init || !plain_reads(s->as.let.init)) return NULL;
+        } else if (s->kind != ST_ASSIGN || !plain_reads(s->as.assign.value) || !plain_reads(s->as.assign.target)) {
+            return NULL;
+        }
+    }
+    bool *pair = arena_alloc(g->arena, (size_t)n + 1), any = false;
+    memset(pair, 0, (size_t)n + 1);
+    for (int k = 0; k + 1 < n; k++)
+        if (gen_pair(g, b->items[k], b->items[k + 1], false)) {
+            pair[k] = any = true;
+            k++;
+        }
+    if (!any) return NULL;
+    Vec(PSpan) st = {0};
+    for (bool changed = true; changed;) {
+        changed = false;
+        st.len = 0;
+        for (int k = 0; k < n; k++) {
+            Stmt *s = b->items[k];
+            int d;
+            if (s->kind != ST_ASSIGN || !is_scalar(s->as.assign.target->type) || !fast_place(g, s->as.assign.target, &d)) {
+                if (pair[k]) k++;
+                continue;
+            }
+            PSpan sp = {d, d + (pair[k] ? 16 : elem_size(elem_kind(s->as.assign.target->type))), pair[k]};
+            vec_push(&st, sp);
+            if (pair[k]) k++;
+        }
+        for (int k = 0; k + 1 < n; k++) {
+            if (!pair[k]) continue;
+            gen_pair(g, b->items[k], b->items[k + 1], false);
+            bool bad = false;
+            for (int i = 0; i < ploads.len && !bad; i++)
+                for (int j = 0; j < st.len && !bad; j++) {
+                    int a = ploads.items[i];
+                    PSpan sp = st.items[j];
+                    bad = sp.lo < a + 16 && a < sp.hi && !(sp.wide && sp.lo == a);
+                }
+            if (bad) {
+                pair[k] = false;
+                changed = true;
+            }
+            k++;
+        }
+    }
+    vec_free(&st);
+    return pair;
+}
+
+/* Same immutable variable (or the same number)? */
+static bool same_bound(Expr *a, Expr *b) {
+    int64_t x, y;
+    if (lit_int(a, &x) && lit_int(b, &y)) return x == y;
+    return a->kind == EX_NAME && b->kind == EX_NAME && a->as.name.ref == REF_LOCAL && b->as.name.ref == REF_LOCAL &&
+           a->as.name.local == b->as.name.local && !a->as.name.local->is_var;
+}
+
+/* A loop inside the fast form of another loop over the same list, with the
+   same end: the outer loop's checks already hold here (the list isn't
+   replaced, resized or shared in the outer loop's body, so it is still there,
+   still long enough, and still unshared if the outer loop checked that). */
+static bool checked_outside(N *g, Stmt *s, VList *v) {
+    for (int i = 0; i < fast_on.len; i++) {
+        VList *o = fast_on.items[i];
+        Stmt *ol = o->loop;
+        if (o->list != v->list || (v->written && !o->written)) continue;
+        if (!ol->as.for_.inclusive && s->as.for_.inclusive) continue;
+        if (same_bound(ol->as.for_.hi, s->as.for_.hi)) return true;
+    }
+    (void)g;
+    return false;
+}
+
 static void gen_for(N *g, Stmt *s) {
     if (s->as.for_.iter_kind == FOR_TXT) {
         gen_for_txt(g, s);
@@ -6540,14 +6879,16 @@ static void gen_for(N *g, Stmt *s) {
         for (int k = 0; k < nv; k++) {
             home_addr(g, home_of(g, vl[k]->list), "rax");
             emit(g, "mov rax, qword [rax]");
-            emit(g, "test rax, rax");
-            emit(g, "jz L%d", slow);
-            emit(g, "mov rdx, %s", home_op(g, hi));
-            emit(g, "cmp rdx, qword [rax+8]");
-            emit(g, "j%s L%d", incl ? "ge" : "g", slow);
-            if (vl[k]->written) {
-                emit(g, "cmp qword [rax], 1");
-                emit(g, "jne L%d", slow);
+            if (!checked_outside(g, s, vl[k])) {
+                emit(g, "test rax, rax");
+                emit(g, "jz L%d", slow);
+                emit(g, "mov rdx, %s", home_op(g, hi));
+                emit(g, "cmp rdx, qword [rax+8]");
+                emit(g, "j%s L%d", incl ? "ge" : "g", slow);
+                if (vl[k]->written) {
+                    emit(g, "cmp qword [rax], 1");
+                    emit(g, "jne L%d", slow);
+                }
             }
             int sz = elem_size(elem_kind(vl[k]->list->type->elem)); /* &xs[a] */
             emit(g, "mov rdx, %s", home_op(g, v));
@@ -7265,8 +7606,16 @@ static void run_defers(N *g, int from, bool keep) {
 
 /* A block: its statements, then (falling off its end) its deferred blocks. */
 static void gen_block(N *g, Block *b) {
-    int mark = g->defers.len;
-    for (int i = 0; i < b->len && !g->why; i++) gen_stmt(g, b->items[i]);
+    int mark = g->defers.len, pmark = ptags.len;
+    bool *pair = fast_on.len && b->len > 1 ? pair_plan(g, b) : NULL;
+    for (int i = 0; i < b->len && !g->why; i++) {
+        if (pair && pair[i] && gen_pair(g, b->items[i], b->items[i + 1], true)) {
+            i++;
+            continue;
+        }
+        gen_stmt(g, b->items[i]);
+    }
+    ptags.len = pmark; /* a block's variables (and their pairs) end with it */
     run_defers(g, mark, false);
     g->defers.len = mark;
 }
@@ -8635,6 +8984,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     sb_puts(&a, "NEGMASK: dq 0x8000000000000000, 0\nABSMASK: dq 0x7fffffffffffffff, 0\n");
     sb_puts(&a, "NEG2: dq 0x8000000000000000, 0x8000000000000000\n");
     for (int i = 0; i < g->vcs.len; i++) sb_printf(&a, "VC%d: dq 0x%016llx, 0x%016llx\n", i, (unsigned long long)g->vcs.items[i], (unsigned long long)g->vcs.items[i]);
+    for (int i = 0; i + 1 < g->vps.len; i += 2) sb_printf(&a, "VP%d: dq 0x%016llx, 0x%016llx\n", i / 2, (unsigned long long)g->vps.items[i], (unsigned long long)g->vps.items[i + 1]);
     for (int i = 0; i < g->floats.len; i++) sb_printf(&a, "F%d: dq 0x%016llx\n", i, (unsigned long long)g->floats.items[i]);
     for (int i = 0; i < g->tslits.len; i++) { /* txt literals: {ptr, len, buf = NULL} */
         int k = g->tslits.items[i];
