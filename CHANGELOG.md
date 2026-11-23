@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native loop entries (decision 142): an inner loop over the same list as
+  its outer loop, starting at `i + c`, takes its first element's address
+  from the outer element's; loops ending at an unchanging local compare with
+  it in place; an empty loop skips straight past, and each loop's
+  rarely-run ordinary form moves to the end of the function. nbody 32M
+  steps: ~2,050 → ~1,910 ms (hand C ~1,750).
 - Native field pairs (decision 141): in a versioned loop, two statements in
   a row that change neighbouring float fields the same way (`p.vx -= ...`,
   `p.vy -= ...`), or make two float variables from neighbouring fields, run

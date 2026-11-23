@@ -1,0 +1,99 @@
+# Loops nested over one list that start at the outer index (or past it):
+# the native backend takes the inner start from the outer element's address,
+# compares with an unchanging end in place, and keeps the ordinary loop out
+# of the way. Empty, inclusive, breaking and negative-start loops included.
+
+struct P:
+    a: int
+    b: int
+
+fn pairs(var ps: list[P]) -> int:
+    n = len(ps)
+    var t = 0
+    for i in 0..n:
+        for j in (i + 1)..n:
+            ps[j].b += ps[i].a * (j - i)
+            t += ps[i].a + ps[j].a
+    return t
+
+fn from_same(var ps: list[P]) -> int:
+    n = len(ps)
+    var t = 0
+    for i in 0..n:
+        for j in i..n:
+            ps[i].b += 1
+            t += ps[j].a * ps[i].a
+    return t
+
+fn skip_two(ps: list[P]) -> int:
+    n = len(ps)
+    var t = 0
+    for i in 0..n:
+        for j in (2 + i)..n:
+            t += ps[j].a - ps[i].a
+    return t
+
+fn with_break(ps: list[P]) -> int:
+    n = len(ps)
+    var t = 0
+    for i in 0..n:
+        for j in (i + 1)..n:
+            if ps[j].a > 30:
+                break
+            t += ps[j].a
+        t += 1000
+    return t
+
+fn inclusive(ps: list[P]) -> int:
+    last = len(ps) - 1
+    var t = 0
+    for i in 0..=last:
+        for j in (i + 1)..=last:
+            t += ps[i].a * ps[j].a
+    return t
+
+fn moving_end(ps: list[P]) -> int:
+    var n = len(ps)
+    var t = 0
+    for i in 0..n:
+        t += ps[i].a
+        n = 2
+    return t
+
+fn negative_start(ps: list[P], lo: int) -> int:
+    var t = 0
+    for i in lo..len(ps):
+        if i >= 0:
+            t += ps[i].a
+        else:
+            t -= 1
+    return t
+
+var ps = [P(k * 7 % 11 + 3 * k, 0) for k in 0..9]
+print(pairs(ps))
+var s = 0
+for p in ps:
+    s += p.b
+print(s)
+print(from_same(ps))
+print(ps[0].b, ps[8].b)
+print(skip_two(ps))
+print(with_break(ps))
+print(inclusive(ps))
+print(moving_end(ps))
+print(negative_start(ps, -3))
+var one = [P(5, 0)]
+print(pairs(one), skip_two(one), inclusive(one))
+var none_left: list[P] = []
+print(pairs(none_left), from_same(none_left), with_break(none_left))
+# expect: 1208
+# expect: 1143
+# expect: 12993
+# expect: 9 423
+# expect: 339
+# expect: 9786
+# expect: 9808
+# expect: 151
+# expect: 148
+# expect: 0 0 0
+# expect: 0 0 0

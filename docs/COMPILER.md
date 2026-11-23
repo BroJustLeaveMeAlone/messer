@@ -1194,6 +1194,17 @@ reads a field pair; the first variable's register is left holding both
 until the block ends. In `gen_for`, `checked_outside` skips a versioned
 list's null, length and sharing checks when an enclosing fast loop over the
 same list (writing it if this one does) has the same end (`same_bound`).
+**Loop entries.** When such a loop starts at `x + c` or `x` (`starts_after`:
+`x` the index of an enclosing fast loop over the same list, `c` a literal
+>= 0), its element address is `lea` from the outer loop's element address
+plus `c` elements, with no load of the list; a start that is a literal >= 0
+or such an `x + c` skips the `< 0` test, and a literal start's address is a
+constant offset. A range whose end is an immutable local of the index's type
+(`hi_local`) compares with that local's home instead of a copy (no home is
+made for the end). An empty versioned loop jumps straight to its `done`
+label, and the ordinary (slow) form, everything from its label to its end,
+is cut from `g->body` and appended to `g->cold` with a `jmp` back to `done`
+(`slow_to_cold`), so the fast form falls through on its way out.
 Two peepholes live in `emit`: a register-to-register `movsd` becomes
 `movapd` (no dependency on the destination's old value), and `cvtsi2sd`
 is preceded by `xorps` on its destination. `push_slot` appends inline when

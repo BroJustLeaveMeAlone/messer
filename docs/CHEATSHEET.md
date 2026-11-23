@@ -1209,7 +1209,10 @@ bool or no result and plain statements) has its body put in place of the
 call. In such a loop, two lines in a row that change neighbouring float
 fields the same way (`p.vx -= dx * m` then `p.vy -= dy * m`) run as one
 instruction, with the same results; a loop nested in another over the same
-list, with the same end, doesn't check the list again.
+list, with the same end, doesn't check the list again, and if it starts at
+the outer index (`for j in (i + 1)..n`) it finds its first element from the
+outer one. Writing the end as an unchanging variable (`n = len(xs)`, then
+`for i in 0..n`) lets the loop compare with it directly.
 The C backend stays the default.
 
 ---

@@ -604,6 +604,15 @@ static void use(N *g, const void *key, double times) {
     if (h >= g->homes.items && h < g->homes.items + g->homes.len) vec_push(&g->touched, (int)(h - g->homes.items));
 }
 
+/* for i in a..n with n a local that never changes, of i's type: the loop
+   compares with n's own home instead of a copy of it */
+static Local *hi_local(Stmt *s) {
+    Expr *h = s->as.for_.hi;
+    if (s->as.for_.iter_kind != FOR_RANGE || h->kind != EX_NAME || h->as.name.ref != REF_LOCAL) return NULL;
+    Local *l = h->as.name.local;
+    return l && !l->is_var && l->type == s->as.for_.local->type ? l : NULL;
+}
+
 static const char *home_op(N *g, Home *h) {
     if (h->reg >= 0) return h->isf ? F(g, "xmm%d", 6 + h->reg) : IREG[h->reg];
     return F(g, "qword [rbp-%d]", h->off);
@@ -6797,6 +6806,44 @@ static bool checked_outside(N *g, Stmt *s, VList *v) {
     return false;
 }
 
+/* A versioned loop's ordinary form (the code from cut on) moves after the
+   function's code, where it rarely runs, and jumps back to done when it
+   ends: the fast form doesn't jump over it on its way out. */
+static void slow_to_cold(N *g, size_t cut, int done) {
+    sb_putn(&g->cold, g->body.data + cut, g->body.len - cut);
+    sb_printf(&g->cold, "    jmp L%d\n", done);
+    g->body.len = cut;
+    g->body.data[cut] = '\0';
+    put_label(g, done);
+}
+
+/* A loop starting at x + c (c a literal >= 0, or just x) where x is the
+   index of an enclosing loop's fast form over v's list: the start can't be
+   negative there, and its element is c elements past the outer one, whose
+   address the outer loop already keeps. *o: that outer list, *c: c. */
+static bool starts_after(Stmt *s, VList *v, VList **o, int64_t *c) {
+    Expr *lo = s->as.for_.lo, *x = lo;
+    *c = 0;
+    if (lo->kind == EX_BINARY && lo->as.binary.op == TOK_PLUS) {
+        Expr *a = lo->as.binary.left, *b = lo->as.binary.right;
+        if (lit_int(b, c)) x = a;
+        else if (lit_int(a, c)) x = b;
+        else return false;
+        if (*c < 0 || *c > (1 << 20)) return false;
+    }
+    if (x->kind != EX_NAME || x->as.name.ref != REF_LOCAL) return false;
+    for (int i = 0; i < fast_on.len; i++) {
+        VList *f = fast_on.items[i];
+        Stmt *ol = f->loop;
+        if (ol->kind == ST_FOR && ol->as.for_.local == x->as.name.local && !x->as.name.local->is_var &&
+            !ol->as.for_.step && (!v || f->list == v->list)) {
+            *o = f;
+            return true;
+        }
+    }
+    return false;
+}
+
 static void gen_for(N *g, Stmt *s) {
     if (s->as.for_.iter_kind == FOR_TXT) {
         gen_for_txt(g, s);
@@ -6811,10 +6858,10 @@ static void gen_for(N *g, Stmt *s) {
         unsupported(g, s->line, "ranges of %s", l->type->name);
         return;
     }
-    Home *v = home_of(g, l), *hi = home_of(g, &s->as.for_.hi);
+    Home *v = home_of(g, l), *hi = hi_local(s) ? home_of(g, hi_local(s)) : home_of(g, &s->as.for_.hi);
     Home *step = s->as.for_.step ? home_of(g, &s->as.for_.step) : NULL;
     store(g, v, s->as.for_.lo);
-    store(g, hi, s->as.for_.hi);
+    if (!hi_local(s)) store(g, hi, s->as.for_.hi);
     if (step) store(g, step, s->as.for_.step);
     bool incl = s->as.for_.inclusive;
     /* [x for i in a..b]: room for b - a elements made once; when x is a
@@ -6867,30 +6914,57 @@ static void gen_for(N *g, Stmt *s) {
        check fails (or the loop is empty), the ordinary loop below runs */
     VList *vl[16];
     int nv = 0, done = -1;
+    size_t cut = 0; /* where the ordinary loop's code starts: it goes after the function's code */
     for (int k = 0; !step && k < g->vls.len && nv < 16; k++)
         if (g->vls.items[k]->loop == s) vl[nv++] = g->vls.items[k];
     if (nv) {
         int slow = new_label(g);
         done = new_label(g);
         cmp_homes(g, v, hi);
-        emit(g, "j%s L%d", incl ? "g" : "ge", slow);
-        emit(g, "cmp %s, 0", home_op(g, v));
-        emit(g, "jl L%d", slow);
+        emit(g, "j%s L%d", incl ? "g" : "ge", done); /* empty: nothing to run */
+        VList *ov;
+        int64_t c, lo0;
+        if (!(lit_int(s->as.for_.lo, &lo0) && lo0 >= 0) && !starts_after(s, NULL, &ov, &c)) {
+            emit(g, "cmp %s, 0", home_op(g, v));
+            emit(g, "jl L%d", slow);
+        }
         for (int k = 0; k < nv; k++) {
+            bool inside = checked_outside(g, s, vl[k]);
+            int sz = elem_size(elem_kind(vl[k]->list->type->elem));
+            if (inside && starts_after(s, vl[k], &ov, &c)) { /* &xs[i + c]: from the outer loop's &xs[i] */
+                const char *op = home_op(g, home_of(g, ov)), *me = home_op(g, home_of(g, vl[k]));
+                if (is_mem(op) || is_mem(me)) {
+                    emit(g, "mov rax, %s", op);
+                    if (c) emit(g, "add rax, %lld", (long long)(c * sz));
+                    emit(g, "mov %s, rax", me);
+                } else {
+                    emit(g, "lea %s, [%s+%lld]", me, op, (long long)(c * sz));
+                }
+                continue;
+            }
             home_addr(g, home_of(g, vl[k]->list), "rax");
             emit(g, "mov rax, qword [rax]");
-            if (!checked_outside(g, s, vl[k])) {
+            if (!inside) {
                 emit(g, "test rax, rax");
                 emit(g, "jz L%d", slow);
-                emit(g, "mov rdx, %s", home_op(g, hi));
-                emit(g, "cmp rdx, qword [rax+8]");
+                const char *hop = home_op(g, hi);
+                if (is_mem(hop)) {
+                    emit(g, "mov rdx, %s", hop);
+                    hop = "rdx";
+                }
+                emit(g, "cmp %s, qword [rax+8]", hop);
                 emit(g, "j%s L%d", incl ? "ge" : "g", slow);
                 if (vl[k]->written) {
                     emit(g, "cmp qword [rax], 1");
                     emit(g, "jne L%d", slow);
                 }
             }
-            int sz = elem_size(elem_kind(vl[k]->list->type->elem)); /* &xs[a] */
+            /* &xs[a] */
+            if (lit_int(s->as.for_.lo, &lo0) && lo0 >= 0 && lo0 * sz < (1 << 30)) {
+                emit(g, "lea rax, [rax+%lld]", (long long)(lo0 * sz + 32));
+                emit(g, "mov %s, rax", home_op(g, home_of(g, vl[k])));
+                continue;
+            }
             emit(g, "mov rdx, %s", home_op(g, v));
             if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
                 emit(g, "lea rax, [rax+rdx*%d+32]", sz);
@@ -6933,7 +7007,7 @@ static void gen_for(N *g, Stmt *s) {
         emit(g, "j%s L%d", incl ? "le" : "l", ftop);
         put_label(g, fend);
         fast_on.len = mark;
-        emit(g, "jmp L%d", done);
+        cut = g->body.len; /* the fast form falls through to done */
         put_label(g, slow);
     }
     int top = new_label(g), cont = new_label(g), cond = new_label(g), end = new_label(g);
@@ -6947,7 +7021,7 @@ static void gen_for(N *g, Stmt *s) {
         cmp_homes(g, v, hi);
         emit(g, "jl L%d", top);
         put_label(g, end);
-        if (nv) put_label(g, done);
+        if (nv) slow_to_cold(g, cut, done);
         return;
     }
     /* general form: stops cleanly at the type's limits instead of overflowing */
@@ -6986,7 +7060,7 @@ static void gen_for(N *g, Stmt *s) {
     emit(g, "jo L%d", end);
     emit(g, "jmp L%d", cond);
     put_label(g, end);
-    if (nv) put_label(g, done);
+    if (nv) slow_to_cold(g, cut, done);
 }
 
 /* return: every live temporary of the enclosing statements is released (a
@@ -8308,7 +8382,7 @@ static void scan_stmt_in(N *g, Stmt *s) {
         if (s->as.for_.iter_kind == FOR_RANGE) {
             Type *t = s->as.for_.local->type;
             add_home(g, s->as.for_.local, t);
-            add_home(g, &s->as.for_.hi, t);
+            if (!hi_local(s)) add_home(g, &s->as.for_.hi, t);
             if (s->as.for_.step) add_home(g, &s->as.for_.step, t);
             scan_expr(g, s->as.for_.lo);
             scan_expr(g, s->as.for_.hi);
@@ -8335,7 +8409,8 @@ static void scan_stmt_in(N *g, Stmt *s) {
         if (s->as.for_.iter_kind == FOR_RANGE) plan_versions(g, s);
         use(g, s->as.for_.local, 2);
         if (s->as.for_.index) use(g, s->as.for_.index, 2);
-        use(g, &s->as.for_.hi, 1);
+        if (hi_local(s)) use(g, hi_local(s), 2);
+        else use(g, &s->as.for_.hi, 1);
         use(g, &s->as.for_.step, 2);
         scan_body(g, s, &s->as.for_.body);
         break;

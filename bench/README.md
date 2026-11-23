@@ -263,9 +263,9 @@ What did it:
   aligned (arrays swung ~8% with where the code landed); float and int
   operations with no calls compute the right side first, saving two moves
   (mandelbrot).
-- **nbody:** gcc gets a global array of exactly 5 bodies and unrolls it;
-  the C backend's loop matches it. Native's gap is register allocation
-  over a real IR.
+- **nbody:** the C backend's loop matches gcc's. Native's gap is register
+  allocation over a real IR. (A later check, decision 142, found gcc gains
+  nothing from knowing there are 5 bodies: a runtime count ran as fast.)
 
 ### Native: computing into registers (decision 135)
 
@@ -387,3 +387,33 @@ left as two statements; particles is unchanged and the rest within noise.
 |---|---:|---:|
 | hand C | 438 ms | 438 ms |
 | native | ~595 ms | ~515 ms |
+
+### Loop entries (decision 142)
+
+Where the rest of nbody's gap was, found by splicing gcc's code into
+Messer's binary (32M steps, each figure the mean of four code offsets,
+since single builds swung up to 5% with where the code landed):
+
+| Variant | time |
+|---|---:|
+| hand C (fixed 5 bodies, or a runtime count: the same) | ~1,750 ms |
+| Messer with gcc's whole `advance` spliced in | ~1,800 ms |
+| Messer with gcc's inner loop only | ~1,950 ms |
+| Messer before | ~2,050 ms |
+
+So it was the ~90 extra instructions per step around the inner loop, not
+the loop itself. Now an inner loop starting at `i + 1` over the outer
+loop's list gets its address from the outer element's (one `lea`), a loop
+ending at `n` compares with `n`'s register, an empty loop jumps straight
+out, and each loop's ordinary form (run only when a check fails) sits at
+the end of the function instead of being jumped over. Tried and dropped,
+both within noise or worse: keeping the outer body's x, y, z and mass in
+registers across the inner loop (2% slower alone), and evaluating
+`dx*dx + dy*dy + dz*dz` left to right.
+
+| nbody (32M steps) | before | after |
+|---|---:|---:|
+| hand C | ~1,750 ms | ~1,750 ms |
+| native | ~2,050 ms | ~1,910 ms |
+
+The other benchmarks are unchanged within the timer tick.
