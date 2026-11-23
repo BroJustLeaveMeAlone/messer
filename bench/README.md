@@ -448,3 +448,22 @@ copies are gcc's `movddup`, which SSE2 doesn't have.
 | nbody, 8M steps (hand C 438) | 469 ms | 453 ms |
 
 The other benchmarks are unchanged within the timer tick.
+
+### Broadcasts in one instruction (decision 144)
+
+After decision 143 the inner loop differed from gcc's only in gcc's two
+`movddup`s, each of which Messer did as `movapd` + `unpcklpd`. SSE2's
+`pshufd` copies and shuffles in one instruction, so the two broadcasts and
+the `movapd` + `unpckhpd` that takes `dy` out of the `dx, dy` pair are now
+one instruction each (42 → 39 in the loop body; gcc's is 40, since it does
+`dy` the long way). 32M steps, mean of four code offsets, two rounds of five
+runs each:
+
+| | before | after |
+|---|---:|---:|
+| nbody, 32M steps (hand C ~1,750) | 1,832 / 1,856 ms | 1,813 / 1,821 ms |
+
+About 1%; only nbody's code changed among the benchmarks. What is left of
+the gap is not in instruction count: the loop now issues fewer instructions
+than gcc's. gcc knows the five bodies at compile time and keeps them in a
+global array.

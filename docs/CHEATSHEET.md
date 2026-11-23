@@ -1216,6 +1216,8 @@ outer one. Writing the end as an unchanging variable (`n = len(xs)`, then
 A float variable read for the last time lends its register: `mj = m * mag`
 reuses `mag`'s, and `p.vz -= dz * mj` multiplies in `mj`'s, so short-lived
 temporaries like these cost no copies. The results are the same bits.
+Spreading one float across both halves of a pair (`dx * mj, dy * mj`) or
+taking the second half of a pair out is one instruction, not two.
 The C backend stays the default.
 
 ---

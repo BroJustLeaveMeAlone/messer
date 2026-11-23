@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native broadcasts in one instruction (decision 144): a float in a register
+  spread across both lanes of a pair, or a pair's second half taken out into
+  its own register, is one `pshufd` instead of a copy and an unpack (SSE2 has
+  no `movddup`). nbody's inner loop went from 42 to 39 instructions; nbody 32M
+  steps: ~1,830 → ~1,815 ms (hand C ~1,750). Only nbody's code changed among
+  the benchmarks.
 - Native floats worked on in place (decision 143): a float variable read
   for the last time lends its register to the variable made from it
   (`mj = m * mag`) or has the arithmetic done in it (`p.vz -= dz * mj`,

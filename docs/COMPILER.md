@@ -1224,6 +1224,13 @@ with a destination) unless that register is shared through `co`.
 parameters' homes when each is a number of the parameter's type or a local
 passed to a `var` parameter. `cmp_end` compares a range's index with a
 constant end that fits in 32 bits as an immediate.
+**Broadcasts.** SSE2 has no `movddup`, so a float in a register spread across
+both lanes (`vec_into` on a name, `pair_to` with the same variable on both
+sides) is `pshufd d, s, 0x44`: copy and broadcast in one instruction instead
+of `movapd` + `unpcklpd`. `gen_pair` takes the second variable out of the pair
+with `pshufd d, x, 0xEE` instead of `movapd` + `unpckhpd`. These are
+integer-domain shuffles on float data; on the i7-10700 the bypass costs less
+than the instruction saved.
 Two peepholes live in `emit`: a register-to-register `movsd` becomes
 `movapd` (no dependency on the destination's old value), and `cvtsi2sd`
 is preceded by `xorps` on its destination. `push_slot` appends inline when

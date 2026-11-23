@@ -6417,9 +6417,12 @@ static void vec_into(N *g, Expr *e, bool flt, int d) {
     if (e->kind == EX_NAME) {
         const char *op = home_op(g, home_of(g, e->as.name.local));
         if (flt) {
-            if (!strncmp(op, "xmm", 3)) emit(g, "movapd xmm%d, %s", d, op);
-            else emit(g, "movsd xmm%d, %s", d, op);
-            emit(g, "unpcklpd xmm%d, xmm%d", d, d);
+            if (!strncmp(op, "xmm", 3)) { /* copy and broadcast in one (SSE2 has no movddup) */
+                emit(g, "pshufd xmm%d, %s, 0x44", d, op);
+            } else {
+                emit(g, "movsd xmm%d, %s", d, op);
+                emit(g, "unpcklpd xmm%d, xmm%d", d, d);
+            }
         } else {
             emit(g, "movq xmm%d, %s", d, op);
             emit(g, "punpcklqdq xmm%d, xmm%d", d, d);
@@ -6658,6 +6661,10 @@ static void pair_to(N *g, Expr *a, Expr *b, int d, const char *dst) {
     Home *ha = pvar(g, a);
     if (ha) {
         Home *hb = pvar(g, b);
+        if (ha == hb && ha->reg >= 0) { /* broadcast: copy and shuffle in one */
+            emit(g, "pshufd %s, %s, 0x44", R, home_op(g, ha));
+            return;
+        }
         emit(g, ha->reg >= 0 ? "movapd %s, %s" : "movsd %s, %s", R, home_op(g, ha));
         if (ha == hb || hb->reg >= 0) emit(g, "unpcklpd %s, %s", R, ha == hb ? R : home_op(g, hb));
         else emit(g, "movhpd %s, %s", R, home_op(g, hb));
@@ -6735,8 +6742,7 @@ static bool gen_pair(N *g, Stmt *s1, Stmt *s2, bool go) {
         pair_to(g, v1, v2, 0, h1->co ? NULL : x);
         if (h1->co) emit(g, "movapd %s, xmm0", home_op(g, h1));
         if (h2->reg >= 0) {
-            emit(g, "movapd %s, %s", home_op(g, h2), x);
-            emit(g, "unpckhpd %s, %s", home_op(g, h2), home_op(g, h2));
+            emit(g, "pshufd %s, %s, 0xEE", home_op(g, h2), x); /* the high half, copied down */
         } else {
             emit(g, "movhpd %s, %s", home_op(g, h2), x);
         }
