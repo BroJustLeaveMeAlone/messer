@@ -467,3 +467,25 @@ About 1%; only nbody's code changed among the benchmarks. What is left of
 the gap is not in instruction count: the loop now issues fewer instructions
 than gcc's. gcc knows the five bodies at compile time and keeps them in a
 global array.
+
+### A wider inliner (decision 145)
+
+tiny's hot calls were methods, functions that can fail, and functions
+returning its `Value` enum, none of which decision 140's inliner took. A
+per-instruction profile put their call overhead (setup, register saves,
+restores) at 3-5% of the run. Now the inliner takes methods called on
+`self`, failing bodies (`raise` and `try`) and counted results. tiny 16×
+workload, mean of four code offsets, two rounds:
+
+| build | time |
+|---|---:|
+| before | 1,008 / 1,012 ms |
+| only `lookup` inlined | 984 / 992 ms |
+| all of decision 145 | 988 / 1,000 ms |
+
+Inlining `lookup` (every variable read) is the gain. Taking `truthy`,
+`index` and `kind` as well came out within the noise, so the wider rules
+stay for programs that call such helpers in loops. Calls in a `raise`
+message are left out: they only run on failure. What tiny still pays for
+is `eval`'s own entry: seven saved registers, two float registers and
+sixteen cleared slots per call, whichever arm runs. Hand C is 563 ms.

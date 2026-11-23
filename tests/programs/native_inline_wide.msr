@@ -1,0 +1,128 @@
+# Inlining methods on self, functions that can fail, counted results,
+# matches on parameters, and returns that make temporaries: each called in
+# and out of loops, failing and not, with the error caught and passed up.
+
+enum Val:
+    Num(v: float)
+    Str(s: txt)
+    Items(xs: list[txt])
+    Nil
+
+fn truthy(v: Val) -> bool:
+    match v:
+        Num(x): return x != 0.0
+        Str(s): return s != ""
+        Items(xs): return len(xs) > 0
+        Nil: return false
+
+fn kind(v: Val) -> txt:
+    match v:
+        Num: return "a number"
+        Str: return "text"
+        Items: return "a list"
+        Nil: return "nil"
+
+fn show(v: Val) -> txt:
+    match v:
+        Num(x): return "num {x}"
+        Str(s): return "str {s}"
+        Items(xs): return "items {xs}"
+        Nil: return "nil"
+
+fn half(n: int) -> int!:
+    if n % 2 != 0:
+        raise "{n} is odd"
+    return n // 2
+
+fn quarter(n: int) -> int!:
+    h = try half(n)
+    return try half(h)
+
+fn eighth(n: int) -> int!:
+    q = try quarter(n)
+    return try half(q)
+
+fn pick(n: int) -> Val:
+    match n % 4:
+        0: return Val.Num(float(n))
+        1: return Val.Str("s" + txt(n))
+        2: return Val.Items(["a", txt(n)])
+        _: return Val.Nil
+
+struct Env:
+    names: dict[txt, Val]
+    tries: int = 0
+
+    fn lookup(name: txt) -> Val!:
+        v = names.get(name)
+        if v:
+            return v
+        raise "'{name}' is not defined"
+
+    fn describe(name: txt) -> txt!:
+        v = try lookup(name)
+        return "{name}: {kind(v)}, {show(v)}, truthy {truthy(v)}"
+
+    fn count(var tally: int) -> int!:
+        tries += 1
+        tally += 1
+        return tally
+
+fn main() -> !:
+    var env = Env({"a": Val.Num(2.5), "b": Val.Str("bee" + "!"), "c": Val.Items(["x"]), "z": Val.Num(0.0)})
+    for name in ["a", "b", "c", "z", "q"]:
+        d = env.describe(name) except e:
+            print("error: {e}")
+            continue
+        print(d)
+    var tally = 0
+    var odd = 0
+    for i in 0..12:
+        q = quarter(i) except e:
+            odd += 1
+            continue
+        tally += q
+        n = try env.count(tally)
+        tally = n
+    print(tally, odd, env.tries)
+    var ts = 0
+    for i in 0..9:
+        v = pick(i)
+        if truthy(v):
+            ts += 1
+        print(i, kind(v), show(v))
+    print(ts)
+    print(show(pick(6)), truthy(Val.Str("")), truthy(Val.Items([])))
+    var sum8 = 0
+    var bad: list[txt] = []
+    for i in 0..20:
+        x = eighth(i) except e:
+            if len(bad) < 3:
+                bad.append("{e}")
+            continue
+        sum8 += x
+    print(sum8, bad)
+    r = quarter(6) except e:
+        print("caught: {e}")
+        return
+    print(r)
+
+# expect: a: a number, num 2.5, truthy true
+# expect: b: text, str bee!, truthy true
+# expect: c: a list, items ["x"], truthy true
+# expect: z: a number, num 0.0, truthy false
+# expect: error: 'q' is not defined
+# expect: 6 9 3
+# expect: 0 a number num 0.0
+# expect: 1 text str s1
+# expect: 2 a list items ["a", "2"]
+# expect: 3 nil nil
+# expect: 4 a number num 4.0
+# expect: 5 text str s5
+# expect: 6 a list items ["a", "6"]
+# expect: 7 nil nil
+# expect: 8 a number num 8.0
+# expect: 6
+# expect: items ["a", "6"] false false
+# expect: 3 ["1 is odd", "1 is odd", "3 is odd"]
+# expect: caught: 3 is odd

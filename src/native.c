@@ -167,10 +167,12 @@ typedef struct {
     Vec(uint64_t) vps; /* packed constants with two halves, low then high, two words each */
     /* inlining: the calls whose callee's body goes in their place (chosen by
        the scan), and while one is generated, its function, end label and the
-       temporaries' mark when it began */
+       temporaries' mark when it began, and where a counted result goes */
     Vec(Expr *) inl;
     FnDecl *inl_fn;
     int inl_end, inl_tt;
+    TV inl_out;
+    int cold_calls; /* scanning a raise's message: its calls stay calls */
     Vec(Bytes) strs;
 
     /* the current function */
@@ -1276,7 +1278,7 @@ static TV gen_value_call(N *g, Expr *e);
 static TV gen_map(N *g, Expr *e);
 static TV gen_iface_call(N *g, Expr *e);
 static bool inl_marked(N *g, Expr *e);
-static void gen_inline(N *g, Expr *e, FnDecl *fn, Expr **args, Type **types, bool *var, int n);
+static void gen_inline(N *g, Expr *e, FnDecl *fn, Expr **args, Type **types, bool *var, int n, TV out);
 static void gen_inline_return(N *g, Stmt *s);
 
 /* (f() except e: fallback): the checker made it __exN = f() except e:
@@ -2875,6 +2877,17 @@ static bool is_place(Expr *e) {
 static void run_defers(N *g, int from, bool keep);
 static int fail_stub(N *g) {
     int l = new_label(g);
+    if (g->inl_fn) { /* in an inlined body: its temporaries, released and emptied (the caller's frame goes on),
+                        then its end, where the call's own check takes the error on */
+        sb_printf(&g->cold, "L%d:\n", l);
+        for (int k = g->tt - 1; k >= g->inl_tt; k--) {
+            if (!g->tlive.items[k]) continue;
+            if (mk_rc(g->tkind.items[k])) sb_printf(&g->cold, "    lea rcx, %s\n    call %s\n", temp_addr(g, k), release_name(g, g->tkind.items[k]));
+            for (int b = 0; b < mk_size(g->tkind.items[k]); b += 8) sb_printf(&g->cold, "    mov qword [rbp-TQ%d_%d+%d], 0\n", g->fn_id, k, b);
+        }
+        sb_printf(&g->cold, "    jmp L%d\n", g->inl_end);
+        return l;
+    }
     if (g->defers.len) { /* deferred blocks run on the way out: generated here, jumped over */
         int over = new_label(g);
         emit(g, "jmp L%d", over);
@@ -3061,8 +3074,19 @@ static TV gen_fn_call(N *g, Expr *e) {
         return none;
     }
     if (inl_marked(g, e) && !g->inl_fn) {
-        gen_inline(g, e, fn, args, types, var, n);
-        return none;
+        TV r = none; /* a counted result: where the body's return puts it, as a call's would */
+        if (mkind(ret_of(fn))) {
+            if (g->out_into == e) {
+                r = home_tv(g->out_home);
+                g->out_into = NULL;
+                g->out_used = true;
+            } else {
+                r = new_temp(g, mkind(ret_of(fn)));
+            }
+        }
+        gen_inline(g, e, fn, args, types, var, n, r);
+        if (can_fail(fn)) fail_check(g, e); /* the body ends as a call returns: failing or not */
+        return r;
     }
     const char *sym = fn_symbol(g, fn);
     bool *sink = NULL; /* own.c: kept parameters take their argument over */
@@ -7176,6 +7200,13 @@ static void release_all_for_return(N *g) {
     emit(g, "movsd xmm0, qword [rbp-%d]", g->save_off - 8);
 }
 
+/* The address of the caller's result in reg: the slot the caller passed, or
+   in an inlined body the call's own result. */
+static void out_addr(N *g, const char *reg) {
+    if (g->inl_fn) tv_addr(g, g->inl_out, reg);
+    else emit(g, "mov %s, qword [rbp-%d]", reg, g->out_off);
+}
+
 /* return E.V(a, b) with no calls in a or b (so nothing can fail half way):
    the fields go straight into the caller's result, which is empty, instead
    of into a temporary that's then copied there and emptied. Words the
@@ -7202,12 +7233,12 @@ static bool return_variant(N *g, Expr *v, int mk) {
     ElemVal *ev = arena_alloc(g->arena, sizeof(ElemVal) * (size_t)(nf + 1));
     for (int f = 0; f < nf && !g->why; f++) ev[f] = elem_value(g, xs[f], fl->items[f].type);
     if (g->why) return true;
-    emit(g, "mov rax, qword [rbp-%d]", g->out_off);
+    out_addr(g, "rax");
     emit(g, "mov qword [rax], %d", var);
     for (int w = 1; w < words; w++)
         if (!full[w]) emit(g, "mov qword [rax+%d], 0", 8 * w);
     for (int f = nf - 1; f >= 0; f--) { /* last first: the temporaries the values took come back in order */
-        if (f < nf - 1) emit(g, "mov rax, qword [rbp-%d]", g->out_off);
+        if (f < nf - 1) out_addr(g, "rax");
         put_elem_at(g, &ev[f], sts.items[id].voff[var][f]);
     }
     return true;
@@ -8079,34 +8110,40 @@ static void plan_while(N *g, Stmt *s) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Inlining: a small plain function called in a loop has its body     */
-/* generated in place of the call. The arguments are passed as for a   */
-/* call (pass_args), then moved into the callee's homes as its prologue */
-/* would, and the body runs with those homes in the caller's frame (the */
-/* scan walks it at the call, so its locals get registers there). A     */
-/* return computes its value into rax / xmm0 and jumps to the end. Only */
-/* bodies that need nothing of a function of their own: no defer,       */
-/* errors, lambdas, regions or stack areas, locals that are numbers or  */
-/* borrowed, and returned values that make no temporaries.             */
+/* Inlining: a small function called in a loop (or a smaller one        */
+/* anywhere) has its body generated in place of the call. The arguments */
+/* are passed as for a call (pass_args), then moved into the callee's   */
+/* homes as its prologue would, and the body runs with those homes in   */
+/* the caller's frame (the scan walks it at the call, so its locals get */
+/* registers there). A method called on self from a method of the same  */
+/* struct uses the caller's self. A return computes a number into rax / */
+/* xmm0, or gives a counted value to the call's result (inl_out), and   */
+/* jumps to the end; a raise, or a try that fails, releases the body's  */
+/* temporaries and jumps there too with the error set, and the call     */
+/* site's own check (fail_check) goes on as after a call. Only bodies   */
+/* that need nothing of a function of their own: no defer, except,      */
+/* lambdas, regions or stack areas, locals that are numbers or borrowed,*/
+/* matches that make no copy of their subject. Calls in a raise's       */
+/* message are never inlined (they run only on failure).               */
 /* ------------------------------------------------------------------ */
 
 #define INLINE_MAX_STMTS 40
+#define INLINE_MAX_COLD 12
 static void scan_block(N *g, Block *b);
 
 static bool inl_expr_ok(Expr *e) {
     if (!e) return true;
     switch (e->kind) {
     case EX_LAMBDA:
-    case EX_TRY:
     case EX_COMP:
     case EX_SPAWN: return false;
+    case EX_TRY: return inl_expr_ok(e->as.try_.operand); /* a failure leaves the body as a raise does */
     case EX_UNARY: return inl_expr_ok(e->as.unary.operand);
     case EX_BINARY: return inl_expr_ok(e->as.binary.left) && inl_expr_ok(e->as.binary.right);
     case EX_COND: return inl_expr_ok(e->as.cond.cond) && inl_expr_ok(e->as.cond.then) && inl_expr_ok(e->as.cond.els);
     case EX_CALL:
         if (e->as.call.kind == CALL_VALUE && !inl_expr_ok(e->as.call.callee)) return false;
-        if (e->as.call.fn && can_fail(e->as.call.fn)) return false;
-        if (!inl_expr_ok(e->as.call.receiver)) return false;
+        if (!inl_expr_ok(e->as.call.receiver)) return false; /* one that can fail is under try (except is refused) */
         for (int i = 0; i < e->as.call.args.len; i++)
             if (!inl_expr_ok(e->as.call.args.items[i].value)) return false;
         return true;
@@ -8132,24 +8169,6 @@ static bool inl_expr_ok(Expr *e) {
     }
 }
 
-/* A returned value that makes no temporaries: numbers and bools read from
-   variables and places, with operators on them. */
-static bool inl_plain(Expr *e) {
-    if (!e || !is_scalar(e->type)) return false;
-    switch (e->kind) {
-    case EX_INT:
-    case EX_FLOAT:
-    case EX_BOOL:
-    case EX_NAME: return true;
-    case EX_UNARY: return inl_plain(e->as.unary.operand);
-    case EX_BINARY: return is_scalar(e->as.binary.operand_type) && inl_plain(e->as.binary.left) && inl_plain(e->as.binary.right);
-    case EX_COND: return inl_plain(e->as.cond.cond) && inl_plain(e->as.cond.then) && inl_plain(e->as.cond.els);
-    case EX_FIELD:
-    case EX_INDEX: return is_place(e) && !has_call(e);
-    default: return false;
-    }
-}
-
 static bool inl_local_ok(Local *l) { return !l || is_scalar(l->type) || (mkind(l->type) && l->borrowed); }
 
 static bool inl_block_ok(Block *b, int *count);
@@ -8159,17 +8178,26 @@ static bool inl_stmt_ok(Stmt *s, int *count) {
     case ST_EXPR: return inl_expr_ok(s->as.expr.expr);
     case ST_LET: return inl_local_ok(s->as.let.local) && inl_expr_ok(s->as.let.init);
     case ST_ASSIGN: return inl_local_ok(s->as.assign.declares) && inl_expr_ok(s->as.assign.target) && inl_expr_ok(s->as.assign.value);
-    case ST_IF:
-        for (int i = 0; i < s->as.if_.conds.len; i++) {
-            if (i < s->as.if_.narrowed.len && s->as.if_.narrowed.items[i]) return false;
+    case ST_IF: /* a narrowed name (if p:) is bound by address or copied: it owns nothing */
+        for (int i = 0; i < s->as.if_.conds.len; i++)
             if (!inl_expr_ok(s->as.if_.conds.items[i]) || !inl_block_ok(&s->as.if_.blocks.items[i], count)) return false;
-        }
         return inl_block_ok(&s->as.if_.else_block, count);
     case ST_WHILE: return !s->region && inl_expr_ok(s->as.while_.cond) && inl_block_ok(&s->as.while_.body, count);
     case ST_FOR:
         return s->as.for_.iter_kind == FOR_RANGE && !s->region && inl_local_ok(s->as.for_.local) && inl_expr_ok(s->as.for_.lo) &&
                inl_expr_ok(s->as.for_.hi) && inl_expr_ok(s->as.for_.step) && inl_block_ok(&s->as.for_.body, count);
-    case ST_RETURN: return !s->as.ret.value || inl_plain(s->as.ret.value);
+    case ST_RETURN: return inl_expr_ok(s->as.ret.value); /* into rax / xmm0, or given to the call's result */
+    case ST_RAISE: return inl_expr_ok(s->as.raise.value); /* the error is set, then the body's end */
+    case ST_MATCH: { /* only a match that makes no copy of its subject (nothing of its own to release on a
+                        return from an arm): a number, or an enum parameter matched where it is */
+        Expr *subj = s->as.match.subject;
+        Local *pl = subj->kind == EX_NAME && subj->as.name.ref == REF_LOCAL ? subj->as.name.local : NULL;
+        bool no_copy = is_intlike(subj->type) || (is_enum(subj->type) && pl && pl->is_param && !pl->sink && !pl->is_var);
+        if (!no_copy || s->as.match.by_ref || !inl_expr_ok(subj)) return false;
+        for (int a = 0; a < s->as.match.arms.len; a++)
+            if (!inl_block_ok(&s->as.match.arms.items[a].body, count)) return false;
+        return true;
+    }
     case ST_BREAK:
     case ST_CONTINUE:
     case ST_PASS: return true;
@@ -8185,11 +8213,14 @@ static bool inl_block_ok(Block *b, int *count) {
 /* The function whose body can replace call e here, or NULL. */
 static FnDecl *inline_target(N *g, Expr *e) {
     FnDecl *fn = e->as.call.fn;
-    if (g->inl_fn || g->weight <= 1 || e->as.call.kind != CALL_FN || !fn || fn == g->fn || fn->is_extern || fn->is_lambda ||
-        fn->owner || fn->is_generic || can_fail(fn))
+    /* a method called on self from a method of the same struct: self is the caller's */
+    bool on_self = e->as.call.kind == CALL_METHOD && !e->as.call.receiver && fn && fn->owner && g->fn &&
+                   g->fn->owner == fn->owner && (!fn->is_mutating || g->fn->is_mutating);
+    if (g->inl_fn || g->cold_calls || (e->as.call.kind != CALL_FN && !on_self) || !fn || fn == g->fn || fn->is_extern || fn->is_lambda ||
+        (fn->owner && !on_self) || fn->is_generic)
         return NULL;
     Type *rt = ret_of(fn);
-    if (rt->kind != TY_VOID && !is_scalar(rt)) return NULL;
+    if (rt->kind != TY_VOID && !is_scalar(rt) && !(is_value(rt) && mkind(rt))) return NULL;
     if (e->as.call.args.len != fn->params.len) return NULL;
     for (int i = 0; i < g->inl.len; i++) /* one place per caller: its homes are its own */
         if (g->inl.items[i]->as.call.fn == fn) return NULL;
@@ -8201,6 +8232,7 @@ static FnDecl *inline_target(N *g, Expr *e) {
     }
     int count = 0;
     if (!inl_block_ok(&fn->body, &count)) return NULL;
+    if (g->weight <= 1 && count > INLINE_MAX_COLD) return NULL; /* outside loops: only the smallest */
     if (own_stack_layout(fn, stack_size) != 0) return NULL;
     return fn;
 }
@@ -8228,7 +8260,7 @@ static bool inl_marked(N *g, Expr *e) {
 
 /* The call e of fn, inlined: the arguments as for a call, into the callee's
    homes, then its body. A result is in rax / xmm0 at the end, as after a call. */
-static void gen_inline_body(N *g, FnDecl *fn);
+static void gen_inline_body(N *g, FnDecl *fn, TV out);
 
 /* Arguments that are numbers of the parameter's type, and variables passed
    to var parameters: each straight into its parameter's home. (Nothing an
@@ -8264,12 +8296,12 @@ static bool inline_args_direct(N *g, FnDecl *fn, Expr **args, Type **types, bool
     return true;
 }
 
-static void gen_inline(N *g, Expr *e, FnDecl *fn, Expr **args, Type **types, bool *var, int n) {
+static void gen_inline(N *g, Expr *e, FnDecl *fn, Expr **args, Type **types, bool *var, int n, TV out) {
     (void)e;
-    bool lends = true;
+    bool lends = !fn->is_mutating; /* as for a call: nothing of the caller's changes meanwhile */
     for (int i = 0; i < n; i++) lends &= !var[i];
     if (inline_args_direct(g, fn, args, types, var, n)) {
-        gen_inline_body(g, fn);
+        gen_inline_body(g, fn, out);
         return;
     }
     g->borrow_args = lends;
@@ -8288,12 +8320,15 @@ static void gen_inline(N *g, Expr *e, FnDecl *fn, Expr **args, Type **types, boo
             emit(g, "mov %s, rax", home_op(g, h));
         }
     }
-    gen_inline_body(g, fn);
+    gen_inline_body(g, fn, out);
 }
 
-static void gen_inline_body(N *g, FnDecl *fn) {
+/* (out is set only now: an argument may itself be an inlined call) */
+static void gen_inline_body(N *g, FnDecl *fn, TV out) {
     FnDecl *saved = g->inl_fn;
     int saved_end = g->inl_end, saved_tt = g->inl_tt;
+    TV saved_out = g->inl_out;
+    g->inl_out = out;
     Stmt *cur = g->cur;
     g->cur = NULL;
     g->inl_fn = fn;
@@ -8305,24 +8340,46 @@ static void gen_inline_body(N *g, FnDecl *fn) {
     g->inl_fn = saved;
     g->inl_end = saved_end;
     g->inl_tt = saved_tt;
+    g->inl_out = saved_out;
 }
 
 /* return inside an inlined body: the temporaries made since it began (an
    if's condition, say) are released, keeping the result, then the end. */
 static void gen_inline_return(N *g, Stmt *s) {
-    if (s->as.ret.value) gen_as(g, s->as.ret.value, ret_of(g->inl_fn));
-    bool any = false;
-    for (int k = g->inl_tt; k < g->tt; k++) any |= g->tlive.items[k] && mk_rc(g->tkind.items[k]);
-    if (any) {
-        emit(g, "mov qword [rbp-%d], rax", g->save_off);
-        emit(g, "movsd qword [rbp-%d], xmm0", g->save_off - 8);
-        for (int k = g->tt - 1; k >= g->inl_tt; k--) {
-            if (!g->tlive.items[k] || !mk_rc(g->tkind.items[k])) continue;
-            emit(g, "lea rcx, %s", temp_addr(g, k));
-            call_release(g, g->tkind.items[k]);
+    Expr *v = s->as.ret.value;
+    Type *rt = ret_of(g->inl_fn);
+    int mk = mkind(rt);
+    if (v && mk) { /* given to the call's result, which is empty */
+        if (!return_variant(g, v, mk)) {
+            TV r = gen_as_mk(g, v, mk);
+            own(g, r);
+            out_addr(g, "r11");
+            copy_to_r11(g, r);
+            moved(g, r);
         }
-        emit(g, "mov rax, qword [rbp-%d]", g->save_off);
-        emit(g, "movsd xmm0, qword [rbp-%d]", g->save_off - 8);
+    } else if (v) {
+        gen_as(g, v, rt);
+    }
+    bool any = false;
+    for (int k = g->inl_tt; k < g->tt; k++) any |= g->tlive.items[k];
+    if (any) { /* the caller's frame goes on: their slots are emptied too */
+        bool keep = v && !mk && any;
+        if (keep) {
+            emit(g, "mov qword [rbp-%d], rax", g->save_off);
+            emit(g, "movsd qword [rbp-%d], xmm0", g->save_off - 8);
+        }
+        for (int k = g->tt - 1; k >= g->inl_tt; k--) {
+            if (!g->tlive.items[k]) continue;
+            if (mk_rc(g->tkind.items[k])) {
+                emit(g, "lea rcx, %s", temp_addr(g, k));
+                call_release(g, g->tkind.items[k]);
+            }
+            empty_slot(g, k);
+        }
+        if (keep) {
+            emit(g, "mov rax, qword [rbp-%d]", g->save_off);
+            emit(g, "movsd xmm0, qword [rbp-%d]", g->save_off - 8);
+        }
     }
     emit(g, "jmp L%d", g->inl_end);
 }
@@ -8592,7 +8649,11 @@ static void scan_stmt_in(N *g, Stmt *s) {
         scan_body(g, s, &s->as.for_.body);
         break;
     case ST_RETURN: scan_expr(g, s->as.ret.value); break;
-    case ST_RAISE: scan_expr(g, s->as.raise.value); break;
+    case ST_RAISE: /* the message runs only on the way out with an error: nothing in it is inlined */
+        g->cold_calls++;
+        scan_expr(g, s->as.raise.value);
+        g->cold_calls--;
+        break;
     case ST_UNPACK:
         scan_expr(g, s->as.unpack.value);
         for (int i = 0; i < s->as.unpack.names.len; i++) {

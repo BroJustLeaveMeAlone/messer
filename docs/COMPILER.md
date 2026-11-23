@@ -1157,22 +1157,34 @@ a variable broadcast with `unpcklpd` / `punpcklqdq`) and moves `i` and the
 element homes on by two; the fast loop then does the odd last element.
 Every access is at index `i` and each lane runs the same operations in the
 same order, so the results equal the one-at-a-time loop's.
-**Inlining.** `scan_expr` asks `inline_target` about each call: a plain
-function (no owner, lambda, extern, generic or `!` result; void or a scalar
-result) called where the scan's weight says a loop, not already inlined in
-this caller, whose body passes `inl_block_ok` (at most `INLINE_MAX_STMTS`
-statements; no defer, raise, match, unsafe, arena, except, lambdas, `try`,
-comprehensions or spawn; only range `for` loops and no loop regions; locals
-that are scalars or borrowed; returns whose value is `inl_plain`) and that
-has no stack areas. The call goes on `g->inl`, the callee's parameters get
-homes (managed ones hold the caller's address), and its body is scanned in
-place, so its locals are weighed and get registers in the caller.
-`gen_fn_call` then calls `gen_inline`: `pass_args` as for a call, each
-argument register (or outgoing stack slot) moved into the parameter's home
-as the prologue would, then `gen_block` on the callee's body with
-`g->inl_fn` / `inl_end` / `inl_tt` set. `gen_return` there goes to
-`gen_inline_return`: the value into `rax` / `xmm0`, the temporaries made
-since the body began released, and a jump to the end label.
+**Inlining.** `scan_expr` asks `inline_target` about each call: a function
+(no lambda, extern or generic; a method only when called on self from a
+method of the same struct, and a mutating one only from a mutating one;
+void, a scalar or a value result; it may fail) not already inlined in this
+caller, not inside a raise's message (`g->cold_calls`), whose body passes
+`inl_block_ok` (at most `INLINE_MAX_STMTS` statements in a loop, by the
+scan's weight, and `INLINE_MAX_COLD` outside one; no defer, unsafe, arena,
+except, lambdas, comprehensions or spawn; only range `for` loops and no loop
+regions; locals that are scalars or borrowed; a match only on a number or
+on an enum parameter, which is matched where it is) and that has no stack
+areas. The call goes on `g->inl`, the callee's parameters get homes
+(managed ones hold the caller's address), and its body is scanned in place,
+so its locals are weighed and get registers in the caller. Self is keyed by
+`g->fn` throughout, so an inlined method reads the caller's self.
+`gen_fn_call` makes the call's result (a temporary, or `out_into`'s home)
+as for a call and calls `gen_inline`: `pass_args` as for a call (or
+`inline_args_direct`), each argument register (or outgoing stack slot)
+moved into the parameter's home as the prologue would, then
+`gen_inline_body` runs `gen_block` on the callee's body with `g->inl_fn` /
+`inl_end` / `inl_tt` / `inl_out` set (`inl_out` only once the arguments are
+done, since an argument can be an inlined call too). `gen_return` there goes
+to `gen_inline_return`: a number into `rax` / `xmm0`, or a counted value
+given to `inl_out` (`return_variant` and the others reach it through
+`out_addr`); the temporaries made since the body began are released and
+emptied (the caller's frame goes on), then a jump to the end label. In an
+inlined body `fail_stub` releases and empties those temporaries and jumps
+to the end label with the error still set; after the body `gen_fn_call`
+runs the same `fail_check` as after a call.
 **Field pairs.** While a loop is in its fast form, `gen_block` asks
 `pair_plan` which statements start a pair: only blocks of plain assignments
 and `x = e` lines (`plain_reads`: no calls but `sqrt`) are tried, each

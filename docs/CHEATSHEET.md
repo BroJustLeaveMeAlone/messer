@@ -1204,9 +1204,12 @@ region per iteration exactly as with the C backend (§20). The dict is one
 generic table for every key type (text and int keys are compared inline);
 storing with a text key (`d[k] = v`, `d[w] = (d.get(w) ?? 0) + 1`) takes a
 short path for the usual case, about as fast as the C backend.
-A small function called inside a loop (a plain function with a number,
-bool or no result and plain statements) has its body put in place of the
-call. In such a loop, two lines in a row that change neighbouring float
+A small function called inside a loop (or a very small one called
+anywhere) has its body put in place of the call. That includes methods
+called on `self` from the same struct, functions that can fail (`raise`
+and `try` inside work as usual), and ones that return text, lists or enums;
+not ones with `defer`, `except`, lambdas or locals that own text or lists.
+Calls inside a `raise` message stay calls. In a loop, two lines in a row that change neighbouring float
 fields the same way (`p.vx -= dx * m` then `p.vy -= dy * m`) run as one
 instruction, with the same results; a loop nested in another over the same
 list, with the same end, doesn't check the list again, and if it starts at

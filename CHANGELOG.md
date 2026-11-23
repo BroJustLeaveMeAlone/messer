@@ -5,6 +5,13 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native inliner widened (decision 145): methods called on `self` from the
+  same struct, functions that can fail (`raise` and `try` inside), and
+  functions returning text, lists or enums are inlined too; so are matches
+  on numbers or enum parameters, returned numbers that make temporaries, and
+  bodies of up to 12 statements outside loops. Calls in a `raise` message
+  stay calls. tiny 16x: ~1,010 → ~995 ms (inlining its name lookup). New
+  test `native_inline_wide.msr`.
 - Native broadcasts in one instruction (decision 144): a float in a register
   spread across both lanes of a pair, or a pair's second half taken out into
   its own register, is one `pshufd` instead of a copy and an unpack (SSE2 has
