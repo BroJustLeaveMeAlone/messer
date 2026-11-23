@@ -417,3 +417,34 @@ registers across the inner loop (2% slower alone), and evaluating
 | native | ~2,050 ms | ~1,910 ms |
 
 The other benchmarks are unchanged within the timer tick.
+
+### Floats in place (decision 143)
+
+A second look, after decision 142, put the rest of the gap back inside the
+inner loop. Each variant below changes Messer's own assembly by hand (32M
+steps, mean of four code offsets):
+
+| Variant | time |
+|---|---:|
+| Messer after decision 142 | ~1,910 ms |
+| per-step setup trimmed (argument copies, second list check) | ~1,880 ms |
+| trimmed, plus body `i`'s loads hoisted out of Messer's inner loop | ~1,930 ms |
+| trimmed, plus gcc's inner loop spliced in (its loads hoisted) | ~1,800 ms |
+| the same with gcc's loads left in the loop | ~1,790 ms |
+| trimmed, plus Messer's loop minus four copies (below) | ~1,820 ms |
+
+The loop is limited by how many instructions it issues, not by the divider,
+so each copy counts. gcc's body was 40 instructions against Messer's 46; the
+four that could go without SSE3 were copies made just before a variable's
+last use. Now a float variable read for the last time can lend its register:
+`mj = bs[j].mass * mag` is computed in `mag`'s register, `bs[i].vz -= dz * mj`
+multiplies in `mj`'s, and `bs[j].vz += dz * mi` adds and stores from `dz`'s.
+`dx, dy` made together go straight into `dx`'s register. The other two
+copies are gcc's `movddup`, which SSE2 doesn't have.
+
+| | before | after |
+|---|---:|---:|
+| nbody, 32M steps (hand C ~1,750) | ~1,910 ms | ~1,820 ms |
+| nbody, 8M steps (hand C 438) | 469 ms | 453 ms |
+
+The other benchmarks are unchanged within the timer tick.

@@ -78,7 +78,15 @@ typedef struct {
                   reference of its own (made on the spot, never released) */
     int first, last; /* live range in statement positions (the scan's order), widened over loops */
     int depth;       /* nesting of the statement that made it: it lives at least to that statement's end */
+    const Stmt *dies; /* the statement its live range ends with (its last reader, or a loop it lives through) */
+    const void *co;   /* a float made by x = v op y where v dies: it may share v's register */
 } Home;
+
+struct NCoal {
+    Stmt *s;
+    const void *x;
+    const void *v;
+};
 
 /* Managed values: txt, lists and structs (MK_STRUCT + the struct's number).
    They live in memory and are passed by address. */
@@ -232,6 +240,8 @@ typedef struct {
     int nkl;
     Expr *subst;          /* gen_int / gen_flt give subst_op for this node (d[k] = f(d.get(k) ?? x)) */
     const char *subst_op;
+    Stmt *cur;            /* the simple statement (x = e, var x = e) being generated, else NULL: floats that die in it can be worked on in place */
+    Vec(struct NCoal) coal; /* the scan: x = v op y, x a new float (Home.co if v dies there) */
 } N;
 
 /* ------------------------------------------------------------------ */
@@ -575,6 +585,8 @@ static bool lit_flt(Expr *e, double *v) {
 
 static bool fits32(int64_t v) { return v >= INT32_MIN && v <= INT32_MAX; }
 
+static bool f64t(const Type *t) { return is_flt(t) && !is_f32(t); }
+
 /* ------------------------------------------------------------------ */
 /* Where values live                                                   */
 /* ------------------------------------------------------------------ */
@@ -589,7 +601,7 @@ static Home *home_of(N *g, const void *key) {
 
 static void add_home(N *g, const void *key, Type *t) {
     if (!is_value(t) || home_of(g, key)) return;
-    Home h = {key, is_flt(t), mkind(t), false, 0, -1, 0, false, 0, 0, 0};
+    Home h = {key, is_flt(t), mkind(t), false, 0, -1, 0, false, 0, 0, 0, NULL, NULL};
     h.first = h.last = g->pos;
     h.depth = g->sdepth;
     vec_push(&g->homes, h);
@@ -2251,56 +2263,109 @@ static bool flt_tree(N *g, Expr *e, int d, bool *reads) {
     }
 }
 
-/* Compute such an expression e, which doesn't read xmm<d>, into xmm<d>. */
-static void flt_into(N *g, Expr *e, int d) {
+/* How many times e reads local l (99: can't tell). */
+static int reads_of(Expr *e, Local *l) {
+    if (!e) return 0;
+    switch (e->kind) {
+    case EX_NAME: return e->as.name.ref == REF_LOCAL && e->as.name.local == l;
+    case EX_INT:
+    case EX_FLOAT:
+    case EX_BOOL:
+    case EX_STRING:
+    case EX_NONE: return 0;
+    case EX_UNARY: return reads_of(e->as.unary.operand, l);
+    case EX_BINARY: return reads_of(e->as.binary.left, l) + reads_of(e->as.binary.right, l);
+    case EX_INDEX: return reads_of(e->as.index.object, l) + reads_of(e->as.index.index, l);
+    case EX_FIELD: return e->as.field.object ? reads_of(e->as.field.object, l) : 0;
+    case EX_CALL:
+        if (!is_sqrt_call(e)) return 99;
+        return reads_of(e->as.call.args.items[0].value, l);
+    default: return 99;
+    }
+}
+
+/* A float variable in a register that the statement being generated reads
+   only here and that dies with it: its register can be worked on in place.
+   Its number (as in xmm<n>), or -1. */
+static int dying_reg(N *g, Expr *e) {
+    Stmt *s = g->cur;
+    if (!s || e->kind != EX_NAME || e->as.name.ref != REF_LOCAL || !f64t(e->type) || (g->subst && e == g->subst)) return -1;
+    Local *l = e->as.name.local;
+    Home *h = home_of(g, l);
+    if (!h || h->reg < 0 || !h->isf || h->mk || h->ptr || h->bits || h->dies != s) return -1;
+    int n = s->kind == ST_LET ? reads_of(s->as.let.init, l) : reads_of(s->as.assign.target, l) + reads_of(s->as.assign.value, l);
+    return n == 1 ? 6 + h->reg : -1;
+}
+
+/* Compute such an expression e, which doesn't read xmm<d>, into xmm<d> or
+   into a dying variable's register (dying_reg) it reads: the register that
+   holds the result. */
+static void flt_into(N *g, Expr *e, int d);
+static int flt_some(N *g, Expr *e, int d) {
     if (is_intlike(e->type)) {
         int64_t v;
         if (lit_int(e, &v)) emit(g, "movsd xmm%d, %s", d, fconst(g, is_u64(e->type) ? (double)(uint64_t)v : (double)v));
         else emit(g, "cvtsi2sd xmm%d, %s", d, iop(g, e, false));
-        return;
+        return d;
     }
+    int dr = dying_reg(g, e);
+    if (dr >= 0) return dr;
     const char *op = fleaf(g, e);
     if (op) {
         emit(g, "movsd xmm%d, %s", d, op);
-        return;
+        return d;
     }
+    int x;
     switch (e->kind) {
     case EX_UNARY:
-        flt_into(g, e->as.unary.operand, d);
-        emit(g, "xorpd xmm%d, [rel NEGMASK]", d);
-        return;
+        x = flt_some(g, e->as.unary.operand, d);
+        emit(g, "xorpd xmm%d, [rel NEGMASK]", x);
+        return x;
     case EX_CALL: /* sqrt: copied in first, so it doesn't wait for xmm<d>'s old value */
-        flt_into(g, e->as.call.args.items[0].value, d);
-        emit(g, "sqrtsd xmm%d, xmm%d", d, d);
-        return;
+        x = flt_some(g, e->as.call.args.items[0].value, d);
+        emit(g, "sqrtsd xmm%d, xmm%d", x, x);
+        return x;
     case EX_BINARY: {
         TokenKind o = e->as.binary.op;
         Expr *l = e->as.binary.left, *r = e->as.binary.right;
+        if ((o == TOK_PLUS || o == TOK_STAR) && dying_reg(g, r) >= 0 && dying_reg(g, l) < 0) { /* the dying side works in place */
+            Expr *t = l;
+            l = r;
+            r = t;
+        }
         const char *ins = ftree_ins(o), *rop = fleaf(g, r), *lop = fleaf(g, l);
-        if (rop) {
-            flt_into(g, l, d);
-            emit(g, "%s xmm%d, %s", ins, d, rop);
-        } else if (lop && (o == TOK_PLUS || o == TOK_STAR)) { /* commutative: the simple side in place */
-            flt_into(g, r, d);
-            emit(g, "%s xmm%d, %s", ins, d, lop);
+        if (rop && dying_reg(g, r) < 0) {
+            x = flt_some(g, l, d);
+            emit(g, "%s xmm%d, %s", ins, x, rop);
+        } else if (lop && dying_reg(g, l) < 0 && (o == TOK_PLUS || o == TOK_STAR)) { /* commutative: the simple side in place */
+            x = flt_some(g, r, d);
+            emit(g, "%s xmm%d, %s", ins, x, lop);
+        } else if (rop) { /* r dies here (l does too, or isn't commutative with it): read where it is */
+            x = flt_some(g, l, d);
+            emit(g, "%s xmm%d, %s", ins, x, rop);
         } else if (g->fscratch < 4) { /* r in a scratch register, l in xmm<d> */
             int s = 2 + g->fscratch++;
-            flt_into(g, r, s);
-            flt_into(g, l, d);
+            int y = flt_some(g, r, s);
+            x = flt_some(g, l, d);
             g->fscratch--;
-            emit(g, "%s xmm%d, xmm%d", ins, d, s);
+            emit(g, "%s xmm%d, xmm%d", ins, x, y);
         } else {
             int t = push_tmp(g);
             flt_into(g, r, d);
             emit(g, "movsd %s, xmm%d", tmp_op(g, t), d);
-            flt_into(g, l, d);
-            emit(g, "%s xmm%d, %s", ins, d, tmp_op(g, t));
+            x = flt_some(g, l, d);
+            emit(g, "%s xmm%d, %s", ins, x, tmp_op(g, t));
             g->tmp--;
         }
-        return;
+        return x;
     }
-    default: return;
+    default: return d;
     }
+}
+
+static void flt_into(N *g, Expr *e, int d) {
+    int x = flt_some(g, e, d);
+    if (x != d) emit(g, "movapd xmm%d, xmm%d", d, x);
 }
 
 /* e into xmm<d> (d >= 6: a variable's register) if it is such an expression.
@@ -2332,9 +2397,9 @@ static bool flt_to(N *g, Expr *e, int d) {
             }
             if (g->fscratch < 4) {
                 int s = 2 + g->fscratch++;
-                flt_into(g, y, s);
+                int x = flt_some(g, y, s);
                 g->fscratch--;
-                emit(g, "%s xmm%d, xmm%d", ftree_ins(o), d, s);
+                emit(g, "%s xmm%d, xmm%d", ftree_ins(o), d, x);
                 return true;
             }
         }
@@ -5884,7 +5949,7 @@ static void gen_assign(N *g, Stmt *s) {
     if (store_taken(g, s->as.assign.declares, v)) return;
     int lfo = elem_kind(t->type) == EK_INT || elem_kind(t->type) == EK_U64 || elem_kind(t->type) == EK_FLOAT ? local_field_off(g, t) : 0;
     if (lfo) { /* p.x = v for a struct local: its slot works like a variable's */
-        Home f = {t, is_flt(t->type), MK_NONE, false, 0, -1, lfo, false, 0, 0, 0};
+        Home f = {t, is_flt(t->type), MK_NONE, false, 0, -1, lfo, false, 0, 0, 0, NULL, NULL};
         fake = f;
         h = &fake;
         goto scalar;
@@ -5920,7 +5985,7 @@ static void gen_assign(N *g, Stmt *s) {
                 int slot = push_tmp(g);
                 ahead = 1;
                 emit(g, is_flt(v->type) ? "movsd %s, xmm0" : "mov %s, rax", tmp_op(g, slot));
-                Home hx = {l, is_flt(v->type), MK_NONE, false, 0, -1, g->locals_top + 8 * slot, false, 0, 0, 0};
+                Home hx = {l, is_flt(v->type), MK_NONE, false, 0, -1, g->locals_top + 8 * slot, false, 0, 0, 0, NULL, NULL};
                 g->extra[g->nextra++] = hx;
                 v = nm;
             }
@@ -5948,6 +6013,9 @@ static void gen_assign(N *g, Stmt *s) {
                 case 4: emit(g, "mov dword %s, %d", mem, (int)(int32_t)cv); break;
                 default: emit(g, "mov qword %s, %lld", mem, (long long)cv); break;
                 }
+            } else if (ek == EK_FLOAT && f64t(value->type) && flt_tree(g, value, 0, &(bool){false})) { /* from whichever register it ends in */
+                int x = flt_some(g, value, 0);
+                emit(g, "movsd qword %s, xmm%d", fast_mem(g, fv, fd), x);
             } else {
                 if (ek_flt(ek) || !int_to(g, value, "rcx")) {
                     gen_as(g, value, t->type);
@@ -6488,7 +6556,6 @@ typedef struct {
 static Vec(PTag) ptags; /* variables made together, for the block being generated */
 static Vec(int) ploads; /* while a pair is checked: the offsets of its 16-byte field loads */
 
-static bool f64t(const Type *t) { return is_flt(t) && !is_f32(t); }
 
 /* A number constant (int or float) as a double's bits */
 static bool pconst(Expr *e, uint64_t *bits) {
@@ -6573,34 +6640,37 @@ static bool pair_ok(N *g, Expr *a, Expr *b, int d, int hz) {
     }
 }
 
-static void pair_into(N *g, Expr *a, Expr *b, int d) {
+/* (a, b) into xmm<d>, or into register dst if given (one neither reads):
+   operands that need registers of their own still use xmm<d+1>.. */
+static void pair_to(N *g, Expr *a, Expr *b, int d, const char *dst) {
+    const char *R = dst ? dst : F(g, "xmm%d", d);
     const char *op = pair_operand(g, a, b);
     if (op) {
-        emit(g, "movapd xmm%d, %s", d, op);
+        emit(g, "movapd %s, %s", R, op);
         return;
     }
     int da;
     VList *va = pfield(g, a, &da);
     if (va) {
-        emit(g, "movupd xmm%d, %s", d, fast_mem(g, va, da));
+        emit(g, "movupd %s, %s", R, fast_mem(g, va, da));
         return;
     }
     Home *ha = pvar(g, a);
     if (ha) {
         Home *hb = pvar(g, b);
-        emit(g, ha->reg >= 0 ? "movapd xmm%d, %s" : "movsd xmm%d, %s", d, home_op(g, ha));
-        if (ha == hb || hb->reg >= 0) emit(g, "unpcklpd xmm%d, %s", d, ha == hb ? F(g, "xmm%d", d) : home_op(g, hb));
-        else emit(g, "movhpd xmm%d, %s", d, home_op(g, hb));
+        emit(g, ha->reg >= 0 ? "movapd %s, %s" : "movsd %s, %s", R, home_op(g, ha));
+        if (ha == hb || hb->reg >= 0) emit(g, "unpcklpd %s, %s", R, ha == hb ? R : home_op(g, hb));
+        else emit(g, "movhpd %s, %s", R, home_op(g, hb));
         return;
     }
     switch (a->kind) {
     case EX_UNARY:
-        pair_into(g, a->as.unary.operand, b->as.unary.operand, d);
-        emit(g, "xorpd xmm%d, [rel NEG2]", d);
+        pair_to(g, a->as.unary.operand, b->as.unary.operand, d, dst);
+        emit(g, "xorpd %s, [rel NEG2]", R);
         return;
     case EX_CALL:
-        pair_into(g, a->as.call.args.items[0].value, b->as.call.args.items[0].value, d);
-        emit(g, "sqrtpd xmm%d, xmm%d", d, d);
+        pair_to(g, a->as.call.args.items[0].value, b->as.call.args.items[0].value, d, dst);
+        emit(g, "sqrtpd %s, %s", R, R);
         return;
     case EX_BINARY: {
         TokenKind o = a->as.binary.op;
@@ -6613,13 +6683,13 @@ static void pair_into(N *g, Expr *a, Expr *b, int d) {
             bl = br;
             br = t;
         }
-        pair_into(g, al, bl, d);
+        pair_to(g, al, bl, d, dst);
         const char *rop = pair_operand(g, ar, br);
         if (rop) {
-            emit(g, "%s xmm%d, %s", vins(o, true), d, rop);
+            emit(g, "%s %s, %s", vins(o, true), R, rop);
         } else {
-            pair_into(g, ar, br, d + 1);
-            emit(g, "%s xmm%d, xmm%d", vins(o, true), d, d + 1);
+            pair_to(g, ar, br, d + 1, NULL);
+            emit(g, "%s %s, xmm%d", vins(o, true), R, d + 1);
         }
         return;
     }
@@ -6627,6 +6697,8 @@ static void pair_into(N *g, Expr *a, Expr *b, int d) {
         return;
     }
 }
+
+static void pair_into(N *g, Expr *a, Expr *b, int d) { pair_to(g, a, b, d, NULL); }
 
 /* x = v making a new variable: x, with v in *v. */
 static Local *pnew(Stmt *s, Expr **v) {
@@ -6657,13 +6729,16 @@ static bool gen_pair(N *g, Stmt *s1, Stmt *s2, bool go) {
         int da;
         if (!pfield(g, v1->as.binary.left, &da) && !pfield(g, v1->as.binary.right, &da)) return false;
         if (!go) return true;
-        pair_into(g, v1, v2, 0);
-        emit(g, "movapd %s, xmm0", home_op(g, h1));
+        /* straight into x's register: nothing the pair reads is there (x is
+           new, and shares it with no variable read here) */
+        const char *x = h1->co ? "xmm0" : home_op(g, h1);
+        pair_to(g, v1, v2, 0, h1->co ? NULL : x);
+        if (h1->co) emit(g, "movapd %s, xmm0", home_op(g, h1));
         if (h2->reg >= 0) {
-            emit(g, "movapd %s, xmm0", home_op(g, h2));
+            emit(g, "movapd %s, %s", home_op(g, h2), x);
             emit(g, "unpckhpd %s, %s", home_op(g, h2), home_op(g, h2));
         } else {
-            emit(g, "movhpd %s, xmm0", home_op(g, h2));
+            emit(g, "movhpd %s, %s", home_op(g, h2), x);
         }
         PTag t = {l1, l2};
         vec_push(&ptags, t);
@@ -6844,6 +6919,16 @@ static bool starts_after(Stmt *s, VList *v, VList **o, int64_t *c) {
     return false;
 }
 
+/* i against the loop's end: a constant end in place */
+static void cmp_end(N *g, Stmt *s, Home *v, Home *hi) {
+    int64_t c;
+    if (!hi_local(s) && lit_int(s->as.for_.hi, &c) && fits32(c)) {
+        emit(g, "cmp %s, %lld", home_op(g, v), (long long)c);
+        return;
+    }
+    cmp_homes(g, v, hi);
+}
+
 static void gen_for(N *g, Stmt *s) {
     if (s->as.for_.iter_kind == FOR_TXT) {
         gen_for_txt(g, s);
@@ -6920,7 +7005,7 @@ static void gen_for(N *g, Stmt *s) {
     if (nv) {
         int slow = new_label(g);
         done = new_label(g);
-        cmp_homes(g, v, hi);
+        cmp_end(g, s, v, hi);
         emit(g, "j%s L%d", incl ? "g" : "ge", done); /* empty: nothing to run */
         VList *ov;
         int64_t c, lo0;
@@ -6942,8 +7027,13 @@ static void gen_for(N *g, Stmt *s) {
                 }
                 continue;
             }
-            home_addr(g, home_of(g, vl[k]->list), "rax");
-            emit(g, "mov rax, qword [rax]");
+            Home *lh = home_of(g, vl[k]->list); /* the list's buffer */
+            if (!lh->ptr) emit(g, "mov rax, qword [rbp-%d]", lh->off);
+            else if (lh->reg >= 0) emit(g, "mov rax, qword [%s]", home_op(g, lh));
+            else {
+                home_addr(g, lh, "rax");
+                emit(g, "mov rax, qword [rax]");
+            }
             if (!inside) {
                 emit(g, "test rax, rax");
                 emit(g, "jz L%d", slow);
@@ -6994,7 +7084,7 @@ static void gen_for(N *g, Stmt *s) {
             emit(g, "cmp rax, 2");
             emit(g, "jge L%d", vtop);
             put_label(g, vend);
-            cmp_homes(g, v, hi);
+            cmp_end(g, s, v, hi);
             emit(g, "jge L%d", fend);
         }
         put_loop_label(g, ftop); /* not empty: the test comes after the body */
@@ -7003,7 +7093,7 @@ static void gen_for(N *g, Stmt *s) {
         emit(g, "add %s, 1", home_op(g, v));
         for (int k = 0; k < nv; k++) /* each element address moves on with i */
             emit(g, "add %s, %d", home_op(g, home_of(g, vl[k])), elem_size(elem_kind(vl[k]->list->type->elem)));
-        cmp_homes(g, v, hi);
+        cmp_end(g, s, v, hi);
         emit(g, "j%s L%d", incl ? "le" : "l", ftop);
         put_label(g, fend);
         fast_on.len = mark;
@@ -7018,7 +7108,7 @@ static void gen_for(N *g, Stmt *s) {
         put_label(g, cont);
         emit(g, "add %s, 1", home_op(g, v));
         put_label(g, cond);
-        cmp_homes(g, v, hi);
+        cmp_end(g, s, v, hi);
         emit(g, "jl L%d", top);
         put_label(g, end);
         if (nv) slow_to_cold(g, cut, done);
@@ -7034,14 +7124,14 @@ static void gen_for(N *g, Stmt *s) {
         int neg = new_label(g);
         emit(g, "cmp %s, 0", home_op(g, step));
         emit(g, "jl L%d", neg);
-        cmp_homes(g, v, hi);
+        cmp_end(g, s, v, hi);
         emit(g, "j%s L%d", incl ? "g" : "ge", end);
         emit(g, "jmp L%d", top);
         put_label(g, neg);
-        cmp_homes(g, v, hi);
+        cmp_end(g, s, v, hi);
         emit(g, "j%s L%d", incl ? "l" : "le", end);
     } else {
-        cmp_homes(g, v, hi);
+        cmp_end(g, s, v, hi);
         emit(g, "j%s L%d", incl ? "g" : "ge", end);
     }
     put_loop_label(g, top);
@@ -7632,12 +7722,17 @@ static void gen_except(N *g, Stmt *s) {
 /* Temporaries made by a statement are released when it ends. */
 static void gen_stmt(N *g, Stmt *s) {
     if (g->why) return;
+    Stmt *cur = g->cur;
+    g->cur = NULL;
     if (s->except) {
         gen_except(g, s);
+        g->cur = cur;
         return;
     }
+    if (s->kind == ST_LET || s->kind == ST_ASSIGN) g->cur = s;
     int mark = g->tt;
     gen_stmt_inner(g, s);
+    g->cur = cur;
     if (!g->why) release_temps(g, mark);
 }
 
@@ -8127,10 +8222,50 @@ static bool inl_marked(N *g, Expr *e) {
 
 /* The call e of fn, inlined: the arguments as for a call, into the callee's
    homes, then its body. A result is in rax / xmm0 at the end, as after a call. */
+static void gen_inline_body(N *g, FnDecl *fn);
+
+/* Arguments that are numbers of the parameter's type, and variables passed
+   to var parameters: each straight into its parameter's home. (Nothing an
+   argument reads can be in one: the caller's locals it reads live past the
+   call, so they never share a register with the callee's parameters.) */
+static bool inline_args_direct(N *g, FnDecl *fn, Expr **args, Type **types, bool *var, int n) {
+    for (int i = 0; i < n; i++) {
+        Home *h = home_of(g, fn->params.items[i].local);
+        Expr *a = args[i];
+        if (!h) return false;
+        if (var[i]) {
+            if (!h->ptr || a->kind != EX_NAME || a->as.name.ref != REF_LOCAL) return false;
+            Home *hl = home_of(g, a->as.name.local);
+            if (!hl || !hl->mk || hl->bits || hl->mk != h->mk) return false;
+        } else if (h->mk || h->ptr || h->bits || !is_scalar(types[i]) || a->type != types[i]) {
+            return false;
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        Home *h = home_of(g, fn->params.items[i].local);
+        if (!var[i]) {
+            store(g, h, args[i]);
+            continue;
+        }
+        Home *hl = home_of(g, args[i]->as.name.local);
+        if (h->reg >= 0) {
+            home_addr(g, hl, home_op(g, h));
+        } else {
+            home_addr(g, hl, "rax");
+            emit(g, "mov %s, rax", home_op(g, h));
+        }
+    }
+    return true;
+}
+
 static void gen_inline(N *g, Expr *e, FnDecl *fn, Expr **args, Type **types, bool *var, int n) {
     (void)e;
     bool lends = true;
     for (int i = 0; i < n; i++) lends &= !var[i];
+    if (inline_args_direct(g, fn, args, types, var, n)) {
+        gen_inline_body(g, fn);
+        return;
+    }
     g->borrow_args = lends;
     pass_args(g, args, types, var, n, NULL, NULL);
     for (int i = 0; i < n; i++) {
@@ -8147,13 +8282,20 @@ static void gen_inline(N *g, Expr *e, FnDecl *fn, Expr **args, Type **types, boo
             emit(g, "mov %s, rax", home_op(g, h));
         }
     }
+    gen_inline_body(g, fn);
+}
+
+static void gen_inline_body(N *g, FnDecl *fn) {
     FnDecl *saved = g->inl_fn;
     int saved_end = g->inl_end, saved_tt = g->inl_tt;
+    Stmt *cur = g->cur;
+    g->cur = NULL;
     g->inl_fn = fn;
     g->inl_end = new_label(g);
     g->inl_tt = g->tt;
     gen_block(g, &fn->body);
     put_label(g, g->inl_end);
+    g->cur = cur;
     g->inl_fn = saved;
     g->inl_end = saved_end;
     g->inl_tt = saved_tt;
@@ -8308,11 +8450,17 @@ static void scan_stmt(N *g, Stmt *s) {
     g->sdepth--;
     for (int i = from; i < g->homes.len; i++) {
         Home *h = &g->homes.items[i];
-        if (h->depth == depth && h->last < end) h->last = end;
+        if (h->depth == depth && h->last < end) {
+            h->last = end;
+            h->dies = s;
+        }
     }
     for (int i = mark; i < g->touched.len; i++) {
         Home *h = &g->homes.items[g->touched.items[i]];
-        if (h->last < end) h->last = end;
+        if (h->last < end) {
+            h->last = end;
+            h->dies = s;
+        }
     }
     g->touched.len = mark;
     if (s->kind == ST_WHILE || s->kind == ST_FOR) {
@@ -8321,10 +8469,31 @@ static void scan_stmt(N *g, Stmt *s) {
             /* made inside the loop (a body's local, an inner loop's own): set
                anew each iteration before it's read, so nothing crosses the back edge */
             if (h->last < start || h->first > start) continue;
-            if (h->last < end) h->last = end;
+            if (h->last < end) {
+                h->last = end;
+                h->dies = s;
+            }
         }
     }
     if (s->kind == ST_DEFER) g->no_share = true;
+}
+
+/* x = v op y (y op v for + and *), x a new float and v a float variable y
+   doesn't read: x may take v's register if v dies here (x = v op y then
+   works on it in place) */
+static void note_coal(N *g, Stmt *s, Local *x, Expr *e) {
+    if (!x || !e || s->except || !f64t(x->type) || e->kind != EX_BINARY || !ftree_ins(e->as.binary.op) || !f64t(e->type) ||
+        !f64t(e->as.binary.operand_type))
+        return;
+    Expr *l = e->as.binary.left, *r = e->as.binary.right;
+    TokenKind o = e->as.binary.op;
+    Local *v = NULL;
+    if (l->kind == EX_NAME && l->as.name.ref == REF_LOCAL && f64t(l->type) && !mentions(r, l->as.name.local)) v = l->as.name.local;
+    else if ((o == TOK_PLUS || o == TOK_STAR) && r->kind == EX_NAME && r->as.name.ref == REF_LOCAL && f64t(r->type) && !mentions(l, r->as.name.local))
+        v = r->as.name.local;
+    if (!v || v == x) return;
+    struct NCoal c = {s, x, v};
+    vec_push(&g->coal, c);
 }
 
 static void scan_stmt_in(N *g, Stmt *s) {
@@ -8332,6 +8501,7 @@ static void scan_stmt_in(N *g, Stmt *s) {
     switch (s->kind) {
     case ST_EXPR: scan_expr(g, s->as.expr.expr); break;
     case ST_LET:
+        note_coal(g, s, s->as.let.local, s->as.let.init);
         add_home(g, s->as.let.local, s->as.let.local->type);
         scan_borrow(g, s->as.let.local, s->as.let.init);
         scan_expr(g, s->as.let.init);
@@ -8339,6 +8509,7 @@ static void scan_stmt_in(N *g, Stmt *s) {
         break;
     case ST_ASSIGN:
         if (s->as.assign.declares) {
+            if (s->as.assign.op == TOK_EQ) note_coal(g, s, s->as.assign.declares, s->as.assign.value);
             add_home(g, s->as.assign.declares, s->as.assign.declares->type);
             scan_borrow(g, s->as.assign.declares, s->as.assign.value);
         }
@@ -8487,6 +8658,8 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     g->weight = 1;
     g->pos = g->sdepth = 0;
     g->touched.len = 0;
+    g->coal.len = 0;
+    g->cur = NULL;
     g->no_share = false;
     if (fn->owner) {
         if (!is_struct(fn->owner->type)) {
@@ -8527,10 +8700,18 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     for (int i = 0; i < params_end; i++) {
         g->homes.items[i].first = 0;
         g->homes.items[i].last = INT_MAX;
+        g->homes.items[i].dies = NULL;
+    }
+    for (int i = 0; i < g->coal.len; i++) { /* x = v op y where v dies: x may have v's register */
+        struct NCoal c = g->coal.items[i];
+        Home *hx = home_of(g, c.x), *hv = home_of(g, c.v);
+        if (hx && hv && hx != hv && hx->isf && hv->isf && !hx->mk && !hv->mk && !hx->ptr && !hv->ptr && !hx->bits && !hv->bits &&
+            hv->dies == c.s && !hx->co)
+            hx->co = c.v;
     }
 
     /* 2. registers for the most used ones; locals whose live ranges don't
-       meet can share one */
+       meet can share one (and x = v op y's x and a v that dies there) */
     int nh = g->homes.len;
     Home **order = xmalloc(sizeof(Home *) * (size_t)(nh + 1));
     for (int i = 0; i < nh; i++) order[i] = &g->homes.items[i];
@@ -8539,13 +8720,16 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     for (int i = 0; i < nh; i++) {
         Home *h = order[i];
         if (h->mk && !h->ptr) continue; /* managed values stay in memory; a borrowed one's address can go in a register */
-        int limit = h->isf ? N_FREGS : N_IREGS;
-        for (int r = 0; r < limit; r++) {
+        int limit = h->isf ? N_FREGS : N_IREGS, pref = -1;
+        for (int j = 0; j < i; j++) /* a partner already placed: its register first */
+            if (order[j]->reg >= 0 && order[j]->isf == h->isf && (h->co == order[j]->key || order[j]->co == h->key)) pref = order[j]->reg;
+        for (int k = pref >= 0 ? -1 : 0; k < limit; k++) {
+            int r = k < 0 ? pref : k;
             bool free_r = true;
             for (int j = 0; free_r && j < i; j++) {
                 Home *o = order[j];
                 if (o->reg != r || o->isf != h->isf) continue;
-                free_r = !g->no_share && (o->last < h->first || h->last < o->first);
+                free_r = !g->no_share && (o->last < h->first || h->last < o->first || h->co == o->key || o->co == h->key);
             }
             if (!free_r) continue;
             h->reg = r;

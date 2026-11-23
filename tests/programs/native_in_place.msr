@@ -1,0 +1,99 @@
+# Floats worked on in place: a variable read for the last time can lend its
+# register to the variable made from it (mj = m * mag), or have a sum done in
+# it (p.vz -= dz * mj); two new variables made together go straight into the
+# first one's register; an inlined call's numbers and var list go straight
+# into its parameters; a loop with a constant end compares with it in place.
+
+struct B:
+    x: float
+    y: float
+    z: float
+    vx: float
+    vy: float
+    vz: float
+    m: float
+
+fn mk(n: int) -> list[B]:
+    var bs: list[B] = []
+    for i in 0..n:
+        f = float(i)
+        bs.append(B(f, f * 0.5 - 1.0, 2.0 - f, 0.25 * f, -0.5, 0.125, 1.0 + f))
+    return bs
+
+fn step(var bs: list[B], dt: float):
+    n = len(bs)
+    for i in 0..n:
+        for j in (i + 1)..n:
+            dx = bs[i].x - bs[j].x
+            dy = bs[i].y - bs[j].y
+            dz = bs[i].z - bs[j].z
+            d2 = dx * dx + dy * dy + dz * dz + 1.0
+            mag = dt / (d2 * d2)
+            mi = bs[i].m * mag
+            mj = bs[j].m * mag
+            bs[i].vx -= dx * mj
+            bs[i].vy -= dy * mj
+            bs[i].vz -= dz * mj
+            bs[j].vx += dx * mi
+            bs[j].vy += dy * mi
+            bs[j].vz += dz * mi
+    for i in 0..n:
+        bs[i].x += dt * bs[i].vx
+        bs[i].y += dt * bs[i].vy
+        bs[i].z += dt * bs[i].vz
+
+fn total(bs: list[B]) -> float:
+    var t = 0.0
+    for b in bs:
+        t += b.x + 2.0 * b.y + 3.0 * b.z + b.vx - b.vy + b.vz
+    return t
+
+# the dying variable on either side, minus and divide, read twice, and one
+# that lives on (set before the loop): it must keep its value
+fn shapes(n: int) -> float:
+    var keep = 1.5
+    var t = 0.0
+    for i in 0..n:
+        a = float(i) + 0.5
+        b = a - 0.25
+        c = 3.0 - b
+        d = c / 2.0
+        e = 4.0 / d
+        f = e * e
+        g = keep * f
+        h = f + g
+        t += h - keep
+    return t + keep
+
+fn fields(var bs: list[B], k: float) -> float:
+    n = len(bs)
+    for i in 0..n:
+        u = bs[i].x * k
+        w = bs[i].y + k
+        bs[i].vx -= u * w
+        v = bs[i].z - k
+        bs[i].vy += v * u
+        q = k * 2.0
+        bs[i].vz = q / v + bs[i].vz
+    return total(bs)
+
+fn scale(var bs: list[B], s: float, c: int):
+    for i in 0..len(bs):
+        bs[i].m = bs[i].m * s + float(c)
+
+var bs = mk(6)
+for _ in 0..100:
+    step(bs, 0.01)
+print("{total(bs):.9}")
+print("{shapes(7):.9}")
+print("{fields(bs, 0.75):.9}")
+var t = 0.0
+for k in 0..40:
+    scale(bs, 0.5, k % 3)
+    t += bs[2].m
+print("{t:.9}")
+
+# expect: 15.949406124
+# expect: 3057.999234463
+# expect: 36.469047169
+# expect: 79.571428571

@@ -1205,6 +1205,25 @@ made for the end). An empty versioned loop jumps straight to its `done`
 label, and the ordinary (slow) form, everything from its label to its end,
 is cut from `g->body` and appended to `g->cold` with a `jmp` back to `done`
 (`slow_to_cold`), so the fast form falls through on its way out.
+**Dying floats.** The scan records in `Home.dies` the statement each live
+range ends with (its last reader, or a loop it lives through). For
+`x = v op y` making a new float `x` (`v` on the left, or either side of `+`
+and `*`, and `y` not reading `v`), `note_coal` notes the pair; if `v` dies
+there, `x`'s home gets `co = v`, and allocation lets the two share a
+register (trying the partner's first), so `flt_to` works on it in place.
+While a plain statement is generated (`g->cur`), `dying_reg` names a float
+variable in a register that the statement reads exactly once (`reads_of`)
+and that dies with it. `flt_some` computes like `flt_into` but may use such
+a register for the result instead of copying the variable out first (for
+`+` and `*` it swaps the dying side to the left), and says which register
+holds the result; `flt_into` copies it to `xmm<d>` if needed, and the fast
+field store and `flt_to`'s in-place path use it where it is. `gen_pair`
+builds two new variables straight in the first one's register (`pair_to`
+with a destination) unless that register is shared through `co`.
+`inline_args_direct` stores an inlined call's arguments straight into the
+parameters' homes when each is a number of the parameter's type or a local
+passed to a `var` parameter. `cmp_end` compares a range's index with a
+constant end that fits in 32 bits as an immediate.
 Two peepholes live in `emit`: a register-to-register `movsd` becomes
 `movapd` (no dependency on the destination's old value), and `cvtsi2sd`
 is preceded by `xorps` on its destination. `push_slot` appends inline when

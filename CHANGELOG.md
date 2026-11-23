@@ -5,6 +5,15 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native floats worked on in place (decision 143): a float variable read
+  for the last time lends its register to the variable made from it
+  (`mj = m * mag`) or has the arithmetic done in it (`p.vz -= dz * mj`,
+  stored from there); two new variables made together go straight into the
+  first one's register; an inlined call's number arguments and `var` list go
+  straight into its parameters; a loop with a constant end compares with it
+  in place. nbody's inner loop went from 46 to 42 instructions. nbody 32M
+  steps: ~1,910 → ~1,820 ms; 8M steps: 469 → 453 ms (hand C 1,750 / 438).
+  New test `native_in_place.msr`.
 - Native loop entries (decision 142): an inner loop over the same list as
   its outer loop, starting at `i + c`, takes its first element's address
   from the outer element's; loops ending at an unchanging local compare with

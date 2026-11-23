@@ -1213,6 +1213,9 @@ list, with the same end, doesn't check the list again, and if it starts at
 the outer index (`for j in (i + 1)..n`) it finds its first element from the
 outer one. Writing the end as an unchanging variable (`n = len(xs)`, then
 `for i in 0..n`) lets the loop compare with it directly.
+A float variable read for the last time lends its register: `mj = m * mag`
+reuses `mag`'s, and `p.vz -= dz * mj` multiplies in `mj`'s, so short-lived
+temporaries like these cost no copies. The results are the same bits.
 The C backend stays the default.
 
 ---
