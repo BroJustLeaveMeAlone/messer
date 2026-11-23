@@ -1,0 +1,106 @@
+# Counted locals mentioned only inside one branch or case: emptied when it
+# begins and released when it's left, by its end, a return (from it or a
+# branch inside it, with locals of the enclosing case still held), a raise,
+# a failed try, or an except that returns.
+
+enum Tree:
+    Leaf(n: int)
+    Word(w: txt)
+    Pair(kids: list[Tree])
+    Many(xs: list[Tree])
+
+fn check(n: int) -> int!:
+    if n < 0:
+        raise "negative {n}"
+    return n
+
+fn walk(t: Tree, depth: int) -> txt!:
+    match t:
+        Leaf(n):
+            if n > 100:
+                big = "big {n}"
+                if n > 1000:
+                    huge = big + "!"
+                    return huge
+                return big
+            k = try check(n)
+            return "leaf {k}"
+        Word(w):
+            up = w.upper()
+            if up == "STOP":
+                raise "stopped at depth {depth}"
+            return up
+        Pair(kids):
+            a = try walk(kids[0], depth + 1)
+            b = try walk(kids[1], depth + 1)
+            if a == b:
+                same = "same {a}"
+                return same
+            return "{a}+{b}"
+        Many(xs):
+            var parts: list[txt] = []
+            for x in xs:
+                parts.append(try walk(x, depth + 1))
+            if len(parts) == 0:
+                return "none"
+            var out = parts[0]
+            for i in 1..len(parts):
+                out += ",{parts[i]}"
+            return "[{out}]"
+
+fn safe(t: Tree) -> txt:
+    s = walk(t, 0) except e:
+        msg = "error: {e}"
+        return msg
+    return s
+
+fn pick(flag: bool, n: int) -> list[int]:
+    if flag:
+        var xs: list[int] = []
+        for i in 0..n:
+            xs.append(i * i)
+        return xs
+    else:
+        ys = [n, n]
+        if n > 3:
+            return ys
+    return [0]
+
+fn main():
+    print(safe(Tree.Leaf(5)))
+    print(safe(Tree.Leaf(500)))
+    print(safe(Tree.Leaf(5000)))
+    print(safe(Tree.Leaf(-2)))
+    print(safe(Tree.Word("go")))
+    print(safe(Tree.Word("stop")))
+    print(safe(Tree.Pair([Tree.Leaf(1), Tree.Leaf(1)])))
+    print(safe(Tree.Pair([Tree.Word("a"), Tree.Leaf(2)])))
+    print(safe(Tree.Pair([Tree.Word("a"), Tree.Leaf(-7)])))
+    print(safe(Tree.Many([Tree.Leaf(1), Tree.Word("b"), Tree.Leaf(300)])))
+    print(safe(Tree.Many([])))
+    print(safe(Tree.Many([Tree.Leaf(1), Tree.Pair([Tree.Word("x"), Tree.Word("stop")])])))
+    var total = 0
+    for k in 0..2000:
+        r = safe(Tree.Many([Tree.Leaf(k % 7), Tree.Word("w"), Tree.Leaf(-(k % 3))]))
+        total += len(r)
+    print(total)
+    print(pick(true, 4))
+    print(pick(false, 5))
+    print(pick(false, 2))
+
+# expect: leaf 5
+# expect: big 500
+# expect: big 5000!
+# expect: error: negative -2
+# expect: GO
+# expect: error: stopped at depth 0
+# expect: same leaf 1
+# expect: A+leaf 2
+# expect: error: negative -7
+# expect: [leaf 1,B,big 300]
+# expect: none
+# expect: error: stopped at depth 2
+# expect: 35333
+# expect: [0, 1, 4, 9]
+# expect: [5, 5]
+# expect: [0]

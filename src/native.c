@@ -66,6 +66,9 @@
 static const char *IREG[N_IREGS] = {"rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"};
 static const char *ARG_I[4] = {"rcx", "rdx", "r8", "r9"};
 
+struct NScope { Block *b; int parent, depth; };
+struct NScopeRun { int sc, x, y; };
+
 typedef struct {
     const void *key; /* a Local, or a hidden value (a for loop's end and step) */
     bool isf;
@@ -80,6 +83,8 @@ typedef struct {
     int depth;       /* nesting of the statement that made it: it lives at least to that statement's end */
     const Stmt *dies; /* the statement its live range ends with (its last reader, or a loop it lives through) */
     const void *co;   /* a float made by x = v op y where v dies: it may share v's register */
+    int scope;        /* the scan: the innermost scope (see NScope) holding every mention of it */
+    int sc;           /* a counted local of its own: the scope that empties it on the way in and releases it on the way out (0: the function) */
 } Home;
 
 struct NCoal {
@@ -205,6 +210,16 @@ typedef struct {
     int pos, sdepth;        /* the scan: statement position (live ranges), nesting of the statement scanned */
     Vec(int) touched;       /* the scan: homes mentioned by the statements being scanned (they live to its end) */
     bool no_share;          /* a deferred block runs at the way out: every local keeps its own register */
+    /* scopes: the function's body (0) and, outside loops, each if branch and
+       match case. A counted local mentioned only inside one is emptied when
+       it begins and released when it's left, instead of on every call. */
+    Vec(struct NScope) scopes;
+    int scope;              /* the scan: the scope being scanned */
+    int scope_off;          /* the scan: inside a loop (or a comprehension), blocks make no scopes */
+    bool scopes_off;        /* a deferred block may read any local at the way out: one scope */
+    Vec(struct NScopeRun) sruns; /* generating: the scopes entered, innermost last; their way out (x keeps rax / xmm0 first, y releases), once a return or failure needs it */
+    int ret_y;              /* the function's way out after rax / xmm0 are kept */
+    bool ret_kept;          /* a scope's way out goes on to ret_y: rax / xmm0 come back from their slot */
     Vec(VarWB) wbs;         /* numbers passed to var parameters, until their call returns */
     Vec(VList *) vls;       /* this function's versioned loops' lists */
     Vec(struct NRegion *) rls;     /* this function's loops with a region per iteration */
@@ -603,15 +618,28 @@ static Home *home_of(N *g, const void *key) {
 
 static void add_home(N *g, const void *key, Type *t) {
     if (!is_value(t) || home_of(g, key)) return;
-    Home h = {key, is_flt(t), mkind(t), false, 0, -1, 0, false, 0, 0, 0, NULL, NULL};
+    Home h = {key, is_flt(t), mkind(t), false, 0, -1, 0, false, 0, 0, 0, NULL, NULL, 0, 0};
     h.first = h.last = g->pos;
     h.depth = g->sdepth;
+    h.scope = g->scope;
     vec_push(&g->homes, h);
+}
+
+/* The innermost scope holding both. */
+static int scope_meet(N *g, int a, int b) {
+    while (g->scopes.items[a].depth > g->scopes.items[b].depth) a = g->scopes.items[a].parent;
+    while (g->scopes.items[b].depth > g->scopes.items[a].depth) b = g->scopes.items[b].parent;
+    while (a != b) {
+        a = g->scopes.items[a].parent;
+        b = g->scopes.items[b].parent;
+    }
+    return a;
 }
 
 static void use(N *g, const void *key, double times) {
     Home *h = home_of(g, key);
     if (!h) return;
+    if (h >= g->homes.items && h < g->homes.items + g->homes.len && g->scope < g->scopes.len) h->scope = scope_meet(g, h->scope, g->scope);
     h->weight += g->weight * times;
     if (g->pos < h->first) h->first = g->pos;
     if (g->pos > h->last) h->last = g->pos;
@@ -2875,6 +2903,7 @@ static bool is_place(Expr *e) {
    releases the locals). In a function that can't fail (top-level code,
    main without !) the error ends the program instead, as in C. */
 static void run_defers(N *g, int from, bool keep);
+static int exit_label(N *g);
 static int fail_stub(N *g) {
     int l = new_label(g);
     if (g->inl_fn) { /* in an inlined body: its temporaries, released and emptied (the caller's frame goes on),
@@ -2903,7 +2932,7 @@ static int fail_stub(N *g) {
         run_defers(g, 0, false);
         tv_addr(g, slot, "rcx");
         emit(g, "call msrn_err_unstash");
-        if (can_fail(g->fn)) emit(g, "jmp L%d", g->ret_label);
+        if (can_fail(g->fn)) emit(g, "jmp L%d", exit_label(g));
         else emit(g, "call msrn_fail_exit");
         put_label(g, over);
         return l;
@@ -2916,7 +2945,7 @@ static int fail_stub(N *g) {
     for (int k = g->tt - 1; k >= 0; k--)
         if (g->tlive.items[k] && mk_rc(g->tkind.items[k]))
             sb_printf(&g->cold, "    lea rcx, %s\n    call %s\n", temp_addr(g, k), release_name(g, g->tkind.items[k]));
-    sb_printf(&g->cold, "    jmp L%d\n", g->ret_label);
+    sb_printf(&g->cold, "    jmp L%d\n", exit_label(g));
     return l;
 }
 
@@ -5973,7 +6002,7 @@ static void gen_assign(N *g, Stmt *s) {
     if (store_taken(g, s->as.assign.declares, v)) return;
     int lfo = elem_kind(t->type) == EK_INT || elem_kind(t->type) == EK_U64 || elem_kind(t->type) == EK_FLOAT ? local_field_off(g, t) : 0;
     if (lfo) { /* p.x = v for a struct local: its slot works like a variable's */
-        Home f = {t, is_flt(t->type), MK_NONE, false, 0, -1, lfo, false, 0, 0, 0, NULL, NULL};
+        Home f = {t, is_flt(t->type), MK_NONE, false, 0, -1, lfo, false, 0, 0, 0, NULL, NULL, 0, 0};
         fake = f;
         h = &fake;
         goto scalar;
@@ -6009,7 +6038,7 @@ static void gen_assign(N *g, Stmt *s) {
                 int slot = push_tmp(g);
                 ahead = 1;
                 emit(g, is_flt(v->type) ? "movsd %s, xmm0" : "mov %s, rax", tmp_op(g, slot));
-                Home hx = {l, is_flt(v->type), MK_NONE, false, 0, -1, g->locals_top + 8 * slot, false, 0, 0, 0, NULL, NULL};
+                Home hx = {l, is_flt(v->type), MK_NONE, false, 0, -1, g->locals_top + 8 * slot, false, 0, 0, 0, NULL, NULL, 0, 0};
                 g->extra[g->nextra++] = hx;
                 v = nm;
             }
@@ -7288,7 +7317,7 @@ static void gen_return(N *g, Stmt *s) {
     } else {
         run_defers(g, 0, true); /* after the value is computed, as in C */
     }
-    emit(g, "jmp L%d", g->ret_label);
+    emit(g, "jmp L%d", exit_label(g));
 }
 
 /* A name bound to a value inside another one (if p: / a match pattern):
@@ -7811,8 +7840,11 @@ static void run_defers(N *g, int from, bool keep) {
 }
 
 /* A block: its statements, then (falling off its end) its deferred blocks. */
+static bool scope_enter(N *g, Block *b);
+static void scope_leave(N *g);
 static void gen_block(N *g, Block *b) {
     int mark = g->defers.len, pmark = ptags.len;
+    bool scoped = scope_enter(g, b);
     bool *pair = fast_on.len && b->len > 1 ? pair_plan(g, b) : NULL;
     for (int i = 0; i < b->len && !g->why; i++) {
         if (pair && pair[i] && gen_pair(g, b->items[i], b->items[i + 1], true)) {
@@ -7824,6 +7856,7 @@ static void gen_block(N *g, Block *b) {
     ptags.len = pmark; /* a block's variables (and their pairs) end with it */
     run_defers(g, mark, false);
     g->defers.len = mark;
+    if (scoped) scope_leave(g);
 }
 
 /* ------------------------------------------------------------------ */
@@ -8442,7 +8475,9 @@ static void scan_expr(N *g, Expr *e) {
     case EX_COMP: {
         double w = g->weight;
         if (e->as.comp.result) add_home(g, e->as.comp.result, e->as.comp.result->type);
+        g->scope_off++;
         if (e->as.comp.loop) scan_block(g, e->as.comp.loop);
+        g->scope_off--;
         g->weight = w;
         return;
     }
@@ -8559,8 +8594,25 @@ static void note_coal(N *g, Stmt *s, Local *x, Expr *e) {
     vec_push(&g->coal, c);
 }
 
+/* A branch or case, scanned as a scope of its own where it may be one (not
+   in a loop: a scope is entered once per call; not in an inlined body:
+   its blocks may go in more than one place). */
+static void scan_scoped(N *g, Block *b) {
+    if (g->scope_off || g->inl_fn) {
+        scan_block(g, b);
+        return;
+    }
+    int up = g->scope;
+    struct NScope sc = {b, up, g->scopes.items[up].depth + 1};
+    vec_push(&g->scopes, sc);
+    g->scope = g->scopes.len - 1;
+    scan_block(g, b);
+    g->scope = up;
+}
+
 static void scan_stmt_in(N *g, Stmt *s) {
     double w = g->weight;
+    if (s->kind == ST_WHILE || s->kind == ST_FOR) g->scope_off++;
     switch (s->kind) {
     case ST_EXPR: scan_expr(g, s->as.expr.expr); break;
     case ST_LET:
@@ -8583,9 +8635,9 @@ static void scan_stmt_in(N *g, Stmt *s) {
         for (int i = 0; i < s->as.if_.conds.len; i++) {
             scan_expr(g, s->as.if_.conds.items[i]);
             if (i < s->as.if_.narrowed.len && s->as.if_.narrowed.items[i]) add_bound(g, s->as.if_.narrowed.items[i]);
-            scan_block(g, &s->as.if_.blocks.items[i]);
+            scan_scoped(g, &s->as.if_.blocks.items[i]);
         }
-        scan_block(g, &s->as.if_.else_block);
+        scan_scoped(g, &s->as.if_.else_block);
         break;
     case ST_MATCH:
         add_home(g, &s->as.match.subject, s->as.match.subject->type);
@@ -8603,7 +8655,7 @@ static void scan_stmt_in(N *g, Stmt *s) {
                 for (int b = 0; b < p->bind_locals.len; b++)
                     if (p->bind_locals.items[b]) add_bound(g, p->bind_locals.items[b]);
             }
-            scan_block(g, &arm->body);
+            scan_scoped(g, &arm->body);
         }
         break;
     case ST_WHILE:
@@ -8667,11 +8719,19 @@ static void scan_stmt_in(N *g, Stmt *s) {
         scan_expr(g, s->as.push.key);
         scan_expr(g, s->as.push.value);
         break;
-    case ST_ARENA: scan_block(g, &s->as.arena.body); break;
-    case ST_DEFER: scan_block(g, &s->as.defer.body); break;
+    case ST_ARENA: /* its values end with it: nothing inside moves its releasing */
+        g->scope_off++;
+        scan_block(g, &s->as.arena.body);
+        g->scope_off--;
+        break;
+    case ST_DEFER:
+        g->scopes_off = true;
+        scan_block(g, &s->as.defer.body);
+        break;
     case ST_UNSAFE: scan_block(g, &s->as.unsafe.body); break;
     default: break;
     }
+    if (s->kind == ST_WHILE || s->kind == ST_FOR) g->scope_off--;
     if (s->except && (s->kind == ST_EXPR || s->kind == ST_LET || s->kind == ST_ASSIGN)) {
         if (s->except->local) add_home(g, s->except->local, s->except->local->type); /* e: owns the error */
         scan_block(g, &s->except->body);
@@ -8681,6 +8741,103 @@ static void scan_stmt_in(N *g, Stmt *s) {
 
 static void scan_block(N *g, Block *b) {
     for (int i = 0; i < b->len; i++) scan_stmt(g, b->items[i]);
+}
+
+/* A counted local of its own, emptied (an enum whose variant 0 holds
+   nothing counted is empty by its tag alone: releasing looks at the tag first). */
+static void put_empty(StrBuf *o, Home *h) {
+    SInfo *si = h->mk >= MK_STRUCT ? &sts.items[h->mk - MK_STRUCT] : NULL;
+    unsigned long long mask = si ? enum_rc_mask(si) : 0;
+    int size = mask && !(mask & 1) ? 8 : mk_size(h->mk);
+    for (int k = 0; k < size; k += 8) sb_printf(o, "    mov qword [rbp-%d], 0\n", h->off - k);
+}
+
+/* ... and released, into o (a list's last reference, out of line). */
+static void put_release_home(N *g, StrBuf *o, Home *h) {
+    if (!h->mk || h->ptr || h->bits || !mk_rc(h->mk)) return;
+    if (h->mk == MK_LIST) { /* inline unless it's the last reference */
+        int l = new_label(g), last = new_label(g);
+        if (g->threads) { /* atomic only while another thread runs (out of line) */
+            int c = new_label(g);
+            sb_printf(o, "    mov rax, qword [rbp-%d]\n    test rax, rax\n    jz L%d\n    cmp qword [rax], 1\n    je L%d\n"
+                         "    cmp dword [rel msr_mt], 0\n    jne L%d\n    dec qword [rax]\nL%d:\n", h->off, l, last, c, l);
+            sb_printf(&g->cold, "L%d:\n    lock dec qword [rax]\n    jnz L%d\n    mov qword [rax], 1\n    jmp L%d\n", c, l, last);
+        } else
+            sb_printf(o, "    mov rax, qword [rbp-%d]\n    test rax, rax\n    jz L%d\n    cmp qword [rax], 1\n    je L%d\n    dec qword [rax]\nL%d:\n",
+                      h->off, l, last, l);
+        sb_printf(&g->cold, "L%d:\n    lea rcx, [rbp-%d]\n    call msrn_list_release\n    jmp L%d\n", last, h->off, l);
+        return;
+    }
+    /* an enum holding a variant with nothing counted (or an empty optional) skips the call */
+    SInfo *si = h->mk >= MK_STRUCT ? &sts.items[h->mk - MK_STRUCT] : NULL;
+    unsigned long long mask = si ? enum_rc_mask(si) : 0;
+    int l = -1;
+    if (mask) {
+        l = new_label(g);
+        sb_printf(o, "    mov rax, qword [rbp-%d]\n    mov rdx, 0x%llx\n    bt rdx, rax\n    jnc L%d\n", h->off, mask, l);
+    } else if (si && si->form == FORM_OPT) {
+        l = new_label(g);
+        sb_printf(o, "    cmp qword [rbp-%d], 0\n    je L%d\n", h->off, l);
+    }
+    sb_printf(o, "    lea rcx, [rbp-%d]\n    call %s\n", h->off, release_name(g, h->mk));
+    if (l >= 0) sb_printf(o, "L%d:\n", l);
+}
+
+/* Entering a block: when it's a scope with counted locals of its own, they
+   start empty here. Returns whether it was one (scope_leave follows). */
+static bool scope_enter(N *g, Block *b) {
+    if (g->inl_fn) return false;
+    for (int sc = 1; sc < g->scopes.len; sc++) {
+        if (g->scopes.items[sc].b != b) continue;
+        bool any = false;
+        for (int i = 0; i < g->homes.len; i++)
+            if (g->homes.items[i].sc == sc) {
+                any = true;
+                put_empty(&g->body, &g->homes.items[i]);
+            }
+        if (!any) return false;
+        struct NScopeRun r = {sc, -1, -1};
+        vec_push(&g->sruns, r);
+        return true;
+    }
+    return false;
+}
+
+/* Where a return or a failure leaves from here: the innermost entered
+   scope's way out, or the function's. */
+static int exit_label(N *g) {
+    if (!g->sruns.len) return g->ret_label;
+    struct NScopeRun *r = &g->sruns.items[g->sruns.len - 1];
+    if (r->x < 0) {
+        r->x = new_label(g);
+        r->y = new_label(g);
+    }
+    return r->x;
+}
+
+/* Leaving it at its end: its locals released. A return or failure from
+   inside leaves through its way out: rax / xmm0 kept, its locals released,
+   then the enclosing scope's way out (past keeping). */
+static void scope_leave(N *g) {
+    struct NScopeRun r = g->sruns.items[--g->sruns.len];
+    for (int i = 0; i < g->homes.len; i++)
+        if (g->homes.items[i].sc == r.sc) put_release_home(g, &g->body, &g->homes.items[i]);
+    if (r.x < 0) return;
+    int up;
+    if (g->sruns.len) {
+        exit_label(g);
+        up = g->sruns.items[g->sruns.len - 1].y;
+    } else {
+        up = g->ret_y;
+        g->ret_kept = true;
+    }
+    StrBuf t = {0};
+    sb_printf(&t, "L%d:\n    mov qword [rbp-%d], rax\n    movsd qword [rbp-%d], xmm0\nL%d:\n", r.x, g->save_off, g->save_off - 8, r.y);
+    for (int i = 0; i < g->homes.len; i++)
+        if (g->homes.items[i].sc == r.sc) put_release_home(g, &t, &g->homes.items[i]);
+    sb_printf(&t, "    jmp L%d\n", up);
+    sb_puts(&g->cold, sb_cstr(&t));
+    sb_free(&t);
 }
 
 /* ------------------------------------------------------------------ */
@@ -8728,6 +8885,13 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     g->coal.len = 0;
     g->cur = NULL;
     g->no_share = false;
+    g->scopes.len = 0;
+    struct NScope root = {&fn->body, 0, 0};
+    vec_push(&g->scopes, root);
+    g->scope = g->scope_off = 0;
+    g->scopes_off = false;
+    g->sruns.len = 0;
+    g->ret_kept = false;
     if (fn->owner) {
         if (!is_struct(fn->owner->type)) {
             unsupported(g, fn->line, "methods of %s", fn->owner->name);
@@ -8769,6 +8933,11 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         g->homes.items[i].last = INT_MAX;
         g->homes.items[i].dies = NULL;
     }
+    for (int i = 0; i < g->homes.len; i++) { /* counted locals of their own: emptied and released by their scope */
+        Home *h = &g->homes.items[i];
+        h->sc = i >= params_end && !g->scopes_off && h->mk && !h->ptr && !h->bits ? h->scope : 0;
+    }
+    g->scope = 0;
     for (int i = 0; i < g->coal.len; i++) { /* x = v op y where v dies: x may have v's register */
         struct NCoal c = g->coal.items[i];
         Home *hx = home_of(g, c.x), *hv = home_of(g, c.v);
@@ -8820,7 +8989,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         Home *h = &g->homes.items[i];
         if (h->reg >= 0) continue;
         h->off = off += (h->mk && !h->ptr) ? mk_size(h->mk) : 8;
-        has_txt |= h->mk && !h->ptr && mk_rc(h->mk);
+        has_txt |= h->mk && !h->ptr && !h->bits && mk_rc(h->mk) && !h->sc;
     }
     /* a var number parameter: its home holds the number, and this slot the
        caller's address, where it goes back on the way out */
@@ -8838,6 +9007,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     /* 4. the body: parameters move to their homes first (after the result
        address, when the function returns txt); txt locals start empty */
     g->ret_label = new_label(g);
+    g->ret_y = new_label(g);
     int shift = ret_txt ? 1 : 0;
     if (lam) emit(g, "mov %s, r10", home_op(g, home_of(g, lam)));
     if (ret_txt) emit(g, "mov qword [rbp-%d], rcx", g->out_off);
@@ -8878,14 +9048,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         Home *h = &g->homes.items[i];
         bool kept = false; /* a kept parameter already holds its value */
         for (int k = 0; k < fn->params.len; k++) kept |= h->key == fn->params.items[k].local && fn->params.items[k].local->sink;
-        if (h->mk && !h->ptr && !h->bits && !kept) {
-            /* an enum whose variant 0 holds nothing counted is empty by its tag
-               alone (releasing looks at the tag first) */
-            SInfo *si = h->mk >= MK_STRUCT ? &sts.items[h->mk - MK_STRUCT] : NULL;
-            unsigned long long mask = si ? enum_rc_mask(si) : 0;
-            int size = mask && !(mask & 1) ? 8 : mk_size(h->mk);
-            for (int k = 0; k < size; k += 8) emit(g, "mov qword [rbp-%d], 0", h->off - k);
-        }
+        if (h->mk && !h->ptr && !h->bits && !kept && !h->sc) put_empty(&g->body, h); /* (a scope's own: when it begins) */
     }
     for (int i = 0; lam && i < lam->as.lambda.captures.len; i++) {
         Home *h = home_of(g, lam->as.lambda.captures.items[i]);
@@ -8933,46 +9096,20 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     sb_puts(o, sb_cstr(&g->body) + zero_at);
     sb_free(&zero);
     sb_printf(o, "L%d:\n", g->ret_label);
+    /* counted locals die with the function (the result is kept); a scope's
+       way out comes in past the keeping, its own already released */
+    bool keep = has_txt || g->ret_kept;
+    if (keep) sb_printf(o, "    mov qword [rbp-%d], rax\n    movsd qword [rbp-%d], xmm0\n", g->save_off, g->save_off - 8);
+    sb_printf(o, "L%d:\n", g->ret_y);
+    for (int i = 0; i < nh; i++)
+        if (!g->homes.items[i].sc) put_release_home(g, o, &g->homes.items[i]);
+    if (keep) sb_printf(o, "    mov rax, qword [rbp-%d]\n    movsd xmm0, qword [rbp-%d]\n", g->save_off, g->save_off - 8);
     for (int i = 0; i < fn->params.len; i++) { /* var numbers go back to the caller, failing or not */
         if (!vp[i]) continue;
         Home *h = home_of(g, fn->params.items[i].local);
         sb_printf(o, "    mov r11, qword [rbp-%d]\n", vp[i]);
         if (h->isf) sb_printf(o, "    movsd xmm5, %s\n    movsd qword [r11], xmm5\n", home_op(g, h));
         else sb_printf(o, "    mov rcx, %s\n    mov qword [r11], rcx\n", home_op(g, h));
-    }
-    if (has_txt) { /* txt locals die with the function (the result is kept) */
-        sb_printf(o, "    mov qword [rbp-%d], rax\n    movsd qword [rbp-%d], xmm0\n", g->save_off, g->save_off - 8);
-        for (int i = 0; i < nh; i++) {
-            Home *h = &g->homes.items[i];
-            if (!h->mk || h->ptr || h->bits || !mk_rc(h->mk)) continue;
-            if (h->mk == MK_LIST) { /* inline unless it's the last reference */
-                int l = new_label(g), last = new_label(g);
-                if (g->threads) { /* atomic only while another thread runs (out of line) */
-                    int c = new_label(g);
-                    sb_printf(o, "    mov rax, qword [rbp-%d]\n    test rax, rax\n    jz L%d\n    cmp qword [rax], 1\n    je L%d\n"
-                                 "    cmp dword [rel msr_mt], 0\n    jne L%d\n    dec qword [rax]\nL%d:\n", h->off, l, last, c, l);
-                    sb_printf(&g->cold, "L%d:\n    lock dec qword [rax]\n    jnz L%d\n    mov qword [rax], 1\n    jmp L%d\n", c, l, last);
-                } else
-                    sb_printf(o, "    mov rax, qword [rbp-%d]\n    test rax, rax\n    jz L%d\n    cmp qword [rax], 1\n    je L%d\n    dec qword [rax]\nL%d:\n",
-                              h->off, l, last, l);
-                sb_printf(&g->cold, "L%d:\n    lea rcx, [rbp-%d]\n    call msrn_list_release\n    jmp L%d\n", last, h->off, l);
-            } else {
-                /* an enum holding a variant with nothing counted (or an empty optional) skips the call */
-                SInfo *si = h->mk >= MK_STRUCT ? &sts.items[h->mk - MK_STRUCT] : NULL;
-                unsigned long long mask = si ? enum_rc_mask(si) : 0;
-                int l = -1;
-                if (mask) {
-                    l = new_label(g);
-                    sb_printf(o, "    mov rax, qword [rbp-%d]\n    mov rdx, 0x%llx\n    bt rdx, rax\n    jnc L%d\n", h->off, mask, l);
-                } else if (si && si->form == FORM_OPT) {
-                    l = new_label(g);
-                    sb_printf(o, "    cmp qword [rbp-%d], 0\n    je L%d\n", h->off, l);
-                }
-                sb_printf(o, "    lea rcx, [rbp-%d]\n    call %s\n", h->off, release_name(g, h->mk));
-                if (l >= 0) sb_printf(o, "L%d:\n", l);
-            }
-        }
-        sb_printf(o, "    mov rax, qword [rbp-%d]\n    movsd xmm0, qword [rbp-%d]\n", g->save_off, g->save_off - 8);
     }
     for (int i = 0; i < ni; i++) sb_printf(o, "    mov %s, qword [rbp-%d]\n", IREG[i], isave[i]);
     for (int i = 0; i < nf; i++) sb_printf(o, "    movdqu xmm%d, [rbp-%d]\n", 6 + i, fsave[i]);

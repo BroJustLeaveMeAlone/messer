@@ -772,7 +772,25 @@ instruction stored from a register into a register move.
 - Every txt local owns one reference. `store_txt` makes the new value owned
   (+1 if borrowed), releases the old one, then copies 24 bytes, so `s = s`
   and `s = s + "x"` are safe. Locals start empty and are released in the
-  epilogue (keeping `rax`/`xmm0`).
+  epilogue (keeping `rax`/`xmm0`). **Scoped locals** (decision 146): the
+  scan also records, for each local, the innermost *scope* that holds every
+  mention of it. Scopes are the function body (0) and, outside loops,
+  arenas and inlined bodies, each `if` branch and `match` case
+  (`scan_scoped`; `g->scopes` is a tree with parent and depth, and
+  `scope_meet` widens a local's scope on each `use`). A counted local
+  of its own (not a parameter, not borrowed, not `bits`) whose scope isn't
+  0 has `h->sc` set. Its scope's `gen_block` empties it on the way in
+  (`scope_enter`, `put_empty`) and releases it at the block's end
+  (`scope_leave`, `put_release_home`); the prologue and epilogue skip it. A
+  `return` or fail stub inside leaves through `exit_label`: the innermost
+  entered scope's way out, in the cold section, which keeps `rax`/`xmm0` in
+  the save slot (label x), releases that scope's locals (label y) and jumps
+  to the enclosing scope's y, ending at `ret_y`. That's the epilogue's label
+  past its own keeping (`g->ret_kept` makes the epilogue restore them).
+  Var parameters go back to the caller after all of it. A function with a
+  `defer` keeps one scope (a deferred block runs at the way out and may read
+  any local). tiny's `eval` had ten such locals across its cases; every call
+  emptied and checked all ten.
 - Parameters are borrowed: the callee gets the caller's address. A function
   returning txt receives the address of the caller's temporary as a hidden
   first argument (the other arguments move one position).
@@ -981,8 +999,9 @@ releases, so one slot is enough, like `errno`.
   handling this call, or else a fail stub.
 - **A fail stub** (`fail_stub`, in the cold section) releases the
   temporaries holding a reference at that point and jumps to the function's
-  return label, whose epilogue releases the locals: the same way out as
-  `return`, with the error still pending for the caller. In a function that
+  return label (or the way out of the scope it's in: see scoped locals),
+  whose epilogue releases the locals: the same way out as `return`, with the
+  error still pending for the caller. In a function that
   can't fail (top-level code, `main` without `!`), the stub calls
   `msrn_fail_exit` (`error: ...` on stderr, exit 1). `fn main() -> !` checks
   the flag after main returns.

@@ -192,6 +192,8 @@ A 16× longer run (the timer here ticks every 15.6 ms), CPU time, best of 5:
 | own free lists for blocks up to 512 bytes | 563 ms | ~900 ms (1.6×) | ~1,100 ms (1.95×) |
 | C: failures through a per-thread flag, values returned directly | 563 ms | 766 ms (1.36×) | |
 | native: jump peephole | 563 ms | | ~1,085 ms (1.93×) |
+| native: inliner (decisions 140, 145) | 563 ms | | ~990 ms (1.76×) |
+| native: locals set up and released by their own case (decision 146) | 563 ms | | ~870 ms (1.55×) |
 
 The free lists, on the other benchmarks (CPU time, best of 5; the timer
 ticks every 15.6 ms, so a change of one tick is noise): binarytrees C
@@ -489,3 +491,23 @@ stay for programs that call such helpers in loops. Calls in a `raise`
 message are left out: they only run on failure. What tiny still pays for
 is `eval`'s own entry: seven saved registers, two float registers and
 sixteen cleared slots per call, whichever arm runs. Hand C is 563 ms.
+
+### Locals scoped to their case (decision 146)
+
+Ten of those cleared slots were `eval`'s own counted locals (`vals`,
+`obj`, `idx`, `x`, `a`, `b`, ...), each used in one case of its `match`.
+Every call emptied all ten on the way in and tested all ten on the way out,
+about 70 instructions whichever case ran (a number literal's case needs
+none). Now a local used only inside one `if` branch or `match` case (not in
+a loop) is emptied when that block begins and released when it's left; a
+`return` or failure from inside goes through that block's own way out. tiny
+16× workload, mean of four code offsets, two rounds:
+
+| build | time |
+|---|---:|
+| before | 992 / 988 ms |
+| scoped locals | 863 / 879 ms |
+
+About 12%. `eval`'s entry is now the seven saved registers, two float
+registers and 13 words of temporaries; the other benchmarks' functions
+have no such cases and didn't change.

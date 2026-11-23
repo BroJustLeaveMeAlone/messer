@@ -1209,7 +1209,10 @@ anywhere) has its body put in place of the call. That includes methods
 called on `self` from the same struct, functions that can fail (`raise`
 and `try` inside work as usual), and ones that return text, lists or enums;
 not ones with `defer`, `except`, lambdas or locals that own text or lists.
-Calls inside a `raise` message stay calls. In a loop, two lines in a row that change neighbouring float
+Calls inside a `raise` message stay calls. A text, list or enum variable
+used only inside one `if` branch or `match` case (not in a loop) is set up
+and released there, so a call that takes another case doesn't pay for it.
+In a loop, two lines in a row that change neighbouring float
 fields the same way (`p.vx -= dx * m` then `p.vy -= dy * m`) run as one
 instruction, with the same results; a loop nested in another over the same
 list, with the same end, doesn't check the list again, and if it starts at

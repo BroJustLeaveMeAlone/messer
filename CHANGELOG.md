@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native scoped locals (decision 146): a text, list, enum or struct
+  variable used only inside one `if` branch or `match` case (outside loops)
+  is emptied when that block begins and released when it's left, by its end,
+  a `return` or a failure, instead of on every call of the function. tiny's
+  `eval` no longer empties and checks ten locals per node. tiny 16x: ~990 →
+  ~870 ms. New test `native_scoped_locals.msr`.
 - Native inliner widened (decision 145): methods called on `self` from the
   same struct, functions that can fail (`raise` and `try` inside), and
   functions returning text, lists or enums are inlined too; so are matches
