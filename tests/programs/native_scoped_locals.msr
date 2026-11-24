@@ -2,7 +2,8 @@
 # begins and released when it's left, by its end, a return (from it or a
 # branch inside it, with locals of the enclosing case still held), a raise,
 # a failed try, or an except that returns. Registers used only in a case
-# are saved and restored by it (floats too).
+# are saved and restored by it (floats too). Temporaries made only in a case
+# start empty there: a call that fails before filling one releases nothing.
 
 enum Tree:
     Leaf(n: int)
@@ -89,6 +90,22 @@ fn area(s: Shape) -> float!:
                 t += side * float(i)
             return t
 
+fn tag(w: txt) -> txt!:
+    if w == "bad":
+        raise "bad tag"
+    return "<" + w + ">"
+
+fn tagged(t: Tree) -> txt!:
+    match t:
+        Leaf(n):
+            return "{n}"
+        Word(w):
+            return w.upper() + (try tag(w)) + w.lower()
+        Pair(kids):
+            return (try tagged(kids[0])) + "/" + (try tagged(kids[1]))
+        Many(xs):
+            return "many"
+
 fn main():
     var acc = 0.0
     var fails = 0
@@ -121,6 +138,14 @@ fn main():
     print(pick(true, 4))
     print(pick(false, 5))
     print(pick(false, 2))
+    var bad = 0
+    for k in 0..500:
+        w = "bad" if k % 3 == 0 else "ok"
+        r = tagged(Tree.Pair([Tree.Word(w), Tree.Word("x")])) except e:
+            bad += 1
+            continue
+        total += len(r)
+    print("{bad} {total}")
 
 # expect: 64200.0 150
 # expect: leaf 5
@@ -139,3 +164,4 @@ fn main():
 # expect: [0, 1, 4, 9]
 # expect: [5, 5]
 # expect: [0]
+# expect: 167 39995

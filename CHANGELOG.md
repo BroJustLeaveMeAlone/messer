@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native scoped temporary zeroing (decision 148): a temporary slot made
+  only inside `if` branches or `match` cases is zeroed when those begin, not
+  on every call. tiny's `eval` no longer zeroes 13 words on entry; the other
+  benchmarks' code is unchanged. tiny 16x: ~859 → ~839 ms.
+  `native_scoped_locals.msr` gains calls that fail inside a case while its
+  temporaries are held.
 - Native scoped register saves (decision 147): a callee-saved register
   used only inside `if` branches or `match` cases is saved and restored by
   those, not on every call; inlined helpers count where each copy is. tiny's

@@ -195,6 +195,10 @@ A 16× longer run (the timer here ticks every 15.6 ms), CPU time, best of 5:
 | native: inliner (decisions 140, 145) | 563 ms | | ~990 ms (1.76×) |
 | native: locals set up and released by their own case (decision 146) | 563 ms | | ~870 ms (1.55×) |
 | native: registers saved by the case that uses them (decision 147) | 563 ms | | ~830 ms (1.47×) |
+| native: temporaries zeroed by the case that makes them (decision 148) | 563 ms | | ~839 ms (1.49×)¹ |
+
+¹ Measured in the same session as a rerun of the build before it (~859 ms
+there): about 2% faster. The two rows above came from different sessions.
 
 The free lists, on the other benchmarks (CPU time, best of 5; the timer
 ticks every 15.6 ms, so a change of one tick is noise): binarytrees C
@@ -528,3 +532,20 @@ runs each, three rounds:
 | scoped saves | 836 / 828 / 828 ms |
 
 About 3%. Left on `eval`'s entry: the 13 words of temporaries it zeroes.
+
+### Temporaries zeroed by their case (decision 148)
+
+A temporary slot must be all zero before its first use, and every use
+leaves it zero again, so one zeroing per call was enough, at the
+function's start. `eval`'s slots are all made inside its cases, so now each
+slot is zeroed where the outermost cases making it begin, and `eval`'s
+entry zeroes nothing. tiny 16× workload, mean of four code offsets, three
+runs each, five rounds:
+
+| build | time |
+|---|---:|
+| before | 856 / 848 / 867 / 859 / 867 ms |
+| scoped zeroing | 832 / 852 / 832 / 844 / 836 ms |
+
+About 2% (four rounds of five). The other ten benchmarks' assembly is
+byte-for-byte unchanged.

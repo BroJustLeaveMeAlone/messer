@@ -223,6 +223,9 @@ typedef struct {
     Vec(int) sc_isave, sc_fsave; /* per scope: the callee-saved registers (bit per IREG / xmm6+) it saves on the way in and restores on the way out */
     int isave[N_IREGS], fsave[N_FREGS]; /* their slots */
     Block *scope_pre;       /* a match case whose scope began before its names were bound */
+    int gsc;                /* generating: the innermost scope the code is in */
+    Vec(int) tuse;          /* generating: pairs (temporary slot, scope) for each temporary made */
+    Vec(int) sentry;        /* generating: pairs (scope, body offset) where each scope's code begins */
     int ret_y;              /* the function's way out after rax / xmm0 are kept */
     bool ret_kept;          /* a scope's way out goes on to ret_y: rax / xmm0 come back from their slot */
     Vec(VarWB) wbs;         /* numbers passed to var parameters, until their call returns */
@@ -1102,6 +1105,8 @@ static TV new_temp(N *g, int mk) {
     if (mk_size(mk) > g->tstride) g->tstride = (mk_size(mk) + 7) & ~7;
     while (g->tsize.len <= g->tt) vec_push(&g->tsize, 8);
     if (mk_size(mk) > g->tsize.items[g->tt]) g->tsize.items[g->tt] = (mk_size(mk) + 7) & ~7;
+    vec_push(&g->tuse, g->tt);
+    vec_push(&g->tuse, g->gsc);
     if (++g->tt > g->tt_max) g->tt_max = g->tt;
     return t;
 }
@@ -7486,8 +7491,25 @@ static void gen_match(N *g, Stmt *s) {
 }
 /* A match arm's body: its variant's values bound (to names in the pattern), then its block. */
 static bool scope_enter(N *g, Block *b);
+/* Generating a block that is a scope: its code begins here (its temporaries
+   may be emptied here). Returns the scope to go back to after it. */
+static int gscope_begin(N *g, Block *b) {
+    int old = g->gsc;
+    if (g->inl_fn) return old;
+    for (int sc = 1; sc < g->scopes.len; sc++)
+        if (g->scopes.items[sc].b == b) {
+            if (sc != g->gsc) {
+                g->gsc = sc;
+                vec_push(&g->sentry, sc);
+                vec_push(&g->sentry, (int)g->body.len);
+            }
+            break;
+        }
+    return old;
+}
 static void gen_arm(N *g, Stmt *s, MatchArm *arm, Type *t, const char *at, Home *h) {
     (void)s;
+    int gsc = gscope_begin(g, &arm->body);
     if (scope_enter(g, &arm->body)) g->scope_pre = &arm->body; /* before the names are bound: they may be its registers */
     if (is_enum(t) && arm->patterns.len == 1 && arm->patterns.items[0].kind == PAT_VARIANT) {
         Pattern *p = &arm->patterns.items[0];
@@ -7499,6 +7521,7 @@ static void gen_arm(N *g, Stmt *s, MatchArm *arm, Type *t, const char *at, Home 
             Home *bh = home_of(g, l);
             if (!bh) {
                 unsupported(g, p->line, "binding values of type %s", l->type->name);
+                g->gsc = gsc;
                 return;
             }
             const char *base = "r10";
@@ -7509,6 +7532,7 @@ static void gen_arm(N *g, Stmt *s, MatchArm *arm, Type *t, const char *at, Home 
         }
     }
     gen_block(g, &arm->body);
+    g->gsc = gsc;
 }
 /* After a match: the subject's copy (if it made one) is done with. */
 static void match_done(N *g, const char *at, Home *h) {
@@ -7861,7 +7885,7 @@ static void run_defers(N *g, int from, bool keep) {
 static bool scope_enter(N *g, Block *b);
 static void scope_leave(N *g);
 static void gen_block(N *g, Block *b) {
-    int mark = g->defers.len, pmark = ptags.len;
+    int mark = g->defers.len, pmark = ptags.len, gsc = gscope_begin(g, b);
     bool scoped = b == g->scope_pre || scope_enter(g, b);
     if (b == g->scope_pre) g->scope_pre = NULL;
     bool *pair = fast_on.len && b->len > 1 ? pair_plan(g, b) : NULL;
@@ -7876,6 +7900,7 @@ static void gen_block(N *g, Block *b) {
     run_defers(g, mark, false);
     g->defers.len = mark;
     if (scoped) scope_leave(g);
+    g->gsc = gsc;
 }
 
 /* ------------------------------------------------------------------ */
@@ -8808,6 +8833,82 @@ static void put_release_home(N *g, StrBuf *o, Home *h) {
     if (l >= 0) sb_printf(o, "L%d:\n", l);
 }
 
+/* Empty the marked temporary slots (mark[k]): each run of neighbouring ones
+   at once, 16 bytes at a time through xmm5 when vec (the function's start,
+   where nothing is in it yet), else a word at a time. */
+static void put_slot_zeroes(N *g, StrBuf *o, int base, const bool *mark, bool vec) {
+    bool px = false;
+    for (int k = 0, end = base; k < g->tt_max; k++) {
+        end += g->tsize.items[k];
+        if (!mark[k]) continue;
+        int top = end - g->tsize.items[k]; /* slot k is [rbp-end, rbp-top) */
+        while (k + 1 < g->tt_max && mark[k + 1]) end += g->tsize.items[++k]; /* the next ones lie just below */
+        int bytes = end - top, at = 0;
+        if (vec && bytes >= 16 && !px) {
+            sb_puts(o, "    pxor xmm5, xmm5\n");
+            px = true;
+        }
+        for (; vec && at + 16 <= bytes; at += 16) sb_printf(o, "    movdqu [rbp-%d], xmm5\n", end - at);
+        for (; at < bytes; at += 8) sb_printf(o, "    mov qword [rbp-%d], 0\n", end - at);
+    }
+}
+
+/* Every temporary slot starts empty, and each use leaves it empty again, so it
+   is emptied once where the outermost scopes making it begin: the function's
+   start (zero_at) when the body itself makes it, else each such if branch or
+   match case on its way in, not on every call. Returns the body with these in. */
+static StrBuf put_temp_zeroing(N *g, int base, int zero_at) {
+    int ns = g->scopes.len, nt = g->tt_max;
+    bool *in = calloc((size_t)(ns * (nt + 1)) + 1, 1), *at = calloc((size_t)(ns * (nt + 1)) + 1, 1);
+    bool *entered = in + ns * nt; /* scopes whose beginning was seen */
+    for (int i = 0; i < g->sentry.len; i += 2) entered[g->sentry.items[i]] = true;
+    for (int i = 0; i < g->tuse.len; i += 2) {
+        int s = g->tuse.items[i + 1];
+        in[g->tuse.items[i] * ns + (s > 0 && !entered[s] ? 0 : s)] = true;
+    }
+    for (int k = 0; k < nt; k++)
+        for (int s = 0; s < ns; s++) {
+            if (!in[k * ns + s]) continue;
+            bool outer = true;
+            for (int u = s; u > 0 && outer;) {
+                u = g->scopes.items[u].parent;
+                outer = !in[k * ns + u];
+            }
+            at[s * nt + k] = outer;
+        }
+    /* the beginnings in order: the function's, then each scope's */
+    int ne = g->sentry.len / 2 + 1;
+    int *eo = malloc(sizeof(int) * (size_t)ne * 2);
+    eo[0] = 0;
+    eo[1] = zero_at;
+    for (int i = 1; i < ne; i++) {
+        eo[2 * i] = g->sentry.items[2 * i - 2];
+        eo[2 * i + 1] = g->sentry.items[2 * i - 1];
+    }
+    for (int i = 1; i < ne; i++) /* (stable: few, and nearly sorted) */
+        for (int j = i; j > 0 && eo[2 * j - 1] > eo[2 * j + 1]; j--) {
+            int s = eo[2 * j], f = eo[2 * j + 1];
+            eo[2 * j] = eo[2 * j - 2];
+            eo[2 * j + 1] = eo[2 * j - 1];
+            eo[2 * j - 2] = s;
+            eo[2 * j - 1] = f;
+        }
+    StrBuf b = {0};
+    int done = 0;
+    const char *src = g->body.data ? g->body.data : "";
+    for (int i = 0; i < ne; i++) {
+        int s = eo[2 * i], f = eo[2 * i + 1];
+        sb_putn(&b, src + done, (size_t)(f - done));
+        done = f;
+        put_slot_zeroes(g, &b, base, at + s * nt, s == 0);
+    }
+    sb_puts(&b, src + done);
+    free(in);
+    free(at);
+    free(eo);
+    return b;
+}
+
 /* The callee-saved registers scope sc uses (and no enclosing scope does):
    kept in their slots on the way in, put back on the way out. */
 static bool put_saves(N *g, StrBuf *o, int sc, bool save) {
@@ -8940,6 +9041,8 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     g->scope_pre = NULL;
     g->inl_at.len = 0;
     g->ret_kept = false;
+    g->gsc = 0;
+    g->tuse.len = g->sentry.len = 0;
     if (fn->owner) {
         if (!is_struct(fn->owner->type)) {
             unsupported(g, fn->line, "methods of %s", fn->owner->name);
@@ -9166,14 +9269,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     int base = g->locals_top + 8 * g->tmp_max, tbytes = 0;
     while (g->tsize.len < g->tt_max) vec_push(&g->tsize, 8);
     for (int k = 0; k < g->tt_max; k++) tbytes += g->tsize.items[k];
-    StrBuf zero = {0};
-    if (tbytes > 0) {
-        int lo = base + tbytes; /* the lowest address is rbp-lo */
-        if (tbytes >= 16) sb_puts(&zero, "    pxor xmm5, xmm5\n");
-        int at = 0;
-        for (; at + 16 <= tbytes; at += 16) sb_printf(&zero, "    movdqu [rbp-%d], xmm5\n", lo - at);
-        for (; at < tbytes; at += 8) sb_printf(&zero, "    mov qword [rbp-%d], 0\n", lo - at);
-    }
+    StrBuf body = put_temp_zeroing(g, base, zero_at);
     int outgoing = 32 + 8 * (g->stack_args > 4 ? g->stack_args - 4 : 0);
     int frame = (base + tbytes + outgoing + 15) & ~15;
 
@@ -9183,10 +9279,8 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     sb_printf(o, "    sub rsp, %d\n", frame);
     for (int p = 4096; p < frame; p += 4096) sb_printf(o, "    mov qword [rbp-%d], 0\n", p); /* touch each page in order */
     put_saves(g, o, 0, true);
-    sb_putn(o, g->body.data ? g->body.data : "", (size_t)zero_at);
-    sb_puts(o, sb_cstr(&zero));
-    sb_puts(o, sb_cstr(&g->body) + zero_at);
-    sb_free(&zero);
+    sb_puts(o, sb_cstr(&body));
+    sb_free(&body);
     sb_printf(o, "L%d:\n", g->ret_label);
     /* counted locals die with the function (the result is kept); a scope's
        way out comes in past the keeping, its own already released */
@@ -9582,6 +9676,8 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     vec_free(&g->brk);
     vec_free(&g->cont);
     vec_free(&g->tlive);
+    vec_free(&g->tuse);
+    vec_free(&g->sentry);
     vec_free(&g->tkind);
     vec_free(&g->tslits);
     vec_free(&g->except_live);

@@ -735,7 +735,8 @@ position, the rest on the stack above 32 bytes of shadow space; results in
    pages touched in order when it's over 4 KB) and the prologue is written.
    The prologue saves only the callee-saved registers the function body
    itself uses; a register used only inside branches or cases is saved by
-   those scopes (decision 147, under scoped locals below).
+   those scopes (decision 147, under scoped locals below). It zeroes only
+   the temporaries the body itself makes (decision 148, under temporaries).
 
 **Expressions** leave their value in `rax` or `xmm0`. Literals and locals
 are used in place as operands (`add rax, rbx`, `mulsd xmm0, [rel F3]`).
@@ -818,7 +819,17 @@ instruction stored from a register into a register move.
   txt's 24 bytes) are known. `gen_stmt` releases a statement's temporaries
   when it ends; a released or moved slot is zeroed, and all of them start
   zeroed, so releasing one again (or one a skipped branch never filled) does
-  nothing, whatever kind it held before. `if`/`while`
+  nothing, whatever kind it held before. **Scoped temporary zeroing**
+  (decision 148): `new_temp` records each slot with the scope it's made in
+  (`g->tuse`, the scope being generated is `g->gsc`, set by `gscope_begin`
+  in `gen_block` and `gen_arm`), and each scope where its code begins
+  (`g->sentry`, a body offset). After the body, `put_temp_zeroing` zeroes
+  each slot where the outermost scopes making it begin, like the register
+  saves: the function's start (16 bytes at a time through `xmm5`) when the
+  body itself makes it, else each such branch or case on its way in (a word
+  at a time, since nothing there says `xmm5` is free). That's enough because
+  every use leaves the slot empty again, and scopes aren't in loops. tiny's
+  `eval` zeroed 13 words on every call; now each case zeroes its own few. `if`/`while`
   conditions that make temporaries are decided first and release them before
   jumping (`cond_stmt`), and `return` releases every live one, so no jump
   skips a release.
