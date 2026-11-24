@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native results passed through (decision 149): `return f(...)` and
+  `return try f(...)` returning text, a list or an enum hand `f` the
+  caller's result slot, so the value isn't copied and then emptied. tiny's
+  `eval` returns `binop`, `call` and `lookup` this way. tiny 16x: ~836 →
+  ~801 ms; the other benchmarks' code is unchanged. New test
+  `native_return_into.msr`.
 - Native scoped temporary zeroing (decision 148): a temporary slot made
   only inside `if` branches or `match` cases is zeroed when those begin, not
   on every call. tiny's `eval` no longer zeroes 13 words on entry; the other

@@ -196,6 +196,7 @@ A 16× longer run (the timer here ticks every 15.6 ms), CPU time, best of 5:
 | native: locals set up and released by their own case (decision 146) | 563 ms | | ~870 ms (1.55×) |
 | native: registers saved by the case that uses them (decision 147) | 563 ms | | ~830 ms (1.47×) |
 | native: temporaries zeroed by the case that makes them (decision 148) | 563 ms | | ~839 ms (1.49×)¹ |
+| native: `return f(...)` writes into the caller's result (decision 149) | 563 ms | | ~801 ms (1.42×) |
 
 ¹ Measured in the same session as a rerun of the build before it (~859 ms
 there): about 2% faster. The two rows above came from different sessions.
@@ -549,3 +550,23 @@ runs each, five rounds:
 
 About 2% (four rounds of five). The other ten benchmarks' assembly is
 byte-for-byte unchanged.
+
+### Results passed through (decision 149)
+
+A fresh profile of tiny (native, 16× workload): `eval` 25%, the runtime's
+`msrn_dict_find` 17% (variable lookups: hashing the name, comparing keys,
+and saving eight registers on each call), `exec` 10%, `binop` 5%,
+`num_op` 4%, other dict calls about 8%. Inside `eval`, every node that ends
+in `return try binop(...)`, `return try call(...)` or the inlined `lookup`
+got the value in a temporary, then copied its three words into the
+caller's result and zeroed the temporary. Now the call writes into the
+caller's result itself. tiny 16× workload, mean of four code offsets,
+three runs each, three rounds:
+
+| build | time |
+|---|---:|
+| before | 840 / 832 / 836 ms |
+| results passed through | 797 / 805 / 801 ms |
+
+About 4%. 245 fewer lines of assembly in tiny; the other ten benchmarks
+are byte-for-byte unchanged.

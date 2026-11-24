@@ -771,7 +771,14 @@ temporary that's copied and then emptied. Likewise `x = f(...)` declaring
 `x` (`store_call_into`) releases and empties `x`'s slot and passes it as
 `f`'s `out` (`g->out_into`), so the result lands in place; declarations
 only, since then nothing else holds the slot's address and the call can't
-read it. The peephole pass turns a load from a slot that the previous
+read it. `return f(...)` and `return try f(...)` of the same kind
+(decision 149) do the same with the function's own `out`: `gen_return`
+sets `g->out_into` with `g->out_tv` the caller's temporary (a `TV_PARAM`
+at `out_off`), so `f`, called or inlined, writes there itself; the caller's
+temporary is empty and only this function fills it, and a failing call
+leaves it empty. tiny's `eval` returned `binop`, `call` and the inlined
+`lookup` through a temporary copied over and emptied (six stores and three
+loads per node). The peephole pass turns a load from a slot that the previous
 instruction stored from a register into a register move.
 - Every txt local owns one reference. `store_txt` makes the new value owned
   (+1 if borrowed), releases the old one, then copies 24 bytes, so `s = s`

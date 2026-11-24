@@ -201,8 +201,8 @@ typedef struct {
     int tt, tt_max;         /* txt temporaries in use / most at once */
     int tstride;            /* bytes per temporary: the largest kind this function uses */
     int out_off;            /* txt-returning function: slot with the caller's result address */
-    Expr *out_into;         /* store_call_into: this call writes its result straight into out_home */
-    Home *out_home;
+    Expr *out_into;         /* store_call_into / return_call_into: this call writes its result straight into out_tv */
+    TV out_tv;
     bool out_used;
     int save_off;           /* slot that keeps rax/xmm0 while txt locals are released */
     Vec(int) tslits;        /* strings that need a static txt {ptr, len, NULL} (label TS<n>) */
@@ -3127,7 +3127,7 @@ static TV gen_fn_call(N *g, Expr *e) {
         TV r = none; /* a counted result: where the body's return puts it, as a call's would */
         if (mkind(ret_of(fn))) {
             if (g->out_into == e) {
-                r = home_tv(g->out_home);
+                r = g->out_tv;
                 g->out_into = NULL;
                 g->out_used = true;
             } else {
@@ -3153,7 +3153,7 @@ static TV gen_fn_call(N *g, Expr *e) {
     if (mkind(ret_of(fn))) {
         TV r;
         if (g->out_into == e) { /* the result goes straight into a new variable (store_call_into) */
-            r = home_tv(g->out_home);
+            r = g->out_tv;
             g->out_into = NULL;
             g->out_used = true;
         } else {
@@ -5744,7 +5744,7 @@ static bool store_call_into(N *g, Home *h, Expr *e) {
         for (int k = 0; k < mk_size(h->mk); k += 8) emit(g, "mov qword [rbp-%d], 0", h->off - k);
     }
     g->out_into = c;
-    g->out_home = h;
+    g->out_tv = home_tv(h);
     g->out_used = false;
     TV v = gen_as_mk(g, e, h->mk);
     g->out_into = NULL;
@@ -7304,8 +7304,24 @@ static void gen_return(N *g, Stmt *s) {
     if (v && mkind(rt) && return_variant(g, v, mkind(rt))) {
         /* built where the caller wants it */
     } else if (v && mkind(rt)) { /* into the caller's result temporary */
-        TV r = gen_as_mk(g, v, mkind(rt));
-        give(g, r, F(g, "mov r11, qword [rbp-%d]", g->out_off));
+        /* return f(...) (or try f(...)) of the same kind: f writes its result
+           there itself, instead of into a temporary copied over and emptied.
+           The caller's temporary is empty and only ours to fill, and a call
+           that fails leaves it empty. */
+        Expr *c = v->kind == EX_TRY ? v->as.try_.operand : v;
+        int mk = mkind(rt);
+        bool direct = c->kind == EX_CALL && (c->as.call.kind == CALL_FN || c->as.call.kind == CALL_METHOD) &&
+                      c->as.call.fn && !c->as.call.fn->is_extern && mkind(v->type) == mk &&
+                      mkind(ret_of(c->as.call.fn)) == mk;
+        if (direct) {
+            TV o = {TV_PARAM, g->out_off, 0, false, mk, 0, false};
+            g->out_into = c;
+            g->out_tv = o;
+            g->out_used = false;
+        }
+        TV r = gen_as_mk(g, v, mk);
+        g->out_into = NULL;
+        if (!direct || !g->out_used) give(g, r, F(g, "mov r11, qword [rbp-%d]", g->out_off));
     } else if (v) {
         if (!is_scalar(rt)) {
             unsupported(g, s->line, "returning %s values", g->fn->ret->name);

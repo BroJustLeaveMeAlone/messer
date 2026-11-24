@@ -1,0 +1,85 @@
+# return f(...) / return try f(...) whose result is text, a list or an enum:
+# the call writes straight into the caller's result. Covers failures (the
+# result stays empty), recursion, a small inlined callee, method calls on
+# self, and calls whose arguments use the function's own temporaries.
+
+enum V:
+    N(x: float)
+    S(s: txt)
+    L(items: list[V])
+
+fn wrap(s: txt) -> txt:
+    return "<" + s + ">"
+
+fn tagged(s: txt) -> txt!:
+    if s == "":
+        raise "empty"
+    return wrap(s + "!")
+
+fn deep(n: int, s: txt) -> txt!:
+    if n == 0:
+        return try tagged(s)
+    return try deep(n - 1, s + ".")
+
+fn build(n: int) -> list[int]:
+    var xs: list[int] = []
+    for i in 0..n:
+        xs.append(i)
+    return xs
+
+fn twice(n: int) -> list[int]:
+    return build(n * 2)
+
+fn mk(k: int) -> V!:
+    if k < 0:
+        raise "negative"
+    if k % 3 == 0:
+        return V.N(float(k))
+    if k % 3 == 1:
+        return V.S("s{k}")
+    return V.L([V.N(1.0), V.S("x")])
+
+fn pass_on(k: int) -> V!:
+    return try mk(k - 1)
+
+struct Box:
+    name: txt
+    fn label(n: int) -> txt:
+        return "{name}#{n}"
+    fn label2(n: int) -> txt:
+        return label(n + 1)
+
+fn show(v: V) -> txt:
+    match v:
+        N(x): return "N{x}"
+        S(s): return "S{s}"
+        L(items): return "L{len(items)}"
+
+fn safe(n: int, s: txt) -> txt:
+    r = deep(n, s) except e:
+        return "error: {e}"
+    return r
+
+fn main():
+    print(safe(3, "a"))
+    print(safe(0, ""))
+    print(safe(2, ""))
+    print(twice(3))
+    b = Box("b")
+    print(b.label2(4))
+    var total = 0
+    var fails = 0
+    for k in 0..3000:
+        v = pass_on(k) except e:
+            fails += 1
+            continue
+        total += len(show(v))
+        total += len(safe(k % 4, "z" if k % 5 > 0 else ""))
+    print("{total} {fails}")
+
+# expect: <a...!>
+# expect: error: empty
+# expect: <..!>
+# expect: [0, 1, 2, 3, 4, 5]
+# expect: b#5
+# expect: 31495 1
