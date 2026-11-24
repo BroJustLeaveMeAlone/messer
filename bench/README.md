@@ -194,6 +194,7 @@ A 16× longer run (the timer here ticks every 15.6 ms), CPU time, best of 5:
 | native: jump peephole | 563 ms | | ~1,085 ms (1.93×) |
 | native: inliner (decisions 140, 145) | 563 ms | | ~990 ms (1.76×) |
 | native: locals set up and released by their own case (decision 146) | 563 ms | | ~870 ms (1.55×) |
+| native: registers saved by the case that uses them (decision 147) | 563 ms | | ~830 ms (1.47×) |
 
 The free lists, on the other benchmarks (CPU time, best of 5; the timer
 ticks every 15.6 ms, so a change of one tick is noise): binarytrees C
@@ -511,3 +512,19 @@ a loop) is emptied when that block begins and released when it's left; a
 About 12%. `eval`'s entry is now the seven saved registers, two float
 registers and 13 words of temporaries; the other benchmarks' functions
 have no such cases and didn't change.
+
+### Registers saved by their case (decision 147)
+
+Of those nine registers, `eval` itself needs two on every call (`self` and
+the node's address); the rest hold the locals of one case, or of helpers
+inlined into a case (`lookup`, `truthy`). Now each register is saved by the
+outermost branches or cases that use it, and only the function's own
+are saved on entry. tiny 16× workload, mean of four code offsets, five
+runs each, three rounds:
+
+| build | time |
+|---|---:|
+| before | 859 / 859 / 852 ms |
+| scoped saves | 836 / 828 / 828 ms |
+
+About 3%. Left on `eval`'s entry: the 13 words of temporaries it zeroes.

@@ -1,7 +1,8 @@
 # Counted locals mentioned only inside one branch or case: emptied when it
 # begins and released when it's left, by its end, a return (from it or a
 # branch inside it, with locals of the enclosing case still held), a raise,
-# a failed try, or an except that returns.
+# a failed try, or an except that returns. Registers used only in a case
+# are saved and restored by it (floats too).
 
 enum Tree:
     Leaf(n: int)
@@ -66,7 +67,40 @@ fn pick(flag: bool, n: int) -> list[int]:
             return ys
     return [0]
 
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+    Poly(n: int, side: float)
+
+fn area(s: Shape) -> float!:
+    match s:
+        Circle(r):
+            if r < 0.0:
+                raise "negative radius"
+            k = r * r
+            return 3.0 * k
+        Rect(w, h):
+            a = w * h
+            b = a + 0.5
+            return b - 0.5
+        Poly(n, side):
+            var t = 0.0
+            for i in 0..n:
+                t += side * float(i)
+            return t
+
 fn main():
+    var acc = 0.0
+    var fails = 0
+    for i in 0..3000:
+        j = i % 4
+        x = float(i % 10)
+        s = Shape.Circle(x - 2.0) if j == 0 else (Shape.Rect(x, 2.0) if j == 1 else Shape.Poly(i % 5, x))
+        v = area(s) except e:
+            fails += 1
+            continue
+        acc += v + x
+    print("{acc} {fails}")
     print(safe(Tree.Leaf(5)))
     print(safe(Tree.Leaf(500)))
     print(safe(Tree.Leaf(5000)))
@@ -88,6 +122,7 @@ fn main():
     print(pick(false, 5))
     print(pick(false, 2))
 
+# expect: 64200.0 150
 # expect: leaf 5
 # expect: big 500
 # expect: big 5000!

@@ -5,6 +5,11 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native scoped register saves (decision 147): a callee-saved register
+  used only inside `if` branches or `match` cases is saved and restored by
+  those, not on every call; inlined helpers count where each copy is. tiny's
+  `eval` now saves 2 registers on entry instead of 9, and each case saves
+  the few it uses. tiny 16x: ~859 → ~830 ms.
 - Native scoped locals (decision 146): a text, list, enum or struct
   variable used only inside one `if` branch or `match` case (outside loops)
   is emptied when that block begins and released when it's left, by its end,

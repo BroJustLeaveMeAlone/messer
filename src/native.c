@@ -84,6 +84,7 @@ typedef struct {
     const Stmt *dies; /* the statement its live range ends with (its last reader, or a loop it lives through) */
     const void *co;   /* a float made by x = v op y where v dies: it may share v's register */
     int scope;        /* the scan: the innermost scope (see NScope) holding every mention of it */
+    bool inl;         /* an inlined function's local: each place it's inlined starts it anew (see g->inl_at) */
     int sc;           /* a counted local of its own: the scope that empties it on the way in and releases it on the way out (0: the function) */
 } Home;
 
@@ -218,6 +219,10 @@ typedef struct {
     int scope_off;          /* the scan: inside a loop (or a comprehension), blocks make no scopes */
     bool scopes_off;        /* a deferred block may read any local at the way out: one scope */
     Vec(struct NScopeRun) sruns; /* generating: the scopes entered, innermost last; their way out (x keeps rax / xmm0 first, y releases), once a return or failure needs it */
+    Vec(int) inl_at;        /* the scan: pairs (home, scope) for each mention of an inlined function's local */
+    Vec(int) sc_isave, sc_fsave; /* per scope: the callee-saved registers (bit per IREG / xmm6+) it saves on the way in and restores on the way out */
+    int isave[N_IREGS], fsave[N_FREGS]; /* their slots */
+    Block *scope_pre;       /* a match case whose scope began before its names were bound */
     int ret_y;              /* the function's way out after rax / xmm0 are kept */
     bool ret_kept;          /* a scope's way out goes on to ret_y: rax / xmm0 come back from their slot */
     Vec(VarWB) wbs;         /* numbers passed to var parameters, until their call returns */
@@ -618,11 +623,16 @@ static Home *home_of(N *g, const void *key) {
 
 static void add_home(N *g, const void *key, Type *t) {
     if (!is_value(t) || home_of(g, key)) return;
-    Home h = {key, is_flt(t), mkind(t), false, 0, -1, 0, false, 0, 0, 0, NULL, NULL, 0, 0};
+    Home h = {key, is_flt(t), mkind(t), false, 0, -1, 0, false, 0, 0, 0, NULL, NULL, 0, false, 0};
     h.first = h.last = g->pos;
     h.depth = g->sdepth;
     h.scope = g->scope;
+    h.inl = g->inl_fn != NULL;
     vec_push(&g->homes, h);
+    if (h.inl) {
+        vec_push(&g->inl_at, g->homes.len - 1);
+        vec_push(&g->inl_at, g->scope);
+    }
 }
 
 /* The innermost scope holding both. */
@@ -639,7 +649,13 @@ static int scope_meet(N *g, int a, int b) {
 static void use(N *g, const void *key, double times) {
     Home *h = home_of(g, key);
     if (!h) return;
-    if (h >= g->homes.items && h < g->homes.items + g->homes.len && g->scope < g->scopes.len) h->scope = scope_meet(g, h->scope, g->scope);
+    if (h >= g->homes.items && h < g->homes.items + g->homes.len && g->scope < g->scopes.len) {
+        h->scope = scope_meet(g, h->scope, g->scope);
+        if (h->inl && g->inl_fn) {
+            vec_push(&g->inl_at, (int)(h - g->homes.items));
+            vec_push(&g->inl_at, g->scope);
+        }
+    }
     h->weight += g->weight * times;
     if (g->pos < h->first) h->first = g->pos;
     if (g->pos > h->last) h->last = g->pos;
@@ -6002,7 +6018,7 @@ static void gen_assign(N *g, Stmt *s) {
     if (store_taken(g, s->as.assign.declares, v)) return;
     int lfo = elem_kind(t->type) == EK_INT || elem_kind(t->type) == EK_U64 || elem_kind(t->type) == EK_FLOAT ? local_field_off(g, t) : 0;
     if (lfo) { /* p.x = v for a struct local: its slot works like a variable's */
-        Home f = {t, is_flt(t->type), MK_NONE, false, 0, -1, lfo, false, 0, 0, 0, NULL, NULL, 0, 0};
+        Home f = {t, is_flt(t->type), MK_NONE, false, 0, -1, lfo, false, 0, 0, 0, NULL, NULL, 0, false, 0};
         fake = f;
         h = &fake;
         goto scalar;
@@ -6038,7 +6054,7 @@ static void gen_assign(N *g, Stmt *s) {
                 int slot = push_tmp(g);
                 ahead = 1;
                 emit(g, is_flt(v->type) ? "movsd %s, xmm0" : "mov %s, rax", tmp_op(g, slot));
-                Home hx = {l, is_flt(v->type), MK_NONE, false, 0, -1, g->locals_top + 8 * slot, false, 0, 0, 0, NULL, NULL, 0, 0};
+                Home hx = {l, is_flt(v->type), MK_NONE, false, 0, -1, g->locals_top + 8 * slot, false, 0, 0, 0, NULL, NULL, 0, false, 0};
                 g->extra[g->nextra++] = hx;
                 v = nm;
             }
@@ -7469,8 +7485,10 @@ static void gen_match(N *g, Stmt *s) {
     match_done(g, at, h);
 }
 /* A match arm's body: its variant's values bound (to names in the pattern), then its block. */
+static bool scope_enter(N *g, Block *b);
 static void gen_arm(N *g, Stmt *s, MatchArm *arm, Type *t, const char *at, Home *h) {
     (void)s;
+    if (scope_enter(g, &arm->body)) g->scope_pre = &arm->body; /* before the names are bound: they may be its registers */
     if (is_enum(t) && arm->patterns.len == 1 && arm->patterns.items[0].kind == PAT_VARIANT) {
         Pattern *p = &arm->patterns.items[0];
         Variant *var = &t->enum_decl->variants.items[p->variant_index];
@@ -7844,7 +7862,8 @@ static bool scope_enter(N *g, Block *b);
 static void scope_leave(N *g);
 static void gen_block(N *g, Block *b) {
     int mark = g->defers.len, pmark = ptags.len;
-    bool scoped = scope_enter(g, b);
+    bool scoped = b == g->scope_pre || scope_enter(g, b);
+    if (b == g->scope_pre) g->scope_pre = NULL;
     bool *pair = fast_on.len && b->len > 1 ? pair_plan(g, b) : NULL;
     for (int i = 0; i < b->len && !g->why; i++) {
         if (pair && pair[i] && gen_pair(g, b->items[i], b->items[i + 1], true)) {
@@ -8594,11 +8613,21 @@ static void note_coal(N *g, Stmt *s, Local *x, Expr *e) {
     vec_push(&g->coal, c);
 }
 
+/* A match case's bound names. */
+static void scan_bound(N *g, MatchArm *arm) {
+    for (int k = 0; arm && k < arm->patterns.len; k++) {
+        Pattern *p = &arm->patterns.items[k];
+        for (int b = 0; b < p->bind_locals.len; b++)
+            if (p->bind_locals.items[b]) add_bound(g, p->bind_locals.items[b]);
+    }
+}
+
 /* A branch or case, scanned as a scope of its own where it may be one (not
    in a loop: a scope is entered once per call; not in an inlined body:
    its blocks may go in more than one place). */
-static void scan_scoped(N *g, Block *b) {
+static void scan_scoped(N *g, Block *b, MatchArm *arm) {
     if (g->scope_off || g->inl_fn) {
+        scan_bound(g, arm);
         scan_block(g, b);
         return;
     }
@@ -8606,6 +8635,7 @@ static void scan_scoped(N *g, Block *b) {
     struct NScope sc = {b, up, g->scopes.items[up].depth + 1};
     vec_push(&g->scopes, sc);
     g->scope = g->scopes.len - 1;
+    scan_bound(g, arm); /* a case's names belong to it */
     scan_block(g, b);
     g->scope = up;
 }
@@ -8635,9 +8665,9 @@ static void scan_stmt_in(N *g, Stmt *s) {
         for (int i = 0; i < s->as.if_.conds.len; i++) {
             scan_expr(g, s->as.if_.conds.items[i]);
             if (i < s->as.if_.narrowed.len && s->as.if_.narrowed.items[i]) add_bound(g, s->as.if_.narrowed.items[i]);
-            scan_scoped(g, &s->as.if_.blocks.items[i]);
+            scan_scoped(g, &s->as.if_.blocks.items[i], NULL);
         }
-        scan_scoped(g, &s->as.if_.else_block);
+        scan_scoped(g, &s->as.if_.else_block, NULL);
         break;
     case ST_MATCH:
         add_home(g, &s->as.match.subject, s->as.match.subject->type);
@@ -8650,12 +8680,7 @@ static void scan_stmt_in(N *g, Stmt *s) {
         use(g, &s->as.match.subject, 1 + s->as.match.arms.len); /* tested and bound from by the arms */
         for (int a = 0; a < s->as.match.arms.len; a++) {
             MatchArm *arm = &s->as.match.arms.items[a];
-            for (int k = 0; k < arm->patterns.len; k++) {
-                Pattern *p = &arm->patterns.items[k];
-                for (int b = 0; b < p->bind_locals.len; b++)
-                    if (p->bind_locals.items[b]) add_bound(g, p->bind_locals.items[b]);
-            }
-            scan_scoped(g, &arm->body);
+            scan_scoped(g, &arm->body, arm);
         }
         break;
     case ST_WHILE:
@@ -8783,8 +8808,26 @@ static void put_release_home(N *g, StrBuf *o, Home *h) {
     if (l >= 0) sb_printf(o, "L%d:\n", l);
 }
 
+/* The callee-saved registers scope sc uses (and no enclosing scope does):
+   kept in their slots on the way in, put back on the way out. */
+static bool put_saves(N *g, StrBuf *o, int sc, bool save) {
+    if (sc >= g->sc_isave.len) return false;
+    int im = g->sc_isave.items[sc], fm = g->sc_fsave.items[sc];
+    for (int i = 0; i < N_IREGS; i++)
+        if (im >> i & 1) {
+            if (save) sb_printf(o, "    mov qword [rbp-%d], %s\n", g->isave[i], IREG[i]);
+            else sb_printf(o, "    mov %s, qword [rbp-%d]\n", IREG[i], g->isave[i]);
+        }
+    for (int i = 0; i < N_FREGS; i++)
+        if (fm >> i & 1) {
+            if (save) sb_printf(o, "    movdqu [rbp-%d], xmm%d\n", g->fsave[i], 6 + i);
+            else sb_printf(o, "    movdqu xmm%d, [rbp-%d]\n", 6 + i, g->fsave[i]);
+        }
+    return im || fm;
+}
+
 /* Entering a block: when it's a scope with counted locals of its own, they
-   start empty here. Returns whether it was one (scope_leave follows). */
+   start empty here (and the registers it alone uses are kept). Returns whether it was one (scope_leave follows). */
 static bool scope_enter(N *g, Block *b) {
     if (g->inl_fn) return false;
     for (int sc = 1; sc < g->scopes.len; sc++) {
@@ -8795,6 +8838,7 @@ static bool scope_enter(N *g, Block *b) {
                 any = true;
                 put_empty(&g->body, &g->homes.items[i]);
             }
+        any |= put_saves(g, &g->body, sc, true);
         if (!any) return false;
         struct NScopeRun r = {sc, -1, -1};
         vec_push(&g->sruns, r);
@@ -8822,6 +8866,7 @@ static void scope_leave(N *g) {
     struct NScopeRun r = g->sruns.items[--g->sruns.len];
     for (int i = 0; i < g->homes.len; i++)
         if (g->homes.items[i].sc == r.sc) put_release_home(g, &g->body, &g->homes.items[i]);
+    put_saves(g, &g->body, r.sc, false);
     if (r.x < 0) return;
     int up;
     if (g->sruns.len) {
@@ -8835,6 +8880,7 @@ static void scope_leave(N *g) {
     sb_printf(&t, "L%d:\n    mov qword [rbp-%d], rax\n    movsd qword [rbp-%d], xmm0\nL%d:\n", r.x, g->save_off, g->save_off - 8, r.y);
     for (int i = 0; i < g->homes.len; i++)
         if (g->homes.items[i].sc == r.sc) put_release_home(g, &t, &g->homes.items[i]);
+    put_saves(g, &t, r.sc, false);
     sb_printf(&t, "    jmp L%d\n", up);
     sb_puts(&g->cold, sb_cstr(&t));
     sb_free(&t);
@@ -8891,6 +8937,8 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     g->scope = g->scope_off = 0;
     g->scopes_off = false;
     g->sruns.len = 0;
+    g->scope_pre = NULL;
+    g->inl_at.len = 0;
     g->ret_kept = false;
     if (fn->owner) {
         if (!is_struct(fn->owner->type)) {
@@ -8976,9 +9024,54 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     }
     free(order);
 
+    /* which scopes save each register: the outermost scopes among those of
+       the locals in it (one mentioned outside any branch or case, or a
+       parameter: the function's entry) */
+    int nsc = g->scopes.len;
+    g->sc_isave.len = g->sc_fsave.len = 0;
+    for (int s = 0; s < nsc; s++) {
+        vec_push(&g->sc_isave, 0);
+        vec_push(&g->sc_fsave, 0);
+    }
+    /* the places each register is used: a local's scope, or for an inlined
+       function's local each scope it's inlined in (each starts it anew) */
+    Vec(struct { int reg; bool isf; int sc; }) at = {0};
+    for (int i = 0; i < nh; i++) {
+        Home *h = &g->homes.items[i];
+        if (h->reg < 0 || (h->inl && !g->scopes_off)) continue;
+        __typeof__(*at.items) e = {h->reg, h->isf, i < params_end || g->scopes_off ? 0 : h->scope};
+        vec_push(&at, e);
+    }
+    for (int k = 0; !g->scopes_off && k + 1 < g->inl_at.len; k += 2) {
+        Home *h = &g->homes.items[g->inl_at.items[k]];
+        if (h->reg < 0) continue;
+        __typeof__(*at.items) e = {h->reg, h->isf, g->inl_at.items[k + 1]};
+        vec_push(&at, e);
+    }
+    for (int i = 0; i < at.len; i++) {
+        int s = at.items[i].sc;
+        bool outer = false; /* the register is used in an enclosing scope too: that one saves it */
+        for (int j = 0; j < at.len && s && !outer; j++) {
+            if (at.items[j].reg != at.items[i].reg || at.items[j].isf != at.items[i].isf) continue;
+            for (int a = s; a && !outer;) {
+                a = g->scopes.items[a].parent;
+                outer = a == at.items[j].sc;
+            }
+        }
+        if (outer) continue;
+        if (at.items[i].isf) g->sc_fsave.items[s] |= 1 << at.items[i].reg;
+        else g->sc_isave.items[s] |= 1 << at.items[i].reg;
+    }
+    vec_free(&at);
+    /* a register saved at the entry is never saved again by a scope */
+    for (int s = 1; s < nsc; s++) {
+        g->sc_isave.items[s] &= ~g->sc_isave.items[0];
+        g->sc_fsave.items[s] &= ~g->sc_fsave.items[0];
+    }
+
     /* 3. the frame: saved registers, then slots for the other locals */
     int off = 0;
-    int isave[N_IREGS], fsave[N_FREGS];
+    int *isave = g->isave, *fsave = g->fsave;
     for (int i = 0; i < ni; i++) isave[i] = off += 8;
     for (int i = 0; i < nf; i++) {
         off = (off + 15) & ~15;
@@ -9089,8 +9182,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     sb_puts(o, "    push rbp\n    mov rbp, rsp\n");
     sb_printf(o, "    sub rsp, %d\n", frame);
     for (int p = 4096; p < frame; p += 4096) sb_printf(o, "    mov qword [rbp-%d], 0\n", p); /* touch each page in order */
-    for (int i = 0; i < ni; i++) sb_printf(o, "    mov qword [rbp-%d], %s\n", isave[i], IREG[i]);
-    for (int i = 0; i < nf; i++) sb_printf(o, "    movdqu [rbp-%d], xmm%d\n", fsave[i], 6 + i);
+    put_saves(g, o, 0, true);
     sb_putn(o, g->body.data ? g->body.data : "", (size_t)zero_at);
     sb_puts(o, sb_cstr(&zero));
     sb_puts(o, sb_cstr(&g->body) + zero_at);
@@ -9111,8 +9203,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         if (h->isf) sb_printf(o, "    movsd xmm5, %s\n    movsd qword [r11], xmm5\n", home_op(g, h));
         else sb_printf(o, "    mov rcx, %s\n    mov qword [r11], rcx\n", home_op(g, h));
     }
-    for (int i = 0; i < ni; i++) sb_printf(o, "    mov %s, qword [rbp-%d]\n", IREG[i], isave[i]);
-    for (int i = 0; i < nf; i++) sb_printf(o, "    movdqu xmm%d, [rbp-%d]\n", 6 + i, fsave[i]);
+    put_saves(g, o, 0, false);
     sb_puts(o, "    leave\n    ret\n");
     sb_puts(o, sb_cstr(&g->cold));
     for (int k = 0, end = base; k < g->tt_max; k++) {

@@ -733,6 +733,9 @@ position, the rest on the stack above 32 bytes of shadow space; results in
 3. The body is generated into a buffer; then the frame size is known
    (saved registers, slots, temporaries, outgoing arguments, 16-byte aligned,
    pages touched in order when it's over 4 KB) and the prologue is written.
+   The prologue saves only the callee-saved registers the function body
+   itself uses; a register used only inside branches or cases is saved by
+   those scopes (decision 147, under scoped locals below).
 
 **Expressions** leave their value in `rax` or `xmm0`. Literals and locals
 are used in place as operands (`add rax, rbx`, `mulsd xmm0, [rel F3]`).
@@ -791,6 +794,21 @@ instruction stored from a register into a register move.
   `defer` keeps one scope (a deferred block runs at the way out and may read
   any local). tiny's `eval` had ten such locals across its cases; every call
   emptied and checked all ten.
+  **Scoped register saves** (decision 147): the same scopes save the
+  callee-saved registers. After allocation, each register gets the list of
+  scopes it's used in: a local's scope, or for an inlined function's local
+  (`Home.inl`) each scope it is inlined in, recorded per mention in
+  `g->inl_at` (each inlined copy sets its locals before reading them, so
+  nothing flows between copies). Those whose scope has an enclosing scope
+  in the list are dropped, and the rest save it (`g->sc_isave` /
+  `sc_fsave`, bit per register). Scope 0 is the prologue and epilogue.
+  `scope_enter` keeps them in their usual slots (`g->isave` / `fsave`), and
+  `scope_leave` and the scope's way out put them back (`put_saves`). A match
+  case's bound names belong to its scope (`scan_bound` in the pushed scope),
+  so `gen_arm` enters the scope before binding them (`g->scope_pre` tells
+  `gen_block` it's done). Two scopes one after another may each save the
+  same register; neither is in a loop. tiny's `eval` now saves `self` and
+  the node's address on entry, and each case saves the registers it uses.
 - Parameters are borrowed: the callee gets the caller's address. A function
   returning txt receives the address of the caller's temporary as a hidden
   first argument (the other arguments move one position).
