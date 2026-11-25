@@ -1,10 +1,11 @@
-# A struct holding an optional (or a tuple) of itself is as infinitely large
-# as one holding itself: both are stored in place. Each type is reported once.
+# A struct that holds itself with no way to stop (not optional, not through
+# an enum) would be infinitely large; so would a tuple of itself. (Node?
+# fields are fine: recursive_types.msr.) Each type is reported once.
 
-struct Node:
+struct Chain:
     key: int
-    left: Node?
-    right: Node?
+    next: Chain
+    other: Chain
 
 struct Pair:
     n: int
@@ -13,6 +14,6 @@ struct Pair:
 fn main():
     print((1, 2) < (1, 3))
 
-# expect-error: struct Node contains itself, so it would be infinitely large
+# expect-error: struct Chain contains itself, so it would be infinitely large
 # expect-error: struct Pair contains itself, so it would be infinitely large
 # expect-error: can't order (int, int) values with <

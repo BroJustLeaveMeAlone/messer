@@ -353,6 +353,67 @@ static const char *eq_code(Gen *g, Type *t, const char *a, const char *b) {
     }
 }
 
+typedef Vec(Type *) TypeList;
+
+/* ---- boxed fields (decision 154) ----
+   A field that closes a cycle (Field.boxed: left: Node? in Node, or Tree in
+   a variant of Tree) is a BX_<T> *: a counted box { rc, val } of the value
+   on the heap, NULL for none. Nothing writes through a box: reading the
+   field copies the value out (borrowed, like any field read) and storing
+   replaces the box, so boxes can be shared freely. */
+static const char *bx_name(Gen *g, Type *t) { return F("BX_%s", type_tag(g, t)); }
+
+/* The boxed field a read names (p.left, or left alone in a method), or NULL. */
+static Field *boxed_field(Gen *g, Expr *e) {
+    if (!field_boxed(e)) return NULL;
+    if (e->kind == EX_FIELD) return &e->as.field.object->type->decl->fields.items[e->as.field.field];
+    (void)g;
+    return &e->as.name.strukt->fields.items[e->as.name.field];
+}
+
+/* The field's value read through the box pointer p. */
+static const char *bx_get(Gen *g, Field *f, const char *p) {
+    return F("%s__%s(%s)", bx_name(g, box_of(f)), f->type->kind == TY_OPTIONAL ? "opt" : "get", p);
+}
+
+/* A new box holding v, an owned value of the field's type (moved in). */
+static const char *bx_make(Gen *g, Field *f, const char *v) {
+    return F("%s__%s(%s)", bx_name(g, box_of(f)), f->type->kind == TY_OPTIONAL ? "from_opt" : "from", v);
+}
+
+static void emit_field_retain(Gen *g, Field *f, const char *lv) {
+    if (f->boxed) emit(g, "%s__retain(%s);", bx_name(g, box_of(f)), lv);
+    else emit_retain(g, f->type, lv);
+}
+
+static void emit_field_release(Gen *g, Field *f, const char *lv) {
+    if (f->boxed) emit(g, "%s__release(%s);", bx_name(g, box_of(f)), lv);
+    else emit_release(g, f->type, lv);
+}
+
+static const char *field_eq_code(Gen *g, Field *f, const char *a, const char *b) {
+    if (f->boxed) return F("%s__eq(%s, %s)", bx_name(g, box_of(f)), a, b);
+    return eq_code(g, f->type, a, b);
+}
+
+/* Every type some field boxes, once each. */
+static void collect_boxes(Module *m, TypeList *out) {
+    for (int i = 0; i < m->structs.len + m->enums.len; i++) {
+        bool is_struct = i < m->structs.len;
+        int nv = is_struct ? 1 : m->enums.items[i - m->structs.len]->variants.len;
+        for (int v = 0; v < nv; v++) {
+            FieldList *fl = is_struct ? &m->structs.items[i]->fields : &m->enums.items[i - m->structs.len]->variants.items[v].fields;
+            for (int k = 0; k < fl->len; k++) {
+                if (!fl->items[k].boxed) continue;
+                Type *t = box_of(&fl->items[k]);
+                bool seen = false;
+                for (int j = 0; j < out->len; j++) seen |= out->items[j] == t;
+                if (!seen) vec_push(out, t);
+            }
+        }
+    }
+}
+
 /* Evaluate `init` into a new temporary. */
 static CVal hoist(Gen *g, Type *t, const char *init, bool owned) {
     const char *n = new_tmp(g);
@@ -878,8 +939,11 @@ static const char *gen_lvalue(Gen *g, Expr *e) {
 
 static bool is_lvalue(Expr *e) {
     while (e->kind == EX_FIELD || (e->kind == EX_INDEX && e->as.index.object->type->kind == TY_LIST &&
-                                   e->as.index.index->kind != EX_RANGE))
+                                   e->as.index.index->kind != EX_RANGE)) {
+        if (field_boxed(e)) return false; /* read through a box: a value, not a place */
         e = e->kind == EX_FIELD ? e->as.field.object : e->as.index.object;
+    }
+    if (field_boxed(e)) return false;
     return e->kind == EX_NAME && (e->as.name.ref == REF_LOCAL || e->as.name.ref == REF_SELF ||
                                   e->as.name.ref == REF_FIELD || e->as.name.ref == REF_CONST);
 }
@@ -1078,6 +1142,7 @@ static const char *gen_field_inits(Gen *g, FieldList *fields, Expr **vals) {
         const char *code;
         if (type_is_managed(fd->type)) {
             code = cast(g, gen_owned(g, v), v->type, fd->type);
+            if (fd->boxed) code = bx_make(g, fd, code); /* the owned value moves into a new box */
         } else {
             CVal c = gen_expr(g, v);
             if (later_calls) c = guard(g, v, c);
@@ -1956,9 +2021,14 @@ static CVal gen_expr(Gen *g, Expr *e) {
         Expr *obj = e->as.field.object;
         CVal o = gen_expr(g, obj);
         if (!o.stable) o = hoist(g, obj->type, o.code, false);
-        Type *ft = obj->type->elem->decl->fields.items[e->as.field.field].type;
+        Field *fd = &obj->type->elem->decl->fields.items[e->as.field.field];
+        Type *ft = fd->type;
         const char *f = F("(%s).val.%s", o.code, field_name(g, e->as.field.name));
-        return val(F("((%s).has ? %s : (%s){0})", o.code, cast(g, f, ft, e->type), opt_name(g, e->type)), false);
+        if (fd->boxed) f = bx_get(g, fd, f);
+        const char *code = F("((%s).has ? %s : (%s){0})", o.code, cast(g, f, ft, e->type), opt_name(g, e->type));
+        if (e->type->kind == TY_OPTIONAL && e->type->elem->kind != TY_INT && e->type->elem->kind != TY_FLOAT && e->type->elem->kind != TY_BOOL)
+            return hoist(g, e->type, code, false); /* printed and compared by address */
+        return val(code, false);
     }
     case EX_STRING:
         return val(F("MSR_LIT(%s, %d)", c_string(g, e->as.str.bytes, e->as.str.len), e->as.str.len), true);
@@ -1967,6 +2037,7 @@ static CVal gen_expr(Gen *g, Expr *e) {
     case EX_NAME:
         if (e->as.name.ref == REF_FN) /* a named function as a value: through its wrapper */
             return val(F("((%s){ thunk__%s, NULL })", ctype(g, e->type), fn_name(g, e->as.name.fn)), true);
+        if (boxed_field(g, e)) return hoist(g, e->type, bx_get(g, boxed_field(g, e), gen_lvalue(g, e)), false); /* left alone, in a method */
         return val(gen_lvalue(g, e), e->as.name.ref == REF_CONST);
 
     case EX_UNARY: {
@@ -2043,6 +2114,8 @@ static CVal gen_expr(Gen *g, Expr *e) {
         if (soa_elem(g, e->as.field.object)) return gen_soa_field(g, e);
         CVal o = gen_expr(g, e->as.field.object);
         if (e->as.field.object->type->kind == TY_ERRVAL) return o; /* e.message */
+        Field *bf = boxed_field(g, e);
+        if (bf) return hoist(g, e->type, bx_get(g, bf, F("(%s).%s", o.code, field_name(g, e->as.field.name))), false); /* addressable */
         return val(F("(%s).%s", o.code, field_name(g, e->as.field.name)), false);
     }
     case EX_INDEX: {
@@ -3033,6 +3106,16 @@ static void gen_assign(Gen *g, Stmt *s) {
         return;
     }
     Type *tt = target->type;
+    Field *bf = boxed_field(g, target);
+    if (bf) { /* p.left = v: a new box replaces the old one (the checker allows only =) */
+        const char *slot = target->kind == EX_FIELD
+                               ? F("(%s).%s", gen_lvalue(g, target->as.field.object), field_name(g, target->as.field.name))
+                               : gen_lvalue(g, target);
+        const char *v = cast(g, gen_owned(g, value), value->type, tt);
+        emit(g, "%s__set(&%s, %s);", bx_name(g, box_of(bf)), slot, bx_make(g, bf, v));
+        stmt_end(g, m);
+        return;
+    }
     const char *lv = gen_lvalue(g, target);
     if (s->as.assign.op == TOK_EQ) {
         if (type_is_managed(tt)) {
@@ -3143,6 +3226,9 @@ static void gen_match(Gen *g, Stmt *s) {
                 if (l->by_ref) /* var name: points at the field in the subject */
                     emit(g, "%s *%s = &%s.u.%s.%s;", ctype(g, l->type), local_name(g, l), snap, variant_member(g, v),
                          field_name(g, v->fields.items[b].name));
+                else if (v->fields.items[b].boxed) /* the value out of its box (borrowed, like the field) */
+                    emit(g, "%s %s = %s;", ctype(g, l->type), local_name(g, l),
+                         bx_get(g, &v->fields.items[b], F("%s.u.%s.%s", snap, variant_member(g, v), field_name(g, v->fields.items[b].name))));
                 else
                     emit(g, "%s %s = %s.u.%s.%s;", ctype(g, l->type), local_name(g, l), snap, variant_member(g, v),
                          field_name(g, v->fields.items[b].name));
@@ -3538,13 +3624,13 @@ static void gen_fn(Gen *g, FnDecl *fn) {
     emit(g, "");
 }
 
-typedef Vec(Type *) TypeList;
 
 static void emit_type_def(Gen *g, Type *t, TypeList *done);
 
 static void emit_field_deps(Gen *g, FieldList *fields, TypeList *done) {
     for (int i = 0; i < fields->len; i++) {
         Type *ft = fields->items[i].type;
+        if (fields->items[i].boxed) continue; /* a pointer: the box is defined after every type */
         if (ft->kind == TY_STRUCT || ft->kind == TY_ENUM || ft->kind == TY_OPTIONAL || ft->kind == TY_TUPLE) emit_type_def(g, ft, done);
     }
 }
@@ -3562,7 +3648,7 @@ static int64_t type_align(Type *t) {
     case TY_STRUCT: {
         int64_t a = 1;
         for (int i = 0; i < t->decl->fields.len; i++) {
-            int64_t fa = type_align(t->decl->fields.items[i].type);
+            int64_t fa = t->decl->fields.items[i].boxed ? 8 : type_align(t->decl->fields.items[i].type);
             if (fa > a) a = fa;
         }
         return a;
@@ -3604,21 +3690,26 @@ static bool keeps_declared_layout(Type *t) {
     return false;
 }
 
+static int64_t field_align(Field *f) { return f->boxed ? 8 : type_align(f->type); }
+
 static void emit_fields(Gen *g, FieldList *fields, bool reorder) {
     int *order = arena_alloc(g->arena, sizeof(int) * (size_t)(fields->len + 1));
     for (int i = 0; i < fields->len; i++) order[i] = i;
     if (reorder) /* stable insertion sort, largest alignment first */
         for (int i = 1; i < fields->len; i++) {
             int x = order[i], j = i - 1;
-            int64_t ax = type_align(fields->items[x].type);
-            while (j >= 0 && type_align(fields->items[order[j]].type) < ax) {
+            int64_t ax = field_align(&fields->items[x]);
+            while (j >= 0 && field_align(&fields->items[order[j]]) < ax) {
                 order[j + 1] = order[j];
                 j--;
             }
             order[j + 1] = x;
         }
-    for (int i = 0; i < fields->len; i++)
-        emit(g, "%s %s;", ctype(g, fields->items[order[i]].type), field_name(g, fields->items[order[i]].name));
+    for (int i = 0; i < fields->len; i++) {
+        Field *f = &fields->items[order[i]];
+        if (f->boxed) emit(g, "%s *%s;", bx_name(g, box_of(f)), field_name(g, f->name));
+        else emit(g, "%s %s;", ctype(g, f->type), field_name(g, f->name));
+    }
 }
 
 /* Define a struct or enum after everything it holds by value. An enum is a
@@ -3663,7 +3754,7 @@ static void emit_type_def(Gen *g, Type *t, TypeList *done) {
             for (int i = 0; i < sd->fields.len; i++) order[i] = i;
             for (int i = 1; i < sd->fields.len; i++) {
                 int x = order[i], j = i - 1;
-                while (j >= 0 && type_align(sd->fields.items[order[j]].type) < type_align(sd->fields.items[x].type)) {
+                while (j >= 0 && field_align(&sd->fields.items[order[j]]) < field_align(&sd->fields.items[x])) {
                     order[j + 1] = order[j];
                     j--;
                 }
@@ -3882,8 +3973,8 @@ static void emit_enum_helpers(Gen *g, EnumDecl *ed) {
                 g->indent++;
                 for (int f = 0; f < var->fields.len; f++) {
                     const char *lv = F("p->u.%s.%s", variant_member(g, var), field_name(g, var->fields.items[f].name));
-                    if (k == 0) emit_retain(g, var->fields.items[f].type, lv);
-                    else emit_release(g, var->fields.items[f].type, lv);
+                    if (k == 0) emit_field_retain(g, &var->fields.items[f], lv);
+                    else emit_field_release(g, &var->fields.items[f], lv);
                 }
                 emit(g, "break;");
                 g->indent--;
@@ -3908,7 +3999,8 @@ static void emit_enum_helpers(Gen *g, EnumDecl *ed) {
             Field *fd = &var->fields.items[f];
             const char *label = F("%s%s=", f ? ", " : "", fd->name);
             emit(g, "msr_sb_cstr(sb, %s);", c_string(g, label, (int)strlen(label)));
-            gen_append(g, "sb", F("p->u.%s.%s", variant_member(g, var), field_name(g, fd->name)), fd->type, NULL, true);
+            if (fd->boxed) emit(g, "%s__repr(sb, p->u.%s.%s);", bx_name(g, box_of(fd)), variant_member(g, var), field_name(g, fd->name));
+            else gen_append(g, "sb", F("p->u.%s.%s", variant_member(g, var), field_name(g, fd->name)), fd->type, NULL, true);
         }
         if (var->fields.len) emit(g, "msr_sb_putc(sb, ')');");
         emit(g, "break;");
@@ -3930,7 +4022,7 @@ static void emit_enum_helpers(Gen *g, EnumDecl *ed) {
             sb_puts(&sb, "return true");
             for (int f = 0; f < var->fields.len; f++) {
                 const char *fm = F("u.%s.%s", variant_member(g, var), field_name(g, var->fields.items[f].name));
-                sb_printf(&sb, " && %s", eq_code(g, var->fields.items[f].type, F("a->%s", fm), F("b->%s", fm)));
+                sb_printf(&sb, " && %s", field_eq_code(g, &var->fields.items[f], F("a->%s", fm), F("b->%s", fm)));
             }
             emit(g, "case %d: %s;", v, sb_cstr(&sb));
             sb_free(&sb);
@@ -3950,10 +4042,9 @@ static void emit_struct_helpers(Gen *g, StructDecl *sd) {
             emit(g, "static void %s__%s(%s *p) {", sn, ops[k], sn);
             g->indent++;
             for (int i = 0; i < sd->fields.len; i++) {
-                Type *t = sd->fields.items[i].type;
                 const char *f = F("p->%s", field_name(g, sd->fields.items[i].name));
-                if (k == 0) emit_retain(g, t, f);
-                else emit_release(g, t, f);
+                if (k == 0) emit_field_retain(g, &sd->fields.items[i], f);
+                else emit_field_release(g, &sd->fields.items[i], f);
             }
             g->indent--;
             emit(g, "}");
@@ -3966,7 +4057,8 @@ static void emit_struct_helpers(Gen *g, StructDecl *sd) {
         Field *fd = &sd->fields.items[i];
         const char *label = F("%s%s=", i ? ", " : "", fd->name);
         emit(g, "msr_sb_cstr(sb, %s);", c_string(g, label, (int)strlen(label)));
-        gen_append(g, "sb", F("p->%s", field_name(g, fd->name)), fd->type, NULL, true);
+        if (fd->boxed) emit(g, "%s__repr(sb, p->%s);", bx_name(g, box_of(fd)), field_name(g, fd->name));
+        else gen_append(g, "sb", F("p->%s", field_name(g, fd->name)), fd->type, NULL, true);
     }
     emit(g, "msr_sb_putc(sb, ')');");
     g->indent--;
@@ -3979,7 +4071,7 @@ static void emit_struct_helpers(Gen *g, StructDecl *sd) {
         sb_puts(&sb, "return true");
         for (int i = 0; i < sd->fields.len; i++) {
             const char *f = field_name(g, sd->fields.items[i].name);
-            sb_printf(&sb, " && %s", eq_code(g, sd->fields.items[i].type, F("a->%s", f), F("b->%s", f)));
+            sb_printf(&sb, " && %s", field_eq_code(g, &sd->fields.items[i], F("a->%s", f), F("b->%s", f)));
         }
         emit(g, "%s;", sb_cstr(&sb));
         sb_free(&sb);
@@ -4919,6 +5011,65 @@ static void emit_iface_helpers(Gen *g, IfaceDecl *id) {
     emit(g, "static void %s__repr(msr_sb *sb, const %s *p) { p->vt->repr(sb, p->box); }", I, I);
 }
 
+/* The functions of one boxed field type T: counting, making a box from an
+   owned value (moved in), reading it out (borrowed), printing, comparing
+   by value, and replacing a field's box. */
+static void emit_bx_helpers(Gen *g, Type *t, bool protos_only) {
+    const char *B = bx_name(g, t), *T = ctype(g, t);
+    Type *ot = option_of(t);
+    const char *O = opt_name(g, ot);
+    if (protos_only) {
+        emit(g, "static void %s__retain(%s *b);", B, B);
+        emit(g, "static void %s__release(%s *b);", B, B);
+        emit(g, "static %s *%s__from(%s v);", B, B, T);
+        emit(g, "static %s *%s__from_opt(%s v);", B, B, O);
+        emit(g, "static inline %s %s__get(const %s *b) { return b->val; }", T, B, B);
+        emit(g, "static inline %s %s__opt(const %s *b) { %s r = {0}; if (b) { r.has = true; r.val = b->val; } return r; }", O, B, B, O);
+        emit(g, "static void %s__repr(msr_sb *sb, const %s *b);", B, B);
+        if (type_is_comparable(t)) emit(g, "static bool %s__eq(const %s *a, const %s *b);", B, B, B);
+        emit(g, "static void %s__set(%s **slot, %s *b);", B, B, B);
+        return;
+    }
+    emit(g, "static void %s__retain(%s *b) { if (b) MSR_RC_INC(b->rc); }", B, B);
+    emit(g, "static void %s__release(%s *b) {", B, B);
+    emit(g, "    if (!b || !MSR_RC_DROP(b->rc)) return;");
+    g->indent++;
+    emit_release(g, t, "b->val");
+    g->indent--;
+    emit(g, "    msr_free(b);");
+    emit(g, "    MSR_LIVE(-1);");
+    emit(g, "}");
+    emit(g, "static %s *%s__from(%s v) {", B, B, T);
+    emit(g, "    %s *b = msr_alloc(sizeof(%s));", B, B);
+    emit(g, "    b->rc = 1;");
+    emit(g, "    b->val = v;");
+    emit(g, "    MSR_LIVE(1);");
+    emit(g, "    return b;");
+    emit(g, "}");
+    emit(g, "static %s *%s__from_opt(%s v) { return v.has ? %s__from(v.val) : NULL; }", B, B, O, B);
+    emit(g, "static void %s__repr(msr_sb *sb, const %s *b) {", B, B);
+    emit(g, "    if (!b) {");
+    emit(g, "        msr_sb_cstr(sb, \"none\");");
+    emit(g, "        return;");
+    emit(g, "    }");
+    g->indent++;
+    gen_append(g, "sb", "b->val", t, NULL, true);
+    g->indent--;
+    emit(g, "}");
+    if (type_is_comparable(t)) {
+        emit(g, "static bool %s__eq(const %s *a, const %s *b) {", B, B, B);
+        emit(g, "    if (a == b) return true;");
+        emit(g, "    if (!a || !b) return false;");
+        emit(g, "    return %s;", eq_code(g, t, "a->val", "b->val"));
+        emit(g, "}");
+    }
+    emit(g, "static void %s__set(%s **slot, %s *b) {", B, B, B);
+    emit(g, "    %s *old = *slot;", B);
+    emit(g, "    *slot = b;");
+    emit(g, "    %s__release(old);", B);
+    emit(g, "}");
+}
+
 static void emit_box_helpers(Gen *g, StructDecl *sd) {
     const char *B = box_name(g, sd), *S = struct_name(g, sd);
     emit(g, "static void %s__drop(void *b) {", B);
@@ -5078,6 +5229,10 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
         emit(g, "typedef struct %s %s;", struct_name(g, m->structs.items[i]), struct_name(g, m->structs.items[i]));
     for (int i = 0; i < m->enums.len; i++)
         emit(g, "typedef struct %s %s;", enum_name(g, m->enums.items[i]), enum_name(g, m->enums.items[i]));
+    TypeList bxs = {0}; /* boxed field types (decision 154): each also read as T? */
+    collect_boxes(m, &bxs);
+    for (int i = 0; i < bxs.len; i++) option_of(bxs.items[i]);
+    for (int i = 0; i < bxs.len; i++) emit(g, "typedef struct %s %s;", bx_name(g, bxs.items[i]), bx_name(g, bxs.items[i]));
     int nlists = list_type_count();
     int nopts = option_type_count();
     int nres = result_type_count();
@@ -5118,6 +5273,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < nres; i++) emit_type_def(g, result_type_at(i), &done);
     for (int i = 0; i < ntup; i++) emit_type_def(g, tuple_type_at(i), &done);
     vec_free(&done);
+    for (int i = 0; i < bxs.len; i++) emit(g, "struct %s { int64_t rc; %s val; };", bx_name(g, bxs.items[i]), ctype(g, bxs.items[i]));
     for (int i = 0; i < nlists; i++) {
         Type *lt = list_type_at(i);
         if (is_soa(g, lt)) emit_soa_buf(g, lt);
@@ -5157,6 +5313,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     }
     for (int i = 0; i < m->enums.len; i++) emit_enum_protos(g, m->enums.items[i]);
     for (int i = 0; i < nopts; i++) emit_option_protos(g, option_type_at(i));
+    for (int i = 0; i < bxs.len; i++) emit_bx_helpers(g, bxs.items[i], true);
     for (int i = 0; i < nres; i++) emit_result_helpers(g, result_type_at(i), true);
     for (int i = 0; i < ntup; i++) emit_tuple_helpers(g, tuple_type_at(i), true);
     for (int i = 0; i < nlists; i++) emit_list_protos(g, list_type_at(i));
@@ -5177,6 +5334,8 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     for (int i = 0; i < m->structs.len; i++) emit_struct_helpers(g, m->structs.items[i]);
     for (int i = 0; i < m->enums.len; i++) emit_enum_helpers(g, m->enums.items[i]);
     for (int i = 0; i < nopts; i++) emit_option_helpers(g, option_type_at(i));
+    for (int i = 0; i < bxs.len; i++) emit_bx_helpers(g, bxs.items[i], false);
+    vec_free(&bxs);
     for (int i = 0; i < nres; i++) emit_result_helpers(g, result_type_at(i), false);
     for (int i = 0; i < ntup; i++) emit_tuple_helpers(g, tuple_type_at(i), false);
     for (int i = 0; i < nlists; i++) {

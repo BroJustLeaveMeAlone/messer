@@ -5,6 +5,15 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Recursive types (decision 154): a struct can hold an optional of itself
+  (`left: Node?`), and an enum's variant can hold the enum (`Add(a: Expr,
+  b: Expr)`). The compiler stores such a field in a counted box of its own
+  and frees it, so binary trees, linked lists and expression trees need no
+  `list[...]` workaround. Values keep value semantics: a box is replaced
+  whole, never changed in place. Both backends; no leaks in a churn test.
+  Also, printing `p?.f` of a struct field compiles in the C backend (it
+  took the address of a temporary). New tests `recursive_types.msr`,
+  `error_boxed_fields.msr`.
 - Fixes from first-time-user testing (12 programs written from the
   cheatsheet alone):
   - A function called in a loop that sends its argument to a channel no

@@ -447,6 +447,7 @@ typedef enum {
     MUT_RVALUE,    /* a temporary value (call result, literal...) */
     MUT_NARROWED,  /* p inside `if p:` */
     MUT_CAPTURED,  /* an outside variable, inside a lambda */
+    MUT_BOXED,     /* through a boxed field (decision 154): only p.left = v replaces it */
 } Mutability;
 
 typedef struct {
@@ -507,6 +508,7 @@ typedef struct {
     int unsafe_depth;         /* inside unsafe: blocks */
     RegionList regions;       /* loops being checked that may get a region per iteration */
     Vec(Stmt *) chan_spoil;   /* loops around calls that might reach a channel unseen (region_chan_call) */
+    bool boxed_store;         /* the next mutability() is for p.f = v, which may replace a boxed field */
     const char *n_self, *n_step, *n_main;
 } Checker;
 
@@ -1121,10 +1123,16 @@ static bool expect_type(Checker *c, Expr *e, Type *want, const char *context) {
 
 /* Find what an lvalue-ish expression is rooted at: a local, self, a const... */
 static Mutability mutability(Checker *c, Expr *e, Local **root, bool *self_rooted, const char **name) {
-    (void)c;
     *root = NULL;
     *self_rooted = false;
     *name = NULL;
+    bool store = c->boxed_store; /* p.left = v: the boxed field itself may be replaced */
+    c->boxed_store = false;
+    bool boxed = false;
+    for (Expr *x = e; x; x = x->kind == EX_FIELD ? x->as.field.object : x->kind == EX_INDEX ? x->as.index.object : NULL) {
+        if (field_boxed(x) && !(store && x == e)) boxed = true;
+        if (x->kind != EX_FIELD && x->kind != EX_INDEX) break;
+    }
     while (e->kind == EX_FIELD || e->kind == EX_INDEX) {
         if (e->kind == EX_INDEX && e->as.index.object->type && e->as.index.object->type->kind == TY_PTR)
             return MUT_YES; /* p[i] = v writes the memory p points at, not p */
@@ -1132,6 +1140,7 @@ static Mutability mutability(Checker *c, Expr *e, Local **root, bool *self_roote
     }
     if (e->kind != EX_NAME) return MUT_RVALUE;
     *name = e->as.name.name;
+    if (boxed) return MUT_BOXED;
     switch (e->as.name.ref) {
     case REF_LOCAL: {
         Local *l = e->as.name.local;
@@ -1291,6 +1300,11 @@ static void explain_immutable(Checker *c, Mutability m, const char *name, int li
     case MUT_NARROWED:
         err(c, line, col, "can't %s '%s' inside 'if %s:', where it's unwrapped", action, name, name);
         diag_note(c->diags, line, col, "change it after the if, or copy it first: var p2 = ...");
+        break;
+    case MUT_BOXED:
+        err(c, line, col, "can't %s a part of '%s' in place: a field that holds its own type is stored on its own and may be shared",
+            action, name);
+        diag_note(c->diags, line, col, "assign the whole field a new value instead, e.g. p.left = Node(...)");
         break;
     default:
         err(c, line, col, "can't %s a temporary value", action);
@@ -3418,6 +3432,10 @@ static void check_match(Checker *c, Stmt *s) {
                                 err(c, p->line, p->col, "'var %s' needs text, a list, a dict or a value holding one; %s is a plain %s, so build a new %s.%s instead",
                                     bn, bn, ft->name, ed->name, p->variant);
                                 vb = false;
+                            } else if (vb && var->fields.items[b].boxed) {
+                                err(c, p->line, p->col, "'var %s' can't change it in place: this %s inside %s is stored on its own and may be shared; build a new %s.%s instead",
+                                    bn, ft->name, ed->name, ed->name, p->variant);
+                                vb = false;
                             }
                             l = new_local(c, bn, ft, vb, p->line, p->col); /* var even when the subject was refused: one error, not two */
                             if (vb && s->as.match.by_ref) l->by_ref = true; /* points into the subject */
@@ -3610,6 +3628,7 @@ static void check_assign(Checker *c, Stmt *s) {
     Local *root;
     bool self_rooted;
     const char *name;
+    c->boxed_store = op == TOK_EQ && !s->except; /* p.left = v replaces the whole boxed field */
     Mutability m = mutability(c, target, &root, &self_rooted, &name);
     if (m != MUT_YES && !is_error(tt)) {
         explain_immutable(c, m, name ? name : "", target->line, target->col, "change");
@@ -4164,12 +4183,30 @@ static void held_layout(Checker *c, Type *t) {
         for (int i = 0; i < t->nelems; i++) held_layout(c, t->elems[i]);
 }
 
+/* Is t's layout being worked out right now (a field of it would close a cycle)? */
+static bool in_layout(Type *t) {
+    return (t->kind == TY_STRUCT && t->decl->visit == 1) || (t->kind == TY_ENUM && t->enum_decl->visit == 1);
+}
+
 /* Do these fields need retain/release? Also checks the types they hold by
-   value (a struct or enum can't contain itself, except through a list). */
-static bool fields_managed(Checker *c, FieldList *fields) {
+   value. A field that closes a cycle is boxed (Field.boxed) when the cycle
+   can end: T? anywhere, or an enum's variant on the way (the other variants
+   end it), whichever type is looked at first. Anything else that contains
+   itself (next: Node in a struct, a tuple of itself) would be infinitely
+   large. */
+static bool fields_managed(Checker *c, FieldList *fields, bool in_enum) {
     bool managed = false;
     for (int i = 0; i < fields->len; i++) {
-        Type *t = fields->items[i].type;
+        Field *f = &fields->items[i];
+        Type *t = f->type;
+        if (!t) continue;
+        Type *inner = t->kind == TY_OPTIONAL ? t->elem : t;
+        if ((t->kind == TY_OPTIONAL || in_enum || inner->kind == TY_ENUM) && (inner->kind == TY_STRUCT || inner->kind == TY_ENUM) &&
+            in_layout(inner)) {
+            f->boxed = true;
+            managed = true;
+            continue;
+        }
         held_layout(c, t);
         if (type_is_managed(t)) managed = true;
     }
@@ -4181,12 +4218,12 @@ static void check_struct_layout(Checker *c, StructDecl *sd) {
     enter_module(c, sd->mod);
     if (sd->visit == 1) {
         err(c, sd->line, sd->col, "struct %s contains itself, so it would be infinitely large", sd->name);
-        diag_note(c->diags, sd->line, sd->col, "hold it in a list instead, e.g. children: list[%s]", sd->name);
+        diag_note(c->diags, sd->line, sd->col, "make the field optional (next: %s?) or hold it in a list (children: list[%s])", sd->name, sd->name);
         sd->visit = 3;
         return;
     }
     sd->visit = 1;
-    sd->is_managed = fields_managed(c, &sd->fields);
+    sd->is_managed = fields_managed(c, &sd->fields, false);
     sd->visit = 2;
 }
 
@@ -4202,7 +4239,7 @@ static void check_enum_layout(Checker *c, EnumDecl *ed) {
     ed->visit = 1;
     bool managed = false;
     for (int i = 0; i < ed->variants.len; i++)
-        if (fields_managed(c, &ed->variants.items[i].fields)) managed = true;
+        if (fields_managed(c, &ed->variants.items[i].fields, true)) managed = true;
     ed->is_managed = managed;
     ed->visit = 2;
 }

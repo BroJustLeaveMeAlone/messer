@@ -1,0 +1,28 @@
+# A field that holds its own type is stored in a box of its own, which may
+# be shared: it's replaced whole (p.left = v), never changed in place.
+
+struct Node:
+    key: int
+    left: Node?
+
+struct Holder:
+    e: Ex
+
+enum Ex:
+    Leaf(v: int)
+    Wrap(h: Holder)
+
+fn reset(var n: Node?):
+    n = none
+
+fn main():
+    var n = Node(1, none)
+    n.left = Node(2, none)
+    reset(n.left)
+    var h = Holder(Ex.Leaf(1))
+    match h.e:
+        Wrap(var inner): print(inner)
+        Leaf(v): print(v)
+
+# expect-error: can't pass as var a part of 'n' in place
+# expect-error: 'var inner' can't change it in place

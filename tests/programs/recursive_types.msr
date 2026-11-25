@@ -1,0 +1,156 @@
+# Recursive types without lists (decision 154): a field that closes a cycle
+# (left: Node? in Node, Tree in a variant of Tree) is stored in a box of its
+# own, which the compiler counts and frees. Values keep value semantics.
+
+struct Node:
+    key: int
+    name: txt
+    left: Node? = none
+    right: Node? = none
+
+    fn size() -> int:
+        var n = 1
+        l = left
+        if l:
+            n += l.size()
+        r = right
+        if r:
+            n += r.size()
+        return n
+
+fn insert(n: Node?, k: int) -> Node:
+    if n:
+        if k < n.key:
+            return Node(n.key, n.name, insert(n.left, k), n.right)
+        return Node(n.key, n.name, n.left, insert(n.right, k))
+    return Node(k, "n{k}")
+
+fn in_order(n: Node?, var out: list[int]):
+    if n:
+        in_order(n.left, out)
+        out.append(n.key)
+        in_order(n.right, out)
+
+fn depth(n: Node?) -> int:
+    if n:
+        return 1 + max(depth(n.left), depth(n.right))
+    return 0
+
+enum Expr:
+    Num(v: int)
+    Add(a: Expr, b: Expr)
+    Mul(a: Expr, b: Expr)
+    Neg(x: Expr)
+
+fn eval(e: Expr) -> int:
+    match e:
+        Num(v): return v
+        Add(a, b): return eval(a) + eval(b)
+        Mul(a, b): return eval(a) * eval(b)
+        Neg(x): return -eval(x)
+
+fn show(e: Expr) -> txt:
+    match e:
+        Num(v): return "{v}"
+        Add(a, b): return "({show(a)} + {show(b)})"
+        Mul(a, b): return "{show(a)} * {show(b)}"
+        Neg(x): return "-{show(x)}"
+
+struct Cell:
+    value: txt
+    next: Cell?
+
+fn length(c: Cell?) -> int:
+    var n = 0
+    var cur = c
+    while true:
+        x = cur
+        if x:
+            n += 1
+            cur = x.next
+        else:
+            break
+    return n
+
+# a cycle through a struct and an enum
+struct Dir:
+    name: txt
+    items: list[Entry]
+
+enum Entry:
+    File(name: txt, size: int)
+    Sub(d: Dir)
+
+fn total(d: Dir) -> int:
+    var t = 0
+    for e in d.items:
+        match e:
+            File(_, size): t += size
+            Sub(s): t += total(s)
+    return t
+
+fn main():
+    var root: Node? = none
+    for i in 0..200:
+        root = insert(root, (i * 7919) % 200)
+    var keys: list[int] = []
+    in_order(root, keys)
+    print(len(keys), keys[0], keys[199], depth(root) < 40)
+    r = root
+    if r:
+        print(r.size(), r.key, r.name)
+
+    a = Node(1, "a")
+    b = Node(2, "b", a)
+    var c = b
+    c.left = Node(9, "nine")
+    print(b)
+    print(c)
+    print(b == c, b == Node(2, "b", Node(1, "a")))
+    lk = c.left
+    if lk:
+        print(lk.name)
+    c.left = none
+    oc: Node? = c
+    print(c, oc?.left, oc?.key)
+
+    e = Expr.Add(Expr.Num(2), Expr.Mul(Expr.Num(3), Expr.Neg(Expr.Num(4))))
+    print(show(e), "=", eval(e))
+    print(e == Expr.Add(Expr.Num(2), Expr.Mul(Expr.Num(3), Expr.Neg(Expr.Num(4)))), e == Expr.Num(2))
+    print(Expr.Neg(Expr.Num(7)))
+
+    var list_head: Cell? = none
+    for i in 0..1000:
+        list_head = Cell("c{i}", list_head)
+    print(length(list_head))
+    h = list_head
+    if h:
+        print(h.value)
+
+    d = Dir("top", [Entry.File("a", 10), Entry.Sub(Dir("sub", [Entry.File("b", 5), Entry.File("c", 7)]))])
+    print(total(d))
+
+    var keep: list[Node] = []
+    for i in 0..300:
+        t = insert(insert(none, i), i + 1)
+        if i % 100 == 0:
+            keep.append(t)
+    print(len(keep), keep[2])
+    od: Dir? = d
+    print(od?.name, od?.items == d.items)
+
+# expect: 200 0 199 true
+# expect: 200 0 n0
+# expect: Node(key=2, name="b", left=Node(key=1, name="a", left=none, right=none), right=none)
+# expect: Node(key=2, name="b", left=Node(key=9, name="nine", left=none, right=none), right=none)
+# expect: false true
+# expect: nine
+# expect: Node(key=2, name="b", left=none, right=none) none 2
+# expect: (2 + 3 * -4) = -10
+# expect: true false
+# expect: Expr.Neg(x=Expr.Num(v=7))
+# expect: 1000
+# expect: c999
+# expect: 22
+# expect: 3 Node(key=200, name="n200", left=none, right=Node(key=201, name="n201", left=none, right=none))
+# expect: top true

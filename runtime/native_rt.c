@@ -197,7 +197,8 @@ int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
    variable (NL **) and reads elements in place at data + i * size. */
 
 enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN, EK_BOX,
-       EK_I8, EK_I16, EK_I32, EK_U8, EK_U16, EK_U32, EK_U64, EK_F32, EK_TASK, EK_CHAN }; /* the sized numbers: their own size in lists */
+       EK_I8, EK_I16, EK_I32, EK_U8, EK_U16, EK_U32, EK_U64, EK_F32, EK_TASK, EK_CHAN, /* the sized numbers: their own size in lists */
+       EK_RBOX }; /* a boxed field (decision 154): an NF box of the field's value, NULL for none */
 
 /* A kind is one of the numbers above, or the address of a descriptor made by
    the compiler in read-only data: the value's size, its form, its fields,
@@ -253,7 +254,7 @@ static int64_t ek_int(int64_t k, const void *p) {
     default: return *(const int64_t *)p;
     }
 }
-static bool ek_rc(int64_t k) { return k == EK_TXT || k == EK_LIST || k == EK_DICT || k == EK_FN || k == EK_BOX || k == EK_TASK || k == EK_CHAN || (IS_SD(k) && SD_OF(k)->managed); }
+static bool ek_rc(int64_t k) { return k == EK_TXT || k == EK_LIST || k == EK_DICT || k == EK_FN || k == EK_BOX || k == EK_TASK || k == EK_CHAN || k == EK_RBOX || (IS_SD(k) && SD_OF(k)->managed); }
 #define NL_AT(b, i) ((b)->data + (i) * ek_size((b)->kind))
 
 void msrn_list_release(NL **l);
@@ -308,6 +309,42 @@ void msrn_fn_release(NF **f) {
     msr_free(c);
     MSR_LIVE(-1);
 }
+/* ---- boxed fields (decision 154) ----
+   A field that closes a cycle (left: Node? in Node) holds an NF box of the
+   field's own value (d: the field type's descriptor, a T? included), or
+   NULL for none: a box is never made for none. Nothing writes through a
+   box, so boxes are shared freely; they compare and print by value. */
+/* *dst = a box of the value at src, which is owned and moves in */
+void msrn_rbox_new(NF **dst, void *src, const SDesc *d) {
+    if (d->form == SD_OPT && !TAG(src)) { /* none: nothing to box (an empty optional holds nothing) */
+        *dst = NULL;
+        return;
+    }
+    NF *f = msr_alloc(sizeof(NF) + (size_t)d->size);
+    f->rc = 1;
+    f->caps = d;
+    f->code = NULL;
+    memcpy(f->data, src, (size_t)d->size);
+    MSR_LIVE(1);
+    *dst = f;
+}
+/* dst (d->size bytes) = the value in the box at *slot, retained; all zero (none) for NULL */
+void msrn_rbox_get(void *dst, NF **slot, const SDesc *d) {
+    NF *f = *slot;
+    if (!f) {
+        memset(dst, 0, (size_t)d->size);
+        return;
+    }
+    memcpy(dst, f->data, (size_t)d->size);
+    if (d->managed) ev_retain((int64_t)(intptr_t)d, dst);
+}
+/* *slot = a box of the owned value at src (as msrn_rbox_new), the old box released */
+void msrn_rbox_set(NF **slot, void *src, const SDesc *d) {
+    NF *old = *slot;
+    msrn_rbox_new(slot, src, d);
+    msrn_fn_release(&old);
+}
+
 void msrn_dict_release(ND **d);
 static void nd_retain(ND *d);
 static bool nd_eq(ND *x, ND *y);
@@ -320,7 +357,7 @@ static void ev_retain(int64_t k, void *p) {
         if (*(NL **)p) MSR_RC_INC((*(NL **)p)->rc);
     } else if (k == EK_DICT) {
         nd_retain(*(ND **)p);
-    } else if (k == EK_FN || k == EK_BOX) {
+    } else if (k == EK_FN || k == EK_BOX || k == EK_RBOX) {
         msrn_fn_retain((NF **)p);
 #ifdef MSR_THREADS
     } else if (k == EK_TASK) {
@@ -344,7 +381,7 @@ static void ev_release(int64_t k, void *p) {
         msrn_list_release((NL **)p);
     } else if (k == EK_DICT) {
         msrn_dict_release((ND **)p);
-    } else if (k == EK_FN || k == EK_BOX) {
+    } else if (k == EK_FN || k == EK_BOX || k == EK_RBOX) {
         msrn_fn_release((NF **)p);
 #ifdef MSR_THREADS
     } else if (k == EK_TASK) {
@@ -613,6 +650,12 @@ static bool ev_eq(int64_t k, const void *a, const void *b) {
     case EK_TASK:
     case EK_CHAN:
     case EK_BOX: return *(NF *const *)a == *(NF *const *)b;
+    case EK_RBOX: { /* by value: none only equals none */
+        const NF *x = *(NF *const *)a, *y = *(NF *const *)b;
+        if (x == y) return true;
+        if (!x || !y) return false;
+        return ev_eq((int64_t)(intptr_t)x->caps, x->data, y->data);
+    }
     case EK_F32: return *(const float *)a == *(const float *)b;
     case EK_I8: case EK_I16: case EK_I32: case EK_U8: case EK_U16: case EK_U32: case EK_U64: return ek_int(k, a) == ek_int(k, b);
     default: return msrn_list_eq((NL **)a, (NL **)b);
@@ -684,6 +727,10 @@ static void ev_repr(msr_sb *sb, int64_t k, const void *p) {
     case EK_U64: msr_sb_u64(sb, *(const uint64_t *)p); break;
     case EK_I8: case EK_I16: case EK_I32: case EK_U8: case EK_U16: case EK_U32: msr_sb_i64(sb, ek_int(k, p)); break;
     case EK_BOX: ev_repr(sb, (int64_t)(intptr_t)(*(NF *const *)p)->caps, (*(NF *const *)p)->data); break;
+    case EK_RBOX:
+        if (*(NF *const *)p) ev_repr(sb, (int64_t)(intptr_t)(*(NF *const *)p)->caps, (*(NF *const *)p)->data);
+        else msr_sb_cstr(sb, "none");
+        break;
     case EK_TASK: msr_sb_cstr(sb, "<task>"); break;
     case EK_CHAN: msr_sb_cstr(sb, "<channel>"); break;
     default: nl_repr(sb, *(NL *const *)p); break;

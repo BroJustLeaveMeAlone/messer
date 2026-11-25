@@ -573,7 +573,13 @@ typedef struct {
     TypeExpr *type_expr;
     Expr *default_value; /* or NULL */
     Type *type;          /* set by the checker */
+    bool boxed;          /* set by the checker: the field closes a cycle (left: Node? in Node, or
+                            Tree in a variant of Tree), so it holds a counted pointer to a box of
+                            the value (box_of), NULL for none, instead of the value itself */
 } Field;
+
+/* The type a boxed field's box holds: T for a T? field, else the field's type. */
+static inline Type *box_of(const Field *f) { return f->type->kind == TY_OPTIONAL ? f->type->elem : f->type; }
 
 typedef Vec(Field) FieldList;
 
@@ -658,6 +664,19 @@ typedef struct {
     Block script;   /* top-level statements */
     int script_line;
 } Module;
+
+/* Is e a read of a boxed field (p.left, or left alone in a method)? It's a
+   value then, not a place: nothing borrows, takes or writes through it. */
+static inline bool field_boxed(const Expr *e) {
+    if (e->kind == EX_FIELD) {
+        const Type *t = e->as.field.object->type;
+        return t && t->kind == TY_STRUCT && t->decl && e->as.field.field >= 0 && e->as.field.field < t->decl->fields.len &&
+               t->decl->fields.items[e->as.field.field].boxed;
+    }
+    if (e->kind == EX_NAME && e->as.name.ref == REF_FIELD && e->as.name.strukt)
+        return e->as.name.strukt->fields.items[e->as.name.field].boxed;
+    return false;
+}
 
 /* Deep copies (for specializing generic functions). */
 Block clone_block(Arena *a, const Block *b);

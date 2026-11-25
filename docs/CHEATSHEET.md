@@ -513,7 +513,27 @@ print(p)                          # Player(name="Amos", hp=120)
 - The compiler works out which methods change the struct; those can only be
   called on `var` values.
 - `==` / `!=` compare field by field.
-- A struct can't contain itself directly (use a list: `children: list[Node]`).
+- Recursive types just work: a struct can hold an optional of itself
+  (`left: Node?`), and an enum's variant can hold the enum itself
+  (`Add(a: Expr, b: Expr)`). The compiler keeps each such field in a
+  counted box of its own and frees it. Such a field is replaced whole
+  (`n.left = Node(...)`); it can't be changed in place through a `var`
+  parameter or a `var` match name. A struct holding itself with no way to
+  stop (`next: Node`, not optional) is an error: it would be infinitely large.
+
+```msr
+struct Node:
+    key: int
+    left: Node? = none
+    right: Node? = none
+
+fn insert(n: Node?, k: int) -> Node:
+    if n:
+        if k < n.key:
+            return Node(n.key, insert(n.left, k), n.right)
+        return Node(n.key, n.left, insert(n.right, k))
+    return Node(k)
+```
 
 ---
 

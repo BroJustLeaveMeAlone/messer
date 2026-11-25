@@ -338,6 +338,55 @@ list, so programs can't tell. A struct that is the element of some `ptr[T]`
 unsafe code may hand it to C. `--explain` reports structs that got smaller
 (`layout_size`, for fields of simple types).
 
+## 6e2. Boxed fields: recursive types (decision 154)
+
+- **Checker:** `fields_managed` (from `check_struct_layout` /
+  `check_enum_layout`) marks a field `Field.boxed` when its type is a
+  struct or enum whose layout is still being worked out (`in_layout`: the
+  field closes a cycle) and the cycle can end there. That means the field
+  is `T?`, or it's in an enum's variant, or it holds an enum, so it doesn't
+  matter which type is looked at first. Any other self-containment is still
+  "infinitely large". A boxed field makes its owner managed.
+  - `field_boxed(e)` (`ast.h`) tells every pass when a read goes through
+    one; `box_of(f)` gives the boxed type.
+  - Such a read is a value, never a place:
+    - `own.c`'s `is_place` / `changeable_place` refuse it, so nothing is
+      borrowed or taken from it.
+    - `mutability` returns `MUT_BOXED` for anything that would write
+      through it: `var` arguments, changing methods, compound assignments.
+      A plain `p.left = v` is the one exception (`Checker.boxed_store`).
+    - `var` match names of a boxed variant field are refused.
+- **C backend:** the field is a `BX_<T> *` pointing at
+  `struct BX_<T> { int64_t rc; T val; }`, with NULL for none.
+  - Helpers come from `emit_bx_helpers`: `__retain`, `__release`,
+    `__from` (an owned value moves in), `__from_opt`, `__get` / `__opt`
+    (the value copied out, borrowed), `__repr`, `__eq` (by value: none
+    only equals none) and `__set` (replaces the box).
+  - The boxed types are collected by `collect_boxes`. Each one's `T?` is
+    created (`option_of`) before the types are counted, because a read
+    gives `T?`.
+  - Reads (`EX_FIELD`, a field named alone in a method, `?.`, match names)
+    are hoisted into a temporary so they're addressable.
+  - `gen_assign` gives `p.left = v` a new box. `gen_field_inits` boxes a
+    constructor's value.
+  - `emit_fields`, `type_align` and `emit_field_deps` treat the field as an
+    8-byte pointer, and `is_lvalue` stops at it.
+- **Native backend:** the field's kind is `EK_RBOX` (`field_ek`): an `NF`
+  box like a function value's.
+  - The box holds the field's whole value, a `T?` included. Its descriptor
+    is the field type's own `SD`, which is laid out lazily, after the type
+    that holds it. NULL means none.
+  - The runtime functions are `msrn_rbox_new` (an owned value moves in;
+    none makes no box), `msrn_rbox_get` (a copy, retained; zeros for none)
+    and `msrn_rbox_set`.
+  - `ev_eq` compares boxes by value and `ev_repr` prints NULL as `none`.
+  - Field reads (`field_tv` → `boxed_slot` + `boxed_read`) give an owned
+    temporary. `read_place_ok` and `is_place` refuse boxed fields, and
+    `gen_assign` stores through `lvalue_addr` (unsharing lists on the way).
+  - A match name of a boxed variant field points into the box (`+24`), or at
+    `RBZ`, read-only zeros, for none. `return_variant` leaves variants with
+    boxed fields to `gen_variant`.
+
 ## 6f. Struct-of-arrays lists
 
 - `choose_soa` (run before any type is emitted) walks every function body.

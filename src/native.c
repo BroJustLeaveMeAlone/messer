@@ -373,7 +373,9 @@ static bool can_fail(const FnDecl *fn) { return fn->ret && fn->ret->kind == TY_R
    EK_STRUCT + i is the struct with registry number i (the runtime gets the
    address of its descriptor SD<i> instead). -1: not handled yet. */
 enum { EK_INT, EK_FLOAT, EK_BOOL, EK_TXT, EK_LIST, EK_DICT, EK_FN, EK_BOX,
-       EK_I8, EK_I16, EK_I32, EK_U8, EK_U16, EK_U32, EK_U64, EK_F32, EK_TASK, EK_CHAN, EK_STRUCT };
+       EK_I8, EK_I16, EK_I32, EK_U8, EK_U16, EK_U32, EK_U64, EK_F32, EK_TASK, EK_CHAN,
+       EK_RBOX, /* a boxed field (Field.boxed, decision 154): an NF box of the field's value, NULL for none */
+       EK_STRUCT };
 
 /* Structs, enums and optionals live in memory, laid out by the registry
    (per program). A struct: its fields in declaration order, each at a
@@ -396,6 +398,7 @@ typedef struct {
     int nv;       /* enum: variants */
 } SInfo;
 static Vec(SInfo) sts;
+static int rbz_size; /* bytes of RBZ, the zeros a match name of an empty boxed field points at */
 
 static int elem_kind(const Type *t);
 static int elem_size(int ek);
@@ -414,9 +417,13 @@ static bool lay_types(Type **ts, int n, int *off, int *size, bool *managed) {
     return true;
 }
 
+/* A field's kind: a boxed one is a pointer to its box (its own type is laid
+   out later, when it's used: it contains the type being laid out). */
+static int field_ek(const Field *f) { return f->boxed ? EK_RBOX : elem_kind(f->type); }
+
 static bool lay_fields(FieldList *fl, int *off, int *size, bool *managed) {
     for (int f = 0; f < fl->len; f++) {
-        int ek = elem_kind(fl->items[f].type); /* a struct inside is laid out first (it can't contain this one) */
+        int ek = field_ek(&fl->items[f]); /* a struct inside is laid out first (it can't contain this one) */
         if (ek < 0) return false;
         off[f] = *size;
         *size += ek < EK_TXT || (ek >= EK_I8 && ek <= EK_F32) ? 8 : elem_size(ek);
@@ -525,7 +532,7 @@ static int ek_mk(int ek) {
            : ek == EK_LIST ? MK_LIST
            : ek == EK_DICT ? MK_DICT
            : ek == EK_FN   ? MK_FN
-           : ek == EK_BOX  ? MK_BOX
+           : ek == EK_BOX || ek == EK_RBOX ? MK_BOX /* a counted NF pointer either way */
            : ek == EK_TASK ? MK_TASK
            : ek == EK_CHAN ? MK_CHAN
            : ek >= EK_STRUCT ? MK_STRUCT + (ek - EK_STRUCT)
@@ -885,7 +892,7 @@ static void stub_rc(N *g, StrBuf *a, int i, bool retain) {
     if (si->form == FORM_STRUCT || si->form == FORM_TUPLE) {
         int nf = si->form == FORM_STRUCT ? ((StructDecl *)si->t->decl)->fields.len : si->t->nelems;
         for (int f = 0; f < nf; f++) {
-            int k = elem_kind(si->form == FORM_STRUCT ? ((StructDecl *)si->t->decl)->fields.items[f].type : si->t->elems[f]);
+            int k = si->form == FORM_STRUCT ? field_ek(&((StructDecl *)si->t->decl)->fields.items[f]) : elem_kind(si->t->elems[f]);
             if (ek_rc(k)) stub_field(a, k, si->off[f], retain, &lbl, g->threads);
         }
     } else if (si->form == FORM_OPT) {
@@ -900,11 +907,11 @@ static void stub_rc(N *g, StrBuf *a, int i, bool retain) {
         for (int v = 0; v < si->nv; v++) {
             FieldList *fl = &ed->variants.items[v].fields;
             bool any = false;
-            for (int f = 0; f < fl->len; f++) any |= ek_rc(elem_kind(fl->items[f].type));
+            for (int f = 0; f < fl->len; f++) any |= ek_rc(field_ek(&fl->items[f]));
             if (!any) continue;
             sb_printf(a, "    cmp rax, %d\n    jne .v%d\n", v, v);
             for (int f = 0; f < fl->len; f++) {
-                int k = elem_kind(fl->items[f].type);
+                int k = field_ek(&fl->items[f]);
                 if (ek_rc(k)) stub_field(a, k, si->voff[v][f], retain, &lbl, g->threads);
             }
             sb_printf(a, "    jmp .done\n.v%d:\n    mov rax, qword [rbx]\n", v);
@@ -974,7 +981,7 @@ static unsigned long long enum_rc_mask(SInfo *si) {
     for (int v = 0; v < si->nv; v++) {
         FieldList *fl = &ed->variants.items[v].fields;
         for (int f = 0; f < fl->len; f++)
-            if (ek_rc(elem_kind(fl->items[f].type))) mask |= 1ull << v;
+            if (ek_rc(field_ek(&fl->items[f]))) mask |= 1ull << v;
     }
     return mask == (si->nv == 64 ? ~0ull : (1ull << si->nv) - 1) ? 0 : mask;
 }
@@ -2949,6 +2956,7 @@ static bool is_root_name(Expr *t);
 
 /* A variable, a field or element of one... (something with an address) */
 static bool is_place(Expr *e) {
+    if (field_boxed(e)) return false; /* read out of a box: a value */
     if (is_root_name(e)) return true;
     if (e->kind == EX_FIELD && is_field(e)) return is_place(e->as.field.object);
     if (is_tuple_part(e)) return is_place(e->as.index.object);
@@ -4544,7 +4552,7 @@ static bool lvalue_addr(N *g, Expr *t) {
    snapshot): variables, fields, tuple parts, list and dict elements, at
    most MAX_DEPTH indices deep. Their home keeps the place's address. */
 static bool read_place_ok(N *g, Expr *e, int depth) {
-    if (depth > MAX_DEPTH) return false;
+    if (depth > MAX_DEPTH || field_boxed(e)) return false; /* a boxed field is read out of its box */
     switch (e->kind) {
     case EX_NAME: {
         Home *h = root_home(g, e);
@@ -5513,8 +5521,55 @@ static void field_load(N *g, Expr *e) {
 }
 
 /* A txt, list or struct field. */
+/* ---- boxed fields (decision 154) ----
+   A field that closes a cycle (Field.boxed) holds an NF box of its value (a
+   T? field's box holds the whole T?), or NULL for none: the runtime's
+   msrn_rbox_*. Nothing writes through a box: a read copies the value out
+   into a temporary of its own (+1), a store makes a new box. */
+static Field *boxed_field(Expr *e) {
+    if (!field_boxed(e)) return NULL;
+    if (e->kind == EX_FIELD) return &e->as.field.object->type->decl->fields.items[e->as.field.field];
+    return &e->as.name.strukt->fields.items[e->as.name.field];
+}
+
+/* rax = the address of a boxed field's slot (where its box pointer is) */
+static void boxed_slot(N *g, Expr *e) {
+    int disp;
+    Expr *r = field_root(g, e, &disp);
+    if (is_elem_index(r)) {
+        elem_read_addr(g, r);
+        if (disp) emit(g, "add rax, %d", disp);
+        return;
+    }
+    tv_addr(g, part_of(root_value(g, r), disp, MK_BOX), "rax");
+}
+
+/* rax = an empty boxed field's slot: a new box of the owned value ev moves in */
+static void put_boxed(N *g, ElemVal *ev, Field *fd) {
+    emit(g, "mov rcx, rax");
+    tv_addr(g, ev->tv, "rdx");
+    emit(g, "lea r8, [rel SD%d]", struct_id(fd->type));
+    emit(g, "call msrn_rbox_new");
+    moved(g, ev->tv);
+}
+
+/* The boxed field e's value (rax = its slot's address), in a temporary of its own. */
+static TV boxed_read(N *g, Field *fd) {
+    TV t = new_temp(g, mkind(fd->type));
+    emit(g, "mov rdx, rax");
+    emit(g, "lea rcx, %s", temp_addr(g, t.k));
+    emit(g, "lea r8, [rel SD%d]", struct_id(fd->type));
+    emit(g, "call msrn_rbox_get");
+    return t;
+}
+
 static TV field_tv(N *g, Expr *e) {
     int disp, mk = mkind(e->type);
+    Field *bf = boxed_field(e);
+    if (bf) {
+        boxed_slot(g, e);
+        return boxed_read(g, bf);
+    }
     Expr *r = field_root(g, e, &disp);
     if (is_elem_index(r)) {
         elem_read_addr(g, r);
@@ -5541,7 +5596,8 @@ static TV gen_construct(N *g, Expr *e) {
         Expr *v = e->as.call.field_values && e->as.call.field_values[f] ? e->as.call.field_values[f] : fd->default_value;
         ElemVal ev = elem_value(g, v, fd->type);
         emit(g, "lea rax, %s", temp_addr_d(g, t.k, sts.items[id].off[f]));
-        put_elem(g, &ev);
+        if (fd->boxed) put_boxed(g, &ev, fd);
+        else put_elem(g, &ev);
     }
     return t;
 }
@@ -5575,7 +5631,8 @@ static TV gen_variant(N *g, Expr *e) {
             }
             ElemVal ev = elem_value(g, x, fd->type);
             emit(g, "lea rax, %s", temp_addr_d(g, t.k, sts.items[id].voff[v][f]));
-            put_elem(g, &ev);
+            if (fd->boxed) put_boxed(g, &ev, fd);
+            else put_elem(g, &ev);
         }
         if (v) emit(g, "mov qword %s, %d", temp_addr(g, t.k), v);
     } else if (e->as.field.field) {
@@ -5601,7 +5658,14 @@ static TV gen_safe_field(N *g, Expr *e) {
     emit(g, "cmp qword [r10], 0");
     emit(g, "je L%d", skip);
     emit(g, "add r10, %d", 8 + field_off(st, e->as.field.field));
-    if (ft->kind == TY_OPTIONAL) { /* the field is optional itself: p?.f is it */
+    Field *fd = &st->decl->fields.items[e->as.field.field];
+    if (fd->boxed) { /* out of its box: the whole field when it's optional, else the value with a flag */
+        emit(g, "mov rdx, r10");
+        emit(g, "lea rcx, %s", ft->kind == TY_OPTIONAL ? temp_addr(g, t.k) : temp_addr_d(g, t.k, 8));
+        emit(g, "lea r8, [rel SD%d]", struct_id(ft));
+        emit(g, "call msrn_rbox_get");
+        if (ft->kind != TY_OPTIONAL) emit(g, "mov qword %s, 1", temp_addr(g, t.k));
+    } else if (ft->kind == TY_OPTIONAL) { /* the field is optional itself: p?.f is it */
         emit(g, "lea r11, %s", temp_addr(g, t.k));
         copy_val(g, elem_kind(ft));
     } else {
@@ -6078,6 +6142,17 @@ static void gen_assign(N *g, Stmt *s) {
         goto scalar;
     }
     if (gen_upsert(g, s)) return;
+    Field *bf = boxed_field(t);
+    if (bf) { /* p.left = v: the value, owned, moves into a new box; the old box is released */
+        ElemVal ev = elem_value(g, v, bf->type); /* owned (+1) */
+        if (!lvalue_addr(g, t)) return; /* the slot, its list made unshared on the way */
+        emit(g, "mov rcx, rax");
+        tv_addr(g, ev.tv, "rdx");
+        emit(g, "lea r8, [rel SD%d]", struct_id(bf->type));
+        emit(g, "call msrn_rbox_set");
+        moved(g, ev.tv);
+        return;
+    }
     if (is_dict_index(t) && s->as.assign.op == TOK_EQ) { /* d[k] = v inserts or replaces: value, key, then the dict */
         ElemVal ev = elem_value(g, v, t->type);
         dict_put(g, t->as.index.object, NULL, t->as.index.index, &ev, t->as.index.object->type);
@@ -7324,7 +7399,7 @@ static bool return_variant(N *g, Expr *v, int mk) {
     for (int f = 0; f < nf; f++) {
         Field *fd = &fl->items[f];
         xs[f] = v->as.call.field_values && v->as.call.field_values[f] ? v->as.call.field_values[f] : fd->default_value;
-        if (!xs[f] || has_call(xs[f])) return false;
+        if (!xs[f] || has_call(xs[f]) || fd->boxed) return false; /* a boxed field: gen_variant makes its box */
         int ek = elem_kind(fd->type), off = sts.items[id].voff[var][f], size = ek_mk(ek) ? mk_size(ek_mk(ek)) : 8;
         if (!ek_mk(ek) && elem_size(ek) < 8) continue;
         for (int b = 0; b < size; b += 8) full[(off + b) / 8] = true;
@@ -7593,6 +7668,16 @@ static void gen_arm(N *g, Stmt *s, MatchArm *arm, Type *t, const char *at, Home 
             if (at && !is_mem(at)) base = at; /* the subject's address is in a register */
             else if (at) emit(g, "mov r10, %s", at);
             else emit(g, "lea r10, [rbp-%d]", h->off);
+            if (var->fields.items[b].boxed && bh->mk) { /* the value inside its box (all zero, none, when there's no box) */
+                emit(g, "mov rax, qword [%s+%d]", base, si->voff[p->variant_index][b]);
+                emit(g, "lea rcx, [rel RBZ]");
+                emit(g, "test rax, rax");
+                emit(g, "lea rax, [rax+24]"); /* NF: rc, caps, code, then the value */
+                emit(g, "cmovz rax, rcx");
+                if (rbz_size < mk_size(bh->mk)) rbz_size = mk_size(bh->mk);
+                emit(g, "mov %s, rax", home_op(g, bh));
+                continue;
+            }
             bind_value(g, bh, base, si->voff[p->variant_index][b], elem_kind(var->fields.items[b].type));
         }
     }
@@ -9414,6 +9499,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release", "msrn_err_stash", "msrn_err_unstash", "msrn_box_new", "msrn_put_u64", "msrn_put_f32", "msrn_int_from_i64",
     "msrn_int_from_u64", "msrn_int_from_f64", "msrn_pow_int", "msrn_div_u64", "msrn_u64_to_f64", "msrn_u64_to_f32",
     "msrn_floordiv_f32", "msrn_mod_f32", "msrn_pow_f32", "msrn_list_sum_int", "msrn_list_sum_f32", "msrn_region_begin", "msrn_region_end", "msrn_list_new", "msrn_dict_take_at", "msrn_finish_on",
+    "msrn_rbox_new", "msrn_rbox_get", "msrn_rbox_set",
 };
 
 static void sd_field(N *g, StrBuf *sd, int off, int ek, const char *name) {
@@ -9534,6 +9620,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         free(sts.items[i].voff);
     }
     sts.len = 0;
+    rbz_size = 0;
 
     if (m->main && m->main->ret && m->main->ret->kind != TY_VOID && !is_int(m->main->ret) && !can_fail(m->main)) {
         g->fn = m->main;
@@ -9642,7 +9729,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         if (si->form == FORM_STRUCT || si->form == FORM_TUPLE) {
             int nf = si->form == FORM_STRUCT ? ((StructDecl *)si->t->decl)->fields.len : si->t->nelems;
             for (int f = 0; f < nf; f++) {
-                int k = elem_kind(si->form == FORM_STRUCT ? ((StructDecl *)si->t->decl)->fields.items[f].type : si->t->elems[f]);
+                int k = si->form == FORM_STRUCT ? field_ek(&((StructDecl *)si->t->decl)->fields.items[f]) : elem_kind(si->t->elems[f]);
                 if (ek_rc(k)) {
                     nrc++;
                     off = si->off[f];
@@ -9700,11 +9787,11 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
                 FieldList *fl = &ed->variants.items[v].fields;
                 const char *full = F(g, "%s.%s", ed->name, ed->variants.items[v].name);
                 bool managed = false;
-                for (int f = 0; f < fl->len; f++) managed |= ek_rc(elem_kind(fl->items[f].type));
+                for (int f = 0; f < fl->len; f++) managed |= ek_rc(field_ek(&fl->items[f]));
                 sb_printf(&sd, "SD%d_%d: dq %d, %d, %d, %d, S%d, %d\n", i, v, si->size, FORM_VARIANT, fl->len, managed ? 1 : 0,
                           str_index(g, full, (int)strlen(full)), (int)strlen(full));
                 for (int f = 0; f < fl->len; f++)
-                    sd_field(g, &sd, si->voff[v][f], elem_kind(fl->items[f].type), fl->items[f].name);
+                    sd_field(g, &sd, si->voff[v][f], field_ek(&fl->items[f]), fl->items[f].name);
             }
             continue;
         }
@@ -9712,7 +9799,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         int nm = str_index(g, d->name, (int)strlen(d->name));
         sb_printf(&sd, "SD%d: dq %d, %d, %d, %d, S%d, %d\n", i, si->size, FORM_STRUCT, d->fields.len, si->managed ? 1 : 0, nm,
                   (int)strlen(d->name));
-        for (int f = 0; f < d->fields.len; f++) sd_field(g, &sd, si->off[f], elem_kind(d->fields.items[f].type), d->fields.items[f].name);
+        for (int f = 0; f < d->fields.len; f++) sd_field(g, &sd, si->off[f], field_ek(&d->fields.items[f]), d->fields.items[f].name);
     }
 
     sb_puts(&a, "\nsection .rdata rdata align=16\n");
@@ -9730,8 +9817,9 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         for (int k = 0; k < g->strs.items[i].n; k++) sb_printf(&a, "%d,", (unsigned char)g->strs.items[i].s[k]);
         sb_puts(&a, "0\n");
     }
-    if (sd.len || g->fvs.len || g->vts.len) { /* last: the masks above must stay 16-byte aligned for SSE */
+    if (sd.len || g->fvs.len || g->vts.len || rbz_size) { /* last: the masks above must stay 16-byte aligned for SSE */
         sb_puts(&a, "align 8\n");
+        if (rbz_size) sb_printf(&a, "RBZ: times %d db 0\n", rbz_size); /* none, for a match name of an empty boxed field */
         sb_puts(&a, sb_cstr(&sd));
         sb_puts(&a, sb_cstr(&g->vts)); /* vtables: method addresses */
         for (int i = 0; i < g->fvs.len; i++) /* static closures: never counted */

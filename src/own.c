@@ -48,10 +48,10 @@ static Local *place_root(Expr *e, bool *self) {
 static bool is_place(Expr *e) {
     switch (e->kind) {
     case EX_NAME:
-        return e->as.name.ref == REF_LOCAL || e->as.name.ref == REF_SELF || e->as.name.ref == REF_FIELD;
+        return e->as.name.ref == REF_LOCAL || e->as.name.ref == REF_SELF || (e->as.name.ref == REF_FIELD && !field_boxed(e));
     case EX_FIELD: {
         Type *t = e->as.field.object->type;
-        return t && (t->kind == TY_STRUCT || t->kind == TY_TUPLE) && is_place(e->as.field.object);
+        return t && (t->kind == TY_STRUCT || t->kind == TY_TUPLE) && !field_boxed(e) && is_place(e->as.field.object);
     }
     case EX_INDEX: {
         Type *t = e->as.index.object->type;
@@ -1121,7 +1121,8 @@ static bool changeable_place(Expr *e, Local **root, LocalList *keys) {
         *root = e->as.name.local;
         return true;
     case EX_FIELD:
-        return e->as.field.object->type && e->as.field.object->type->kind == TY_STRUCT && changeable_place(e->as.field.object, root, keys);
+        return e->as.field.object->type && e->as.field.object->type->kind == TY_STRUCT && !field_boxed(e) &&
+               changeable_place(e->as.field.object, root, keys);
     case EX_INDEX: {
         Type *t = e->as.index.object->type;
         if (!t || (t->kind != TY_LIST && t->kind != TY_DICT) || !key_ok(e->as.index.index)) return false;
