@@ -224,6 +224,11 @@ typedef struct {
     int isave[N_IREGS], fsave[N_FREGS]; /* their slots */
     Block *scope_pre;       /* a match case whose scope began before its names were bound */
     int gsc;                /* generating: the innermost scope the code is in */
+    /* x = d.get(k) just stored x's found flag (store_bits): where its two
+       ways meet ("jmp L<done>" at flag_jmp, "L<done>:" at flag_done, the
+       body's end at flag_end), so an "if x:" right after jumps from each */
+    size_t flag_jmp, flag_done, flag_end;
+    int flag_off, flag_l;
     Vec(int) tuse;          /* generating: pairs (temporary slot, scope) for each temporary made */
     Vec(int) sentry;        /* generating: pairs (scope, body offset) where each scope's code begins */
     int ret_y;              /* the function's way out after rax / xmm0 are kept */
@@ -1701,6 +1706,26 @@ static void cond_jump(N *g, Expr *e, int label, bool when) {
             /* x == none / x != none (if x:): its first word against 0, then the jump */
             TV a = gen_struct(g, l->kind == EX_NONE ? r : l);
             if (g->why) return;
+            bool present = (op == TOK_BANGEQ) == when; /* jump when x holds a value */
+            char jmp_l[32], done_l[32];
+            snprintf(jmp_l, sizeof jmp_l, "    jmp L%d\n", g->flag_l);
+            snprintf(done_l, sizeof done_l, "L%d:\n", g->flag_l);
+            size_t jl = strlen(jmp_l);
+            if (a.kind == TV_LOCAL && a.off == g->flag_off && g->flag_end && g->body.len == g->flag_end &&
+                !strncmp(g->body.data + g->flag_jmp, jmp_l, jl) && !strcmp(g->body.data + g->flag_done, done_l)) {
+                /* right after x = d.get(k): each way jumps (or falls) where it goes */
+                StrBuf mid = {0};
+                sb_putn(&mid, g->body.data + g->flag_jmp + jl, g->flag_done - g->flag_jmp - jl);
+                g->body.len = g->flag_jmp;
+                g->body.data[g->body.len] = 0;
+                emit(g, "jmp L%d", present ? label : g->flag_l);
+                sb_putn(&g->body, mid.data, mid.len);
+                sb_free(&mid);
+                if (!present) emit(g, "jmp L%d", label);
+                put_label(g, g->flag_l);
+                g->flag_end = 0;
+                return;
+            }
             if (a.kind == TV_LOCAL) {
                 emit(g, "cmp qword [rbp-%d], 0", a.off);
             } else {
@@ -4343,7 +4368,7 @@ static void elem_addr(N *g, int size) {
    in r9. For writing (mut), the list is made unshared first. */
 static void elem_at(N *g, const char *idx, int size, bool mut, int line) {
     int slow = new_label(g), done = new_label(g);
-    emit(g, "mov r8, %s", idx);
+    if (strcmp(idx, "r8")) emit(g, "mov r8, %s", idx);
     emit(g, "mov rdx, qword [r9]");
     emit(g, "test rdx, rdx");
     emit(g, "jz L%d", slow);
@@ -4619,10 +4644,15 @@ static bool store_bits(N *g, Local *l, Expr *init) {
         emit(g, "mov qword [rbp-%d], r11", h->off - 8 - k);
     }
     emit(g, "mov qword [rbp-%d], 1", h->off);
+    g->flag_jmp = g->body.len;
     emit(g, "jmp L%d", done);
     put_label(g, none);
     emit(g, "mov qword [rbp-%d], 0", h->off);
+    g->flag_done = g->body.len;
     put_label(g, done);
+    g->flag_end = g->body.len;
+    g->flag_off = h->off;
+    g->flag_l = done;
     return true;
 }
 
@@ -4727,7 +4757,12 @@ static void elem_read_addr(N *g, Expr *e) {
     }
     TV o = gen_list(g, e->as.index.object);
     int pushed = 0;
-    const char *i = int_src(g, e->as.index.index, &pushed);
+    const char *i = iop(g, e->as.index.index, false);
+    if (!i) { /* computed: straight into r8 (finding the list touches only r9) */
+        gen_int(g, e->as.index.index);
+        emit(g, "mov r8, rax");
+        i = "r8";
+    }
     tv_addr(g, o, "r9");
     elem_at(g, i, elem_size(elem_kind(e->type)), false, e->line);
     g->tmp -= pushed;
@@ -8372,22 +8407,36 @@ static void gen_inline_body(N *g, FnDecl *fn, TV out);
 /* Arguments that are numbers of the parameter's type, and variables passed
    to var parameters: each straight into its parameter's home. (Nothing an
    argument reads can be in one: the caller's locals it reads live past the
-   call, so they never share a register with the callee's parameters.) */
-static bool inline_args_direct(N *g, FnDecl *fn, Expr **args, Type **types, bool *var, int n) {
+   call, so they never share a register with the callee's parameters.)
+   A counted value lent to a callee that changes nothing goes by address,
+   read in place as a call reads it, when no argument calls anything (so
+   nothing changes the place before the body runs). */
+static bool inline_args_direct(N *g, FnDecl *fn, Expr **args, Type **types, bool *var, int n, bool lends) {
+    bool places = false, calls = false;
     for (int i = 0; i < n; i++) {
         Home *h = home_of(g, fn->params.items[i].local);
         Expr *a = args[i];
         if (!h) return false;
+        calls |= has_call(a);
         if (var[i]) {
             if (!h->ptr || a->kind != EX_NAME || a->as.name.ref != REF_LOCAL) return false;
             Home *hl = home_of(g, a->as.name.local);
             if (!hl || !hl->mk || hl->bits || hl->mk != h->mk) return false;
-        } else if (h->mk || h->ptr || h->bits || !is_scalar(types[i]) || a->type != types[i]) {
+        } else if (h->mk) {
+            if (!lends || !h->ptr || h->bits || h->mk != mkind(types[i]) || a->type != types[i] || !read_place_ok(g, a, 0)) return false;
+            places = true;
+        } else if (h->ptr || h->bits || !is_scalar(types[i]) || a->type != types[i]) {
             return false;
         }
     }
+    if (places && calls) return false;
     for (int i = 0; i < n; i++) {
         Home *h = home_of(g, fn->params.items[i].local);
+        if (!var[i] && h->mk) {
+            read_place_addr(g, args[i]);
+            emit(g, "mov %s, rax", home_op(g, h));
+            continue;
+        }
         if (!var[i]) {
             store(g, h, args[i]);
             continue;
@@ -8407,7 +8456,7 @@ static void gen_inline(N *g, Expr *e, FnDecl *fn, Expr **args, Type **types, boo
     (void)e;
     bool lends = !fn->is_mutating; /* as for a call: nothing of the caller's changes meanwhile */
     for (int i = 0; i < n; i++) lends &= !var[i];
-    if (inline_args_direct(g, fn, args, types, var, n)) {
+    if (inline_args_direct(g, fn, args, types, var, n, lends)) {
         gen_inline_body(g, fn, out);
         return;
     }
@@ -9045,6 +9094,7 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     g->inl.len = 0;
     g->inl_fn = NULL;
     g->body.len = 0;
+    g->flag_end = 0;
     g->cold.len = 0;
     if (g->body.data) g->body.data[0] = '\0';
     if (g->cold.data) g->cold.data[0] = '\0';

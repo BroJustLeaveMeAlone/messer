@@ -1,0 +1,73 @@
+# Variable reads made cheaper (native): a lent text argument goes to an
+# inlined function by address, "if v:" right after v = d.get(k) jumps
+# from each way, and a computed list index goes straight into place.
+
+enum Node:
+    Name(n: txt, line: int)
+    Num(x: int)
+
+struct Pair:
+    key: txt
+    n: int
+
+fn weigh(s: txt, k: int) -> int:
+    if len(s) > k:
+        return len(s) * 10 + k
+    return k
+
+fn find(d: dict[txt, int], k: txt) -> int:
+    v = d.get(k)
+    if v:
+        return v + 1
+    return -1
+
+fn missing(d: dict[txt, txt], k: txt) -> txt:
+    v = d.get(k)
+    if not v:
+        return "?"
+    return "<{v ?? ""}>"
+
+fn both(d: dict[txt, int], k: txt) -> int:
+    v = d.get(k)
+    if v != none:
+        return v * 2
+    else:
+        return 0
+
+fn last(xs: list[int]) -> int:
+    if len(xs) > 0:
+        return xs[len(xs) - 1]
+    return -1
+
+fn main():
+    var t = 0
+    names = ["a", "bbbb", "cc", "dddddd"]
+    pairs = [Pair("xy", 1), Pair("long key", 2)]
+    nodes = [Node.Name("abc", 3), Node.Num(4), Node.Name("z", 1)]
+    for i in 0..2000:
+        t += weigh(names[i % 4], i % 5)
+        t += weigh(pairs[i % 2].key, 3)
+        match nodes[i % 3]:
+            Name(n, line): t += weigh(n, line)
+            Num(x): t += x
+    print(t)
+
+    d = {"a": 1, "b": 2}
+    var s = 0
+    for i in 0..1000:
+        s += find(d, "a") + find(d, "q") + both(d, "b") + both(d, "r")
+    print(s)
+    words = {"x": "ex"}
+    print(missing(words, "x"), missing(words, "y"))
+
+    var xs: list[int] = []
+    var u = 0
+    for i in 0..300:
+        xs.append(i * 3)
+        u += last(xs) + xs[i // 2 + 1 - 1] + xs[len(xs) - 1 - i % (len(xs))]
+    print(u, last([]))
+
+# expect: 146335
+# expect: 5000
+# expect: <ex> ?
+# expect: 201600 -1

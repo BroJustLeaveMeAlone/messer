@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native cheaper variable reads (decision 152): `if x:` right after
+  `x = d.get(k)` jumps from the get's two ways instead of storing the flag
+  and testing it again; text, list or enum arguments that are places go to
+  an inlined body by address, straight into the parameter's register; a
+  computed list index goes straight into `r8`. tiny 16x: ~766 → ~760 ms.
+  New test `native_read_paths.msr`.
 - Native optional tests (decision 151): `if x:`, `x == none` and
   `x != none` on an optional compare its flag word with 0 and jump, two
   instructions instead of six. A new profile of tiny: `eval` 24%,

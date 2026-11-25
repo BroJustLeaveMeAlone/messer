@@ -199,6 +199,10 @@ A 16× longer run (the timer here ticks every 15.6 ms), CPU time, best of 5:
 | native: `return f(...)` writes into the caller's result (decision 149) | 563 ms | | ~801 ms (1.42×) |
 | native: lean text-key dict lookups in the runtime (decision 150) | 563 ms | | ~773 ms (1.37×) |
 | native: `if x:` on an optional is a compare and a jump (decision 151) | 563 ms | | ~776 ms (1.38×)² |
+| native: cheaper variable reads (decision 152) | 563 ms | | ~760 ms (1.35×)³ |
+
+³ The build before it measured ~766 ms in the same session, so the gain is
+under 1%. The timer steps by 15.6 ms.
 
 ² Measured against a rerun of the build before it (~786 ms) in the same
 session: about 1% faster.
@@ -611,3 +615,32 @@ mean of four code offsets, three rounds:
 About 1%. The other ten benchmarks' assembly is unchanged. Next in that
 case: the flag is stored as 1 or 0 and read straight back; jumping from
 each store to its target would save two more instructions per lookup.
+
+### Cheaper variable reads (decision 152)
+
+Three more cuts to the inlined `lookup`, which runs on every variable read:
+
+- **The flag:** `v = frames[top].get(vname)` then `if v:` no longer stores
+  the found flag and reads it straight back. The found way jumps on into the
+  body, and the missing way jumps past it.
+- **The arguments:** `lookup(vname, line)` passed `vname` (a match binding)
+  through two stack slots. A lent text that is a readable place now goes
+  straight into the parameter's register.
+- **The index:** `frames[len(frames) - 1]` computed its index into a stack
+  slot and loaded it back into `r8`. It now goes into `r8` directly.
+
+tiny 16× workload, mean of four code offsets, five rounds:
+
+| build | time |
+|---|---:|
+| before | 774 / 774 / 774 / 766 / 766 ms |
+| cheaper reads | 762 / 766 / 774 / 762 / 758 ms |
+
+Under 1%, and the timer steps by 15.6 ms. The new build was never slower.
+tiny's assembly is 71 lines shorter. In sort, two computed indexes no
+longer go through a stack slot. The other nine benchmarks are unchanged.
+
+What's left in a read is `return v`: it adds a reference to the value and
+copies its three words out of `v` into the result. Copying straight from
+the dict's slot would need a different way of returning a borrowed
+optional.

@@ -758,7 +758,12 @@ immediate. Conditions compile to compare-and-jump (`cond_jump`), with
 `and`/`or` short-circuiting and nan comparisons false (`ucomisd` + parity).
 `x == none` / `x != none` (so `if x:` on an optional) compare x's first
 word with 0 and jump (decision 151), instead of making a 0 or 1 in `rax`
-and testing that.
+and testing that. Right after `x = d.get(k)` (`store_bits`), which stores
+the flag as 1 on one way and 0 on the other, `if x:` adds no compare at
+all: each way jumps (or falls through) to where the test would have sent
+it, the stores kept for later reads of `x` (decision 152; `store_bits`
+records where its two ways meet, and the test checks that nothing was
+emitted since).
 
 **Text (`txt`).** A txt is the runtime's 16-byte `{ptr, int32 len, uint32
 back}` and never lives in a register itself (a borrowed one's address may):
@@ -858,7 +863,9 @@ ownership rules as text (they are "managed": `MK_LIST` beside `MK_TXT`).
   list isn't empty and `0 <= i < len`, then addresses `data + i * size`.
   Anything else (a negative index, out of range) goes to an out-of-line slow
   path that calls `msrn_list_at`, which handles negatives and panics with the
-  C backend's message.
+  C backend's message. A computed index (`xs[len(xs) - 1]`) goes straight
+  into `r8`, where `elem_at` wants it, rather than through a stack slot:
+  finding the list only touches `r9` (decision 152).
 - **Writing** adds a test that the buffer isn't shared (`rc == 1`); otherwise
   `msrn_list_at_mut` copies it first (copy on write). `lvalue_indices`
   computes every index of `grid[i][j]` first (innermost first, like the C
@@ -1301,7 +1308,10 @@ builds two new variables straight in the first one's register (`pair_to`
 with a destination) unless that register is shared through `co`.
 `inline_args_direct` stores an inlined call's arguments straight into the
 parameters' homes when each is a number of the parameter's type or a local
-passed to a `var` parameter. `cmp_end` compares a range's index with a
+passed to a `var` parameter, and (decision 152) when a text, list or enum
+lent to a function that changes nothing is a place `read_place_ok` accepts:
+its address goes into the parameter's home, as a call passes it, provided
+no argument calls anything. `cmp_end` compares a range's index with a
 constant end that fits in 32 bits as an immediate.
 **Broadcasts.** SSE2 has no `movddup`, so a float in a register spread across
 both lanes (`vec_into` on a name, `pair_to` with the same variable on both
