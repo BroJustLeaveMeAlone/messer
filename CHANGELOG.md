@@ -5,6 +5,10 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native optional tests (decision 151): `if x:`, `x == none` and
+  `x != none` on an optional compare its flag word with 0 and jump, two
+  instructions instead of six. A new profile of tiny: `eval` 24%,
+  `msrn_dict_find` 15%, `exec` 12%. tiny 16x: ~786 → ~776 ms.
 - Native lean dict lookups (decision 150): `d.get(k)`, `k in d` and `d[k]`
   with a text key take a path in the runtime that calls nothing (no generic
   key comparison, no `memcmp`); other keys and the strong hash go through a

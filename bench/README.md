@@ -198,6 +198,10 @@ A 16× longer run (the timer here ticks every 15.6 ms), CPU time, best of 5:
 | native: temporaries zeroed by the case that makes them (decision 148) | 563 ms | | ~839 ms (1.49×)¹ |
 | native: `return f(...)` writes into the caller's result (decision 149) | 563 ms | | ~801 ms (1.42×) |
 | native: lean text-key dict lookups in the runtime (decision 150) | 563 ms | | ~773 ms (1.37×) |
+| native: `if x:` on an optional is a compare and a jump (decision 151) | 563 ms | | ~776 ms (1.38×)² |
+
+² Measured against a rerun of the build before it (~786 ms) in the same
+session: about 1% faster.
 
 ¹ Measured in the same session as a rerun of the build before it (~859 ms
 there): about 2% faster. The two rows above came from different sessions.
@@ -589,3 +593,21 @@ tiny 16× workload, mean of four code offsets, three rounds:
 
 About 3%. wordfreq (dict updates, which take `msrn_dict_upsert_t8`) is
 unchanged.
+
+### Optional tests (decision 151)
+
+Profile after decision 150 (native, 16× workload): `eval` 24%,
+`msrn_dict_find` 15%, `exec` 12%, `binop` 4%, `num_op` 4%, `msrn_dict_put`
+3%. In `eval`'s variable case (the inlined `lookup`), `if v:` on the
+optional from `frames[top].get(vname)` was `lea`, `cmp`, `setne`, `movzx`,
+`test`, `jz`; now it's `cmp qword [v], 0` and `je`. tiny 16× workload,
+mean of four code offsets, three rounds:
+
+| build | time |
+|---|---:|
+| before | 785 / 789 / 785 ms |
+| optional tests | 777 / 774 / 777 ms |
+
+About 1%. The other ten benchmarks' assembly is unchanged. Next in that
+case: the flag is stored as 1 or 0 and read straight back; jumping from
+each store to its target would save two more instructions per lookup.

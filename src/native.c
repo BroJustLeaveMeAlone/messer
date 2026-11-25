@@ -1696,6 +1696,20 @@ static void cond_jump(N *g, Expr *e, int label, bool when) {
             }
             return;
         }
+        if ((op == TOK_EQEQ || op == TOK_BANGEQ) && (l->kind == EX_NONE) != (r->kind == EX_NONE) &&
+            (l->kind == EX_NONE ? r : l)->type->kind == TY_OPTIONAL) {
+            /* x == none / x != none (if x:): its first word against 0, then the jump */
+            TV a = gen_struct(g, l->kind == EX_NONE ? r : l);
+            if (g->why) return;
+            if (a.kind == TV_LOCAL) {
+                emit(g, "cmp qword [rbp-%d], 0", a.off);
+            } else {
+                tv_addr(g, a, "rax");
+                emit(g, "cmp qword [rax], 0");
+            }
+            emit(g, "j%s L%d", (op == TOK_BANGEQ) == when ? "ne" : "e", label);
+            return;
+        }
         if (is_cmp(op)) {
             Type *ot = e->as.binary.operand_type;
             if (is_intlike(ot)) {

@@ -756,6 +756,9 @@ else that reads the target register is computed in `xmm0` / `rax` first.
 A constant stored to `xs[i]` in a versioned loop is one `mov` with an
 immediate. Conditions compile to compare-and-jump (`cond_jump`), with
 `and`/`or` short-circuiting and nan comparisons false (`ucomisd` + parity).
+`x == none` / `x != none` (so `if x:` on an optional) compare x's first
+word with 0 and jump (decision 151), instead of making a 0 or 1 in `rax`
+and testing that.
 
 **Text (`txt`).** A txt is the runtime's 16-byte `{ptr, int32 len, uint32
 back}` and never lives in a register itself (a borrowed one's address may):
