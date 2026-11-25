@@ -1216,7 +1216,8 @@ The same goes for the registers a branch or case uses: a function saves and
 restores only the ones the path it takes needs, and clears only the
 scratch space that path uses. `return f(...)` (or `return try f(...)`)
 of text, a list or an enum hands `f` the place the caller wants the result,
-so nothing is copied on the way back.
+so nothing is copied on the way back. Looking up a text key in a dict
+(`d.get(k)`, `k in d`, `d[k]`) takes a short path that calls nothing else.
 In a loop, two lines in a row that change neighbouring float
 fields the same way (`p.vx -= dx * m` then `p.vy -= dy * m`) run as one
 instruction, with the same results; a loop nested in another over the same

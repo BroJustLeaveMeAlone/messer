@@ -853,6 +853,45 @@ static inline __attribute__((always_inline)) int64_t nd_find(ND *b, const void *
     return nd_find_h(b, k, nd_hash(b, k));
 }
 
+/* The lean lookups (d.get(k), k in d, d[k]): a text key in a dict on the
+   fast hash, with nothing called on the way, so the function keeps its
+   values in scratch registers and saves none. Long keys are compared 8
+   bytes at a time here instead of through memcmp. Everything else goes to
+   nd_find_any, a call of its own. */
+static inline __attribute__((always_inline)) bool nd_txt_eq_lean(const T *a, const T *b) {
+    if (a->len != b->len) return false;
+    if (a->ptr == b->ptr) return true;
+    size_t n = (size_t)a->len;
+    if (n <= 16) return msr_txt_eq(*a, *b);
+    uint64_t x, y;
+    for (size_t i = 0; i + 8 < n; i += 8) {
+        memcpy(&x, a->ptr + i, 8), memcpy(&y, b->ptr + i, 8);
+        if (x != y) return false;
+    }
+    memcpy(&x, a->ptr + n - 8, 8), memcpy(&y, b->ptr + n - 8, 8);
+    return x == y;
+}
+static inline __attribute__((always_inline)) bool nd_lean(const ND *b) { return b && b->kk == EK_TXT && !b->strong; }
+static inline __attribute__((always_inline)) int64_t nd_find_lean(ND *b, const T *k) {
+    uint64_t h = msr_hash_txt(*k) | ND_LIVE_BIT;
+    int64_t l = b->last;
+    if (l >= 0 && l < b->n && ND_HASH(b, l) == h && nd_txt_eq_lean((const T *)ND_KEY(b, l), k)) return l;
+    uint64_t mask = (uint64_t)b->icap - 1, tag = h & 0xFFFFFFFF00000000ull;
+    for (uint64_t i = h & mask;; i = (i + 1) & mask) {
+        uint64_t s = b->index[i];
+        if (s == 0) return -1;
+        if ((s & 0xFFFFFFFF00000000ull) == tag && (uint32_t)s >= 2) {
+            int64_t x = (int64_t)(uint32_t)s - 2;
+            if (nd_txt_eq_lean((const T *)ND_KEY(b, x), k)) return MSR_SET_LAST(b, x);
+        }
+    }
+}
+static __attribute__((noinline)) int64_t nd_find_any(ND *b, const void *k) { return nd_find(b, k); }
+static __attribute__((noinline)) void *nd_val_any(ND *b, const void *k) { /* (a tail call: nothing to keep across it) */
+    int64_t x = nd_find(b, k);
+    return x < 0 ? NULL : ND_VAL(b, x);
+}
+
 static int64_t nd_index_put(ND *b, int64_t x) {
     uint64_t mask = (uint64_t)b->icap - 1, h = ND_HASH(b, x);
     uint64_t i = h & mask;
@@ -1032,24 +1071,36 @@ static void nd_missing(int64_t kk, const void *k, int64_t line) {
 
 /* d[k] for reading */
 void *msrn_dict_at(ND **d, const void *k, int64_t kk, int64_t line) {
-    int64_t x = nd_find(*d, k);
+    ND *b = *d;
+    int64_t x = nd_lean(b) ? nd_find_lean(b, k) : nd_find_any(b, k);
     if (x < 0) nd_missing(kk, k, line);
     return ND_VAL(*d, x);
 }
 
 /* d[k] for changing (the key must be there): the dict is made unshared first */
 void *msrn_dict_at_mut(ND **d, const void *k, int64_t kk, int64_t line) {
-    if (nd_find(*d, k) < 0) nd_missing(kk, k, line);
+    ND *b = *d;
+    if (nd_lean(b) && b->rc == 1) { /* unshared already: one lookup */
+        int64_t x = nd_find_lean(b, k);
+        if (x >= 0) return ND_VAL(b, x);
+    }
+    if (nd_find_any(*d, k) < 0) nd_missing(kk, k, line);
     nd_unique(d);
     return ND_VAL(*d, nd_find(*d, k));
 }
 
-int64_t msrn_dict_contains(ND **d, const void *k) { return nd_find(*d, k) >= 0; }
+int64_t msrn_dict_contains(ND **d, const void *k) {
+    ND *b = *d;
+    if (!nd_lean(b)) return nd_val_any(b, k) != NULL;
+    return nd_find_lean(b, k) >= 0;
+}
 
 /* d.get(k) ?? x: the value's address, or NULL */
 void *msrn_dict_find(ND **d, const void *k) {
-    int64_t x = nd_find(*d, k);
-    return x < 0 ? NULL : ND_VAL(*d, x);
+    ND *b = *d;
+    if (!nd_lean(b)) return nd_val_any(b, k);
+    int64_t x = nd_find_lean(b, k);
+    return x < 0 ? NULL : ND_VAL(b, x);
 }
 
 int64_t msrn_dict_remove(ND **d, const void *k) {

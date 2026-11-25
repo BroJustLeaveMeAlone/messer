@@ -5,6 +5,11 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native lean dict lookups (decision 150): `d.get(k)`, `k in d` and `d[k]`
+  with a text key take a path in the runtime that calls nothing (no generic
+  key comparison, no `memcmp`); other keys and the strong hash go through a
+  separate function. tiny 16x: ~798 → ~773 ms (runtime alone, same
+  program). New test `native_dict_lean.msr`.
 - Native results passed through (decision 149): `return f(...)` and
   `return try f(...)` returning text, a list or an enum hand `f` the
   caller's result slot, so the value isn't copied and then emptied. tiny's

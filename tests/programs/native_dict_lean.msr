@@ -1,0 +1,52 @@
+# Text-key lookups (d.get(k), k in d, d[k], d[k] changed in place) take a
+# lean path: keys of every length (short ones compared with overlapping
+# loads, long ones 8 bytes at a time), missing keys that share a prefix or a
+# length, a shared dict changed through d[k] (copied first), and non-text
+# keys, which take the general path.
+
+fn key(n: int, c: txt) -> txt:
+    var s = ""
+    for i in 0..n:
+        s += c if i % 7 != 3 else "x"
+    return s
+
+fn main():
+    var d: dict[txt, int] = {}
+    for n in 0..41:
+        d[key(n, "a")] = n
+    var hits = 0
+    var misses = 0
+    var sum = 0
+    for n in 0..41:
+        k = key(n, "a")
+        if k in d:
+            hits += 1
+        v = d.get(k)
+        if v:
+            sum += v
+        sum += d[k]
+        if key(n, "b") in d:
+            misses += 1
+        w = d.get(key(n, "a") + "a")
+        if w:
+            misses += 100
+    print("{hits} {misses} {sum}")
+    var lists: dict[txt, list[int]] = {}
+    lists[key(20, "q")] = [1]
+    lists["short"] = [2]
+    other = lists
+    lists[key(20, "q")].append(5)
+    lists["short"].append(6)
+    print("{lists[key(20, "q")]} {lists["short"]} {other[key(20, "q")]} {other["short"]}")
+    var nums: dict[int, txt] = {}
+    for i in 0..50:
+        nums[i * 7] = "n{i}"
+    var found = 0
+    for i in 0..400:
+        if i in nums:
+            found += 1
+    print("{found} {nums.get(49) ?? "none"} {nums.get(50) ?? "none"}")
+
+# expect: 41 3401 1640
+# expect: [1, 5] [2, 6] [1] [2]
+# expect: 50 n7 none

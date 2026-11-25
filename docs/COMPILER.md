@@ -982,6 +982,15 @@ slot).
   and hands back the key's address.
 - `d.get(k) ?? x` is compiled as one lookup (`msrn_dict_find`, NULL when
   missing) and `x` only when needed; `d.get(k)` alone fills an optional.
+- **Lean text lookups** (decision 150): `msrn_dict_find`, `msrn_dict_contains`,
+  `msrn_dict_at` and `msrn_dict_at_mut` (an unshared dict) handle a text key
+  in a dict on the fast hash (`nd_lean`) with `nd_find_lean`, which calls
+  nothing: the hash is inlined, and long keys are compared 8 bytes at a time
+  (`nd_txt_eq_lean`) instead of through `memcmp`. Anything else (other key
+  kinds, the strong hash, an empty dict) goes to `nd_val_any` /
+  `nd_find_any`, separate functions reached by a tail call where possible.
+  GCC still saves 7 registers for the probe loop, but the frame, the
+  generic key kinds and the C library call are gone from the common path.
 
 **Enums and optionals** share the struct registry (`struct_id`, `MK_STRUCT +
 i`, `EK_STRUCT + i`), so copying, retaining, releasing, comparing and

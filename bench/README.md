@@ -197,6 +197,7 @@ A 16× longer run (the timer here ticks every 15.6 ms), CPU time, best of 5:
 | native: registers saved by the case that uses them (decision 147) | 563 ms | | ~830 ms (1.47×) |
 | native: temporaries zeroed by the case that makes them (decision 148) | 563 ms | | ~839 ms (1.49×)¹ |
 | native: `return f(...)` writes into the caller's result (decision 149) | 563 ms | | ~801 ms (1.42×) |
+| native: lean text-key dict lookups in the runtime (decision 150) | 563 ms | | ~773 ms (1.37×) |
 
 ¹ Measured in the same session as a rerun of the build before it (~859 ms
 there): about 2% faster. The two rows above came from different sessions.
@@ -570,3 +571,21 @@ three runs each, three rounds:
 
 About 4%. 245 fewer lines of assembly in tiny; the other ten benchmarks
 are byte-for-byte unchanged.
+
+### Lean dict lookups (decision 150)
+
+`msrn_dict_find` (17% of tiny) handled every key kind in one function, with
+the generic comparison and a `memcmp` call for long keys inlined into it,
+so every call saved eight registers and set up a frame. Text keys on the
+fast hash now take a path that calls nothing; the rest is a separate
+function (reached by a tail call). GCC still saves seven registers for the
+probe loop. The same program linked against the old and the new runtime,
+tiny 16× workload, mean of four code offsets, three rounds:
+
+| runtime | time |
+|---|---:|
+| before | 797 / 801 / 797 ms |
+| lean lookups | 774 / 774 / 770 ms |
+
+About 3%. wordfreq (dict updates, which take `msrn_dict_upsert_t8`) is
+unchanged.
