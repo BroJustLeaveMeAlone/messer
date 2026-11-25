@@ -5,6 +5,22 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Fixes from first-time-user testing (12 programs written from the
+  cheatsheet alone):
+  - A function called in a loop that sends its argument to a channel no
+    longer hands over freed memory (decision 153). It gave garbage in C and
+    crashed natively.
+  - Native: a variable read only by a `spawn`'s arguments is kept alive. It
+    could share a register with another, so `spawn w(xs[k * n // 4..])`
+    got empty slices.
+  - Native: `float(f() except: 0)` converts the int (it printed `0.0`).
+  - A struct holding an optional or a tuple of itself (`left: Node?`) is
+    reported as infinitely large, like a struct holding itself. It used to
+    crash the C compiler or miscompile natively.
+  - `<` on tuples, enums and other non-numbers is a clear error instead of
+    broken generated C.
+  - A recursive type is reported once, not once per field.
+  - New tests `spawn_send_args.msr`, `error_recursive_optional.msr`.
 - Native cheaper variable reads (decision 152): `if x:` right after
   `x = d.get(k)` jumps from the get's two ways instead of storing the flag
   and testing it again; text, list or enum arguments that are places go to

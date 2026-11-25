@@ -2504,7 +2504,7 @@ static void gen_flt(N *g, Expr *e) {
         emit(g, "movsd xmm0, %s", g->subst_op);
         return;
     }
-    if (is_value_comp(e)) {
+    if (is_value_comp(e) && !is_intlike(e->type)) { /* an int one is converted below */
         value_comp_scalar(g, e);
         return;
     }
@@ -8602,6 +8602,13 @@ static void scan_expr(N *g, Expr *e) {
         if (e->as.comp.loop) scan_block(g, e->as.comp.loop);
         g->scope_off--;
         g->weight = w;
+        return;
+    }
+    case EX_SPAWN: { /* its arguments are read here, on this thread (the call itself is never inlined) */
+        Expr *x = e->as.spawn.call;
+        if (x->kind != EX_CALL) return;
+        scan_expr(g, x->as.call.receiver);
+        for (int i = 0; i < x->as.call.args.len; i++) scan_expr(g, x->as.call.args.items[i].value);
         return;
     }
     default: return;

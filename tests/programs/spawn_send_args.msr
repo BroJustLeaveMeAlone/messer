@@ -1,0 +1,73 @@
+# Values sent to a channel by a function called in a loop outlive the loop's
+# iteration (no per-iteration region for it); spawn arguments that read a
+# variable keep it alive (native: k and n once shared a register); an int
+# from 'except' converted to float.
+import text
+
+fn count_words(lines: list[txt]) -> dict[txt, int]:
+    var counts: dict[txt, int] = {}
+    for line in lines:
+        for w in text.words(line):
+            counts[w] = (counts.get(w) ?? 0) + 1
+    return counts
+
+fn worker(lines: list[txt], out: channel[dict[txt, int]]):
+    out.send(count_words(lines))
+
+fn pass_on(xs: list[int], out: channel[list[int]]):
+    out.send(xs)
+
+fn show(xs: list[txt], m: int):
+    assert(len(xs) == 1 and m == 7)
+
+fn f(s: txt) -> int!:
+    if s == "":
+        raise "empty"
+    return 3
+
+fn main():
+    lists = channel[list[int]]()
+    for k in 0..3:
+        pass_on([k, k * 10], lists)
+    lists.close()
+    print([x for x in lists])
+    sink = channel[list[int]]()
+    put = fn(xs: list[int]) => sink.send(xs)
+    for k in 0..3:
+        put([k, k + 1])
+    sink.close()
+    print([x for x in sink])
+
+    all_lines = ["a b", "c d", "e f", "g h"]
+    n = len(all_lines)
+    one = channel[dict[txt, int]]()
+    for k in 0..4:
+        worker(all_lines[k * n // 4..(k + 1) * n // 4], one)
+    one.close()
+    var total = 0
+    for d in one:
+        total += len(d)
+    print(total)
+
+    results = channel[dict[txt, int]]()
+    jobs = [spawn worker(all_lines[k * n // 4..(k + 1) * n // 4], results) for k in 0..4]
+    for j in jobs:
+        j.wait()
+    results.close()
+    var words: list[txt] = []
+    for d in results:
+        for w in d:
+            words.append(w)
+    words.sort()
+    print(words)
+    shows = [spawn show(all_lines[k * n // 4..(k + 1) * n // 4], 7) for k in 0..4]
+    for j in shows:
+        j.wait()
+
+    print(float(f("x") except: 0), float(f("") except: 1))
+
+# expect: [[0, 0], [1, 10], [2, 20]]
+# expect: [[0, 1], [1, 2], [2, 3]]
+# expect: 8
+# expect: ["a", "b", "c", "d", "e", "f", "g", "h"]
+# expect: 3.0 1.0

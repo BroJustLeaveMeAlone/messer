@@ -506,6 +506,7 @@ typedef struct {
     IntList arenas;           /* locals.len where each open `with arena` block starts */
     int unsafe_depth;         /* inside unsafe: blocks */
     RegionList regions;       /* loops being checked that may get a region per iteration */
+    Vec(Stmt *) chan_spoil;   /* loops around calls that might reach a channel unseen (region_chan_call) */
     const char *n_self, *n_step, *n_main;
 } Checker;
 
@@ -1188,6 +1189,63 @@ static void region_close(Checker *c, Stmt *loop) {
     loop->region = rc.ok;
 }
 
+/* Can a value of type t lead to a channel? A channel is the one shared
+   handle: a function given one can send a loop's memory to it, and the
+   value outlives the iteration (a function value or interface might hold
+   one, unseen). */
+static void region_spoil_all(Checker *c);
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+
+/* 2: it holds a channel; 1: it might, unseen (a function value's captures,
+   an interface's struct); 0: it can't. */
+static int holds_chan(Type *t, int depth) {
+    if (!t || depth > 8) return 0;
+    int r = 0;
+    switch (t->kind) {
+    case TY_CHAN: return 2;
+    case TY_FN:
+    case TY_INTERFACE: return 1;
+    case TY_LIST:
+    case TY_OPTIONAL: return holds_chan(t->elem, depth + 1);
+    case TY_DICT: return MAX(holds_chan(t->key, depth + 1), holds_chan(t->elem, depth + 1));
+    case TY_TUPLE:
+        for (int i = 0; i < t->nelems; i++) r = MAX(r, holds_chan(t->elems[i], depth + 1));
+        return r;
+    case TY_STRUCT:
+        for (int i = 0; t->decl && i < t->decl->fields.len; i++) r = MAX(r, holds_chan(t->decl->fields.items[i].type, depth + 1));
+        return r;
+    case TY_ENUM:
+        for (int v = 0; t->enum_decl && v < t->enum_decl->variants.len; v++)
+            for (int i = 0; i < t->enum_decl->variants.items[v].fields.len; i++)
+                r = MAX(r, holds_chan(t->enum_decl->variants.items[v].fields.items[i].type, depth + 1));
+        return r;
+    default: return 0;
+    }
+}
+
+/* A call of the program's own code (or a function value) handed a channel,
+   through an argument, its receiver or self: 2 surely, 1 maybe (as above,
+   or calling a function value or an interface method, whose code is unseen). */
+static int call_reaches_chan(Checker *c, Expr *e) {
+    CallKind k = e->as.call.kind;
+    if (k != CALL_FN && k != CALL_METHOD && k != CALL_VALUE && k != CALL_IFACE) return 0;
+    if (k == CALL_FN && e->as.call.fn && e->as.call.fn->is_extern) return 0;
+    int r = k == CALL_VALUE || k == CALL_IFACE ? 1 : 0;
+    if (e->as.call.receiver) r = MAX(r, holds_chan(e->as.call.receiver->type, 0));
+    if (k == CALL_METHOD && !e->as.call.receiver && c->fn && c->fn->owner) r = MAX(r, holds_chan(c->fn->owner->type, 0));
+    for (int i = 0; i < e->as.call.args.len; i++) r = MAX(r, holds_chan(e->as.call.args.items[i].value->type, 0));
+    return r;
+}
+
+/* Calls that might reach a channel unseen: the loops around them lose their
+   regions at the end, if the program makes a channel anywhere. */
+static void region_chan_call(Checker *c, Expr *e) {
+    int r = call_reaches_chan(c, e);
+    if (r == 2) region_spoil_all(c);
+    else if (r == 1)
+        for (int k = 0; k < c->regions.len; k++) vec_push(&c->chan_spoil, c->regions.items[k].loop);
+}
+
 /* raise, try or returning a managed value: no region for any open candidate. */
 static void region_spoil_all(Checker *c) {
     for (int k = 0; k < c->regions.len; k++) c->regions.items[k].ok = false;
@@ -1398,6 +1456,11 @@ static Type *binary_type(Checker *c, TokenKind op, Expr *l, Expr *r, int line, i
         }
         if (ordered && t->kind == TY_BOOL) {
             err(c, line, col, "can't order bools with %s", op_text(op));
+            return &type_error;
+        }
+        if (ordered && t->kind != TY_INT && t->kind != TY_FLOAT && t->kind != TY_TXT) {
+            err(c, line, col, "can't order %s values with %s", t->name, op_text(op));
+            if (t->kind == TY_TUPLE) diag_note(c->diags, line, col, "compare the parts one at a time, e.g. a[0] < b[0] or (a[0] == b[0] and a[1] < b[1])");
             return &type_error;
         }
         *operand_type = t;
@@ -2787,6 +2850,7 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
 
     case EX_CALL: {
         Type *t = check_call(c, e);
+        if (c->regions.len) region_chan_call(c, e); /* it may send loop memory away */
         if (t->kind == TY_RESULT && e != c->allow_result_for) {
             err(c, e->line, e->col, "this call can fail (it returns %s), so its error must be handled", t->name);
             diag_note(c->diags, e->line, e->col, "write 'try ...' to pass the error up, or '... except e:' to handle it here");
@@ -4088,25 +4152,37 @@ static void check_const(Checker *c, ConstDecl *cd) {
 static void check_struct_layout(Checker *c, StructDecl *sd);
 static void check_enum_layout(Checker *c, EnumDecl *ed);
 
+/* The structs and enums a field of type t holds in place: itself, or inside
+   an optional or a tuple (both stored inline, so Node? in Node is as
+   infinite as Node). Lists, dicts and the rest hold theirs elsewhere. */
+static void held_layout(Checker *c, Type *t) {
+    if (!t) return;
+    if (t->kind == TY_STRUCT) check_struct_layout(c, t->decl);
+    else if (t->kind == TY_ENUM) check_enum_layout(c, t->enum_decl);
+    else if (t->kind == TY_OPTIONAL) held_layout(c, t->elem);
+    else if (t->kind == TY_TUPLE)
+        for (int i = 0; i < t->nelems; i++) held_layout(c, t->elems[i]);
+}
+
 /* Do these fields need retain/release? Also checks the types they hold by
    value (a struct or enum can't contain itself, except through a list). */
 static bool fields_managed(Checker *c, FieldList *fields) {
     bool managed = false;
     for (int i = 0; i < fields->len; i++) {
         Type *t = fields->items[i].type;
-        if (t->kind == TY_STRUCT) check_struct_layout(c, t->decl);
-        if (t->kind == TY_ENUM) check_enum_layout(c, t->enum_decl);
+        held_layout(c, t);
         if (type_is_managed(t)) managed = true;
     }
     return managed;
 }
 
 static void check_struct_layout(Checker *c, StructDecl *sd) {
-    if (sd->visit == 2) return;
+    if (sd->visit == 2 || sd->visit == 3) return; /* 3: being checked, already reported */
     enter_module(c, sd->mod);
     if (sd->visit == 1) {
         err(c, sd->line, sd->col, "struct %s contains itself, so it would be infinitely large", sd->name);
         diag_note(c->diags, sd->line, sd->col, "hold it in a list instead, e.g. children: list[%s]", sd->name);
+        sd->visit = 3;
         return;
     }
     sd->visit = 1;
@@ -4115,11 +4191,12 @@ static void check_struct_layout(Checker *c, StructDecl *sd) {
 }
 
 static void check_enum_layout(Checker *c, EnumDecl *ed) {
-    if (ed->visit == 2) return;
+    if (ed->visit == 2 || ed->visit == 3) return; /* 3: being checked, already reported */
     enter_module(c, ed->mod);
     if (ed->visit == 1) {
         err(c, ed->line, ed->col, "enum %s contains itself, so it would be infinitely large", ed->name);
         diag_note(c->diags, ed->line, ed->col, "hold it in a list instead, e.g. items: list[%s]", ed->name);
+        ed->visit = 3;
         return;
     }
     ed->visit = 1;
@@ -4551,6 +4628,9 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
         }
     }
     vec_free(&c->conversions);
+    if (chan_types.len) /* the program has channels: a call that might reach one may send loop memory away */
+        for (int i = 0; i < c->chan_spoil.len; i++) c->chan_spoil.items[i]->region = false;
+    vec_free(&c->chan_spoil);
     for (int i = 0; i < c->deferred.len; i++) {
         Deferred *d = &c->deferred.items[i];
         if (d->method->is_mutating)

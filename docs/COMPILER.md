@@ -608,7 +608,14 @@ frees.
   `self` of a managed struct) clears `ok` for that candidate. User methods are
   only known to mutate at the end, so their candidates are recorded in
   `Deferred.spoil` and cleared then. `raise`, `try` and returning a managed
-  value clear all open candidates (`region_spoil_all`). When the body is done,
+  value clear all open candidates (`region_spoil_all`). So does a call of the
+  program's own code handed a channel (an argument, the receiver or `self`
+  whose type holds one, `holds_chan`): the callee can send loop memory to
+  it, and that outlives the iteration (decision 153). A call that might
+  reach one unseen (a function value, which may have captured a channel; an
+  interface method; an argument holding either) records its loops in
+  `Checker.chan_spoil`, cleared at the end of checking only if the program
+  makes a channel type at all (`chan_types`). When the body is done,
   `Stmt.region = ok`. Lambdas, generic copies and constants get their own
   empty candidate list.
 - Codegen: `gen_loop_body` emits `msr_region_begin_budget(262144)` at the top
@@ -716,7 +723,9 @@ position, the rest on the stack above 32 bytes of shadow space; results in
    loop's end is set again before each read and needn't cross the back
    edge: the inner loops of one outer loop share registers); to the end
    of the compound statement that made it (a loop's end, a match's subject);
-   parameters, self and captures for the whole function.
+   parameters, self and captures for the whole function. A `spawn`'s
+   arguments count as mentions (they're read on this thread); the spawned
+   call itself is never looked at for inlining.
 2. The heaviest get callee-saved registers: `rbx rsi rdi r12-r15` for ints and
    bools, `xmm6-xmm15` for floats, each the first register held by no
    heavier local whose range meets its own (so the locals of loops that

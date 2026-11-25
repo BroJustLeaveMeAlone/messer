@@ -166,8 +166,9 @@ const NAME = "build " + txt(LIMIT)
 The result must keep the variable's type (`n /= 2` on an `int` is an error: use `//=`).
 
 **Comparisons work on:** numbers, bools (`==`, `!=`), txt (all, by Unicode order),
-lists, dicts, structs, enums, optionals and `Error` (`==`, `!=`, when their contents
-can be compared).
+lists, dicts, structs, enums, optionals, tuples and `Error` (`==`, `!=`, when their contents
+can be compared). Ordering (`<` `<=` `>` `>=`) is for numbers and txt only; compare a
+tuple's parts one at a time.
 
 ---
 
