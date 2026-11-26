@@ -679,3 +679,15 @@ freed with the type's own release stub. The testers' binary search tree
 (`left: Node?`): 469 -> 328 ms natively (C backend 172 ms). The rest is
 `n.left = insert(n.left, k)` copying the child out (one reference more for
 each grandchild) and boxing the result again.
+
+**Trees, moved instead of copied** (decision 164): in
+`n.left = insert(n.left, k)` the child moves out of its box, `var n = node`
+inside `if node:` moves the value out at node's last use, and
+`root = insert(root, k)` moves root in, so a tree update counts nothing.
+Natively, the box copies no longer call the C library's `memcpy`. The
+testers' binary search tree (200,000 inserts, 100,000 deletes):
+
+| build | before | after |
+|---|---:|---:|
+| native | 328 ms | 219 ms |
+| C backend | 172 ms | 156 ms |

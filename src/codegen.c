@@ -596,6 +596,27 @@ static const char *gen_init(Gen *g, Local *l, Expr *init, bool *owns) {
 
 /* Evaluate e to a +1 value that the caller will store. */
 static const char *gen_owned(Gen *g, Expr *e) {
+    if (e->take && e->kind == EX_FIELD && boxed_field(g, e)) { /* p.f = g(p.f): moved out of its box */
+        Field *f = boxed_field(g, e);
+        const char *slot = F("(%s).%s", gen_lvalue(g, e->as.field.object), field_name(g, f->name));
+        if (explaining(g)) note(g, e->line, "the boxed field is moved out of its box (it is replaced right after): no copy");
+        return hoist(g, e->type, F("%s__%s(&%s)", bx_name(g, box_of(f)), f->type->kind == TY_OPTIONAL ? "take_opt" : "take", slot),
+                     false).code;
+    }
+    if (e->kind == EX_NAME && e->as.name.ref == REF_LOCAL && type_is_managed(e->type) && e->as.name.local &&
+        e->as.name.local->narrowed_from) { /* inside if p:, p's last use: the value moved out of the optional */
+        Local *r = e->as.name.local->narrowed_from;
+        if (!r->narrowed_from && r->type->kind == TY_OPTIONAL && !r->by_ref && !no_move_reason(g, r, e)) {
+            const char *src = local_name(g, r);
+            CVal v = hoist(g, e->type, F("(%s).val", src), false);
+            emit(g, "%s = (%s){0};", src, ctype(g, r->type));
+            if (explaining(g)) {
+                g->notes->moves++;
+                note(g, e->line, "'%s' moved out of the optional (its last use): no copy, no reference count change", r->name);
+            }
+            return v.code;
+        }
+    }
     if (e->kind == EX_TRY && type_is_managed(e->type) && e->as.try_.operand->kind == EX_CALL) {
         /* try f(): the value moves out of the call's result (its own temporary,
            released at the end of the statement: emptied here, so it frees nothing) */
@@ -5063,8 +5084,34 @@ static void emit_bx_helpers(Gen *g, Type *t, bool protos_only) {
         emit(g, "static void %s__repr(msr_sb *sb, const %s *b);", B, B);
         if (type_is_comparable(t)) emit(g, "static bool %s__eq(const %s *a, const %s *b);", B, B, B);
         emit(g, "static void %s__set(%s **slot, %s *b);", B, B, B);
+        emit(g, "static %s %s__take(%s **slot);", T, B, B);
+        emit(g, "static %s %s__take_opt(%s **slot);", O, B, B);
         return;
     }
+    /* p.f = g(p.f) (own.c: Expr.take): the value moved out, the slot left
+       empty; an unshared box is freed, a shared one gives up a reference */
+    emit(g, "static %s %s__take(%s **slot) {", T, B, B);
+    emit(g, "    %s *b = *slot;", B);
+    emit(g, "    *slot = NULL;");
+    emit(g, "    %s v = b->val;", T);
+    emit(g, "    if (b->rc == 1) {");
+    emit(g, "        msr_free(b);");
+    emit(g, "        MSR_LIVE(-1);");
+    emit(g, "    } else {");
+    g->indent += 2;
+    emit_retain(g, t, "v");
+    g->indent -= 2;
+    emit(g, "        %s__release(b);", B);
+    emit(g, "    }");
+    emit(g, "    return v;");
+    emit(g, "}");
+    emit(g, "static %s %s__take_opt(%s **slot) {", O, B, B);
+    emit(g, "    %s r = {0};", O);
+    emit(g, "    if (!*slot) return r;");
+    emit(g, "    r.has = true;");
+    emit(g, "    r.val = %s__take(slot);", B);
+    emit(g, "    return r;");
+    emit(g, "}");
     emit(g, "static void %s__retain(%s *b) { if (b) MSR_RC_INC(b->rc); }", B, B);
     emit(g, "static void %s__release(%s *b) {", B, B);
     emit(g, "    if (!b || !MSR_RC_DROP(b->rc)) return;");

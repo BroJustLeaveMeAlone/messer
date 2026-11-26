@@ -4934,6 +4934,18 @@ static void replace_elem(N *g, ElemVal *v) {
 /* e as a value of managed kind mk: a T where a T? is wanted is wrapped
    (has = 1, then the value), anything else is e itself. */
 static TV gen_as_mk(N *g, Expr *e, int mk) {
+    if (e->kind == EX_NAME && e->as.name.ref == REF_LOCAL && e->as.name.local && e->as.name.local->narrowed_from &&
+        mkind(e->type) == mk && mk_rc(mk)) { /* inside if p:, p's last use: the value taken out of the optional (its words emptied) */
+        Local *r = e->as.name.local->narrowed_from;
+        Home *h = !r->narrowed_from && r->type->kind == TY_OPTIONAL ? home_of(g, r) : NULL;
+        if (h && h->mk && !h->ptr && !h->bits && !own_no_move(r, e)) {
+            TV v = part_of(home_tv(h), 8, mk);
+            if (v.kind == TV_LOCAL) {
+                v.mv = true;
+                return v;
+            }
+        }
+    }
     if (mk_form(mk) != FORM_OPT || e->type->kind == TY_OPTIONAL) {
         TV v = gen_managed(g, e);
         /* a variable at its last use (own.c): whoever stores it takes it over */
@@ -5655,6 +5667,41 @@ static TV boxed_read(N *g, Field *fd) {
 static TV field_tv(N *g, Expr *e) {
     int disp, mk = mkind(e->type);
     Field *bf = boxed_field(e);
+    if (bf && e->take) { /* p.f = g(p.f) (own.c): the value moved out of its box, the slot emptied */
+        boxed_slot(g, e);
+        int mk = mkind(bf->type), size = mk_size(mk);
+        TV t = new_temp(g, mk);
+        if (size > 64) {
+            emit(g, "mov rdx, rax");
+            emit(g, "lea rcx, %s", temp_addr(g, t.k));
+            emit(g, "lea r8, [rel SD%d]", struct_id(bf->type));
+            emit(g, "call msrn_rbox_take");
+            return t;
+        }
+        /* inline: words copied out; an unshared box (count 1) is freed, a
+           shared one keeps its value, which gets a reference of our own */
+        int none = new_label(g), done = new_label(g), shared = new_label(g);
+        emit(g, "mov r10, qword [rax]");
+        emit(g, "mov qword [rax], 0");
+        emit(g, "test r10, r10");
+        emit(g, "jz L%d", none);
+        for (int k = 0; k < size; k += 8) {
+            emit(g, "mov r11, qword [r10+%d]", 24 + k);
+            emit(g, "mov qword %s, r11", temp_addr_d(g, t.k, k));
+        }
+        emit(g, "mov rcx, r10");
+        emit(g, "cmp qword [r10], 1");
+        emit(g, "jne L%d", shared);
+        emit(g, "call msrn_rbox_free");
+        emit(g, "jmp L%d", done);
+        /* shared (rare): the value's own reference first, then the box's given up */
+        sb_printf(&g->cold, "L%d:\n    lea rdx, %s\n    lea r8, [rel SD%d]\n    call msrn_rbox_unshare\n    jmp L%d\n", shared,
+                  temp_addr(g, t.k), struct_id(bf->type), done);
+        put_label(g, none);
+        for (int k = 0; k < size; k += 8) emit(g, "mov qword %s, 0", temp_addr_d(g, t.k, k));
+        put_label(g, done);
+        return t;
+    }
     if (bf) {
         boxed_slot(g, e);
         return boxed_read(g, bf);
@@ -9600,7 +9647,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release", "msrn_err_stash", "msrn_err_unstash", "msrn_box_new", "msrn_put_u64", "msrn_put_f32", "msrn_int_from_i64",
     "msrn_int_from_u64", "msrn_int_from_f64", "msrn_pow_int", "msrn_div_u64", "msrn_u64_to_f64", "msrn_u64_to_f32",
     "msrn_floordiv_f32", "msrn_mod_f32", "msrn_pow_f32", "msrn_list_sum_int", "msrn_list_sum_f32", "msrn_region_begin", "msrn_region_end", "msrn_list_new", "msrn_dict_take_at", "msrn_finish_on",
-    "msrn_rbox_new", "msrn_rbox_get", "msrn_rbox_set", "msrn_rbox_free",
+    "msrn_rbox_new", "msrn_rbox_get", "msrn_rbox_set", "msrn_rbox_free", "msrn_rbox_take", "msrn_rbox_unshare",
 };
 
 static void sd_field(N *g, StrBuf *sd, int off, int ek, const char *name) {

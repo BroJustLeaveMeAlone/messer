@@ -315,6 +315,12 @@ void msrn_fn_release(NF **f) {
    NULL for none: a box is never made for none. Nothing writes through a
    box, so boxes are shared freely; they compare and print by value. */
 /* *dst = a box of the value at src, which is owned and moves in */
+/* size bytes (a multiple of 8) word by word: values are small, and a memcpy call goes out to the C library */
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) static void rbox_copy(void *dst, const void *src, int64_t size) {
+    uint64_t *o = dst;
+    const uint64_t *i = src;
+    for (int64_t k = 0; k < size / 8; k++) o[k] = i[k];
+}
 void msrn_rbox_new(NF **dst, void *src, const SDesc *d) {
     if (d->form == SD_OPT && !TAG(src)) { /* none: nothing to box (an empty optional holds nothing) */
         *dst = NULL;
@@ -324,7 +330,7 @@ void msrn_rbox_new(NF **dst, void *src, const SDesc *d) {
     f->rc = 1;
     f->caps = d;
     f->code = NULL;
-    memcpy(f->data, src, (size_t)d->size);
+    rbox_copy(f->data, src, d->size);
     MSR_LIVE(1);
     *dst = f;
 }
@@ -337,6 +343,31 @@ void msrn_rbox_get(void *dst, NF **slot, const SDesc *d) {
     }
     memcpy(dst, f->data, (size_t)d->size);
     if (d->managed) ev_retain((int64_t)(intptr_t)d, dst);
+}
+/* p.f = g(p.f) (own.c: Expr.take): dst = the value moved out of the box at
+   *slot, the slot left empty; an unshared box is freed, a shared one gives
+   up a reference (the value then gets one of its own) */
+void msrn_rbox_take(void *dst, NF **slot, const SDesc *d) {
+    NF *f = *slot;
+    *slot = NULL;
+    if (!f) {
+        memset(dst, 0, (size_t)d->size);
+        return;
+    }
+    memcpy(dst, f->data, (size_t)d->size);
+    if (f->rc == 1) {
+        msr_free(f);
+        MSR_LIVE(-1);
+        return;
+    }
+    if (d->managed) ev_retain((int64_t)(intptr_t)d, dst);
+    msrn_fn_release(&f);
+}
+/* the inline take found box f shared: dst (its value, already copied out)
+   gets a reference of its own, then f gives one up */
+void msrn_rbox_unshare(NF *f, void *dst, const SDesc *d) {
+    if (d->managed) ev_retain((int64_t)(intptr_t)d, dst);
+    msrn_fn_release(&f);
 }
 /* a boxed field's box, its last reference gone and its value already released by the type's stub */
 void msrn_rbox_free(NF *f) {

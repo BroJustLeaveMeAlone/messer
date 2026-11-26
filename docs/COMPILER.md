@@ -635,6 +635,24 @@ lambda uses it, or a given line keeps it (so it couldn't go on the stack).
     always inlined (the optional is built in place). `for i, x in enumerate(xs)` (xs a
     list variable or field; checker `check_for`) loops over xs and sets
     `for_.index` from the loop's counter, with no list of pairs.
+13. **Trees of boxed fields** (decision 164), three moves that work together
+    on `n.left = insert(n.left, k)` code:
+    - Inside `if p:`, uses of the unwrapped p count as uses of p (`scan_use`
+      records `base(l)`), so p's last use may be one through the unwrapped
+      name; there the value moves out of the optional (C: `(p).val` then
+      `p = {0}`; native: `gen_as_mk` takes `p`'s words from offset 8). A
+      parameter stored that way (`var n = node`) becomes kept (`kept_at`
+      looks through `base`).
+    - `x = f(..., x, ...)` (`mark_self_replace`): the one read of x in the
+      value may move x, even in a loop (`root = insert(root, k)`), unless a
+      `try` or `except` could leave the statement early.
+    - `p.f = g(p.f)` with f a boxed field, the read going to a kept parameter
+      of g, nothing else in the statement mentioning p, and g unable to fail
+      (`box_take_block`, sets `Expr.take`): the value moves out of its box
+      (C `BX__take` / `BX__take_opt`; native inline, `msrn_rbox_free` for an
+      unshared box, `msrn_rbox_unshare` for a shared one, which retains the
+      value before giving up the box's reference). The slot is left empty
+      until the assignment replaces it.
 
 Two runtime changes go with these. `text.split` makes its pieces with
 `msr_txt_view` (a view not yet counted) and counts all of them at the end

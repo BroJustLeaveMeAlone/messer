@@ -1093,6 +1093,11 @@ A test also fails if the program leaks memory.
   place instead of copying it, when nothing between reads `d` or leaves early
   (`return`, `raise`, `break`...): `l` takes the value out and puts it back.
   Otherwise it is copied on the first change, as before.
+- **Trees update without copying:** in `n.left = insert(n.left, k)` the
+  child moves out of `n.left` (it is replaced right after); `var n = node`
+  inside `if node:` moves the value out when `node` isn't used again; and
+  `root = insert(root, k)` hands `root` over, even in a loop. A tree that is
+  also held elsewhere is copied where it changes, as always.
 - **Text positions are characters, at byte speed for ASCII:** every text
   buffer remembers whether it's all ASCII, so `len`, `s[i]` and slices are
   O(1) for ASCII text; for other text they walk from the start. The `text`

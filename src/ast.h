@@ -270,6 +270,7 @@ struct Expr {
     int line, col;
     Type *type; /* set by the checker */
     bool stack; /* own.c: a text or list only read, never kept: built on the stack */
+    bool take;  /* own.c: a boxed field read in `p.f = g(p.f)`: moved out of its box (the slot is replaced right after) */
     int slot;   /* native: where in the frame (own_stack_layout: bytes below the areas' base) */
     union {
         struct {

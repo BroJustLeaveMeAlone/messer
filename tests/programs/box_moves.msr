@@ -1,0 +1,56 @@
+# Trees of boxed fields: `n.left = insert(n.left, k)` moves the child out of
+# its box instead of copying it, `var n = node` inside `if node:` moves the
+# value out of the optional at node's last use, and `root = insert(root, k)`
+# moves root in. Shared boxes (a tree kept elsewhere) must stay intact.
+
+struct Node:
+    key: int
+    left: Node? = none
+    right: Node? = none
+
+fn insert(node: Node?, key: int) -> Node:
+    if node:
+        var n = node
+        if key < n.key:
+            n.left = insert(n.left, key)
+        elif key > n.key:
+            n.right = insert(n.right, key)
+        return n
+    return Node(key)
+
+fn keys(node: Node?, var out: list[int]):
+    if node:
+        keys(node.left, out)
+        out.append(node.key)
+        keys(node.right, out)
+
+fn size(node: Node?) -> int:
+    if node:
+        return 1 + size(node.left) + size(node.right)
+    return 0
+
+fn main():
+    var root: Node? = none
+    for k in [50, 30, 70, 20, 40, 60, 80, 35]:
+        root = insert(root, k)
+    var before = root                      # shares every box with root
+    for k in [45, 10, 65]:
+        root = insert(root, k)             # the shared path is copied, not changed
+    var a: list[int] = []
+    var b: list[int] = []
+    keys(root, a)
+    keys(before, b)
+    print(a)
+    print(b)
+    print(size(root), size(before))
+    var x = 7
+    var big: Node? = none
+    for i in 0..2000:
+        x = (x * 1103515245 + 12345) % 2147483648
+        big = insert(big, x % 5000)
+    print(size(big))
+
+# expect: [10, 20, 30, 35, 40, 45, 50, 60, 65, 70, 80]
+# expect: [20, 30, 35, 40, 50, 60, 70, 80]
+# expect: 11 8
+# expect: 1661

@@ -761,7 +761,7 @@ static void scan_decl(Scan *s, Local *l) {
 }
 
 static void scan_use(Scan *s, Expr *e) {
-    Local *l = e->as.name.local;
+    Local *l = base(e->as.name.local); /* inside if p: the unwrapped p is a use of p (its last use may move p's value out) */
     if (s->counting) {
         if (l == s->counting) {
             s->count++;
@@ -868,10 +868,7 @@ static void scan_stmt(Scan *s, Stmt *st) {
     case ST_IF:
         for (int i = 0; i < st->as.if_.conds.len; i++) {
             scan_expr(s, st->as.if_.conds.items[i]);
-            if (!s->counting && i < st->as.if_.narrowed.len && st->as.if_.narrowed.items[i]) {
-                Local *n = st->as.if_.narrowed.items[i];
-                if (n->narrowed_from) n->narrowed_from->no_move = true; /* the unwrapped copy borrows it */
-            }
+            /* the unwrapped p reads p in place: its uses count as p's (scan_use), so p moves only at the last of them */
             scan_arm(s, st, i, &st->as.if_.blocks.items[i]);
         }
         if (st->as.if_.has_else) scan_arm(s, st, st->as.if_.conds.len, &st->as.if_.else_block);
@@ -935,8 +932,10 @@ static void mark_overwrite(Stmt *st, Stmt *next) {
     if (c.count == 1) c.found->as.name.overwritten_next = true;
 }
 
+static void mark_self_replace(Stmt *st);
 static void scan_block(Scan *s, Block *b) {
     for (int i = 0; i < b->len; i++) {
+        if (!s->counting) mark_self_replace(b->items[i]);
         scan_stmt(s, b->items[i]);
         if (!s->counting && i + 1 < b->len) mark_overwrite(b->items[i], b->items[i + 1]);
     }
@@ -1159,7 +1158,7 @@ typedef struct {
 } Kept;
 
 static void kept_at(Kept *k, Expr *x) {
-    if (x && x->kind == EX_NAME && x->as.name.ref == REF_LOCAL && x->as.name.local == k->p && x == k->p->last_use) k->found = true;
+    if (x && x->kind == EX_NAME && x->as.name.ref == REF_LOCAL && base(x->as.name.local) == k->p && x == k->p->last_use) k->found = true;
 }
 
 static void kept_expr(Expr *e, void *ctx) {
@@ -1236,6 +1235,105 @@ static void own_module_fn(FnDecl *fn, FnList *all) {
     if (fn) vec_push(all, fn);
 }
 
+/* x = f(..., x, ...): the statement replaces x once the value is made, so its
+   one read there may move x, even in a loop (root = insert(root, k)). Not
+   when a failure could leave the statement early (try, except): x would be
+   left empty. */
+static void has_try(Expr *e, void *ctx) {
+    if (e->kind == EX_TRY || (e->kind == EX_COMP && e->as.comp.except)) *(bool *)ctx = true;
+}
+
+static void mark_self_replace(Stmt *st) {
+    if (st->kind != ST_ASSIGN || st->as.assign.op != TOK_EQ || st->as.assign.declares || st->except) return;
+    Expr *t = st->as.assign.target;
+    if (t->kind != EX_NAME || t->as.name.ref != REF_LOCAL || !t->as.name.local || !type_is_managed(t->type)) return;
+    Expr *v = st->as.assign.value;
+    if (v->kind != EX_CALL || (v->as.call.kind != CALL_FN && v->as.call.kind != CALL_METHOD)) return; /* x = f(x), not x = x */
+    bool tries = false;
+    each_expr(st->as.assign.value, has_try, &tries);
+    if (tries) return;
+    Scan c = {0};
+    c.counting = t->as.name.local;
+    scan_expr(&c, st->as.assign.value);
+    if (c.count == 1 && c.found) c.found->as.name.overwritten_next = true;
+}
+
+/* ---- moving a value out of its box ----
+   `n.left = insert(n.left, k)`, left a boxed field (Field.boxed) and the
+   argument going to a kept parameter: the field is replaced as soon as the
+   call returns, so its value is moved out of the box (the box freed, or
+   given up if shared) instead of copied with a count for every part. Only
+   when nothing else in the statement can see the variable, and the call
+   can't fail (a caught failure would see the field empty). */
+static void mentions_local(Expr *e, void *ctx) {
+    void **c = ctx;
+    if (e->kind == EX_NAME && e->as.name.ref == REF_LOCAL && e->as.name.local == c[0]) c[1] = e;
+}
+
+static bool same_field_place(const Expr *a, const Expr *b) {
+    if (a->kind != b->kind) return false;
+    if (a->kind == EX_NAME) return a->as.name.ref == REF_LOCAL && a->as.name.local == b->as.name.local;
+    if (a->kind == EX_FIELD) return a->as.field.field == b->as.field.field && same_field_place(a->as.field.object, b->as.field.object);
+    return false;
+}
+
+static void box_take_stmt(Stmt *s) {
+    if (s->kind != ST_ASSIGN || s->as.assign.op != TOK_EQ || s->except) return;
+    Expr *t = s->as.assign.target, *v = s->as.assign.value;
+    if (t->kind != EX_FIELD || !field_boxed(t) || v->kind != EX_CALL) return;
+    const Expr *r = t;
+    while (r->kind == EX_FIELD) r = r->as.field.object;
+    if (r->kind != EX_NAME || r->as.name.ref != REF_LOCAL || !r->as.name.local) return;
+    Local *root = r->as.name.local;
+    FnDecl *fn = v->as.call.fn;
+    if ((v->as.call.kind != CALL_FN && v->as.call.kind != CALL_METHOD) || !fn || fn->is_extern || !fn->ret ||
+        fn->ret->kind == TY_RESULT)
+        return;
+    int at = -1;
+    for (int i = 0; i < v->as.call.args.len; i++) {
+        Expr *a = v->as.call.args.items[i].value;
+        if (same_field_place(a, t)) {
+            if (at >= 0) return; /* twice */
+            at = i;
+            continue;
+        }
+        void *c[2] = {root, NULL};
+        each_expr(a, mentions_local, c);
+        if (c[1]) return;
+    }
+    if (at < 0 || at >= fn->params.len) return;
+    Local *p = fn->params.items[at].local;
+    if (!p || !p->sink || fn->params.items[at].is_var || v->as.call.args.items[at].value->type != p->type) return;
+    if (v->as.call.receiver) {
+        void *c[2] = {root, NULL};
+        each_expr(v->as.call.receiver, mentions_local, c);
+        if (c[1]) return;
+    }
+    if (v->as.call.kind == CALL_METHOD && !v->as.call.receiver) return; /* a method of self: self isn't a local, but keep it plain */
+    v->as.call.args.items[at].value->take = true;
+}
+
+static void box_take_block(Block *b) {
+    for (int i = 0; i < b->len; i++) {
+        Stmt *s = b->items[i];
+        box_take_stmt(s);
+        switch (s->kind) {
+        case ST_IF:
+            for (int k = 0; k < s->as.if_.blocks.len; k++) box_take_block(&s->as.if_.blocks.items[k]);
+            if (s->as.if_.has_else) box_take_block(&s->as.if_.else_block);
+            break;
+        case ST_WHILE: box_take_block(&s->as.while_.body); break;
+        case ST_FOR: box_take_block(&s->as.for_.body); break;
+        case ST_MATCH:
+            for (int k = 0; k < s->as.match.arms.len; k++) box_take_block(&s->as.match.arms.items[k].body);
+            break;
+        case ST_ARENA: box_take_block(&s->as.arena.body); break;
+        case ST_UNSAFE: box_take_block(&s->as.unsafe.body); break;
+        default: break; /* not in defer: it runs while leaving */
+        }
+    }
+}
+
 void own_module(Module *m) {
     FnList all = {0};
     own_ifaces = &m->ifaces;
@@ -1271,6 +1369,8 @@ void own_module(Module *m) {
         }
     }
     reads_only_params(&all);
+    for (int i = 0; i < all.len; i++)
+        if (!all.items[i]->is_extern && !all.items[i]->is_generic) box_take_block(&all.items[i]->body);
     vec_free(&all);
 }
 /* ---- take a value out, change it, put it back ----
