@@ -1,0 +1,101 @@
+# Optionals narrow beyond `if x:`: after `if x == none: return`, on fields
+# (`if p.f != none:`, a field of self by its bare name), and in `while x != none:`.
+# Reads see the value until the first statement that could change it.
+
+struct Node:
+    value: int
+    label: txt
+    next: Node?
+
+struct Stack:
+    top: Node?
+    name: txt?
+
+    fn peek() -> int:
+        if top == none:
+            return -1
+        return top.value
+
+    fn title() -> txt:
+        if name != none:
+            return "stack " + name
+        return "anonymous"
+
+    fn pop() -> int?:
+        if self.top == none:
+            return none
+        var v = self.top.value
+        self.top = self.top.next              # reads the value, then changes it
+        return v
+
+fn total(head: Node?) -> int:
+    var sum = 0
+    var cur = head
+    while cur != none:
+        sum += cur.value
+        cur = cur.next
+    return sum
+
+fn labels(head: Node?) -> txt:
+    var out = ""
+    var cur = head
+    while cur:
+        out += cur.label
+        cur = cur.next
+    return out
+
+fn first_label(n: Node?) -> txt:
+    if not n:
+        return "-"
+    var l = n.label
+    return l + "!"
+
+fn describe(arg: int?) -> txt:
+    var x = arg
+    if x == none:
+        return "nothing"
+    var doubled = x * 2
+    x = none                                   # from here on, x is the optional again
+    return "{doubled} {x ?? 0}"
+
+fn pick(l: Node?, r: Node?) -> int:
+    if not l:
+        return 0
+    if r:                                      # still tests the optional
+        return l.value + r.value
+    return l.value
+
+fn main():
+    print(pick(none, none), pick(Node(1, "x", none), none), pick(Node(1, "x", none), Node(2, "y", none)))
+    var list = Node(1, "a", Node(2, "b", Node(3, "c", none)))
+    print(total(list), labels(list), first_label(list), first_label(none))
+    var s = Stack(list, "main")
+    print(s.peek(), s.title())
+    print(s.pop(), s.pop(), s.peek())
+    var empty = Stack(none, none)
+    print(empty.peek(), empty.title(), empty.pop())
+    print(describe(21), describe(none))
+    var p = Node(5, "p", none)
+    if p.next != none:
+        print(p.next.value)
+    else:
+        print("no next")
+    p.next = Node(6, "q", none)
+    if p.next != none:
+        print(p.next.value + 1, p.next.label)
+    for i in 0..3:
+        var opt: int? = i if i != 1 else none
+        if opt == none:
+            continue
+        print(opt + 100)
+
+# expect: 0 1 3
+# expect: 6 abc a! -
+# expect: 1 stack main
+# expect: 1 2 3
+# expect: -1 anonymous none
+# expect: 42 0 nothing
+# expect: no next
+# expect: 7 q
+# expect: 100
+# expect: 102

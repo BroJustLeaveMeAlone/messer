@@ -605,6 +605,26 @@ void msrn_list_sort(NL **l) {
     qsort(b->data, (size_t)b->len, (size_t)ek_size(b->kind), cmp);
 }
 
+/* xs.sort(key=f, reverse=desc): keys = xs.map(f), same length */
+void msrn_list_sort_keyed(NL **l, NL **keys, int desc) {
+    nl_unique(l);
+    NL *b = *l, *k = *keys;
+    if (!b || b->len < 2 || !k) return;
+    int kk = k->kind == EK_INT     ? MSR_KEY_I64
+             : k->kind == EK_FLOAT ? MSR_KEY_F64
+             : k->kind == EK_BOOL  ? MSR_KEY_BOOL
+             : k->kind == EK_I8    ? MSR_KEY_I8
+             : k->kind == EK_I16   ? MSR_KEY_I16
+             : k->kind == EK_I32   ? MSR_KEY_I32
+             : k->kind == EK_U8    ? MSR_KEY_U8
+             : k->kind == EK_U16   ? MSR_KEY_U16
+             : k->kind == EK_U32   ? MSR_KEY_U32
+             : k->kind == EK_U64   ? MSR_KEY_U64
+             : k->kind == EK_F32   ? MSR_KEY_F32
+                                   : MSR_KEY_TXT;
+    msr_sort_keyed(b->data, b->len, (size_t)ek_size(b->kind), k->data, kk, desc != 0);
+}
+
 void msrn_list_slice(NL **out, NL **l, int64_t a, int64_t b) {
     NL *s = *l;
     msr_slice_bounds(&a, &b, s ? s->len : 0);

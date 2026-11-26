@@ -1,0 +1,56 @@
+# sort(key=..., reverse=...) and sorted(): the keys are computed once
+# (xs.map(key)), sorted stably, and the elements follow them.
+
+struct Person:
+    name: txt
+    age: int
+    score: float
+
+fn by_len(w: txt) -> int:
+    return len(w)
+
+fn main():
+    var ws = ["ccc", "a", "bb", "dd", "e", "ffff"]
+    ws.sort(key=fn(w) => len(w))
+    print(ws)                                  # equal keys keep their order
+    ws.sort(key=by_len, reverse=true)
+    print(ws)                                  # still stable when reversed
+    ws.sort(reverse=true)
+    print(ws)
+    var people = [Person("ann", 31, 2.5), Person("bob", 25, 9.0), Person("cy", 31, 1.0), Person("di", 19, 9.0)]
+    people.sort(key=fn(p) => p.age)
+    for p in people:
+        print(p.name, p.age)
+    var by_score = sorted(people, key=fn(p) => p.score, reverse=true)
+    print([p.name for p in by_score])
+    print([p.name for p in people])            # sorted() left people alone
+    print(sorted([p.name for p in people], reverse=true))
+    print(sorted([3, 1, 2]))
+    var big = [(i * 7919) % 1000 for i in 0..1000]
+    var s = sorted(big, key=fn(x) => -x)
+    var ok = true
+    for i in 1..len(s):
+        if s[i - 1] < s[i]:
+            ok = false
+    print(ok, len(s), s[0], s[999])
+    var small: list[u8] = [3, 1, 2]
+    small.sort(key=fn(x) => 10 - int(x))
+    print(small)
+    var empty: list[int] = []
+    empty.sort(key=fn(x) => x)
+    print(empty)
+
+# expect: ["a", "e", "bb", "dd", "ccc", "ffff"]
+# expect: ["ffff", "ccc", "bb", "dd", "a", "e"]
+# expect: ["ffff", "e", "dd", "ccc", "bb", "a"]
+# expect: di 19
+# expect: bob 25
+# expect: ann 31
+# expect: cy 31
+# expect: ["di", "bob", "ann", "cy"]
+# expect: ["di", "bob", "ann", "cy"]
+# expect: ["di", "cy", "bob", "ann"]
+# expect: [1, 2, 3]
+# expect: true 1000 999 0
+# expect: [3, 2, 1]
+# expect: []

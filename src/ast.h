@@ -326,6 +326,7 @@ struct Expr {
             Expr *receiver;     /* CALL_METHOD / txt methods; NULL = implicit self */
             Expr **field_values; /* CALL_CONSTRUCT: one per field, NULL = use default */
             bool has_var_arg;   /* some argument is passed `var` (or a mutating receiver) */
+            bool desc;          /* xs.sort(reverse=true): largest first (with a key: args[0] holds the keys) */
             EnumDecl *enum_decl; /* CALL_VARIANT */
             int variant;
         } call;
@@ -370,6 +371,7 @@ struct Expr {
             bool is_dict;
             bool is_value; /* value except e: fallback inside an expression: elem is the value */
             struct ExceptClause *except;
+            Stmt *match; /* is_value: `match x:` whose cases are values (each case body is one expression statement) */
             Expr *key;  /* dict comprehensions */
             Expr *elem; /* the element (or the dict value) */
             Vec(CompClause) clauses;
@@ -447,6 +449,7 @@ struct Stmt {
     StmtKind kind;
     int line, col;
     bool region; /* ST_FOR / ST_WHILE, set by the checker: each iteration gets its own memory region */
+    bool narrow_done; /* checker: the narrowing rewrite has looked at this statement */
     ExceptClause *except; /* ST_EXPR, ST_LET, ST_ASSIGN: handles a T! value */
     union {
         struct {
@@ -511,6 +514,7 @@ struct Stmt {
             Local *target;
             Expr *key; /* dict comprehensions */
             Expr *value;
+            bool set;  /* a match value's case: target = value (the checker then makes it an assignment) */
         } push;
         struct {
             NameList names; /* `_` skips an element */
@@ -680,6 +684,7 @@ static inline bool field_boxed(const Expr *e) {
 
 /* Deep copies (for specializing generic functions). */
 Block clone_block(Arena *a, const Block *b);
+Expr *clone_expression(Arena *a, const Expr *e);
 TypeExpr *clone_type(Arena *a, const TypeExpr *t);
 
 /* Print the tree as indented S-expressions (for `messer parse`). */

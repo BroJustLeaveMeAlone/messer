@@ -1,0 +1,53 @@
+# Small things written the way Python people write them: range(),
+# [0] * n, d.get(k, default), for (a, b) in, assert without parentheses,
+# a, b = b, a, and x if c else none.
+
+struct Item:
+    name: txt
+    count: int
+
+fn main():
+    for i in range(3):
+        print(i)
+    print([i for i in range(2, 10, 3)], [i for i in range(5, 0, -2)])
+    var zeros = [0] * 4
+    zeros[1] = 7
+    print(zeros, [0.5] * 2, 3 * ["ab"])
+    var grid = [[0] * 3] * 2
+    grid[0][1] = 5
+    print(grid)                                # each row is its own list
+    var n = 3
+    var items = [Item("x", 0)] * n
+    items[2].count = 9
+    print([it.count for it in items])
+    var d = {"a": 1}
+    print(d.get("a", 0), d.get("z", 0), d.get("z", -1) + 10)
+    var names = {"k": "v"}
+    print(names.get("k", "?"), names.get("q", "?"))
+    for (a, b) in [(1, 2), (3, 4)]:
+        print(a + b)
+    print([x * y for (x, y) in zip([1, 2], [3, 4])])
+    assert 1 + 1 == 2
+    assert len(zeros) == 4, "zeros has four"
+    assert (2 > 1)
+    var a = 1
+    var b = 2
+    a, b = b, a
+    print(a, b)
+    var maybe: int? = a if a > 1 else none
+    print(maybe, (a if a > 5 else none) ?? 0)
+
+# expect: 0
+# expect: 1
+# expect: 2
+# expect: [2, 5, 8] [5, 3, 1]
+# expect: [0, 7, 0, 0] [0.5, 0.5] ["ab", "ab", "ab"]
+# expect: [[0, 5, 0], [0, 0, 0]]
+# expect: [0, 0, 9]
+# expect: 1 0 9
+# expect: v ?
+# expect: 3
+# expect: 7
+# expect: [3, 8]
+# expect: 2 1
+# expect: 2 0

@@ -1614,6 +1614,7 @@ static Type *arg_type(Checker *c, Expr *e, int i, Type *expected) {
     return check_expr(c, e->as.call.args.items[i].value, expected);
 }
 
+static bool repeatable(const Expr *e);
 static Type *check_builtin(Checker *c, Expr *e, Builtin b, Expr *recv) {
     e->as.call.kind = CALL_BUILTIN;
     e->as.call.builtin = b;
@@ -1679,11 +1680,60 @@ static Type *check_builtin(Checker *c, Expr *e, Builtin b, Expr *recv) {
     case BI_REVERSE:
         check_args_count(c, e, 0, 0, b == BI_CLEAR ? "clear()" : "reverse()");
         return &type_void;
-    case BI_SORT:
-        check_args_count(c, e, 0, 0, "sort()");
-        if (!type_is_orderable(recv->type->elem))
-            err(c, e->line, e->col, "sort() needs numbers or txt, not %s", recv->type->elem->name);
+    case BI_SORT: { /* xs.sort()  /  xs.sort(key=f, reverse=true): the keys become args[0] (xs.map(f)) */
+        Expr *key = NULL;
+        for (int i = 0; i < n; i++) {
+            Arg *a = &e->as.call.args.items[i];
+            if (a->name == intern_cstr("key") && !key) key = a->value;
+            else if (a->name == intern_cstr("reverse") && a->value->kind == EX_BOOL) e->as.call.desc = a->value->as.bool_lit;
+            else if (a->name == intern_cstr("reverse"))
+                err(c, a->line, a->col, "reverse= takes true or false, written out");
+            else
+                err(c, a->line, a->col, "sort() takes key=function and reverse=true/false, e.g. xs.sort(key=fn(p) => p.age)");
+        }
+        e->as.call.args.len = 0;
+        Type *et = recv->type->elem;
+        if (!key) {
+            if (!type_is_orderable(et)) {
+                err(c, e->line, e->col, "sort() needs numbers or txt, not %s", et->name);
+                diag_note(c->diags, e->line, e->col, "to sort by something they hold, give a key: xs.sort(key=fn(x) => x.name)");
+            }
+            return &type_void;
+        }
+        if (!repeatable(recv)) {
+            err(c, recv->line, recv->col, "sort(key=...) needs the list in a variable or a field; store it in one first");
+            return &type_void;
+        }
+        Expr *field = arena_new(c->arena, Expr); /* keys = xs.map(f) */
+        field->kind = EX_FIELD;
+        field->line = key->line;
+        field->col = key->col;
+        field->as.field.object = clone_expression(c->arena, recv);
+        field->as.field.name = intern_cstr("map");
+        Expr *map = arena_new(c->arena, Expr);
+        map->kind = EX_CALL;
+        map->line = key->line;
+        map->col = key->col;
+        map->as.call.callee = field;
+        Arg ka = {0};
+        ka.value = key;
+        ka.line = key->line;
+        ka.col = key->col;
+        vec_push(&map->as.call.args, ka);
+        Type *kt = check_expr(c, map, NULL);
+        if (is_error(kt)) return &type_void;
+        if (!type_is_orderable(kt->elem)) {
+            err(c, key->line, key->col, "the sort key must give numbers or txt, not %s", kt->elem->name);
+            return &type_void;
+        }
+        Arg keys = {0};
+        keys.value = map;
+        keys.line = key->line;
+        keys.col = key->col;
+        e->as.call.args.len = 0;
+        vec_push(&e->as.call.args, keys);
         return &type_void;
+    }
     case BI_ABS: {
         check_args_count(c, e, 1, 1, "abs");
         Type *t = arg_type(c, e, 0, NULL);
@@ -1726,8 +1776,10 @@ static Type *check_builtin(Checker *c, Expr *e, Builtin b, Expr *recv) {
     case BI_GET:
     case BI_REMOVE: {
         Type *dt = recv->type;
-        check_args_count(c, e, 1, 1, b == BI_GET ? "get()" : "remove()");
+        check_args_count(c, e, 1, b == BI_GET ? 2 : 1, b == BI_GET ? "get()" : "remove()");
         if (n >= 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, dt->key), dt->key), "key");
+        if (b == BI_GET && n == 2) /* d.get(k, default): the checker makes it d.get(k) ?? default */
+            expect_type(c, e->as.call.args.items[1].value, (arg_type(c, e, 1, dt->elem), dt->elem), "default value");
         return b == BI_GET ? option_of(dt->elem) : &type_bool;
     }
     case BI_MAP:
@@ -1854,7 +1906,14 @@ static Type *check_convert(Checker *c, Expr *e, Type *to) {
         return to;
     }
     if (from->kind == TY_TXT) {
-        err(c, e->line, e->col, "parsing text into numbers arrives in phase 2 (it can fail, so it returns %s!)", to->name);
+        bool flt = to->kind == TY_FLOAT;
+        err(c, e->line, e->col, "%s(...) converts numbers; reading a number from text can fail, so it has a function of its own",
+            to->name);
+        diag_note(c->diags, e->line, e->col,
+                  "import text, then text.%s(s): it returns %s!, so write try text.%s(s), or text.%s(s) except: 0%s",
+                  flt ? "parse_float" : "parse_int", flt ? "float" : "int", flt ? "parse_float" : "parse_int",
+                  flt ? "parse_float" : "parse_int",
+                  (to == &type_i64 || to == &type_f64) ? "" : arena_printf(c->arena, " (then %s(...) of that)", to->name));
         return to;
     }
     if (!(type_is_numeric(from) || from->kind == TY_BOOL) || !type_is_numeric(to)) {
@@ -2379,6 +2438,52 @@ static Type *check_alloc(Checker *c, Expr *e) {
     return ptr_of(elem);
 }
 
+/* What Python (and other languages) call these, and where Messer has them. */
+static const struct {
+    const char *method, *hint;
+} txt_hints[] = {
+    {"split", "the text module splits text: import text, then text.split(s, \",\") (or text.words(s) for spaces)"},
+    {"splitlines", "the text module has it: import text, then text.lines(s)"},
+    {"find", "the text module has it: import text, then text.find(s, sub) (none when it isn't there)"},
+    {"index", "the text module has it: import text, then text.find(s, sub) (none when it isn't there)"},
+    {"count", "the text module has it: import text, then text.count(s, sub)"},
+    {"join", "the text module joins a list: import text, then text.join(parts, sep)"},
+    {"strip", "Messer calls it trim(): s.trim()"},
+    {"startswith", "Messer spells it starts_with: s.starts_with(x)"},
+    {"endswith", "Messer spells it ends_with: s.ends_with(x)"},
+    {"isdigit", "the text module has it: import text, then text.is_digit(s)"},
+    {"isalpha", "the text module has it: import text, then text.is_letter(s)"},
+    {"isspace", "the text module has it: import text, then text.is_space(s)"},
+    {"reverse", "the text module has it: import text, then text.reverse(s)"},
+    {"len", "len is a function: len(s)"},
+    {"format", "put values straight into the text: \"{name} is {age}\""},
+};
+
+static const char *fn_hint(const char *name) {
+    static const struct {
+        const char *fn, *hint;
+    } hints[] = {
+        {"args", "the command line's arguments are sys.args(): import sys"},
+        {"argv", "the command line's arguments are sys.args(): import sys"},
+        {"str", "txt(x) makes text of a value, or put it in a string: \"{x}\""},
+        {"open", "the fs module reads and writes files: import fs, then fs.read(path), fs.read_lines(path), fs.write(path, text)"},
+        {"sorted", "sorted() takes a list: sorted(xs), sorted(xs, key=fn(x) => x.age, reverse=true)"},
+        {"exit", "return from main to end the program; fn main() -> int: returns the exit code"},
+        {"sqrt", "it's in the math module: import math, then math.sqrt(x)"},
+        {"floor", "it's in the math module: import math, then math.floor(x)"},
+        {"ceil", "it's in the math module: import math, then math.ceil(x)"},
+        {"round", "it's in the math module: import math, then math.round(x)"},
+        {"pow", "use x ** y (or math.pow(x, y) for floats)"},
+        {"list", "write the list itself: [] or [x for x in ...]; a list of a range: [i for i in 0..n]"},
+        {"dict", "write the dict itself: {} or {k: v for ...}"},
+        {"type", "Messer knows every type while compiling; match on an enum to tell variants apart"},
+        {"isinstance", "Messer knows every type while compiling; match on an enum to tell variants apart"},
+    };
+    for (int i = 0; i < COUNT(hints); i++)
+        if (!strcmp(hints[i].fn, name)) return hints[i].hint;
+    return NULL;
+}
+
 static Type *check_call(Checker *c, Expr *e) {
     Expr *callee = e->as.call.callee;
     if (e->as.call.type_arg) { /* channel[T](): a new, empty channel */
@@ -2440,10 +2545,13 @@ static Type *check_call(Checker *c, Expr *e) {
             err(c, callee->line, callee->col, "'%s' is not a function", callee->as.name.name);
             return &type_error;
         case REF_NONE:
-            if (callee->as.name.module)
+            if (callee->as.name.module) {
                 err(c, callee->line, callee->col, "module %s has no '%s'", callee->as.name.module->name, callee->as.name.name);
-            else
+            } else {
                 err(c, callee->line, callee->col, "undefined function '%s'", callee->as.name.name);
+                const char *hint = fn_hint(callee->as.name.name);
+                if (hint) diag_note(c->diags, callee->line, callee->col, "%s", hint);
+            }
             for (int i = 0; i < e->as.call.args.len; i++) check_expr(c, e->as.call.args.items[i].value, NULL);
             return &type_error;
         }
@@ -2576,6 +2684,11 @@ static Type *check_call(Checker *c, Expr *e) {
             for (int i = 0; i < COUNT(txt_methods); i++)
                 if (intern_cstr(txt_methods[i].name) == name) return check_builtin(c, e, txt_methods[i].builtin, obj);
             err(c, callee->line, callee->col, "txt has no method '%s'", name);
+            for (int i = 0; i < COUNT(txt_hints); i++)
+                if (!strcmp(txt_hints[i].method, name)) {
+                    diag_note(c->diags, callee->line, callee->col, "%s", txt_hints[i].hint);
+                    break;
+                }
             return &type_error;
         }
         err(c, callee->line, callee->col, "%s has no method '%s'", ot->name, name);
@@ -2700,6 +2813,198 @@ static Type *check_expr(Checker *c, Expr *e, Type *expected) {
     return t;
 }
 
+/* Could evaluating e once or several times differ? (Literals, names, fields,
+   operators, constructors and list/tuple literals of those can't.) */
+static bool repeatable_in(Checker *c, const Expr *e) {
+    switch (e->kind) {
+    case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_NONE: case EX_STRING: case EX_NAME: return true;
+    case EX_FIELD: return repeatable_in(c, e->as.field.object);
+    case EX_UNARY: return repeatable_in(c, e->as.unary.operand);
+    case EX_BINARY: return repeatable_in(c, e->as.binary.left) && repeatable_in(c, e->as.binary.right);
+    case EX_LIST: case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++)
+            if (!repeatable_in(c, e->as.list.items.items[i])) return false;
+        return true;
+    case EX_CALL: { /* Point(1, 2), Shape.Circle(r): a constructor makes the same value each time */
+        const Expr *f = e->as.call.callee;
+        bool ctor = false;
+        if (c && f && f->kind == EX_NAME && !f->as.name.module) ctor = resolve(c, f->as.name.name).ref == REF_STRUCT;
+        if (c && f && f->kind == EX_FIELD && f->as.field.object->kind == EX_NAME && !f->as.field.object->as.name.module)
+            ctor = resolve(c, f->as.field.object->as.name.name).ref == REF_ENUM;
+        if (!ctor) return false;
+        for (int i = 0; i < e->as.call.args.len; i++)
+            if (!repeatable_in(c, e->as.call.args.items[i].value)) return false;
+        return true;
+    }
+    default: return false;
+    }
+}
+static bool repeatable(const Expr *e) { return repeatable_in(NULL, e); }
+
+/* [x] * n (or n * [x]): rewritten in place to [x for _ in 0..n], which fills
+   the list in one go. Returns 1 if it rewrote e, 2 if it reported an error. */
+static int repeat_list(Checker *c, Expr *e) {
+    Expr *l = e->as.binary.left, *r = e->as.binary.right;
+    Expr *lst = l->kind == EX_LIST ? l : r->kind == EX_LIST ? r : NULL;
+    Expr *n = lst == l ? r : l;
+    if (!lst || n->kind == EX_LIST) return 0;
+    if (lst->as.list.items.len != 1) {
+        err(c, lst->line, lst->col, "only a one-element list can be repeated with *, as in [0] * n");
+        diag_note(c->diags, lst->line, lst->col, "for longer ones, use a comprehension, e.g. [xs[i %% len(xs)] for i in 0..n * len(xs)]");
+        return 2;
+    }
+    Expr *x = lst->as.list.items.items[0];
+    if (!repeatable_in(c, x)) {
+        err(c, x->line, x->col, "[value] * n needs a plain value (no calls), since each element gets its own copy");
+        diag_note(c->diags, x->line, x->col, "to run it once per element, write a comprehension: [value for _ in 0..n]");
+        return 2;
+    }
+    Expr *zero = arena_new(c->arena, Expr);
+    zero->kind = EX_INT;
+    zero->line = n->line;
+    zero->col = n->col;
+    Expr *range = arena_new(c->arena, Expr);
+    range->kind = EX_RANGE;
+    range->line = n->line;
+    range->col = n->col;
+    range->as.range.lo = zero;
+    range->as.range.hi = n;
+    CompClause cl = {0};
+    cl.var = intern_cstr("_");
+    cl.line = e->line;
+    cl.col = e->col;
+    cl.expr = range;
+    int line = e->line, col = e->col;
+    memset(e, 0, sizeof *e);
+    e->kind = EX_COMP;
+    e->line = line;
+    e->col = col;
+    e->as.comp.elem = x;
+    vec_push(&e->as.comp.clauses, cl);
+    return 1;
+}
+
+/* sorted(xs, key=f, reverse=true), when nothing else is called sorted:
+   rewritten in place to a value block { var __sN = xs; __sN.sort(key=f,
+   reverse=true) } whose value is __sN (a copy only if xs is still used). */
+static bool rewrite_sorted(Checker *c, Expr *e) {
+    static int counter;
+    Expr *callee = e->as.call.callee;
+    if (!callee || callee->kind != EX_NAME || callee->as.name.name != intern_cstr("sorted") || callee->as.name.module ||
+        resolve(c, callee->as.name.name).ref != REF_NONE)
+        return false;
+    int n = e->as.call.args.len;
+    if (n < 1 || e->as.call.args.items[0].name) {
+        err(c, e->line, e->col, "sorted() takes a list, then key= and reverse= if wanted: sorted(xs, key=fn(x) => x.age)");
+        return false;
+    }
+    const char *name = intern_cstr(arena_printf(c->arena, "__s%d", ++counter));
+    Stmt *let = arena_new(c->arena, Stmt);
+    let->kind = ST_LET;
+    let->line = e->line;
+    let->col = e->col;
+    let->as.let.name = name;
+    let->as.let.name_line = e->line;
+    let->as.let.name_col = e->col;
+    let->as.let.is_var = true;
+    let->as.let.init = e->as.call.args.items[0].value;
+    Expr *ref = arena_new(c->arena, Expr);
+    ref->kind = EX_NAME;
+    ref->line = e->line;
+    ref->col = e->col;
+    ref->as.name.name = name;
+    Expr *field = arena_new(c->arena, Expr);
+    field->kind = EX_FIELD;
+    field->line = e->line;
+    field->col = e->col;
+    field->as.field.object = ref;
+    field->as.field.name = intern_cstr("sort");
+    Expr *call = arena_new(c->arena, Expr);
+    call->kind = EX_CALL;
+    call->line = e->line;
+    call->col = e->col;
+    call->as.call.callee = field;
+    for (int i = 1; i < n; i++) vec_push(&call->as.call.args, e->as.call.args.items[i]);
+    Stmt *sort = arena_new(c->arena, Stmt);
+    sort->kind = ST_EXPR;
+    sort->line = e->line;
+    sort->col = e->col;
+    sort->as.expr.expr = call;
+    Block *loop = arena_new(c->arena, Block);
+    vec_push(loop, let);
+    vec_push(loop, sort);
+    int line = e->line, col = e->col;
+    memset(e, 0, sizeof *e);
+    e->kind = EX_COMP;
+    e->line = line;
+    e->col = col;
+    e->as.comp.is_value = true;
+    e->as.comp.loop = loop; /* checked by the EX_COMP case (block, not except) */
+    return true;
+}
+
+/* x = match c: / Red: 1 / Blue: 2 — a hidden variable (__mN, comp.result)
+   that each case sets: the cases become assignments, the match runs as
+   comp.loop, then the expression is the variable (like an except value). */
+static void check_stmt(Checker *c, Stmt *s);
+static void rewrite_range(Checker *c, Expr *e);
+static bool has_float_lit(const Expr *e) {
+    return e->kind == EX_FLOAT || (e->kind == EX_UNARY && has_float_lit(e->as.unary.operand)) ||
+           (e->kind == EX_BINARY && is_untyped(e) && (has_float_lit(e->as.binary.left) || has_float_lit(e->as.binary.right)));
+}
+static Type *check_match_value(Checker *c, Expr *e, Type *expected) {
+    static int counter;
+    Stmt *m = e->as.comp.match;
+    if (!m) return &type_error;
+    Local *res = new_local(c, intern_cstr(arena_printf(c->arena, "__m%d", ++counter)), NULL, true, e->line, e->col);
+    if (expected && expected->kind == TY_RESULT) expected = expected->elem; /* return match ... in a T! function */
+    res->type = expected && expected->kind != TY_VOID && !is_error(expected) ? expected : NULL;
+    bool any_float = false, all_untyped = true;
+    for (int i = 0; i < m->as.match.arms.len; i++) {
+        Block *b = &m->as.match.arms.items[i].body;
+        Stmt *v = b->len == 1 ? b->items[0] : NULL;
+        if (!v || v->kind != ST_EXPR) continue;
+        Expr *x = v->as.expr.expr;
+        any_float |= has_float_lit(x);
+        all_untyped &= is_untyped(x);
+        v->kind = ST_COMP_PUSH; /* checked as "res = value" */
+        memset(&v->as, 0, sizeof v->as);
+        v->as.push.target = res;
+        v->as.push.value = x;
+        v->as.push.set = true;
+    }
+    if (!res->type && any_float && all_untyped) res->type = &type_f64; /* 1 and 2.5: floats */
+    check_stmt(c, m);
+    if (!res->type) {
+        err(c, e->line, e->col, "none of this match's cases gives a value");
+        res->type = &type_error;
+    }
+    for (int i = 0; i < m->as.match.arms.len; i++) { /* each case: res = value */
+        Block *b = &m->as.match.arms.items[i].body;
+        Stmt *v = b->len == 1 ? b->items[0] : NULL;
+        if (!v || v->kind != ST_COMP_PUSH) continue;
+        Expr *x = v->as.push.value;
+        Expr *t = arena_new(c->arena, Expr);
+        t->kind = EX_NAME;
+        t->line = x->line;
+        t->col = x->col;
+        t->type = res->type;
+        t->as.name.name = res->name;
+        t->as.name.ref = REF_LOCAL;
+        t->as.name.local = res;
+        v->kind = ST_ASSIGN;
+        memset(&v->as, 0, sizeof v->as);
+        v->as.assign.target = t;
+        v->as.assign.op = TOK_EQ;
+        v->as.assign.value = x;
+    }
+    Block *loop = arena_new(c->arena, Block);
+    vec_push(loop, m);
+    e->as.comp.loop = loop;
+    e->as.comp.result = res;
+    return res->type;
+}
+
 static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
     if (expected && expected->kind == TY_OPTIONAL && e->kind != EX_NONE && e->kind != EX_COND)
         expected = expected->elem; /* x: u8? = 200 */
@@ -2822,9 +3127,14 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
     }
 
     case EX_BINARY: {
+        if (e->as.binary.op == TOK_STAR) {
+            int rl = repeat_list(c, e);
+            if (rl == 1) return check_expr_inner(c, e, expected);
+            if (rl == 2) return set(e, &type_error);
+        }
         TokenKind op = e->as.binary.op;
         Expr *l = e->as.binary.left, *r = e->as.binary.right;
-        bool arith = op == TOK_PLUS || op == TOK_MINUS || op == TOK_STAR || op == TOK_SLASHSLASH ||
+        bool arith =op == TOK_PLUS || op == TOK_MINUS || op == TOK_STAR || op == TOK_SLASHSLASH ||
                      op == TOK_PERCENT || op == TOK_STARSTAR || op == TOK_AMP || op == TOK_PIPE ||
                      op == TOK_CARET || op == TOK_SHL || op == TOK_SHR;
         Type *hint = (arith && expected && type_is_numeric(expected)) ? expected : NULL;
@@ -2846,14 +3156,30 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
         if (!is_error(ct) && ct->kind != TY_BOOL)
             err(c, e->as.cond.cond->line, e->as.cond.cond->col, "condition must be bool, got %s", ct->name);
         Expr *a = e->as.cond.then, *b = e->as.cond.els;
-        check_expr(c, a, expected);
-        check_expr(c, b, expected ? expected : (is_untyped(a) ? NULL : a->type));
+        if (!expected && a->kind == EX_NONE && b->kind != EX_NONE) { /* none if c else x: an x? */
+            check_expr(c, b, NULL);
+            check_expr(c, a, is_error(b->type) || b->type->kind == TY_VOID || b->type->kind == TY_OPTIONAL ? b->type : option_of(b->type));
+        } else {
+            check_expr(c, a, expected);
+            Type *bt = expected ? expected : (is_untyped(a) && b->kind != EX_NONE ? NULL : a->type);
+            if (!expected && b->kind == EX_NONE && !is_error(a->type) && a->type->kind != TY_VOID && a->type->kind != TY_OPTIONAL)
+                bt = option_of(a->type); /* x if c else none: an x? */
+            check_expr(c, b, bt);
+        }
         if (is_error(a->type) || is_error(b->type)) return set(e, &type_error);
         if (a->type->kind == TY_VOID || b->type->kind == TY_VOID) {
             err(c, e->line, e->col, "both sides of 'if ... else' must produce a value");
             return set(e, &type_error);
         }
         if (a->type == b->type) return set(e, a->type);
+        if (b->type->kind == TY_OPTIONAL && b->type->elem == a->type) { /* x if c else none: an x? */
+            expect_type(c, a, b->type, "value");
+            return set(e, b->type);
+        }
+        if (a->type->kind == TY_OPTIONAL && a->type->elem == b->type) {
+            expect_type(c, b, a->type, "value");
+            return set(e, a->type);
+        }
         if (type_is_numeric(a->type) && type_is_numeric(b->type)) {
             Type *t = unify(c, a, b, TOK_EQEQ, e->line, e->col);
             return set(e, t);
@@ -2864,7 +3190,25 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
     }
 
     case EX_CALL: {
+        rewrite_range(c, e);
+        if (e->kind == EX_RANGE) return check_expr_inner(c, e, expected);
+        if (rewrite_sorted(c, e)) return check_expr_inner(c, e, expected);
         Type *t = check_call(c, e);
+        if (e->as.call.kind == CALL_BUILTIN && e->as.call.builtin == BI_GET && e->as.call.args.len == 2 &&
+            t->kind == TY_OPTIONAL) { /* d.get(k, default) -> d.get(k) ?? default */
+            Expr *get = arena_new(c->arena, Expr);
+            *get = *e;
+            get->as.call.args.len = 1;
+            get->type = t;
+            Expr *dflt = e->as.call.args.items[1].value;
+            memset(&e->as, 0, sizeof e->as);
+            e->kind = EX_BINARY;
+            e->as.binary.op = TOK_QQ;
+            e->as.binary.left = get;
+            e->as.binary.right = dflt;
+            e->as.binary.operand_type = t;
+            return set(e, t->elem);
+        }
         if (c->regions.len) region_chan_call(c, e); /* it may send loop memory away */
         if (t->kind == TY_RESULT && e != c->allow_result_for) {
             err(c, e->line, e->col, "this call can fail (it returns %s), so its error must be handled", t->name);
@@ -3118,6 +3462,17 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
         return set(e, tuple_of(elems, n));
     }
     case EX_COMP: {
+        if (e->as.comp.match) return set(e, check_match_value(c, e, expected));
+        if (e->as.comp.is_value && !e->as.comp.except && e->as.comp.loop) { /* sorted(): a block, then its first variable */
+            Block *loop = e->as.comp.loop;
+            push_scope(c);
+            check_block(c, loop);
+            pop_scope(c);
+            Local *res = loop->items[0]->as.let.local;
+            e->as.comp.result = res;
+            if (!res || !res->type) return set(e, &type_error);
+            return set(e, res->type);
+        }
         if (e->as.comp.is_value) { /* (f() except e: fallback): __exN = f() except e: fallback, then __exN */
             static int ex_counter;
             Stmt *s = arena_new(c->arena, Stmt);
@@ -3252,7 +3607,7 @@ static void check_cond(Checker *c, Expr *cond, const char *what) {
     else if (t->kind == TY_TXT)
         diag_note(c->diags, cond->line, cond->col, "Messer has no truthiness; compare explicitly, e.g. s != \"\"");
     else if (t->kind == TY_OPTIONAL)
-        diag_note(c->diags, cond->line, cond->col, "to check and unwrap it, store it in a variable first: v = ...; if v:");
+        diag_note(c->diags, cond->line, cond->col, "compare it with none: x != none (in an if or while, that also unwraps it inside)");
 }
 
 /* if p: / if p != none: on an optional local unwraps it inside the
@@ -3749,7 +4104,49 @@ static void for_channel(Checker *c, Stmt *s) {
     check_stmt(c, s);
 }
 
+/* range(n) / range(a, b) / range(a, b, step), when nothing else is called
+   range: rewritten in place to 0..n / a..b / (a..b).step(step). */
+static void rewrite_range(Checker *c, Expr *e) {
+    if (e->kind != EX_CALL || !e->as.call.callee || e->as.call.callee->kind != EX_NAME ||
+        e->as.call.callee->as.name.name != intern_cstr("range") || e->as.call.callee->as.name.module)
+        return;
+    int n = e->as.call.args.len;
+    if (n < 1 || n > 3 || resolve(c, e->as.call.callee->as.name.name).ref != REF_NONE) return;
+    for (int i = 0; i < n; i++)
+        if (e->as.call.args.items[i].name) return;
+    Expr *a0 = e->as.call.args.items[0].value;
+    Expr *r = arena_new(c->arena, Expr);
+    r->kind = EX_RANGE;
+    r->line = e->line;
+    r->col = e->col;
+    if (n == 1) {
+        Expr *zero = arena_new(c->arena, Expr);
+        zero->kind = EX_INT;
+        zero->line = a0->line;
+        zero->col = a0->col;
+        r->as.range.lo = zero;
+        r->as.range.hi = a0;
+    } else {
+        r->as.range.lo = a0;
+        r->as.range.hi = e->as.call.args.items[1].value;
+    }
+    if (n < 3) {
+        *e = *r;
+        return;
+    }
+    Expr *step = arena_new(c->arena, Expr); /* (a..b).step(s): e stays the call */
+    step->kind = EX_FIELD;
+    step->line = e->line;
+    step->col = e->col;
+    step->as.field.object = r;
+    step->as.field.name = c->n_step;
+    e->as.call.callee = step;
+    e->as.call.args.items[0] = e->as.call.args.items[2];
+    e->as.call.args.len = 1;
+}
+
 static void check_for(Checker *c, Stmt *s) {
+    rewrite_range(c, s->as.for_.iter);
     /* for i, x in enumerate(xs), xs a list variable or field: loop over xs and
        count i (no list of pairs is built, and no element is copied) */
     Expr *en = s->as.for_.iter;
@@ -4044,6 +4441,19 @@ static void check_stmt(Checker *c, Stmt *s) {
         Local *res = s->as.push.target;
         Type *want = res->type;
         if (want && is_error(want)) break;
+        if (s->as.push.set) { /* a match value's case */
+            Expr *v = s->as.push.value;
+            Type *t = check_expr(c, v, want);
+            if (want) expect_type(c, v, want, "case value");
+            else if (is_error(t)) res->type = &type_error;
+            else if (t->kind == TY_VOID) {
+                err(c, v->line, v->col, "this doesn't produce a value for the match to give");
+                res->type = &type_error;
+            } else {
+                res->type = t;
+            }
+            break;
+        }
         if (s->as.push.key) { /* {k: v for ...} */
             Expr *k = s->as.push.key, *v = s->as.push.value;
             Type *kt = check_expr(c, k, want ? want->key : NULL);
@@ -4092,9 +4502,471 @@ static void check_stmt(Checker *c, Stmt *s) {
     }
 }
 
+/* ---- Narrowing optionals beyond `if x:` ----
+   `if p.f != none:` (a field), `if x == none: return` (then the rest of the
+   block) and `while x != none:` all become: a hidden variable holding the
+   optional (__nN = p.f, which own.c usually borrows in place), narrowed by
+   the ordinary `if __nN != none:`, with the optional's reads renamed to it up
+   to the first statement that could change the optional (after that, reads
+   see the optional again). Purely a rewrite before checking. */
+
+/* A place holding an optional: a local, a field chain from a local or self,
+   or a field of self by its bare name. Its type, statically (or NULL). */
+static Type *narrow_place_type(Checker *c, Expr *e, const char **root, bool *self_root) {
+    if (e->kind == EX_NAME) {
+        if (e->as.name.module) return NULL;
+        Resolved r = resolve(c, e->as.name.name);
+        if (r.ref == REF_LOCAL && r.local->type) {
+            *root = e->as.name.name;
+            return r.local->type;
+        }
+        if (r.ref == REF_FIELD) {
+            *self_root = true;
+            return r.strukt->fields.items[r.field].type;
+        }
+        if (r.ref == REF_SELF) {
+            *self_root = true;
+            return r.strukt->type;
+        }
+        return NULL;
+    }
+    if (e->kind != EX_FIELD) return NULL;
+    Type *t = narrow_place_type(c, e->as.field.object, root, self_root);
+    if (!t || t->kind != TY_STRUCT) return NULL;
+    int fi = find_field(t->decl, e->as.field.name);
+    return fi < 0 ? NULL : t->decl->fields.items[fi].type;
+}
+
+typedef struct {
+    Checker *c;
+    Expr *place;      /* what is narrowed */
+    const char *root; /* its local's name, or NULL when it starts at self */
+    bool self_root;
+    const char *hidden;
+    int renamed;
+    bool dry;         /* only count */
+} Narrow;
+
+/* Same place as n->place? (A bare field name is the same as self.name.) */
+static bool narrow_same(Narrow *n, const Expr *a, const Expr *b) {
+    if (a->kind == EX_NAME && b->kind == EX_NAME) return a->as.name.name == b->as.name.name && !a->as.name.module;
+    if (n->self_root && a->kind == EX_NAME && b->kind == EX_FIELD && b->as.field.object->kind == EX_NAME &&
+        b->as.field.object->as.name.name == n->c->n_self)
+        return a->as.name.name == b->as.field.name;
+    if (n->self_root && b->kind == EX_NAME && a->kind == EX_FIELD) return narrow_same(n, b, a);
+    if (a->kind == EX_FIELD && b->kind == EX_FIELD)
+        return a->as.field.name == b->as.field.name && narrow_same(n, a->as.field.object, b->as.field.object);
+    return false;
+}
+
+/* Does e start at the narrowed place's root (its local, or self)? */
+static bool narrow_rooted(Narrow *n, const Expr *e) {
+    while (e->kind == EX_FIELD || e->kind == EX_INDEX || e->kind == EX_SAFE_FIELD)
+        e = e->kind == EX_INDEX ? e->as.index.object : e->as.field.object;
+    if (e->kind != EX_NAME || e->as.name.module) return false;
+    if (!n->self_root) return e->as.name.name == n->root;
+    if (e->as.name.name == n->c->n_self) return true;
+    FnDecl *fn = n->c->fn;
+    return fn && fn->owner && find_field(fn->owner, e->as.name.name) >= 0;
+}
+
+static bool narrow_writes_block(Narrow *n, const Block *b);
+/* Could evaluating e change the root? (Calls that could: methods on it, var
+   arguments, a method of self when the place is in self.) */
+static bool narrow_writes_expr(Narrow *n, const Expr *e) {
+    if (!e) return false;
+    switch (e->kind) {
+    case EX_CALL: {
+        const Expr *callee = e->as.call.callee;
+        bool known = false; /* a call whose parameters are known not to be var */
+        if (callee && callee->kind == EX_FIELD) {
+            const Expr *o = callee->as.field.object;
+            if (narrow_rooted(n, o)) return true; /* p.m(), p.xs.append(...) */
+            if (narrow_writes_expr(n, o)) return true;
+        } else if (callee && callee->kind == EX_NAME && !callee->as.name.module) {
+            Resolved r = resolve(n->c, callee->as.name.name);
+            if (r.ref == REF_METHOD && n->self_root) return true;
+            if (r.ref == REF_BUILTIN || r.ref == REF_STRUCT || r.ref == REF_TYPE || r.ref == REF_LOCAL) known = true;
+            if (r.ref == REF_FN && r.fn) {
+                known = true;
+                for (int i = 0; i < e->as.call.args.len && i < r.fn->params.len; i++)
+                    if (r.fn->params.items[i].is_var && narrow_rooted(n, e->as.call.args.items[i].value)) return true;
+            }
+        } else if (callee && narrow_writes_expr(n, callee)) {
+            return true;
+        }
+        for (int i = 0; i < e->as.call.args.len; i++) {
+            const Expr *a = e->as.call.args.items[i].value;
+            if (!known && narrow_rooted(n, a)) return true; /* it might be a var parameter */
+            if (narrow_writes_expr(n, a)) return true;
+        }
+        return false;
+    }
+    case EX_UNARY: return narrow_writes_expr(n, e->as.unary.operand);
+    case EX_BINARY: return narrow_writes_expr(n, e->as.binary.left) || narrow_writes_expr(n, e->as.binary.right);
+    case EX_COND:
+        return narrow_writes_expr(n, e->as.cond.cond) || narrow_writes_expr(n, e->as.cond.then) ||
+               narrow_writes_expr(n, e->as.cond.els);
+    case EX_FIELD: case EX_SAFE_FIELD: return narrow_writes_expr(n, e->as.field.object);
+    case EX_INDEX: return narrow_writes_expr(n, e->as.index.object) || narrow_writes_expr(n, e->as.index.index);
+    case EX_RANGE: return narrow_writes_expr(n, e->as.range.lo) || narrow_writes_expr(n, e->as.range.hi);
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++)
+            if (narrow_writes_expr(n, e->as.interp.parts.items[i].expr)) return true;
+        return false;
+    case EX_LIST: case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++)
+            if (narrow_writes_expr(n, e->as.list.items.items[i])) return true;
+        return false;
+    case EX_DICT:
+        for (int i = 0; i < e->as.dict.keys.len; i++)
+            if (narrow_writes_expr(n, e->as.dict.keys.items[i]) || narrow_writes_expr(n, e->as.dict.values.items[i])) return true;
+        return false;
+    case EX_TRY: return narrow_writes_expr(n, e->as.try_.operand);
+    case EX_SPAWN: return true;
+    case EX_COMP:
+        if (e->as.comp.match) return true; /* (rare: keep it simple) */
+        if (e->as.comp.except || e->as.comp.loop) return true;
+        if (narrow_writes_expr(n, e->as.comp.key) || narrow_writes_expr(n, e->as.comp.elem)) return true;
+        for (int i = 0; i < e->as.comp.clauses.len; i++)
+            if (narrow_writes_expr(n, e->as.comp.clauses.items[i].expr)) return true;
+        return false;
+    default: return false; /* lambdas copy what they capture */
+    }
+}
+
+static bool narrow_writes_stmt(Narrow *n, const Stmt *s) {
+    if (s->except) return true;
+    switch (s->kind) {
+    case ST_EXPR: return narrow_writes_expr(n, s->as.expr.expr);
+    case ST_LET: return narrow_writes_expr(n, s->as.let.init);
+    case ST_ASSIGN: return narrow_rooted(n, s->as.assign.target) || narrow_writes_expr(n, s->as.assign.target) ||
+                           narrow_writes_expr(n, s->as.assign.value);
+    case ST_UNPACK:
+        for (int i = 0; i < s->as.unpack.names.len; i++)
+            if (!n->self_root && s->as.unpack.names.items[i] == n->root) return true;
+        return narrow_writes_expr(n, s->as.unpack.value);
+    case ST_IF:
+        for (int i = 0; i < s->as.if_.conds.len; i++)
+            if (narrow_writes_expr(n, s->as.if_.conds.items[i]) || narrow_writes_block(n, &s->as.if_.blocks.items[i])) return true;
+        return s->as.if_.has_else && narrow_writes_block(n, &s->as.if_.else_block);
+    case ST_WHILE: return narrow_writes_expr(n, s->as.while_.cond) || narrow_writes_block(n, &s->as.while_.body);
+    case ST_FOR: return narrow_writes_expr(n, s->as.for_.iter) || narrow_writes_block(n, &s->as.for_.body);
+    case ST_RETURN: return narrow_writes_expr(n, s->as.ret.value);
+    case ST_RAISE: return narrow_writes_expr(n, s->as.raise.value);
+    case ST_MATCH:
+        for (int i = 0; i < s->as.match.arms.len; i++) {
+            const MatchArm *a = &s->as.match.arms.items[i];
+            for (int k = 0; k < a->patterns.len; k++)
+                for (int v = 0; v < a->patterns.items[k].var_binds.len; v++)
+                    if (a->patterns.items[k].var_binds.items[v] && narrow_rooted(n, s->as.match.subject)) return true;
+            if (narrow_writes_block(n, &a->body)) return true;
+        }
+        return narrow_writes_expr(n, s->as.match.subject);
+    case ST_ARENA: return narrow_writes_block(n, &s->as.arena.body);
+    case ST_UNSAFE: return narrow_writes_block(n, &s->as.unsafe.body);
+    case ST_DEFER: return true; /* runs at the end, maybe after a change */
+    default: return false;
+    }
+}
+
+static bool narrow_writes_block(Narrow *n, const Block *b) {
+    for (int i = 0; i < b->len; i++)
+        if (narrow_writes_stmt(n, b->items[i])) return true;
+    return false;
+}
+
+static void narrow_block(Narrow *n, Block *b);
+/* Reads of the place become reads of the hidden variable, except where the
+   optional itself is wanted: p?.x, p ?? d, p == none, not p. */
+static void narrow_expr(Narrow *n, Expr *e) {
+    if (!e) return;
+    if (narrow_same(n, e, n->place)) {
+        n->renamed++;
+        if (!n->dry) {
+            int line = e->line, col = e->col;
+            memset(e, 0, sizeof *e);
+            e->kind = EX_NAME;
+            e->line = line;
+            e->col = col;
+            e->as.name.name = n->hidden;
+        }
+        return;
+    }
+    switch (e->kind) {
+    case EX_CALL:
+        narrow_expr(n, e->as.call.callee);
+        for (int i = 0; i < e->as.call.args.len; i++) narrow_expr(n, e->as.call.args.items[i].value);
+        break;
+    case EX_UNARY:
+        if (e->as.unary.op == TOK_NOT && narrow_same(n, e->as.unary.operand, n->place)) break;
+        narrow_expr(n, e->as.unary.operand);
+        break;
+    case EX_BINARY: {
+        TokenKind op = e->as.binary.op;
+        Expr *l = e->as.binary.left, *r = e->as.binary.right;
+        bool opt = op == TOK_QQ || op == TOK_AND || op == TOK_OR || /* p and ...: p as a condition */
+                   ((op == TOK_EQEQ || op == TOK_BANGEQ) && (l->kind == EX_NONE || r->kind == EX_NONE));
+        if (!(opt && narrow_same(n, l, n->place))) narrow_expr(n, l);
+        if (!(opt && narrow_same(n, r, n->place))) narrow_expr(n, r);
+        break;
+    }
+    case EX_COND:
+        narrow_expr(n, e->as.cond.cond);
+        narrow_expr(n, e->as.cond.then);
+        narrow_expr(n, e->as.cond.els);
+        break;
+    case EX_FIELD: narrow_expr(n, e->as.field.object); break;
+    case EX_SAFE_FIELD:
+        if (!narrow_same(n, e->as.field.object, n->place)) narrow_expr(n, e->as.field.object);
+        break;
+    case EX_INDEX:
+        narrow_expr(n, e->as.index.object);
+        narrow_expr(n, e->as.index.index);
+        break;
+    case EX_RANGE:
+        narrow_expr(n, e->as.range.lo);
+        narrow_expr(n, e->as.range.hi);
+        break;
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++) narrow_expr(n, e->as.interp.parts.items[i].expr);
+        break;
+    case EX_LIST: case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++) narrow_expr(n, e->as.list.items.items[i]);
+        break;
+    case EX_DICT:
+        for (int i = 0; i < e->as.dict.keys.len; i++) {
+            narrow_expr(n, e->as.dict.keys.items[i]);
+            narrow_expr(n, e->as.dict.values.items[i]);
+        }
+        break;
+    case EX_TRY: narrow_expr(n, e->as.try_.operand); break;
+    case EX_COMP: /* not past a clause that reuses the name */
+        if (e->as.comp.match || e->as.comp.except || e->as.comp.loop) break;
+        for (int i = 0; i < e->as.comp.clauses.len; i++) {
+            CompClause *cl = &e->as.comp.clauses.items[i];
+            narrow_expr(n, cl->expr);
+            if (cl->is_if) continue;
+            bool shadows = !n->self_root && cl->var == n->root;
+            for (int k = 0; k < cl->vars.len; k++) shadows |= !n->self_root && cl->vars.items[k] == n->root;
+            if (shadows) return;
+        }
+        narrow_expr(n, e->as.comp.key);
+        narrow_expr(n, e->as.comp.elem);
+        break;
+    default: break; /* not into lambdas: they capture by copy */
+    }
+}
+
+static void narrow_stmt(Narrow *n, Stmt *s) {
+    switch (s->kind) {
+    case ST_EXPR: narrow_expr(n, s->as.expr.expr); break;
+    case ST_LET: narrow_expr(n, s->as.let.init); break;
+    case ST_ASSIGN:
+        narrow_expr(n, s->as.assign.value);
+        if (s->as.assign.target->kind != EX_NAME) narrow_expr(n, s->as.assign.target);
+        break;
+    case ST_UNPACK: narrow_expr(n, s->as.unpack.value); break;
+    case ST_IF: /* `if p:` keeps testing the optional */
+        for (int i = 0; i < s->as.if_.conds.len; i++) {
+            if (!narrow_same(n, s->as.if_.conds.items[i], n->place)) narrow_expr(n, s->as.if_.conds.items[i]);
+            narrow_block(n, &s->as.if_.blocks.items[i]);
+        }
+        if (s->as.if_.has_else) narrow_block(n, &s->as.if_.else_block);
+        break;
+    case ST_WHILE:
+        if (!narrow_same(n, s->as.while_.cond, n->place)) narrow_expr(n, s->as.while_.cond);
+        narrow_block(n, &s->as.while_.body);
+        break;
+    case ST_FOR:
+        narrow_expr(n, s->as.for_.iter);
+        narrow_block(n, &s->as.for_.body);
+        break;
+    case ST_RETURN: narrow_expr(n, s->as.ret.value); break;
+    case ST_RAISE: narrow_expr(n, s->as.raise.value); break;
+    case ST_MATCH:
+        narrow_expr(n, s->as.match.subject);
+        for (int i = 0; i < s->as.match.arms.len; i++) narrow_block(n, &s->as.match.arms.items[i].body);
+        break;
+    case ST_ARENA: narrow_block(n, &s->as.arena.body); break;
+    case ST_UNSAFE: narrow_block(n, &s->as.unsafe.body); break;
+    default: break;
+    }
+}
+
+static void narrow_block(Narrow *n, Block *b) {
+    for (int i = 0; i < b->len; i++) narrow_stmt(n, b->items[i]);
+}
+
+/* Rename in b from statement `from` until the first statement that could
+   change the root; `p = value` there still reads the narrowed p in value. */
+static int narrow_prefix(Narrow *n, Block *b, int from, bool dry) {
+    n->dry = dry;
+    n->renamed = 0;
+    for (int i = from; i < b->len; i++) {
+        Stmt *s = b->items[i];
+        if (narrow_writes_stmt(n, s)) {
+            if (s->kind == ST_ASSIGN && s->as.assign.op == TOK_EQ && !s->except && narrow_same(n, s->as.assign.target, n->place) &&
+                !narrow_writes_expr(n, s->as.assign.value))
+                narrow_expr(n, s->as.assign.value);
+            break;
+        }
+        narrow_stmt(n, s);
+    }
+    return n->renamed;
+}
+
+static Expr *narrow_name(Checker *c, const char *name, int line, int col) {
+    Expr *e = arena_new(c->arena, Expr);
+    e->kind = EX_NAME;
+    e->line = line;
+    e->col = col;
+    e->as.name.name = name;
+    return e;
+}
+
+/* hidden != none */
+static Expr *narrow_test(Checker *c, const char *hidden, TokenKind op, int line, int col) {
+    Expr *none = arena_new(c->arena, Expr);
+    none->kind = EX_NONE;
+    none->line = line;
+    none->col = col;
+    Expr *b = arena_new(c->arena, Expr);
+    b->kind = EX_BINARY;
+    b->line = line;
+    b->col = col;
+    b->as.binary.op = op;
+    b->as.binary.left = narrow_name(c, hidden, line, col);
+    b->as.binary.right = none;
+    return b;
+}
+
+static Stmt *narrow_let(Checker *c, const char *hidden, Expr *place) {
+    Stmt *let = arena_new(c->arena, Stmt);
+    let->kind = ST_LET;
+    let->line = place->line;
+    let->col = place->col;
+    let->narrow_done = true;
+    let->as.let.name = hidden;
+    let->as.let.name_line = place->line;
+    let->as.let.name_col = place->col;
+    let->as.let.init = clone_expression(c->arena, place);
+    return let;
+}
+
+/* The place a condition tests: `P != none` / `P` (want_none false) or
+   `P == none` / `not P` (want_none true), P holding an optional. */
+static Expr *narrow_cond_place(Checker *c, Expr *cond, bool want_none, Narrow *n) {
+    Expr *p = NULL;
+    if (!want_none && (cond->kind == EX_NAME || cond->kind == EX_FIELD)) p = cond;
+    else if (want_none && cond->kind == EX_UNARY && cond->as.unary.op == TOK_NOT) p = cond->as.unary.operand;
+    else if (cond->kind == EX_BINARY && cond->as.binary.op == (want_none ? TOK_EQEQ : TOK_BANGEQ) &&
+             cond->as.binary.right->kind == EX_NONE)
+        p = cond->as.binary.left;
+    if (!p || (p->kind != EX_NAME && p->kind != EX_FIELD)) return NULL;
+    n->root = NULL;
+    n->self_root = false;
+    Type *t = narrow_place_type(c, p, &n->root, &n->self_root);
+    if (!t || t->kind != TY_OPTIONAL || (!n->root && !n->self_root)) return NULL;
+    n->c = c;
+    n->place = p;
+    return p;
+}
+
+static void block_insert(Block *b, int i, Stmt *s) {
+    vec_push(b, s);
+    memmove(&b->items[i + 1], &b->items[i], (size_t)(b->len - 1 - i) * sizeof b->items[0]);
+    b->items[i] = s;
+}
+
+static bool exits_block(const Block *b) {
+    if (!b->len) return false;
+    StmtKind k = b->items[b->len - 1]->kind;
+    return k == ST_RETURN || k == ST_RAISE || k == ST_BREAK || k == ST_CONTINUE;
+}
+
+static void narrow_rewrite(Checker *c, Block *b, int i) {
+    static int counter;
+    Stmt *s = b->items[i];
+    if (s->narrow_done) return;
+    s->narrow_done = true;
+    Narrow n = {0};
+    if (s->kind == ST_WHILE) { /* while p != none: body  ->  while p != none: __wN = p; if __wN != none: body */
+        Expr *p = narrow_cond_place(c, s->as.while_.cond, false, &n);
+        if (!p) return;
+        n.hidden = intern_cstr(arena_printf(c->arena, "__w%d", ++counter));
+        if (!narrow_prefix(&n, &s->as.while_.body, 0, true)) {
+            if (p == s->as.while_.cond) { /* while p: with nothing to narrow: still while p != none: */
+                s->as.while_.cond = narrow_test(c, n.hidden, TOK_BANGEQ, p->line, p->col);
+                s->as.while_.cond->as.binary.left = p;
+            }
+            return;
+        }
+        Expr *place = clone_expression(c->arena, p);
+        narrow_prefix(&n, &s->as.while_.body, 0, false);
+        if (p == s->as.while_.cond) { /* while p:  ->  while p != none: */
+            s->as.while_.cond = narrow_test(c, n.hidden, TOK_BANGEQ, p->line, p->col);
+            s->as.while_.cond->as.binary.left = p;
+        }
+        Stmt *inner = arena_new(c->arena, Stmt);
+        inner->kind = ST_IF;
+        inner->line = s->line;
+        inner->col = s->col;
+        inner->narrow_done = true;
+        vec_push(&inner->as.if_.conds, narrow_test(c, n.hidden, TOK_BANGEQ, p->line, p->col));
+        vec_push(&inner->as.if_.blocks, s->as.while_.body);
+        Block body = {0};
+        vec_push(&body, narrow_let(c, n.hidden, place));
+        vec_push(&body, inner);
+        s->as.while_.body = body;
+        return;
+    }
+    if (s->kind != ST_IF) return;
+    /* if p == none: <leaves>   rest   ->   __nN = p; if __nN != none: rest else: <leaves> */
+    if (s->as.if_.conds.len == 1 && !s->as.if_.has_else && i + 1 < b->len && exits_block(&s->as.if_.blocks.items[0])) {
+        Expr *p = narrow_cond_place(c, s->as.if_.conds.items[0], true, &n);
+        if (p) {
+            n.hidden = intern_cstr(arena_printf(c->arena, "__n%d", ++counter));
+            if (narrow_prefix(&n, b, i + 1, true)) {
+                Expr *place = clone_expression(c->arena, p);
+                narrow_prefix(&n, b, i + 1, false);
+                Block rest = {0};
+                for (int k = i + 1; k < b->len; k++) vec_push(&rest, b->items[k]);
+                b->len = i + 1;
+                s->as.if_.else_block = s->as.if_.blocks.items[0];
+                s->as.if_.has_else = true;
+                s->as.if_.blocks.items[0] = rest;
+                s->as.if_.conds.items[0] = narrow_test(c, n.hidden, TOK_BANGEQ, p->line, p->col);
+                block_insert(b, i, narrow_let(c, n.hidden, place));
+                return;
+            }
+        }
+    }
+    /* if p.f != none: block  ->  __nN = p.f; if __nN != none: block (fields; locals narrow as they are) */
+    for (int k = 0; k < s->as.if_.conds.len; k++) {
+        if (k > 0 && !repeatable(s->as.if_.conds.items[k - 1])) break;
+        Expr *p = narrow_cond_place(c, s->as.if_.conds.items[k], false, &n);
+        if (!p || (p->kind == EX_NAME && !n.self_root)) continue;
+        n.hidden = intern_cstr(arena_printf(c->arena, "__n%d", ++counter));
+        Block *blk = &s->as.if_.blocks.items[k];
+        if (!narrow_prefix(&n, blk, 0, true)) continue;
+        Expr *place = clone_expression(c->arena, p);
+        narrow_prefix(&n, blk, 0, false);
+        s->as.if_.conds.items[k] = narrow_test(c, n.hidden, TOK_BANGEQ, p->line, p->col);
+        block_insert(b, i, narrow_let(c, n.hidden, place));
+        i++;
+    }
+}
+
 static void check_block(Checker *c, Block *b) {
     push_scope(c);
-    for (int i = 0; i < b->len; i++) check_stmt(c, b->items[i]);
+    for (int i = 0; i < b->len; i++) {
+        if (b->items[i]->kind == ST_IF || b->items[i]->kind == ST_WHILE) {
+            narrow_rewrite(c, b, i);
+            while (b->items[i]->kind == ST_LET && b->items[i]->narrow_done) check_stmt(c, b->items[i++]);
+        }
+        check_stmt(c, b->items[i]);
+    }
     pop_scope(c);
 }
 

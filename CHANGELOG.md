@@ -5,6 +5,24 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Syntax gaps found by testing (decisions 157-160):
+  - `match` gives a value: `return match s:` / `x = match c:` with one
+    value per case (a case may `raise`).
+  - `xs.sort(key=f, reverse=true)` and `sorted(xs, key=f, reverse=true)`:
+    keys computed once, stable, elements moved without count changes.
+  - Optionals narrow after `if p == none: return`, on fields
+    (`if self.cache != none:`, `if p.next != none:`) and in
+    `while cur != none:` / `while cur:`, until the first statement that
+    could change them (`cur = cur.next` still reads the value).
+  - Python spellings: `range(n)` / `range(a, b, step)`, `[0] * n`,
+    `d.get(k, default)`, `for (a, b) in`, `assert cond, msg` without
+    parentheses, `x if c else none` as an `x?`.
+  - Errors for Python names point at Messer's: `s.split` -> `text.split`,
+    `args()` -> `sys.args()`, `int(s)` -> `text.parse_int` (the old message
+    still said "phase 2"), `s.strip()` -> `s.trim()`, `open()` -> `fs`...
+  - Fixed (C backend): passing a `T` to a kept `T?` parameter (one the
+    function stores or returns) didn't add a reference, so each call
+    released the caller's value once too often.
 - Memory gaps found by testing (decisions 155-156):
   - `for k in d: d.remove(k); break` (evicting a cache's oldest entry) no
     longer copies the dict: a loop that leaves right after changing what it

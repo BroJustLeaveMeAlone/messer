@@ -50,6 +50,7 @@ TypeExpr *clone_type(Arena *a, const TypeExpr *t) {
 }
 
 static Expr *clone_expr(Arena *a, const Expr *e);
+static Stmt *clone_stmt(Arena *a, const Stmt *s);
 
 static void clone_list(Arena *a, ExprList *l) {
     CLONE_VEC(a, *l);
@@ -118,6 +119,7 @@ static Expr *clone_expr(Arena *a, const Expr *e) {
         CLONE_VEC(a, c->as.comp.clauses);
         for (int i = 0; i < c->as.comp.clauses.len; i++)
             c->as.comp.clauses.items[i].expr = clone_expr(a, c->as.comp.clauses.items[i].expr);
+        if (e->as.comp.match) c->as.comp.match = clone_stmt(a, e->as.comp.match);
         if (e->as.comp.except) {
             c->as.comp.except = arena_new(a, ExceptClause);
             *c->as.comp.except = *e->as.comp.except;
@@ -210,6 +212,8 @@ Block clone_block(Arena *a, const Block *b) {
     for (int i = 0; i < c.len; i++) c.items[i] = clone_stmt(a, b->items[i]);
     return c;
 }
+
+Expr *clone_expression(Arena *a, const Expr *e) { return clone_expr(a, e); }
 
 static void indent(FILE *out, int depth) {
     for (int i = 0; i < depth; i++) fputs("  ", out);
@@ -374,6 +378,10 @@ static void dump_expr(const Expr *e, FILE *out) {
         fputc(')', out);
         break;
     case EX_COMP:
+        if (e->as.comp.match) {
+            fputs("(match-value)", out);
+            break;
+        }
         fputs(e->as.comp.is_value ? "(except " : e->as.comp.is_dict ? "(dict-comp " : "(list-comp ", out);
         if (e->as.comp.key) {
             dump_expr(e->as.comp.key, out);

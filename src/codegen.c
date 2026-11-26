@@ -1096,8 +1096,9 @@ static CVal gen_user_call(Gen *g, Expr *e) {
     bool *owned = arena_alloc(g->arena, sizeof(bool) * (size_t)(n + 1));
     for (int i = 0; i < n; i++) {
         exprs[i] = fn->params.items[i].is_var ? NULL : e->as.call.args.items[i].value;
-        owned[i] = (e->as.call.kind == CALL_FN || e->as.call.kind == CALL_METHOD) && fn->params.items[i].local && fn->params.items[i].local->sink &&
-                   e->as.call.args.items[i].value->type == fn->params.items[i].local->type;
+        Type *at = e->as.call.args.items[i].value->type, *pt = fn->params.items[i].local ? fn->params.items[i].local->type : NULL;
+        owned[i] = (e->as.call.kind == CALL_FN || e->as.call.kind == CALL_METHOD) && pt && fn->params.items[i].local->sink &&
+                   (at == pt || (pt->kind == TY_OPTIONAL && pt->elem == at)); /* a T for a kept T?: wrapped after */
     }
     gen_args(g, exprs, n, vals, e->as.call.has_var_arg, owned);
 
@@ -1538,7 +1539,8 @@ static CVal gen_builtin(Gen *g, Expr *e) {
         const char *ln = ctype(g, lt);
         Builtin b = e->as.call.builtin;
         /* evaluate arguments before touching the list (they may read it) */
-        const char *idx = "0", *v = NULL;
+        const char *idx = "0", *v = NULL, *keys = NULL;
+        if (b == BI_SORT && n == 1) keys = gen_expr(g, a0).code; /* sort(key=f): xs.map(f), a temporary */
         if (b == BI_INSERT || (b == BI_POP && n == 1)) {
             CVal i = gen_expr(g, a0);
             idx = hoist(g, &type_i64, cast(g, i.code, a0->type, &type_i64), false).code;
@@ -1554,7 +1556,21 @@ static CVal gen_builtin(Gen *g, Expr *e) {
         case BI_INSERT: emit(g, "%s__insert(&%s, %s, %s);", ln, list, idx, v); break;
         case BI_CLEAR: emit(g, "%s__clear(&%s);", ln, list); break;
         case BI_REVERSE: emit(g, "%s__reverse(&%s);", ln, list); break;
-        case BI_SORT: emit(g, "%s__sort(&%s);", ln, list); break;
+        case BI_SORT:
+            if (keys) {
+                Type *kt = a0->type->elem;
+                int kk = kt->kind == TY_TXT    ? 11
+                         : kt->kind == TY_BOOL ? 10
+                         : kt->kind == TY_FLOAT ? (kt->bits == 32 ? 9 : 8)
+                         : (kt->is_signed ? 0 : 4) + (kt->bits == 32 ? 1 : kt->bits == 16 ? 2 : kt->bits == 8 ? 3 : 0);
+                emit(g, "%s__unique(&%s);", ln, list);
+                emit(g, "if (%s__len(%s) > 1) msr_sort_keyed(%s.b->data, %s.b->len, sizeof *%s.b->data, (%s).b->data, %d, %s);",
+                     ln, list, list, list, list, keys, kk, e->as.call.desc ? "true" : "false");
+            } else {
+                emit(g, "%s__sort(&%s);", ln, list);
+                if (e->as.call.desc) emit(g, "%s__reverse(&%s);", ln, list);
+            }
+            break;
         default:
             return hoist(g, lt->elem, F("%s__pop(&%s, %s, %s, %d)", ln, list, idx, n == 1 ? "true" : "false", line), true);
         }
@@ -1881,6 +1897,7 @@ static CVal gen_interp(Gen *g, Expr *e) {
 }
 
 static void gen_except_stmt(Gen *g, Stmt *s);
+static void gen_stmt(Gen *g, Stmt *s);
 static CVal gen_expr(Gen *g, Expr *e) {
     if (g->subst && e == g->subst) return val(g->subst_code, true);
     switch (e->kind) {
@@ -1987,8 +2004,20 @@ static CVal gen_expr(Gen *g, Expr *e) {
         return r;
     }
     case EX_COMP: { /* the checker made the loop; run it into the hidden result */
+        if (e->as.comp.match) { /* x = match c: ...: the hidden variable, then the match that sets it */
+            const char *r = local_name(g, e->as.comp.result);
+            emit(g, "%s %s = {0};", ctype(g, e->type), r);
+            gen_stmt(g, e->as.comp.loop->items[0]);
+            if (!type_is_managed(e->type)) return val(r, true);
+            Owned o = {r, e->type};
+            vec_push(&g->temps, o);
+            CVal v = {r, true, true};
+            return v;
+        }
         if (e->as.comp.is_value) { /* (f() except e: fallback): the except statement, then its variable */
-            gen_except_stmt(g, e->as.comp.loop->items[0]);
+            if (e->as.comp.except) gen_except_stmt(g, e->as.comp.loop->items[0]);
+            else /* sorted(xs): var __sN = xs, then __sN.sort() */
+                for (int i = 0; i < e->as.comp.loop->len; i++) gen_stmt(g, e->as.comp.loop->items[i]);
             const char *r = local_name(g, e->as.comp.result);
             if (!type_is_managed(e->type)) return val(r, true);
             if (g->locals.len && !strcmp(g->locals.items[g->locals.len - 1].name, r)) g->locals.len--; /* the statement's now */
@@ -4184,6 +4213,9 @@ static void soa_expr(SoaScan *s, Expr *e) {
     case EX_COND: soa_expr(s, e->as.cond.cond); soa_expr(s, e->as.cond.then); soa_expr(s, e->as.cond.els); break;
     case EX_CALL: {
         Expr *callee = e->as.call.callee, *recv = e->as.call.receiver;
+        if (e->as.call.kind == CALL_BUILTIN && e->as.call.builtin == BI_SORT && e->as.call.args.len && recv && recv->type &&
+            soa_candidate(recv->type))
+            soa_count(&s->total, recv->type)->other += 1 << 20; /* sort(key=...) moves whole elements */
         soa_expr(s, callee);
         if (recv && !(callee && callee->kind == EX_FIELD && callee->as.field.object == recv)) soa_expr(s, recv);
         for (int i = 0; i < e->as.call.args.len; i++) soa_expr(s, e->as.call.args.items[i].value);

@@ -22,6 +22,7 @@ typedef struct {
     Diags *diags;
     bool panicking;
     int fn_depth; /* > 0 inside a function body */
+    bool block_ended; /* a match value's cases just ended the statement's line */
     int nest;     /* > 0 inside brackets, call arguments, a lambda body or a return value: `except` there belongs to the expression */
     ModuleInfo *mod; /* stamped on every declaration */
 } Parser;
@@ -407,6 +408,8 @@ static void parse_comp_clauses(Parser *p, Expr *e) {
             cl.is_if = true;
             cl.expr = parse_binary(p, PREC_OR);
         } else {
+            bool parens = check(p, TOK_LPAREN) && peek_n(p, 1)->kind == TOK_IDENT && peek_n(p, 2)->kind == TOK_COMMA;
+            if (parens) advance(p); /* for (k, v) in ... */
             Token *name = expect(p, TOK_IDENT, "a loop variable name");
             if (!name) return;
             cl.var = tok_name(name);
@@ -420,12 +423,15 @@ static void parse_comp_clauses(Parser *p, Expr *e) {
                     vec_push(&cl.vars, tok_name(n2));
                 }
             }
+            if (parens && !expect(p, TOK_RPAREN, "')' after the loop variables")) return;
             if (!expect(p, TOK_IN, "'in'")) return;
             cl.expr = parse_binary(p, PREC_OR); /* not parse_expr: a following if is a filter */
         }
         vec_push(&e->as.comp.clauses, cl);
     }
 }
+
+static Expr *parse_match_value(Parser *p);
 
 static Expr *parse_primary(Parser *p) {
     Token *t = cur(p);
@@ -560,6 +566,8 @@ static Expr *parse_primary(Parser *p) {
         expect(p, TOK_RBRACE, "'}' to close the dict");
         return e;
     }
+    case TOK_MATCH: /* x = match c: (cases follow, one value each) */
+        return parse_match_value(p);
     case TOK_FN: { /* fn(x, y: int) => x + y */
         advance(p);
         e = new_expr(p, EX_LAMBDA, t->line, t->col);
@@ -588,6 +596,7 @@ static Expr *parse_primary(Parser *p) {
 
 static Expr *parse_postfix(Parser *p, Expr *e) {
     for (;;) {
+        if (p->block_ended) return e; /* a match value's cases ended the line */
         Token *t = cur(p);
         if (t->kind == TOK_LPAREN) {
             advance(p);
@@ -675,6 +684,7 @@ static bool is_compare(TokenKind k) { return infix_prec(k) == PREC_COMPARE; }
 static Expr *parse_binary(Parser *p, int min_prec) {
     Expr *left = parse_prefix(p);
     for (;;) {
+        if (p->block_ended) return left;
         Token *op = cur(p);
         if (op->kind == TOK_NOT && peek_n(p, 1)->kind == TOK_IN) { /* a not in b  ==  not (a in b) */
             if (PREC_COMPARE < min_prec) return left;
@@ -724,7 +734,7 @@ static Expr *parse_expr(Parser *p);
 /* An expression, or several separated by commas (a tuple without parentheses). */
 static Expr *parse_value(Parser *p) {
     Expr *e = parse_expr(p);
-    if (!check(p, TOK_COMMA)) return e;
+    if (p->block_ended || !check(p, TOK_COMMA)) return e;
     Expr *tup = new_expr(p, EX_TUPLE, e->line, e->col);
     vec_push(&tup->as.list.items, e);
     while (accept(p, TOK_COMMA)) vec_push(&tup->as.list.items, parse_expr(p));
@@ -755,6 +765,7 @@ static Expr *parse_except_expr(Parser *p, Expr *value) {
 
 static Expr *parse_expr(Parser *p) {
     Expr *e = parse_binary(p, PREC_OR);
+    if (p->block_ended) return e;
     if (check(p, TOK_IF)) { /* a if cond else b */
         Token *t = advance(p);
         Expr *c = new_expr(p, EX_COND, t->line, t->col);
@@ -906,10 +917,36 @@ static Stmt *parse_simple(Parser *p) {
                 return parse_unpack(p, false);
         }
         break;
-    case TOK_IDENT:
+    case TOK_IDENT: {
         if (peek_n(p, 1)->kind == TOK_COLON) return parse_let(p, false); /* x: int = 5 */
         if (peek_n(p, 1)->kind == TOK_COMMA) return parse_unpack(p, false); /* a, b = ... */
+        TokenKind nk = peek_n(p, 1)->kind;
+        if (tok_name(t) == intern_cstr("assert") && nk != TOK_LPAREN && nk != TOK_NEWLINE && nk != TOK_DOT &&
+            nk != TOK_LBRACKET && !is_assign_op(nk) && infix_prec(nk) == PREC_NONE) {
+            /* assert cond   /   assert cond, "message": the call assert(cond, "message") */
+            advance(p);
+            Expr *name = new_expr(p, EX_NAME, t->line, t->col);
+            name->as.name.name = tok_name(t);
+            Expr *call = new_expr(p, EX_CALL, t->line, t->col);
+            call->as.call.callee = name;
+            Arg a = {0};
+            a.value = parse_expr(p);
+            a.line = a.value->line;
+            a.col = a.value->col;
+            vec_push(&call->as.call.args, a);
+            if (accept(p, TOK_COMMA)) {
+                Arg m = {0};
+                m.value = parse_expr(p);
+                m.line = m.value->line;
+                m.col = m.value->col;
+                vec_push(&call->as.call.args, m);
+            }
+            Stmt *s = new_stmt(p, ST_EXPR, t->line, t->col);
+            s->as.expr.expr = call;
+            return s;
+        }
         break;
+    }
     default:
         break;
     }
@@ -965,6 +1002,8 @@ static Stmt *parse_while(Parser *p) {
 
 static Stmt *parse_for(Parser *p) {
     Token *t = advance(p);
+    bool parens = check(p, TOK_LPAREN) && peek_n(p, 1)->kind == TOK_IDENT && peek_n(p, 2)->kind == TOK_COMMA;
+    if (parens) advance(p); /* for (i, x) in ... */
     Token *name = expect(p, TOK_IDENT, "a loop variable name");
     if (!name) return NULL;
     Stmt *s = new_stmt(p, ST_FOR, t->line, t->col);
@@ -977,6 +1016,7 @@ static Stmt *parse_for(Parser *p) {
             vec_push(&s->as.for_.vars, tok_name(n2));
         }
     }
+    if (parens && !expect(p, TOK_RPAREN, "')' after the loop variables")) return NULL;
     s->as.for_.var_line = name->line;
     s->as.for_.var_col = name->col;
     if (!expect(p, TOK_IN, "'in'")) return NULL;
@@ -1033,12 +1073,32 @@ static bool parse_pattern(Parser *p, Pattern *pat) {
     return false;
 }
 
-static Stmt *parse_match(Parser *p) {
+/* match x: with values for cases (x = match c: / Red: 1 / Blue: 2): a value
+   comprehension holding the match statement, each case one expression
+   statement (the checker turns them into assignments to a hidden variable) */
+static Stmt *parse_match_cases(Parser *p, bool values);
+static Expr *parse_match_value(Parser *p) {
+    Token *t = cur(p);
+    Expr *e = new_expr(p, EX_COMP, t->line, t->col);
+    e->as.comp.is_value = true;
+    int nest = p->nest;
+    p->nest = 0;
+    e->as.comp.match = parse_match_cases(p, true);
+    p->nest = nest;
+    p->block_ended = true;
+    return e;
+}
+
+static Stmt *parse_match(Parser *p) { return parse_match_cases(p, false); }
+
+static Stmt *parse_match_cases(Parser *p, bool values) {
     Token *t = advance(p); /* match */
     Stmt *s = new_stmt(p, ST_MATCH, t->line, t->col);
     s->as.match.subject = parse_expr(p);
     if (!expect(p, TOK_COLON, "':' after the value to match")) return NULL;
-    if (!expect(p, TOK_NEWLINE, "a new line after 'match ...:'")) return NULL;
+    if (!expect(p, TOK_NEWLINE, values ? "a new line after 'match ...:' (a match that gives a value ends its line)"
+                                       : "a new line after 'match ...:'"))
+        return NULL;
     if (!expect(p, TOK_INDENT, "indented cases")) return NULL;
     while (!check(p, TOK_DEDENT) && !check(p, TOK_EOF)) {
         p->panicking = false;
@@ -1056,8 +1116,29 @@ static Stmt *parse_match(Parser *p) {
             vec_push(&arm.patterns, pat);
         } while (accept(p, TOK_PIPE));
         if (ok && expect(p, TOK_COLON, "':' after the pattern")) {
-            parse_block(p, &arm.body);
-            vec_push(&s->as.match.arms, arm);
+            if (values) { /* Red: 1   /   _: raise "..." */
+                Token *vt = cur(p);
+                Stmt *v;
+                if (vt->kind == TOK_RAISE) {
+                    advance(p);
+                    v = new_stmt(p, ST_RAISE, vt->line, vt->col);
+                    v->as.raise.value = parse_expr(p);
+                } else {
+                    p->nest++;
+                    Expr *x = parse_expr(p);
+                    p->nest--;
+                    v = new_stmt(p, ST_EXPR, x->line, x->col);
+                    v->as.expr.expr = x;
+                }
+                vec_push(&arm.body, v);
+                if (vt->kind == TOK_NEWLINE)
+                    diag_note(p->diags, vt->line, vt->col, "in a match that gives a value, each case is one value on the same line: Red: 1");
+                else if (!p->panicking && expect(p, TOK_NEWLINE, "end of line after the case's value"))
+                    vec_push(&s->as.match.arms, arm);
+            } else {
+                parse_block(p, &arm.body);
+                vec_push(&s->as.match.arms, arm);
+            }
         }
         if (p->panicking) sync(p);
         if (p->pos == start) advance(p);
@@ -1068,6 +1149,7 @@ static Stmt *parse_match(Parser *p) {
 
 static void parse_statement(Parser *p, Block *out) {
     p->panicking = false;
+    p->block_ended = false;
     int start = p->pos;
     Token *t = cur(p);
     Stmt *s = NULL;
@@ -1125,8 +1207,13 @@ static void parse_statement(Parser *p, Block *out) {
         p->panicking = false;
         return;
     default:
+        p->block_ended = false;
         s = parse_simple(p);
         if (s && s->except) break; /* the except block already ended the line */
+        if (p->block_ended) { /* x = match c: and its cases */
+            p->block_ended = false;
+            break;
+        }
         if (s && !p->panicking && !check(p, TOK_NEWLINE))
             error_tok(p, cur(p), "expected end of line, found %s", describe(p, cur(p)));
         if (!p->panicking) accept(p, TOK_NEWLINE);

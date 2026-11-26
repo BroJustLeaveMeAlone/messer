@@ -1,0 +1,20 @@
+# Errors for things Python has under another name point at Messer's way.
+
+fn main():
+    var s = "a,b"
+    print(s.split(","))
+    print(s.strip())
+    print(args())
+    print(int("12"))
+    print(float("1.5"))
+    var xs = [1, 2] * 3
+    print(xs)
+
+# expect-error: txt has no method 'split'
+# expect-error: import text, then text.split(s, ",")
+# expect-error: Messer calls it trim(): s.trim()
+# expect-error: the command line's arguments are sys.args(): import sys
+# expect-error: int(...) converts numbers
+# expect-error: text.parse_int(s): it returns int!
+# expect-error: text.parse_float(s)
+# expect-error: only a one-element list can be repeated with *

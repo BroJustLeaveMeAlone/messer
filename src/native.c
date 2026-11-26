@@ -1347,8 +1347,18 @@ static void gen_inline_return(N *g, Stmt *s);
    numbers into rax / xmm0, managed values moved into a temporary. */
 static void gen_stmt(N *g, Stmt *s);
 static bool is_value_comp(Expr *e) { return e && e->kind == EX_COMP && e->as.comp.is_value; }
+/* x = match c: ...: the match sets the hidden variable (empty first, so
+   the case's assignment has nothing to release) */
+static void value_comp_run(N *g, Expr *e) {
+    if (e->as.comp.match) {
+        Home *h = home_of(g, e->as.comp.result);
+        if (h && h->mk && !h->ptr && !h->bits)
+            for (int k = 0; k < mk_size(h->mk); k += 8) emit(g, "mov qword [rbp-%d], 0", h->off - k);
+    }
+    for (int i = 0; i < e->as.comp.loop->len; i++) gen_stmt(g, e->as.comp.loop->items[i]); /* sorted(): two */
+}
 static void value_comp_scalar(N *g, Expr *e) {
-    gen_stmt(g, e->as.comp.loop->items[0]);
+    value_comp_run(g, e);
     Home *h = home_of(g, e->as.comp.result);
     if (!h) {
         unsupported(g, e->line, "except here");
@@ -1359,7 +1369,7 @@ static void value_comp_scalar(N *g, Expr *e) {
 }
 static TV value_comp_tv(N *g, Expr *e) {
     TV none = {TV_STATIC, 0, 0, false, MK_TXT, 0, false};
-    gen_stmt(g, e->as.comp.loop->items[0]);
+    value_comp_run(g, e);
     Home *h = home_of(g, e->as.comp.result);
     if (!h || !h->mk || h->ptr || h->bits) {
         unsupported(g, e->line, "except here");
@@ -5003,11 +5013,26 @@ static bool gen_list_builtin(N *g, Expr *e) {
     }
     case BI_CLEAR:
     case BI_REVERSE:
-    case BI_SORT:
+    case BI_SORT: {
+        bool keyed = b == BI_SORT && e->as.call.args.len == 1; /* sort(key=f): args[0] is xs.map(f) */
+        TV keys = {0};
+        if (keyed) keys = stable(g, gen_list(g, a0), recv);
         if (!lvalue_addr(g, recv)) return true;
         emit(g, "mov rcx, rax");
+        if (keyed) {
+            tv_addr(g, keys, "rdx");
+            emit(g, "mov r8d, %d", e->as.call.desc ? 1 : 0);
+            emit(g, "call msrn_list_sort_keyed");
+            return true;
+        }
         emit(g, "call %s", b == BI_CLEAR ? "msrn_list_clear" : b == BI_REVERSE ? "msrn_list_reverse" : "msrn_list_sort");
+        if (b == BI_SORT && e->as.call.desc) {
+            if (!lvalue_addr(g, recv)) return true;
+            emit(g, "mov rcx, rax");
+            emit(g, "call msrn_list_reverse");
+        }
         return true;
+    }
     case BI_POP: { /* the element comes back through an 8-byte slot */
         if (ek_mk(ek)) { /* a managed element: as a value through gen_managed; dropped here (xs.pop() on its own) */
             int m = g->tt;
@@ -9503,7 +9528,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_txt_replace", "msrn_txt_repeat", "msrn_txt_char_at", "msrn_txt_slice", "msrn_input", "msrn_assert_fail",
     "msrn_txt_next", "msrn_take", "msrn_list_retain", "msrn_list_release", "msrn_list_reserve", "msrn_list_fill", "msrn_list_push",
     "msrn_list_at", "msrn_list_at_mut", "msrn_list_pop", "msrn_list_insert", "msrn_list_clear", "msrn_list_reverse",
-    "msrn_list_sort", "msrn_list_slice", "msrn_list_concat", "msrn_list_eq", "msrn_list_contains", "msrn_put_list",
+    "msrn_list_sort", "msrn_list_sort_keyed", "msrn_list_slice", "msrn_list_concat", "msrn_list_eq", "msrn_list_contains", "msrn_put_list",
     "msrn_list_sum_i64", "msrn_list_sum_f64", "msrn_val_retain", "msrn_val_release", "msrn_val_eq", "msrn_put_val",
     "msrn_dict_retain", "msrn_dict_release", "msrn_dict_put", "msrn_dict_at", "msrn_dict_at_mut", "msrn_dict_contains",
     "msrn_dict_remove", "msrn_dict_clear", "msrn_dict_list", "msrn_dict_next", "msrn_dict_eq", "msrn_put_dict",

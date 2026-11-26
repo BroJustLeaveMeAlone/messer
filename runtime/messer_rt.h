@@ -606,6 +606,69 @@ MSR_FN int msr_txt_cmp(msr_txt a, msr_txt b) {
     return a.len < b.len ? -1 : a.len > b.len;
 }
 
+/* xs.sort(key=f): keys[i] = f(xs[i]), already computed. The keys are sorted
+   (stable merge sort of positions) and the elements follow them; elements
+   are moved as bytes, so no counts change. Key kinds: */
+enum { MSR_KEY_I64, MSR_KEY_I32, MSR_KEY_I16, MSR_KEY_I8, MSR_KEY_U64, MSR_KEY_U32, MSR_KEY_U16, MSR_KEY_U8,
+       MSR_KEY_F64, MSR_KEY_F32, MSR_KEY_BOOL, MSR_KEY_TXT };
+MSR_FN int msr_key_cmp(const void *keys, int kk, int64_t i, int64_t j) {
+#define MSR_KC(T) { T x = ((const T *)keys)[i], y = ((const T *)keys)[j]; return (x > y) - (x < y); }
+    switch (kk) {
+    case MSR_KEY_I64: MSR_KC(int64_t)
+    case MSR_KEY_I32: MSR_KC(int32_t)
+    case MSR_KEY_I16: MSR_KC(int16_t)
+    case MSR_KEY_I8: MSR_KC(int8_t)
+    case MSR_KEY_U64: MSR_KC(uint64_t)
+    case MSR_KEY_U32: MSR_KC(uint32_t)
+    case MSR_KEY_U16: MSR_KC(uint16_t)
+    case MSR_KEY_U8: MSR_KC(uint8_t)
+    case MSR_KEY_F64: MSR_KC(double)
+    case MSR_KEY_F32: MSR_KC(float)
+    case MSR_KEY_BOOL: MSR_KC(bool)
+    default: return msr_txt_cmp(((const msr_txt *)keys)[i], ((const msr_txt *)keys)[j]);
+    }
+#undef MSR_KC
+}
+static __attribute__((unused)) void msr_sort_keyed(void *data, int64_t n, size_t esz, const void *keys, int kk, bool desc) {
+    if (n < 2) return;
+    int64_t *a = malloc((size_t)n * 2 * sizeof(int64_t)), *b = a ? a + n : NULL;
+    char *moved = malloc((size_t)n * esz);
+    if (!a || !moved) msr_panic("out of memory", 0);
+    for (int64_t i = 0; i < n; i++) a[i] = i;
+    for (int64_t lo = 0; lo < n; lo += 16) { /* short runs by insertion */
+        int64_t hi = lo + 16 < n ? lo + 16 : n;
+        for (int64_t i = lo + 1; i < hi; i++) {
+            int64_t v = a[i], k = i;
+            while (k > lo) {
+                int c = msr_key_cmp(keys, kk, v, a[k - 1]);
+                if (desc ? c <= 0 : c >= 0) break;
+                a[k] = a[k - 1];
+                k--;
+            }
+            a[k] = v;
+        }
+    }
+    for (int64_t w = 16; w < n; w *= 2) { /* then merged, the left run winning ties */
+        for (int64_t lo = 0; lo < n; lo += 2 * w) {
+            int64_t mid = lo + w < n ? lo + w : n, hi = lo + 2 * w < n ? lo + 2 * w : n;
+            int64_t i = lo, j = mid, k = lo;
+            while (i < mid && j < hi) {
+                int c = msr_key_cmp(keys, kk, a[j], a[i]);
+                b[k++] = (desc ? c > 0 : c < 0) ? a[j++] : a[i++];
+            }
+            while (i < mid) b[k++] = a[i++];
+            while (j < hi) b[k++] = a[j++];
+        }
+        int64_t *t = a;
+        a = b;
+        b = t;
+    }
+    for (int64_t i = 0; i < n; i++) memcpy(moved + (size_t)i * esz, (char *)data + (size_t)a[i] * esz, esz);
+    memcpy(data, moved, (size_t)n * esz);
+    free(a < b ? a : b);
+    free(moved);
+}
+
 /* Characters are counted in code points, which in UTF-8 means walking the
    bytes. Most text is ASCII, where a character is a byte: each buffer finds
    that out once (ascii flag) and then lengths and positions are O(1). */

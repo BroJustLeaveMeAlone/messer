@@ -147,7 +147,7 @@ Runs in passes over the whole program:
 - **Must-handle errors:** a call returning `T!` is an error unless it is the
   operand of `try` or the value of an `except` statement (`allow_result_for`).
 - **Narrowing:** `if p:` on an optional rewrites to `p != none` and introduces a
-  shadow local with the inner type for the block.
+  shadow local with the inner type for the block (more forms below).
 - **Generic functions** (`fn add(a, b)`): a function with an untyped parameter is
   marked `is_generic` and never checked on its own. At each call,
   `check_generic_call` checks the arguments, and `instantiate` finds or makes the
@@ -168,6 +168,47 @@ Runs in passes over the whole program:
   `g->fill`) reserves `b - a` elements once and writes `data[k++] = x`
   (the length is set after the loop), which gcc turns into a fill or a
   vector loop.
+- **Value blocks** (`EX_COMP` with `is_value`): statements whose last effect
+  is a hidden variable, used as an expression. Three makers: `f() except:
+  fallback` (one `ST_LET` with an except clause), `sorted(xs, ...)`
+  (`rewrite_sorted`: `var __sN = xs` then `__sN.sort(...)`, so own.c moves `xs`
+  in when it isn't used again) and `match` as a value (`check_match_value`).
+  For a match value the parser keeps the `ST_MATCH` in `comp.match` with one
+  expression statement per case (`parse_match_value`; it sets
+  `block_ended`, so the statement's line ends there and postfix/binary
+  parsing stops). The checker turns each case into `ST_COMP_PUSH` with `set`
+  (typed against the hidden `__mN`: the expected type, else the first case,
+  floats if untyped ints and floats mix), then into a plain `__mN = value`
+  assignment. Backends declare `__mN` empty (C `= {0}`, native zeroed home),
+  run `comp.loop`, and take the variable as the value (C: an owned temp;
+  native: `value_comp_run` then `value_comp_tv` / `value_comp_scalar`).
+- **Rewrites before checking** (Python habits): `range(...)` → `a..b` /
+  `(a..b).step(s)` (`rewrite_range`, also in `check_for`); `[x] * n` →
+  `[x for _ in 0..n]` (`repeat_list`; `x` must be `repeatable_in`: no calls but
+  constructors); `d.get(k, default)` → `d.get(k) ?? default` (after
+  `check_call`, so the native `get ??` fast path applies); `assert cond, msg`
+  is parsed as the call; `for (a, b) in` accepts the parentheses.
+  `xs.sort(key=f, reverse=r)`: the checker puts `xs.map(f)` (a clone of the
+  receiver, which must be `repeatable`) in `args[0]` and sets `call.desc`;
+  both backends call `msr_sort_keyed` (messer_rt.h: stable merge sort of
+  positions by key kind, then the elements are moved as bytes, no counts
+  change). A list type sorted by key is never struct-of-arrays.
+- **Narrowing beyond `if p:`** (`narrow_rewrite`, run by `check_block` on each
+  `if`/`while` before it is checked): `if p == none: <leaves>` followed by more
+  statements, `if place != none:` on a field (`p.f`, `self.f`, a bare field),
+  and `while p != none:` / `while p:` become a hidden `__nN = place` (own.c
+  usually borrows it) narrowed by the ordinary `if __nN != none:`, with the
+  rest of the block (or the block, or the loop body) as that `if`'s block.
+  Reads of the place are renamed to `__nN` (`narrow_expr`; not `p?.x`, `p ??
+  d`, `p == none`, `not p`, lambdas, or comprehensions reusing the name) up to
+  the first statement that could change the place's root
+  (`narrow_writes_stmt`: assignments into it, methods called on it, arguments
+  that might be `var`, methods of self when it lives in self, `defer`); in
+  `p = value` there, `value` is still renamed. `Stmt.narrow_done` keeps a
+  statement from being rewritten twice.
+- **Hints:** `fn_hint` and `txt_hints` add a note pointing Python names at
+  Messer's (`args()` → `sys.args()`, `s.split` → `text.split`, `int(s)` →
+  `text.parse_int`).
 
 ---
 

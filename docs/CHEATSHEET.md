@@ -238,6 +238,7 @@ while running:
 for i in 0..10:           # 0 to 9
 for i in 1..=10:          # 1 to 10
 for i in (10..0).step(-2):  # 10, 8, 6, 4, 2
+for i in range(10):       # Python's spelling works too: range(n), range(a, b), range(a, b, step)
 for x in [1, 2, 3]:       # list elements
 for ch in "שלום":         # characters
 for k in ages:            # dict keys, in insertion order
@@ -399,6 +400,9 @@ ys = xs            # a copy (cheap: shared until one side changes)
 | `xs.clear()` | remove everything |
 | `xs.reverse()` | reverse in place |
 | `xs.sort()` | sort in place (numbers or txt) |
+| `xs.sort(key=f)` | sort by `f(x)` (numbers or txt); equal keys keep their order |
+| `xs.sort(reverse=true)` | largest first (also with `key=`) |
+| `sorted(xs)` | a sorted copy (takes `key=` and `reverse=` too); `xs` is unchanged |
 | `xs.contains(v)` | bool |
 | `xs.map(f)` | new list with `f(x)` for each element |
 | `xs.filter(f)` | new list with the elements where `f(x)` is true |
@@ -417,6 +421,16 @@ names   = [p.name for p in people if p.age >= 18]
 The loop variable belongs to the comprehension (it may reuse an outer name).
 The element type comes from the elements, or from the expected type
 (`xs: list[float] = [n for n in ints]`). `try` works inside.
+
+**Repeating one value:** `[0] * n` (or `n * [0]`) is `[0 for _ in 0..n]`.
+Every element is its own copy, so `grid = [[0] * w] * h` gives `h`
+independent rows. The value can't contain calls other than constructors
+(`[Point(0, 0)] * n` is fine); for anything else write the comprehension.
+
+```msr
+people.sort(key=fn(p) => p.age)                       # youngest first
+top = sorted(scores, key=fn(s) => s.points, reverse=true)
+```
 
 Changing methods need a `var` list. Lists can nest (`list[list[int]]`) and a
 struct may hold a list of itself (trees).
@@ -450,6 +464,7 @@ for name in ages:
 | Method | Returns |
 |---|---|
 | `d.get(k)` | `V?` (`none` if missing) |
+| `d.get(k, default)` | `V`: same as `d.get(k) ?? default` |
 | `d.keys()` / `d.values()` | `list[K]` / `list[V]`, insertion order |
 | `d.items()` | `list[(K, V)]`, insertion order |
 | `d.remove(k)` | `bool`: was it there |
@@ -472,7 +487,7 @@ q, r = divmod(17, 5)                  # unpack into new variables
 a, b = b, a                           # swap (vars): the right side is evaluated first
 (x, y) = (1, 2)                       # parentheses allowed
 for i, name in enumerate(names):      # unpack in loops (and comprehensions)
-for k, v in ages.items():
+for (k, v) in ages.items():           # parentheses allowed here too
 for x, y in zip(xs, ys):
 _, age = pair                         # _ skips an element
 ```
@@ -587,6 +602,25 @@ match vars["xs"]:
 - `var` names need text, a list, a dict, or a struct/enum holding one; for a
   plain number, build a new variant instead (`Count(n + 1)`).
 
+**`match` as a value:** give each case a value on its line.
+
+```msr
+fn area(s: Shape) -> float:
+    return match s:
+        Circle(r): 3.14 * r * r
+        Rect(w, h): w * h
+        Empty: 0
+
+size = match n:
+    0: "none"
+    1 | 2: "few"
+    _: raise "too many"           # a case can raise instead
+```
+
+- It works after `=`, `var x =` and `return`, and ends the line: it can't
+  sit inside brackets (`print(match ...)`). The value's type comes from the
+  expected type, else from the first case (ints and floats mixed give floats).
+
 - A `match` must handle every variant (or have `_`); duplicates and unreachable
   cases are errors. A match on numbers or txt needs `_`.
 - `break` / `continue` / `return` inside a case work as expected.
@@ -616,6 +650,31 @@ hp = p?.hp ?? 0            # field if present, else a default
 | `x?.field` | the field as an optional |
 | `x ?? default` | the value, or the default (evaluated only if needed) |
 | `if not x:` | x has no value (the other side of `if x:`) |
+| `v if c else none` | a `T?` (either side may be `none`) |
+
+**Narrowing goes further than `if x:`.** The compiler also knows an optional
+has a value:
+
+```msr
+fn first_name(p: Person?) -> txt:
+    if p == none:                  # (or: if not p:) leaves the function...
+        return "?"
+    return p.name                  # ...so from here on p is a Person
+
+if self.cache != none:             # fields, of self or of a variable
+    print(self.cache.size)
+
+var cur = head                     # Node?
+while cur != none:                 # (or: while cur:)
+    total += cur.value
+    cur = cur.next                 # reads cur's value, then changes cur
+```
+
+- It lasts until the first statement that could change the optional
+  (assigning it, calling a method on what holds it, passing it to a `var`
+  parameter); after that, it is an optional again. In `x = x.next` the right
+  side still sees the value.
+- `p?.x`, `p ?? d` and `p == none` keep meaning the optional.
 
 ---
 
@@ -818,9 +877,15 @@ extern "isnan" fn is_nan(x: float) -> bool        # a different C name
 | `sum(xs)` | total of a list of numbers | `sum([1, 2]) == 3` |
 | `enumerate(xs)` | `list[(int, T)]`: each element with its position | `for i, x in enumerate(xs):` |
 | `zip(xs, ys)` | `list[(A, B)]`: pairs, as long as the shorter list | `for a, b in zip(xs, ys):` |
-| `assert(cond)` / `assert(cond, msg)` | panic if `cond` is false | `assert(n > 0, "n must be positive")` |
+| `assert cond` / `assert cond, msg` | panic if `cond` is false (parentheses optional) | `assert n > 0, "n must be positive"` |
+| `range(n)` / `range(a, b)` / `range(a, b, step)` | the same as `0..n` / `a..b` / `(a..b).step(step)` | `for i in range(len(xs)):` |
+| `sorted(xs)` | a sorted copy (`key=`, `reverse=` as for `sort`) | `sorted(words, key=fn(w) => len(w))` |
 | `txt(x)` | any printable value as text | `txt(3.5) == "3.5"` |
-| `int(x)` `float(x)` `i8(x)`...`u64(x)` `f32(x)` `f64(x)` | numeric conversion (integers panic if out of range) | `int(-3.9) == -3` |
+| `int(x)` `float(x)` `i8(x)`...`u64(x)` `f32(x)` `f64(x)` | numeric conversion (integers panic if out of range); for text use `text.parse_int(s)` / `text.parse_float(s)` | `int(-3.9) == -3` |
+
+Errors point Python habits at the Messer spelling: `s.split(",")` suggests
+`text.split(s, ",")`, `args()` suggests `sys.args()`, `int("12")` suggests
+`text.parse_int`, `s.strip()` suggests `s.trim()`, and so on.
 | `Error(msg)` | an error value | `raise Error("bad")` |
 
 **How values print:** floats print the shortest form that reads back exactly
@@ -1174,7 +1239,7 @@ same overflow checks.
 `+=`, comparisons, `in`, `len`, `s[i]`, `s[a..b]`, the text methods, f-strings,
 `txt(x)`, `for c in s`); lists of numbers, bools, text or lists (literals,
 comprehensions, `xs[i]`, `xs[i] = v`, `xs[a..b]`, `+`, `==`, `in`,
-`append`/`insert`/`pop`/`clear`/`reverse`/`sort`/`sum`, `for x in xs`,
+`append`/`insert`/`pop`/`clear`/`reverse`/`sort`/`sum`, `sort(key=, reverse=)`, `sorted()`, `[0] * n`, `for x in xs`,
 `var` list parameters); `var` parameters of every type, numbers included; `unsafe:` raw memory (`alloc[T](n)`, `free(p)`, `p[i]` for numbers, bools and structs of them, pointers passed to C functions); structs whose fields are any of these or other
 structs (constructors with defaults and keyword arguments, fields read and
 assigned at any depth like `bag.items[0].qty += 1`, methods that change the
@@ -1186,8 +1251,8 @@ of themselves, struct parameters, `var` struct parameters and results); dicts wi
 `d.get(k)`); enums with or without data (`Shape.Circle(2.0)`, `Color.Red`,
 `==`, printing, enums in lists, dicts and fields, enums holding lists of
 themselves) and `match` on enums, ints, bools and text (bindings, `_`,
-`A | B`, literal patterns); optionals of any of these (`none`, `if p:`
-unwrapping, `?.`, `??`, `== none`, `T?` parameters, fields and results);
+`A | B`, literal patterns, `match` as a value); optionals of any of these (`none`, `if p:`
+unwrapping and the wider narrowing, `?.`, `??`, `== none`, `T?` parameters, fields and results);
 errors (`T!` and `!` functions and methods, `raise` with text or `Error(...)`,
 `try` anywhere in an expression, `except` with or without a name, with a
 fallback value or leaving with `return`/`break`/`continue`/`raise`,
