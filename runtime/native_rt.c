@@ -338,6 +338,11 @@ void msrn_rbox_get(void *dst, NF **slot, const SDesc *d) {
     memcpy(dst, f->data, (size_t)d->size);
     if (d->managed) ev_retain((int64_t)(intptr_t)d, dst);
 }
+/* a boxed field's box, its last reference gone and its value already released by the type's stub */
+void msrn_rbox_free(NF *f) {
+    msr_free(f);
+    MSR_LIVE(-1);
+}
 /* *slot = a box of the owned value at src (as msrn_rbox_new), the old box released */
 void msrn_rbox_set(NF **slot, void *src, const SDesc *d) {
     NF *old = *slot;

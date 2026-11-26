@@ -1048,15 +1048,104 @@ MSR_FN void msr_sb_cstr(msr_sb *sb, const char *s) { msr_sb_putn(sb, s, (int64_t
 MSR_FN void msr_sb_txt(msr_sb *sb, msr_txt s) { msr_sb_putn(sb, s.ptr, s.len); }
 MSR_FN void msr_sb_bool(msr_sb *sb, bool v) { msr_sb_cstr(sb, v ? "true" : "false"); }
 
+/* Numbers to text without snprintf: digits two at a time from a table. */
+static const char msr_digit_pairs[201] =
+    "00010203040506070809101112131415161718192021222324252627282930313233343536373839"
+    "40414243444546474849505152535455565758596061626364656667686970717273747576777879"
+    "8081828384858687888990919293949596979899";
+
+/* The digits of v, written backwards ending at end; returns where they start. */
+MSR_FN char *msr_u64_digits(char *end, uint64_t v) {
+    while (v >= 100) {
+        unsigned k = (unsigned)(v % 100) * 2;
+        v /= 100;
+        *--end = msr_digit_pairs[k + 1];
+        *--end = msr_digit_pairs[k];
+    }
+    if (v >= 10) {
+        *--end = msr_digit_pairs[v * 2 + 1];
+        *--end = msr_digit_pairs[v * 2];
+    } else {
+        *--end = (char)('0' + v);
+    }
+    return end;
+}
+
 MSR_FN void msr_sb_i64(msr_sb *sb, int64_t v) {
-    char buf[32];
-    int n = snprintf(buf, sizeof buf, "%" PRId64, v);
-    msr_sb_putn(sb, buf, n);
+    char buf[24], *end = buf + sizeof buf;
+    char *p = msr_u64_digits(end, v < 0 ? 0 - (uint64_t)v : (uint64_t)v);
+    if (v < 0) *--p = '-';
+    msr_sb_putn(sb, p, end - p);
 }
 MSR_FN void msr_sb_u64(msr_sb *sb, uint64_t v) {
-    char buf[32];
-    int n = snprintf(buf, sizeof buf, "%" PRIu64, v);
-    msr_sb_putn(sb, buf, n);
+    char buf[24], *end = buf + sizeof buf;
+    char *p = msr_u64_digits(end, v);
+    msr_sb_putn(sb, p, end - p);
+}
+
+/* Exact decimal digits of a double, for the common range, with 128-bit
+   integers: v = M * 2^-s exactly, so v * 10^j = N / 2^s with N = M * 10^j.
+   Rounding that to an integer (half to even, on the exact value) gives
+   correctly rounded digits, and the remainder says exactly whether those
+   digits read back as v. */
+typedef unsigned __int128 msr_u128;
+static const uint64_t msr_pow10_u64[20] = {1ull, 10ull, 100ull, 1000ull, 10000ull, 100000ull, 1000000ull,
+    10000000ull, 100000000ull, 1000000000ull, 10000000000ull, 100000000000ull, 1000000000000ull,
+    10000000000000ull, 100000000000000ull, 1000000000000000ull, 10000000000000000ull,
+    100000000000000000ull, 1000000000000000000ull, 10000000000000000000ull};
+MSR_FN msr_u128 msr_pow10_u128(int j) {
+    return j < 20 ? (msr_u128)msr_pow10_u64[j] : (msr_u128)msr_pow10_u64[19] * msr_pow10_u64[j - 19];
+}
+
+/* |v| as M * 2^-s with M < 2^53; false if v isn't a normal number with
+   0 < s <= 100 (then the caller uses the C library). */
+MSR_FN bool msr_f64_parts(double v, uint64_t *m, int *s) {
+    uint64_t bits;
+    memcpy(&bits, &v, 8);
+    int e = (int)((bits >> 52) & 0x7ff);
+    if (e == 0 || e == 0x7ff) return false;
+    *m = (bits & ((1ull << 52) - 1)) | (1ull << 52);
+    *s = 1075 - e; /* v = M * 2^(e - 1075) */
+    return *s > 0 && *s <= 100;
+}
+
+/* P correctly rounded significant digits of |v| (1e-5 <= |v| < 1e15) into
+   *d, with *x the decimal exponent of the first digit; true if they read
+   back as v. False with *x = 99 if v is out of this path's range. */
+static bool msr_f64_digits(double v, int p, uint64_t *d, int *x) {
+    uint64_t m;
+    int s;
+    *x = 99;
+    double a = fabs(v);
+    if (!(a >= 1e-5 && a < 1e15) || !msr_f64_parts(a, &m, &s)) return false;
+    int ex = (int)floor(log10(a)); /* may be off by one: fixed below */
+    for (int tries = 0; tries < 3; tries++) {
+        int j = p - 1 - ex;
+        if (j < 0 || j > 37) return false;
+        msr_u128 pj = msr_pow10_u128(j), n = (msr_u128)m * pj, one = (msr_u128)1 << s;
+        uint64_t q = (uint64_t)(n >> s);
+        msr_u128 r = n & (one - 1);
+        if (q >= msr_pow10_u64[p]) { ex++; continue; }
+        if (q < msr_pow10_u64[p - 1]) { ex--; continue; }
+        bool up = 2 * r > one || (2 * r == one && (q & 1));
+        uint64_t dq = q + up;
+        *x = ex;
+        if (dq == msr_pow10_u64[p]) { /* 9.99... rounded up to 10.0... */
+            dq /= 10;
+            *x = ex + 1;
+        }
+        *d = dq;
+        /* Read back: |D - v| = |dq * 2^s - N| / (2^s 10^j) must be under half
+           the gap to the neighbouring double (a quarter below a power of
+           two, where the gap below halves); a tie reads back if M is even. */
+        msr_u128 diff = up ? one - r : r; /* the carry case is the same value, so the same check */
+        bool below = !up && r != 0;
+        int k = (below && m == (1ull << 52)) ? 2 : 1;
+        msr_u128 lhs = diff << k; /* 2|diff| or 4|diff| */
+        if (lhs < pj) return true;
+        return lhs == pj && !(m & 1);
+    }
+    return false;
 }
 
 /* Shortest text that reads back as the same number, like Python's repr. */
@@ -1064,6 +1153,40 @@ static void msr_sb_float_shortest(msr_sb *sb, double v, int is_f32) {
     char buf[40];
     if (isnan(v)) { msr_sb_cstr(sb, "nan"); return; }
     if (isinf(v)) { msr_sb_cstr(sb, v < 0 ? "-inf" : "inf"); return; }
+    if (!is_f32) { /* the same as %.15g, %.16g, %.17g in turn, without the C library */
+        for (int p = 15; p <= 17; p++) {
+            uint64_t d;
+            int x;
+            if (!msr_f64_digits(v, p, &d, &x)) {
+                if (x == 99) break; /* out of range: the C library below */
+                continue;
+            }
+            if (x < -4 || x >= p) break; /* %g would use an exponent */
+            int nd = p;
+            while (d % 10 == 0 && nd > 1) d /= 10, nd--; /* %g drops trailing zeros */
+            char dig[24], *de = dig + sizeof dig, *ds = msr_u64_digits(de, d);
+            char *o = buf;
+            if (signbit(v)) *o++ = '-';
+            if (x >= 0) {
+                int ip = x + 1; /* digits before the point */
+                for (int i = 0; i < ip; i++) *o++ = i < nd ? ds[i] : '0';
+                *o++ = '.';
+                if (nd > ip) for (int i = ip; i < nd; i++) *o++ = ds[i];
+                else *o++ = '0';
+            } else {
+                *o++ = '0';
+                *o++ = '.';
+                for (int i = 0; i < -x - 1; i++) *o++ = '0';
+                for (int i = 0; i < nd; i++) *o++ = ds[i];
+            }
+            msr_sb_putn(sb, buf, o - buf);
+            return;
+        }
+        if (v == 0) {
+            msr_sb_cstr(sb, signbit(v) ? "-0.0" : "0.0");
+            return;
+        }
+    }
     int lo = is_f32 ? 6 : 15, hi = is_f32 ? 9 : 17;
     for (int prec = lo; prec <= hi; prec++) {
         snprintf(buf, sizeof buf, "%.*g", prec, v);
@@ -1075,6 +1198,30 @@ static void msr_sb_float_shortest(msr_sb *sb, double v, int is_f32) {
 MSR_FN void msr_sb_f64(msr_sb *sb, double v) { msr_sb_float_shortest(sb, v, 0); }
 MSR_FN void msr_sb_f32(msr_sb *sb, float v) { msr_sb_float_shortest(sb, (double)v, 1); }
 MSR_FN void msr_sb_fixed(msr_sb *sb, double v, int precision) {
+    uint64_t m;
+    int s;
+    if (precision >= 0 && precision <= 17 && fabs(v) < 1e15 && msr_f64_parts(fabs(v), &m, &s)) {
+        /* |v| * 10^precision = N / 2^s exactly: round it (an exact tie goes to the C library) */
+        msr_u128 n = (msr_u128)m * msr_pow10_u64[precision], one = (msr_u128)1 << s, r = n & (one - 1);
+        msr_u128 q = n >> s;
+        if (q < ((msr_u128)1 << 63) && 2 * r != one) {
+            uint64_t d = (uint64_t)q + (2 * r > one);
+            char buf[48], *end = buf + sizeof buf, *p;
+            if (precision) {
+                uint64_t frac = d % msr_pow10_u64[precision];
+                d /= msr_pow10_u64[precision];
+                p = msr_u64_digits(end, frac);
+                while (end - p < precision) *--p = '0';
+                *--p = '.';
+                p = msr_u64_digits(p, d);
+            } else {
+                p = msr_u64_digits(end, d);
+            }
+            if (signbit(v)) *--p = '-';
+            msr_sb_putn(sb, p, end - p);
+            return;
+        }
+    }
     char buf[400];
     int n = snprintf(buf, sizeof buf, "%.*f", precision, v);
     msr_sb_putn(sb, buf, n < (int)sizeof buf ? n : (int)sizeof buf - 1);

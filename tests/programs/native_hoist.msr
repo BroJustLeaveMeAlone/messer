@@ -1,0 +1,73 @@
+# Native loop clean-up (hoist.c): tiny constant loops unrolled, values the
+# loop doesn't change computed before it, repeated values shared. Results
+# must be the same as written, and nothing may panic that wouldn't have.
+
+fn ring(g: list[list[int]], r: int, c: int) -> int:
+    var n = 0
+    for dr in -1..2:
+        for dc in -1..=1:
+            if dr != 0 or dc != 0:
+                n += g[(r + dr) % 4][(c + dc) % 4]
+    return n
+
+fn main():
+    var g = [[r * 4 + c for c in 0..4] for r in 0..4]
+    var tot = 0
+    for r in 0..4:
+        for c in 0..4:
+            tot += ring(g, r, c)
+    print(tot)
+
+    var sums: list[int] = []
+    for r in 0..4:
+        var s = 0
+        for c in 0..4:
+            s += g[r][c] * (r + 1) + g[r][c] * (r + 1)
+        sums.append(s)
+    print(sums)
+
+    # the loop changes what the value reads: nothing hoisted
+    var k = 1
+    var acc = 0
+    for i in 0..5:
+        acc += k * 3
+        k += 1
+    print(acc, k)
+
+    # a loop that never runs: its out-of-range read never happens
+    var xs = [1, 2, 3]
+    var none_run = 0
+    for i in 0..0:
+        none_run += xs[10] * 2
+    var n = 0
+    for i in 0..n:
+        none_run += xs[10] * 2
+    print(none_run)
+
+    # a read only some rounds make: still only those
+    var picked = 0
+    for i in 0..5:
+        if i == 4:
+            picked += xs[2] * 10
+    print(picked)
+
+    # rows changed inside the loop are read again each round
+    var grid = [[0, 0], [0, 0]]
+    for i in 0..3:
+        grid[1][0] = grid[1][0] + grid[1][1] * 2 + 1
+    print(grid)
+
+    # output before a failing read stays before the panic
+    for i in 0..2:
+        print("round", i)
+        acc += xs[i + 2] * 5
+
+# expect: 960
+# expect: [12, 88, 228, 432]
+# expect: 45 6
+# expect: 0
+# expect: 30
+# expect: [[0, 0], [3, 0]]
+# expect: round 0
+# expect: round 1
+# expect-panic: index 3 is out of range

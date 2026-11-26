@@ -644,3 +644,38 @@ What's left in a read is `return v`: it adds a reference to the value and
 copies its three words out of `v` into the result. Copying straight from
 the dict's slot would need a different way of returning a borrowed
 optional.
+
+## Speed gaps from testing (2026-11-26, decisions 161-163)
+
+**Numbers to text** (both backends, `runtime/messer_rt.h`): integers two
+digits at a time from a table; floats with exact 128-bit integer arithmetic
+on the float's bits instead of up to three `snprintf` + `strtod` rounds. The
+text is the same bit for bit (10 M values compared with the old code).
+2 M conversions, C backend `--release`:
+
+| what | before | after |
+|---|---:|---:|
+| `"{i * 7919}"` | 246 ms | 33 ms |
+| `"{i * 0.25}"` | 680 ms | 104 ms |
+| `txt(i / 7.0)` (17 digits) | 2,138 ms | 164 ms |
+| `"{x:.2}"` | 430 ms | 32 ms |
+
+**Native loops** (`src/hoist.c`): tiny constant loops unrolled, values a loop
+doesn't change computed before it, repeated values computed once. The
+testers' grid programs, native `--release` (C backend for comparison):
+
+| program | before | after | C |
+|---|---:|---:|---:|
+| p6_loops (`(r + dr) % 400` in 3x3 loops) | 161 ms | 56 ms | 23 ms |
+| p6_nb2 nested (`g[(r + dr) % 400][(c + dc) % 400]`) | 318 ms | 199 ms | 113 ms |
+| p6_nb2 flat | 215 ms | 142 ms | 45 ms |
+
+The ten benchmarks above run in the same time with and without it (best of 5,
+within the 15.6 ms timer step; wordfreq's assembly is identical).
+
+**Native boxed fields:** counts of boxes and closures change inline, a boxed
+field is read by copying its words and the type's own retain stub, and a box
+freed with the type's own release stub. The testers' binary search tree
+(`left: Node?`): 469 -> 328 ms natively (C backend 172 ms). The rest is
+`n.left = insert(n.left, k)` copying the child out (one reference more for
+each grandchild) and boxing the result again.

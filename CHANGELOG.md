@@ -5,6 +5,15 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Speed gaps found by testing (decisions 161-163):
+  - Numbers become text without the C library: same output, 7-13x faster
+    (2 M ints 246 -> 33 ms, full-length floats 2,138 -> 164 ms, `{x:.2}`
+    430 -> 32 ms).
+  - Native loop clean-up (`hoist.c`): tiny constant loops unrolled, values a
+    loop doesn't change computed before it, repeated values computed once.
+    The testers' grid loops: 161 -> 56 ms and 318 -> 199 ms.
+  - Native box and closure counts inline, boxed fields read and freed by
+    the type's own code: the testers' binary search tree 469 -> 328 ms.
 - Syntax gaps found by testing (decisions 157-160):
   - `match` gives a value: `return match s:` / `x = match c:` with one
     value per case (a case may `raise`).

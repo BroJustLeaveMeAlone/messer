@@ -430,8 +430,15 @@ unsafe code may hand it to C. `--explain` reports structs that got smaller
     is the field type's own `SD`, which is laid out lazily, after the type
     that holds it. NULL means none.
   - The runtime functions are `msrn_rbox_new` (an owned value moves in;
-    none makes no box), `msrn_rbox_get` (a copy, retained; zeros for none)
-    and `msrn_rbox_set`.
+    none makes no box), `msrn_rbox_get` (a copy, retained; zeros for none;
+    only for values over 64 bytes now) and `msrn_rbox_set`.
+  - Inline since decision 163: `boxed_read` copies the box's words (from
+    `+24`) and retains them with the type's own stub; box and closure counts
+    (`MK_BOX`/`MK_FN`, the first word, -1 static) change inline in
+    `call_retain`/`call_release` and in the `SR`/`SX` stubs (`stub_field`);
+    the last reference to a boxed field's box releases its value with the
+    type's `SX` stub and frees the box (`msrn_rbox_free`), no descriptor
+    walk. Boxed field types are registered before the stubs are written.
   - `ev_eq` compares boxes by value and `ev_repr` prints NULL as `none`.
   - Field reads (`field_tv` → `boxed_slot` + `boxed_read`) give an owned
     temporary. `read_place_ok` and `is_place` refuse boxed fields, and
@@ -817,6 +824,27 @@ yet (tour.msr:10)"`) the first time it meets something outside the slice
 (`unsupported()`), so a program is never half-compiled. Only functions
 reachable from `main` are generated, so an unused standard-library function
 that uses text doesn't block a program.
+
+**Loop clean-up first (`hoist.c`, decision 162).** Before `own_module`,
+`hoist_module` rewrites the checked AST (native only; gcc does the same for
+the C backend; `MESSER_NO_HOIST=1` turns it off for A/B):
+- `unroll`: a `for` over constant bounds with at most 4 rounds and a body
+  of assignments and `if`s that declares nothing, calls nothing but
+  `len`/`abs`/`min`/`max` and doesn't jump becomes one copy per value
+  (`dup_block`, a deep copy keeping the checker's types; the loop variable
+  replaced by the number, `subst_*`).
+- `share_body` (loop, `while` and function bodies): a costly value (`*`,
+  `/`, `//`, `%`, `**`, an element read, `len`) written twice or more, whose
+  variables the body never changes, becomes a hidden `__hN` let at the top.
+- `hoist_loop` (range loops known to run at least once: constant bounds):
+  costly values whose variables the loop doesn't change (`Writes`: assigned,
+  declared, `var` arguments, receivers of changing methods, self) become
+  `__hN` lets before the loop; identical ones share one.
+- Both only take values from places evaluated every round (not after
+  `and`/`or`/`??`, not in `if` branches), in statements preceded only by
+  quiet ones (no calls but those four, no jumps, no loops): so no panic or
+  output moves or appears. Element reads may hoist a whole row
+  (`g[r]` of a `list[list[int]]`); own.c then usually reads it in place.
 
 **Calling convention.** Windows x64 everywhere, also between Messer
 functions: the first four arguments in `rcx, rdx, r8, r9` / `xmm0-xmm3` by
@@ -1572,6 +1600,18 @@ both backends, in debug and release.
   `msr_txt_len`, `msr_char_offset` and `msr_txt_find` are O(1)/direct. The
   text library uses byte-position natives (`msr_txt_find_byte`,
   `msr_txt_bytes`, `msr_txt_byte_len`) so split/count are linear on any text.
+- Numbers to text without the C library (decision 161): integers by
+  `msr_u64_digits` (two digits per step from `msr_digit_pairs`). Floats keep
+  the old rule (the first of 15, 16, 17 significant digits that reads back,
+  `%g` layout, `.0` added), but each try is exact integer arithmetic:
+  `msr_f64_parts` gives `|v| = M * 2^-s`, so `v * 10^j = M * 10^j / 2^s` in
+  128 bits (`msr_f64_digits`), rounded half to even on the exact value, and
+  the remainder says exactly whether the digits read back (half the gap to
+  the next double; a quarter below a power of two). Covers `1e-5 <= |v| <
+  1e15`; outside that, and for `f32`, `snprintf` as before. `{x:.N}`
+  (`msr_sb_fixed`) is the same exact rounding (an exact tie still goes to
+  `snprintf`). A 10-million-value comparison with the old code found no
+  difference (scratchpad `fmtcheck.c`).
 - Crashes: `msr_install_crash_handler` (a vectored exception handler with a
   reserved stack on Windows, `sigaltstack` + `SIGSEGV`/`SIGBUS` elsewhere)
   turns a stack overflow or a bad pointer into a panic that first flushes

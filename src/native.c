@@ -54,11 +54,13 @@
  */
 
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "check.h"
 #include "codegen.h"
 #include "own.h"
+#include "hoist.h"
 #include "native.h"
 
 #define N_IREGS 7
@@ -846,8 +848,27 @@ static void txt_dec(StrBuf *a, bool threads, int id, const char *last, int last_
 
 /* One counted field at [rbx+off] (kind k): retained or released. Labels are
    local to the stub (.f<n>). */
-static void stub_field(StrBuf *a, int k, int off, bool retain, int *lbl, bool threads) {
+static void stub_field(StrBuf *a, int k, int off, bool retain, int *lbl, bool threads, int box_id) {
     int l = (*lbl)++;
+    if (k == EK_FN || k == EK_BOX || k == EK_RBOX) { /* an NF box or closure: its count is its first word (-1: static) */
+        sb_printf(a, "    mov rax, qword [rbx+%d]\n    test rax, rax\n    jz .f%d\n", off, l);
+        if (retain) {
+            sb_printf(a, "    cmp qword [rax], 0\n    jl .f%d\n", l);
+            txt_inc(a, threads, l);
+            sb_printf(a, ".f%d:\n", l);
+            return;
+        }
+        sb_printf(a, "    cmp qword [rax], 1\n    je .g%d\n    jl .f%d\n", l, l);
+        txt_dec(a, threads, l, ".g", l);
+        sb_printf(a, "    jmp .f%d\n.g%d:\n", l, l);
+        if (k == EK_RBOX && box_id >= 0) { /* the last reference to a boxed field: its value released by its own stub, then the box freed */
+            if (sts.items[box_id].managed) sb_printf(a, "    lea rcx, [rax+24]\n    call SX%d\n", box_id);
+            sb_printf(a, "    mov rcx, qword [rbx+%d]\n    call msrn_rbox_free\n.f%d:\n", off, l);
+        } else {
+            sb_printf(a, "    lea rcx, [rbx+%d]\n    call msrn_fn_release\n.f%d:\n", off, l);
+        }
+        return;
+    }
     if (k == EK_TXT || k == EK_LIST) {
         if (k == EK_TXT) /* a txt's count is in its buffer, at ptr - back */
             sb_printf(a, "    mov eax, dword [rbx+%d]\n    test eax, eax\n    jz .f%d\n    neg rax\n    add rax, qword [rbx+%d]\n", off + 12, l, off);
@@ -893,13 +914,14 @@ static void stub_rc(N *g, StrBuf *a, int i, bool retain) {
         int nf = si->form == FORM_STRUCT ? ((StructDecl *)si->t->decl)->fields.len : si->t->nelems;
         for (int f = 0; f < nf; f++) {
             int k = si->form == FORM_STRUCT ? field_ek(&((StructDecl *)si->t->decl)->fields.items[f]) : elem_kind(si->t->elems[f]);
-            if (ek_rc(k)) stub_field(a, k, si->off[f], retain, &lbl, g->threads);
+            int bid = si->form == FORM_STRUCT && ((StructDecl *)si->t->decl)->fields.items[f].boxed ? struct_id(((StructDecl *)si->t->decl)->fields.items[f].type) : -1;
+            if (ek_rc(k)) stub_field(a, k, si->off[f], retain, &lbl, g->threads, bid);
         }
     } else if (si->form == FORM_OPT) {
         int k = elem_kind(si->t->elem);
         if (ek_rc(k)) {
             sb_puts(a, "    cmp qword [rbx], 0\n    je .done\n");
-            stub_field(a, k, 8, retain, &lbl, g->threads);
+            stub_field(a, k, 8, retain, &lbl, g->threads, -1);
         }
     } else if (si->form == FORM_ENUM) {
         EnumDecl *ed = si->t->enum_decl;
@@ -912,7 +934,7 @@ static void stub_rc(N *g, StrBuf *a, int i, bool retain) {
             sb_printf(a, "    cmp rax, %d\n    jne .v%d\n", v, v);
             for (int f = 0; f < fl->len; f++) {
                 int k = field_ek(&fl->items[f]);
-                if (ek_rc(k)) stub_field(a, k, si->voff[v][f], retain, &lbl, g->threads);
+                if (ek_rc(k)) stub_field(a, k, si->voff[v][f], retain, &lbl, g->threads, fl->items[f].boxed ? struct_id(fl->items[f].type) : -1);
             }
             sb_printf(a, "    jmp .done\n.v%d:\n    mov rax, qword [rbx]\n", v);
         }
@@ -1032,6 +1054,15 @@ static void call_retain(N *g, int mk) {
         put_label(g, l);
         return;
     }
+    if (mk == MK_FN || mk == MK_BOX) { /* inline: a closure or box counts in its first word (-1: static, never counted) */
+        int l = new_label(g);
+        load_rc_ptr(g, MK_LIST, l);
+        emit(g, "cmp qword [rax], 0");
+        emit(g, "jl L%d", l);
+        emit_inc(g);
+        put_label(g, l);
+        return;
+    }
     if (mk >= MK_STRUCT) call_stub(g, mk, true);
     else emit(g, "call %s", mk == MK_LIST ? "msrn_list_retain" : mk == MK_DICT ? "msrn_dict_retain" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_retain" : mk == MK_TASK ? "msrn_task_retain" : mk == MK_CHAN ? "msrn_chan_retain" : "msrn_txt_retain");
 }
@@ -1045,6 +1076,17 @@ static void call_release(N *g, int mk) {
         dec_or_last(g, last);
         put_label(g, l);
         sb_printf(&g->cold, "L%d:\n    call %s\n    jmp L%d\n", last, release_name(g, mk), l);
+        return;
+    }
+    if (mk == MK_FN || mk == MK_BOX) { /* inline unless it's the last reference (or static: -1) */
+        int l = new_label(g), last = new_label(g);
+        load_rc_ptr(g, MK_LIST, l);
+        emit(g, "cmp qword [rax], 1");
+        emit(g, "je L%d", last);
+        emit(g, "jl L%d", l);
+        dec_or_last(g, last);
+        put_label(g, l);
+        sb_printf(&g->cold, "L%d:\n    call msrn_fn_release\n    jmp L%d\n", last, l);
         return;
     }
     if (mk >= MK_STRUCT) call_stub(g, mk, false);
@@ -5580,11 +5622,33 @@ static void put_boxed(N *g, ElemVal *ev, Field *fd) {
 
 /* The boxed field e's value (rax = its slot's address), in a temporary of its own. */
 static TV boxed_read(N *g, Field *fd) {
-    TV t = new_temp(g, mkind(fd->type));
-    emit(g, "mov rdx, rax");
-    emit(g, "lea rcx, %s", temp_addr(g, t.k));
-    emit(g, "lea r8, [rel SD%d]", struct_id(fd->type));
-    emit(g, "call msrn_rbox_get");
+    int mk = mkind(fd->type), size = mk_size(mk);
+    TV t = new_temp(g, mk);
+    if (size > 64) { /* a big value: the runtime copies it */
+        emit(g, "mov rdx, rax");
+        emit(g, "lea rcx, %s", temp_addr(g, t.k));
+        emit(g, "lea r8, [rel SD%d]", struct_id(fd->type));
+        emit(g, "call msrn_rbox_get");
+        return t;
+    }
+    /* inline: the box's value (it starts 24 bytes in) copied out and counted
+       by the type's own stub; an empty slot (none) reads as zeros */
+    int none = new_label(g), done = new_label(g);
+    emit(g, "mov r10, qword [rax]");
+    emit(g, "test r10, r10");
+    emit(g, "jz L%d", none);
+    for (int k = 0; k < size; k += 8) {
+        emit(g, "mov r11, qword [r10+%d]", 24 + k);
+        emit(g, "mov qword %s, r11", temp_addr_d(g, t.k, k));
+    }
+    if (mk_rc(mk)) {
+        emit(g, "lea rcx, %s", temp_addr(g, t.k));
+        call_retain(g, mk);
+    }
+    emit(g, "jmp L%d", done);
+    put_label(g, none);
+    for (int k = 0; k < size; k += 8) emit(g, "mov qword %s, 0", temp_addr_d(g, t.k, k));
+    put_label(g, done);
     return t;
 }
 
@@ -9536,7 +9600,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release", "msrn_err_stash", "msrn_err_unstash", "msrn_box_new", "msrn_put_u64", "msrn_put_f32", "msrn_int_from_i64",
     "msrn_int_from_u64", "msrn_int_from_f64", "msrn_pow_int", "msrn_div_u64", "msrn_u64_to_f64", "msrn_u64_to_f32",
     "msrn_floordiv_f32", "msrn_mod_f32", "msrn_pow_f32", "msrn_list_sum_int", "msrn_list_sum_f32", "msrn_region_begin", "msrn_region_end", "msrn_list_new", "msrn_dict_take_at", "msrn_finish_on",
-    "msrn_rbox_new", "msrn_rbox_get", "msrn_rbox_set",
+    "msrn_rbox_new", "msrn_rbox_get", "msrn_rbox_set", "msrn_rbox_free",
 };
 
 static void sd_field(N *g, StrBuf *sd, int off, int ek, const char *name) {
@@ -9663,6 +9727,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         g->fn = m->main;
         unsupported(g, m->main->line, "main returning %s", m->main->ret->name);
     }
+    if (!getenv("MESSER_NO_HOIST")) hoist_module(m, arena); /* loops: unroll tiny ones, hoist and share values */
     own_module(m); /* which parameters functions keep (passed owned) */
     g->threads = m->uses_threads;
     const char *main_sym = m->main ? fn_symbol(g, m->main) : NULL;
@@ -9754,6 +9819,21 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         sb_printf(&a, "    jmp %s\n", fn_symbol(g, fn));
     }
 
+    /* boxed fields' types registered first: their stubs free a box's value
+       (no new registry entries while the stubs below are written) */
+    for (int i = 0; i < sts.len; i++) {
+        if (sts.items[i].state != 1) continue;
+        if (sts.items[i].form == FORM_STRUCT) {
+            StructDecl *sd = sts.items[i].t->decl;
+            for (int f = 0; f < sd->fields.len; f++)
+                if (sd->fields.items[f].boxed) struct_id(sd->fields.items[f].type);
+        } else if (sts.items[i].form == FORM_ENUM) {
+            EnumDecl *ed = sts.items[i].t->enum_decl;
+            for (int v = 0; v < ed->variants.len; v++)
+                for (int f = 0; f < ed->variants.items[v].fields.len; f++)
+                    if (ed->variants.items[v].fields.items[f].boxed) struct_id(ed->variants.items[v].fields.items[f].type);
+        }
+    }
     /* per struct: stubs that retain / release one (rcx = its address) */
     for (int i = 0; i < sts.len; i++) {
         SInfo *si = &sts.items[i];
@@ -9781,7 +9861,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
             sb_printf(&a, "SX%d:\n    mov rax, qword [rcx+%d]\n    test rax, rax\n    jz .n\n    cmp qword [rax], 1\n    je .last\n", i, off);
             txt_dec(&a, g->threads, 0, ".last", -1);
             sb_printf(&a, ".n:\n    ret\n.last:\n    add rcx, %d\n    jmp msrn_list_release\n", off);
-        } else if (nrc == 1 && ek < EK_STRUCT) {
+        } else if (nrc == 1 && ek < EK_STRUCT && ek != EK_FN && ek != EK_BOX && ek != EK_RBOX) {
             int mk = ek_mk(ek);
             const char *rn = mk == MK_DICT ? "msrn_dict_retain" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_retain" : "msrn_txt_retain";
             sb_printf(&a, "\nSR%d:\n    add rcx, %d\n    jmp %s\n", i, off, rn);

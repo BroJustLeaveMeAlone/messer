@@ -1327,6 +1327,12 @@ reuses `mag`'s, and `p.vz -= dz * mj` multiplies in `mj`'s, so short-lived
 temporaries like these cost no copies. The results are the same bits.
 Spreading one float across both halves of a pair (`dx * mj, dy * mj`) or
 taking the second half of a pair out is one instruction, not two.
+Loops are tidied before code is made: a tiny loop with constant bounds
+(`for dr in -1..2:`) whose body only assigns becomes one copy per value; a
+value the loop doesn't change (`(r + dr) % h`, a row `g[r]`, `len(xs)`) is
+computed once before it; a value written twice in a body is computed once.
+Nothing moves that could panic sooner or out of order (see `MESSER_NO_HOIST=1`
+to compare). Boxed fields (`left: Node?`) are read and counted inline.
 The C backend stays the default.
 
 ---
