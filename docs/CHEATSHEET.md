@@ -248,6 +248,8 @@ label = "big" if x > 3 else "small"
 
 - Loop variables are read-only.
 - `for x in xs` loops over a snapshot: changing `xs` inside the loop doesn't affect it.
+  A loop that leaves right after the change (`for k in d: d.remove(k); break`,
+  the oldest-entry eviction of a cache) needs no snapshot, so it costs nothing.
 
 **`defer`** runs code when the current block is left — at its end, or by
 `return`, `break`, `continue` or an error passed up with `try`:
@@ -509,7 +511,11 @@ p.heal(20)                        # needs a var: heal changes the Player
 print(p)                          # Player(name="Amos", hp=120)
 ```
 
-- Structs are values: `b = a` copies; changing `b` never changes `a`.
+- Structs are values: `b = a` copies; changing `b` never changes `a`. So
+  `var n = tree.nodes[i]; n.seen = true` changes only the copy; write it back
+  (`tree.nodes[i] = n`) or change it in place (`tree.nodes[i].seen = true`).
+  When a changed copy is never used again, the compiler warns: `warning: this
+  changes 'n', a copy of tree.nodes[i], and nothing uses 'n' afterwards`.
 - The compiler works out which methods change the struct; those can only be
   called on `var` values.
 - `==` / `!=` compare field by field.
@@ -942,6 +948,7 @@ Put expectations in comments; `messer test dir` checks every `.msr` file in `dir
 |---|---|
 | `# expect: text` | next line of expected output (in order) |
 | `# expect-error: text` | compiling must fail with an error containing `text` |
+| `# expect-warning: text` | compiling must warn with `text` (and still succeed) |
 | `# expect-panic: text` | must panic (exit 101) with `text` on stderr |
 | `# expect-exit: N` | must exit with code `N` |
 | `# expect-stderr: text` | stderr must contain `text` |
@@ -973,7 +980,9 @@ A test also fails if the program leaks memory.
   `n = p.name`, `first = people[0]`) reads it in place, with no reference
   count at all, as long as nothing changes that other variable while the new
   one is still used. The same goes for `for x in xs` when the loop body never
-  changes `xs` (no snapshot of the list), and for `d[k] = v` (the dict keeps
+  changes `xs`, or leaves the loop right after changing it (no snapshot of
+  the list or dict; changing `self.log` doesn't count as changing
+  `self.items`), and for `d[k] = v` (the dict keeps
   its own copy of `k` only when `k` is a new key). `messer explain` lists
   what was borrowed. Together with moves, a loop like
   `w = vocab[i]; counts[w] = (counts.get(w) ?? 0) + 1` changes no reference

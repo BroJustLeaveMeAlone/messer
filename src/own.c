@@ -67,13 +67,50 @@ typedef struct {
     Local *root;
     bool self;
     bool found;
+    Expr *place; /* optional: only writes that may reach this part of root count */
 } Writes;
+
+/* The fields and indexes from a place's variable outward (NULL: an index);
+   -1 when there are too many to follow. */
+static int place_steps(Expr *e, const char **st, int max) {
+    int n;
+    switch (e->kind) {
+    case EX_NAME:
+        if (e->as.name.ref != REF_FIELD) return 0;
+        st[0] = e->as.name.name;
+        return 1;
+    case EX_FIELD:
+        n = place_steps(e->as.field.object, st, max);
+        if (n < 0 || n == max) return -1;
+        st[n] = e->as.field.name;
+        return n + 1;
+    case EX_INDEX:
+        n = place_steps(e->as.index.object, st, max);
+        if (n < 0 || n == max) return -1;
+        st[n] = NULL;
+        return n + 1;
+    default: return 0;
+    }
+}
+
+/* self.evicted and self.data (or p.a and p.b) are different values: a write
+   to one never touches the other. Elements (xs[i], xs[j]) may be the same. */
+static bool disjoint(Expr *a, Expr *b) {
+    const char *x[16], *y[16];
+    int n = place_steps(a, x, 16), m = place_steps(b, y, 16);
+    if (n < 0 || m < 0) return false;
+    for (int i = 0; i < n && i < m; i++) {
+        if (!x[i] || !y[i]) return false;
+        if (strcmp(x[i], y[i]) != 0) return true;
+    }
+    return false;
+}
 
 static bool hits(Writes *w, Expr *target) {
     bool self = false;
     Local *r = place_root(target, &self);
-    if (self) return w->self;
-    return r && w->root && r == w->root;
+    bool same = self ? w->self : (r && w->root && r == w->root);
+    return same && !(w->place && disjoint(target, w->place));
 }
 
 static void w_block(Writes *w, Block *b);
@@ -362,7 +399,7 @@ static void try_borrow(Own *o, Block *b, int i, Local *l, Expr *init) {
         }
         if (u.count) last = k;
     }
-    Writes w = {self ? NULL : r, self, false};
+    Writes w = {self ? NULL : r, self, false, NULL};
     w_expr(&w, init);
     int k = i + 1;
     for (; k <= last && !w.found; k++) w_stmt(&w, b->items[k]);
@@ -393,6 +430,160 @@ static void try_borrow(Own *o, Block *b, int i, Local *l, Expr *init) {
 
 static void own_block(Own *o, Block *b);
 
+/* ---- a loop body that leaves right after changing what it loops over ----
+   for k in d: if old(k): d.remove(k); break -- the change is never seen by
+   the iteration (it stops), so the loop reads d in place too. Between the
+   change and leaving, nothing may read the loop's element or a variable
+   declared in the body (they may point into what was changed), and no path
+   may go round again (continue, or the end of the body). */
+
+typedef Vec(Local *) LocalVec;
+enum { LV_CLEAN, LV_DIRTY, LV_GONE }; /* a path: unchanged, changed, left the loop */
+
+typedef struct {
+    Writes w;        /* the variable looped over */
+    LocalVec inner;  /* the element and the body's own variables */
+    bool fail;
+} Leave;
+
+static void inner_locals(LocalVec *v, Block *b);
+static void inner_stmt(LocalVec *v, Stmt *s) {
+    switch (s->kind) {
+    case ST_LET: if (s->as.let.local) vec_push(v, s->as.let.local); break;
+    case ST_ASSIGN: if (s->as.assign.declares) vec_push(v, s->as.assign.declares); break;
+    case ST_UNPACK:
+        if (s->as.unpack.locals)
+            for (int i = 0; i < s->as.unpack.names.len; i++)
+                if (s->as.unpack.locals[i]) vec_push(v, s->as.unpack.locals[i]);
+        break;
+    case ST_IF:
+        for (int i = 0; i < s->as.if_.blocks.len; i++) inner_locals(v, &s->as.if_.blocks.items[i]);
+        for (int i = 0; i < s->as.if_.narrowed.len; i++)
+            if (s->as.if_.narrowed.items[i]) vec_push(v, s->as.if_.narrowed.items[i]);
+        if (s->as.if_.has_else) inner_locals(v, &s->as.if_.else_block);
+        break;
+    case ST_WHILE: inner_locals(v, &s->as.while_.body); break;
+    case ST_FOR:
+        if (s->as.for_.local) vec_push(v, s->as.for_.local);
+        inner_locals(v, &s->as.for_.body);
+        break;
+    case ST_MATCH:
+        for (int i = 0; i < s->as.match.arms.len; i++) {
+            MatchArm *a = &s->as.match.arms.items[i];
+            for (int p = 0; p < a->patterns.len; p++)
+                for (int k = 0; k < a->patterns.items[p].bind_locals.len; k++)
+                    if (a->patterns.items[p].bind_locals.items[k]) vec_push(v, a->patterns.items[p].bind_locals.items[k]);
+            inner_locals(v, &a->body);
+        }
+        break;
+    case ST_DEFER: inner_locals(v, &s->as.defer.body); break;
+    case ST_ARENA: inner_locals(v, &s->as.arena.body); break;
+    case ST_UNSAFE: inner_locals(v, &s->as.unsafe.body); break;
+    default: break;
+    }
+    if (s->except) {
+        if (s->except->local) vec_push(v, s->except->local);
+        inner_locals(v, &s->except->body);
+    }
+}
+static void inner_locals(LocalVec *v, Block *b) {
+    for (int i = 0; i < b->len; i++) inner_stmt(v, b->items[i]);
+}
+
+static bool lv_writes_expr(Leave *x, Expr *e) {
+    Writes w = x->w;
+    w.found = false;
+    w_expr(&w, e);
+    return w.found;
+}
+static bool lv_writes(Leave *x, Stmt *s) {
+    Writes w = x->w;
+    w.found = false;
+    w_stmt(&w, s);
+    return w.found;
+}
+
+static int lv_join(int a, int b) {
+    if (a == LV_GONE) return b;
+    if (b == LV_GONE) return a;
+    return a > b ? a : b;
+}
+
+static int lv_block(Leave *x, Block *b, int st);
+
+static int lv_stmt(Leave *x, Stmt *s, int st) {
+    if (x->fail || st == LV_GONE) return st;
+    if (st == LV_DIRTY) /* after the change: nothing that may point into it */
+        for (int i = 0; i < x->inner.len; i++) {
+            Local *l = x->inner.items[i];
+            if (!type_is_managed(l->type)) continue;
+            Uses u = {l, 0, 0, false, false};
+            u_stmt(&u, s);
+            if (u.count) {
+                x->fail = true;
+                return st;
+            }
+        }
+    switch (s->kind) {
+    case ST_BREAK:
+    case ST_RETURN:
+    case ST_RAISE: return LV_GONE;
+    case ST_CONTINUE:
+        if (st == LV_DIRTY) x->fail = true;
+        return LV_GONE; /* unchanged: the next round is as if nothing happened */
+    case ST_IF: {
+        int out = LV_GONE;
+        for (int i = 0; i < s->as.if_.conds.len; i++) {
+            if (lv_writes_expr(x, s->as.if_.conds.items[i])) x->fail = true;
+            out = lv_join(out, lv_block(x, &s->as.if_.blocks.items[i], st));
+        }
+        out = lv_join(out, s->as.if_.has_else ? lv_block(x, &s->as.if_.else_block, st) : st);
+        return out;
+    }
+    case ST_MATCH: {
+        if (lv_writes_expr(x, s->as.match.subject) || (s->as.match.by_ref && lv_writes(x, s))) {
+            x->fail = true;
+            return st;
+        }
+        int out = st; /* (as if no case ran) */
+        for (int i = 0; i < s->as.match.arms.len; i++) out = lv_join(out, lv_block(x, &s->as.match.arms.items[i].body, st));
+        return out;
+    }
+    case ST_ARENA: return lv_block(x, &s->as.arena.body, st);
+    case ST_UNSAFE: return lv_block(x, &s->as.unsafe.body, st);
+    case ST_WHILE:
+    case ST_FOR:
+    case ST_DEFER:
+        if (lv_writes(x, s)) x->fail = true; /* a change inside an inner loop or a defer: not followed */
+        return st;
+    default:
+        if (s->except) {
+            if (lv_writes(x, s)) {
+                x->fail = true;
+                return st;
+            }
+            return lv_join(st, lv_block(x, &s->except->body, st));
+        }
+        return lv_writes(x, s) ? LV_DIRTY : st;
+    }
+}
+
+static int lv_block(Leave *x, Block *b, int st) {
+    for (int i = 0; i < b->len && !x->fail; i++) st = lv_stmt(x, b->items[i], st);
+    return st;
+}
+
+/* Does every change of the loop's variable in body leave the loop at once? */
+static bool leaves_after_change(Writes w, Local *elem, Block *body) {
+    Leave x = {w, {0}, false};
+    if (elem) vec_push(&x.inner, elem);
+    inner_locals(&x.inner, body);
+    int st = lv_block(&x, body, LV_CLEAN);
+    bool ok = !x.fail && st != LV_DIRTY;
+    vec_free(&x.inner);
+    return ok;
+}
+
 static void own_stmt(Own *o, Stmt *s) {
     switch (s->kind) {
     case ST_IF:
@@ -407,11 +598,15 @@ static void own_stmt(Own *o, Stmt *s) {
         if (s->as.for_.iter_kind == FOR_RANGE || !it || !is_place(it)) break;
         bool self = false;
         Local *r = place_root(it, &self);
-        if (!root_ok(o, r, self)) break;
-        Writes w = {self ? NULL : r, self, false};
+        /* (self in a changing method too: every write to it is in the text) */
+        if (!(self || root_ok(o, r, self))) break;
+        Writes w = {self ? NULL : r, self, false, it};
         w_expr(&w, it);
+        if (w.found) break;
         w_block(&w, &s->as.for_.body);
-        s->as.for_.borrow_iter = !w.found;
+        bool changed = w.found;
+        w.found = false;
+        s->as.for_.borrow_iter = !changed || leaves_after_change(w, s->as.for_.local, &s->as.for_.body);
         break;
     }
     case ST_MATCH: {
@@ -424,7 +619,7 @@ static void own_stmt(Own *o, Stmt *s) {
         bool self = false;
         Local *r = place_root(subj, &self);
         if (!root_ok(o, r, self)) break;
-        Writes w = {self ? NULL : r, self, false};
+        Writes w = {self ? NULL : r, self, false, NULL};
         w_expr(&w, subj);
         for (int i = 0; i < s->as.match.arms.len && !w.found; i++) w_block(&w, &s->as.match.arms.items[i].body);
         if (w.found) break;
@@ -1213,7 +1408,7 @@ static void try_take(Block *b, int i, Local *l, Expr *init) {
         if (!u.count) {
             Exits x = {0, false};
             x_stmt(&x, s);
-            Writes w = {NULL, false, false};
+            Writes w = {NULL, false, false, NULL};
             for (int q = 0; q < keys.len && !w.found; q++) {
                 w.root = keys.items[q];
                 w_stmt(&w, s);

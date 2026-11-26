@@ -16,6 +16,7 @@
 #include "own.h"
 #include "consteval.h"
 
+#include <limits.h>
 #include <math.h>
 #include <string.h>
 
@@ -4486,6 +4487,281 @@ static void check_duplicates(Checker *c) {
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Lost changes: var n = tree.nodes[i]; n.seen = true -- n is a copy   */
+/* (values aren't shared), so if nothing reads n after changing it,    */
+/* the change goes nowhere. Almost always the program meant to change  */
+/* tree.nodes[i]: a warning says so and how to write it back.          */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    Local *l;
+    Stmt *decl;
+    Expr *src;       /* the place it copies */
+    int depth;       /* loops around the declaration */
+    int first_change; /* earliest position from which a read sees a change (INT_MAX: none yet) */
+    int last_read;
+    Expr *change;    /* the first change, for the message */
+} LostVar;
+
+typedef struct {
+    Vec(LostVar) vars;
+    Vec(int) loop_start; /* positions where the loops being walked start */
+    int seq;
+} Lost;
+
+static LostVar *lost_var(Lost *x, Expr *e) {
+    while (e->kind == EX_FIELD || e->kind == EX_INDEX) e = e->kind == EX_FIELD ? e->as.field.object : e->as.index.object;
+    if (e->kind != EX_NAME || e->as.name.ref != REF_LOCAL) return NULL;
+    for (int i = 0; i < x->vars.len; i++)
+        if (x->vars.items[i].l == e->as.name.local) return &x->vars.items[i];
+    return NULL;
+}
+
+static void lost_expr(Lost *x, Expr *e);
+static void lost_block(Lost *x, Block *b);
+
+/* A change of v at the current position: in a loop the declaration isn't
+   in, every read from the loop's start on may see it. */
+static void lost_changed(Lost *x, LostVar *v, Expr *at) {
+    int pos = x->seq;
+    if (x->loop_start.len > v->depth) pos = x->loop_start.items[v->depth];
+    if (pos < v->first_change) v->first_change = pos;
+    while (at->kind == EX_FIELD || at->kind == EX_INDEX) at = at->kind == EX_FIELD ? at->as.field.object : at->as.index.object;
+    if (!v->change) v->change = at; /* (the variable's name, for the message) */
+}
+
+/* p.f[i].g changed: the indexes are read, the variable isn't */
+static void lost_place_parts(Lost *x, Expr *e) {
+    while (e->kind == EX_FIELD || e->kind == EX_INDEX) {
+        if (e->kind == EX_INDEX) lost_expr(x, e->as.index.index);
+        e = e->kind == EX_FIELD ? e->as.field.object : e->as.index.object;
+    }
+    if (e->kind != EX_NAME) lost_expr(x, e);
+}
+
+static void lost_expr(Lost *x, Expr *e) {
+    if (!e) return;
+    x->seq++;
+    switch (e->kind) {
+    case EX_NAME: {
+        LostVar *v = lost_var(x, e);
+        if (v) v->last_read = x->seq;
+        break;
+    }
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++) lost_expr(x, e->as.interp.parts.items[i].expr);
+        break;
+    case EX_UNARY: lost_expr(x, e->as.unary.operand); break;
+    case EX_BINARY:
+        lost_expr(x, e->as.binary.left);
+        lost_expr(x, e->as.binary.right);
+        break;
+    case EX_COND:
+        lost_expr(x, e->as.cond.cond);
+        lost_expr(x, e->as.cond.then);
+        lost_expr(x, e->as.cond.els);
+        break;
+    case EX_CALL: {
+        Expr *recv = e->as.call.receiver;
+        FnDecl *fn = e->as.call.fn;
+        bool changes_recv = recv && ((e->as.call.kind == CALL_BUILTIN && e->as.call.has_var_arg) ||
+                                     (e->as.call.kind == CALL_METHOD && fn && fn->is_mutating));
+        lost_expr(x, e->as.call.callee);
+        for (int i = 0; i < e->as.call.args.len; i++) {
+            Expr *a = e->as.call.args.items[i].value;
+            bool var_arg = fn && e->as.call.kind != CALL_BUILTIN && i < fn->params.len && fn->params.items[i].is_var;
+            LostVar *v = var_arg ? lost_var(x, a) : NULL;
+            if (v) {
+                lost_place_parts(x, a);
+                lost_changed(x, v, a);
+            } else {
+                lost_expr(x, a);
+            }
+        }
+        if (recv) {
+            LostVar *v = changes_recv ? lost_var(x, recv) : NULL;
+            if (v) {
+                lost_place_parts(x, recv);
+                lost_changed(x, v, recv);
+            } else {
+                lost_expr(x, recv);
+            }
+        }
+        break;
+    }
+    case EX_FIELD:
+    case EX_SAFE_FIELD: lost_expr(x, e->as.field.object); break;
+    case EX_INDEX:
+        lost_expr(x, e->as.index.object);
+        lost_expr(x, e->as.index.index);
+        break;
+    case EX_RANGE:
+        lost_expr(x, e->as.range.lo);
+        lost_expr(x, e->as.range.hi);
+        break;
+    case EX_LIST:
+    case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++) lost_expr(x, e->as.list.items.items[i]);
+        break;
+    case EX_DICT:
+        for (int i = 0; i < e->as.dict.keys.len; i++) {
+            lost_expr(x, e->as.dict.keys.items[i]);
+            lost_expr(x, e->as.dict.values.items[i]);
+        }
+        break;
+    case EX_TRY: lost_expr(x, e->as.try_.operand); break;
+    case EX_BOX: lost_expr(x, e->as.box.operand); break;
+    case EX_SPAWN: lost_expr(x, e->as.spawn.call); break;
+    case EX_COMP:
+        if (e->as.comp.loop) lost_block(x, e->as.comp.loop);
+        break;
+    case EX_LAMBDA: /* a lambda reads what it captures */
+        for (int i = 0; i < e->as.lambda.captures.len; i++)
+            for (int k = 0; k < x->vars.len; k++)
+                if (x->vars.items[k].l == e->as.lambda.captures.items[i]) x->vars.items[k].last_read = INT_MAX;
+        break;
+    default: break;
+    }
+}
+
+/* var x = <a part of another variable>: p.f, xs[i], d[k], a field of self */
+static bool copies_a_part(Expr *e) {
+    if (e->kind == EX_NAME) return e->as.name.ref == REF_FIELD;
+    if (e->kind != EX_FIELD && e->kind != EX_INDEX) return false;
+    Type *t = e->kind == EX_FIELD ? e->as.field.object->type : e->as.index.object->type;
+    if (!t || !(t->kind == TY_STRUCT || t->kind == TY_LIST || t->kind == TY_DICT)) return false;
+    while (e->kind == EX_FIELD || e->kind == EX_INDEX) e = e->kind == EX_FIELD ? e->as.field.object : e->as.index.object;
+    return e->kind == EX_NAME && (e->as.name.ref == REF_LOCAL || e->as.name.ref == REF_SELF || e->as.name.ref == REF_FIELD);
+}
+
+static void lost_stmt(Lost *x, Stmt *s) {
+    x->seq++;
+    switch (s->kind) {
+    case ST_EXPR: lost_expr(x, s->as.expr.expr); break;
+    case ST_LET: {
+        lost_expr(x, s->as.let.init);
+        Local *l = s->as.let.local;
+        if (l && l->is_var && s->as.let.init && type_is_managed(l->type) && copies_a_part(s->as.let.init)) {
+            LostVar v = {l, s, s->as.let.init, x->loop_start.len, INT_MAX, -1, NULL};
+            vec_push(&x->vars, v);
+        }
+        break;
+    }
+    case ST_ASSIGN: {
+        Expr *t = s->as.assign.target;
+        LostVar *v = (t->kind == EX_FIELD || t->kind == EX_INDEX) ? lost_var(x, t) : NULL;
+        lost_expr(x, s->as.assign.value);
+        if (v) {
+            lost_place_parts(x, t);
+            lost_changed(x, v, t);
+        } else if (t->kind != EX_NAME) {
+            lost_expr(x, t);
+        }
+        break;
+    }
+    case ST_IF:
+        for (int i = 0; i < s->as.if_.conds.len; i++) {
+            lost_expr(x, s->as.if_.conds.items[i]);
+            lost_block(x, &s->as.if_.blocks.items[i]);
+        }
+        if (s->as.if_.has_else) lost_block(x, &s->as.if_.else_block);
+        break;
+    case ST_WHILE:
+        vec_push(&x->loop_start, x->seq);
+        lost_expr(x, s->as.while_.cond);
+        lost_block(x, &s->as.while_.body);
+        x->loop_start.len--;
+        break;
+    case ST_FOR:
+        lost_expr(x, s->as.for_.iter);
+        lost_expr(x, s->as.for_.lo);
+        lost_expr(x, s->as.for_.hi);
+        lost_expr(x, s->as.for_.step);
+        vec_push(&x->loop_start, x->seq);
+        lost_block(x, &s->as.for_.body);
+        x->loop_start.len--;
+        break;
+    case ST_RETURN: lost_expr(x, s->as.ret.value); break;
+    case ST_MATCH: {
+        LostVar *v = s->as.match.by_ref ? lost_var(x, s->as.match.subject) : NULL;
+        if (v) { /* var names change it */
+            lost_place_parts(x, s->as.match.subject);
+            lost_changed(x, v, s->as.match.subject);
+        } else {
+            lost_expr(x, s->as.match.subject);
+        }
+        for (int i = 0; i < s->as.match.arms.len; i++) lost_block(x, &s->as.match.arms.items[i].body);
+        break;
+    }
+    case ST_RAISE: lost_expr(x, s->as.raise.value); break;
+    case ST_COMP_PUSH:
+        lost_expr(x, s->as.push.key);
+        lost_expr(x, s->as.push.value);
+        break;
+    case ST_UNPACK: lost_expr(x, s->as.unpack.value); break;
+    case ST_DEFER: { /* runs at the end: everything it reads, it reads last */
+        int before = x->seq;
+        lost_block(x, &s->as.defer.body);
+        for (int i = 0; i < x->vars.len; i++)
+            if (x->vars.items[i].last_read > before) x->vars.items[i].last_read = INT_MAX;
+        break;
+    }
+    case ST_ARENA: lost_block(x, &s->as.arena.body); break;
+    case ST_UNSAFE: lost_block(x, &s->as.unsafe.body); break;
+    default: break;
+    }
+    if (s->except) lost_block(x, &s->except->body);
+}
+
+static void lost_block(Lost *x, Block *b) {
+    for (int i = 0; i < b->len; i++) lost_stmt(x, b->items[i]);
+}
+
+/* The place as written: tree.nodes[i], self.items["a"] ("..." for anything
+   longer than a name or a literal inside brackets). */
+static void place_text(StrBuf *sb, Expr *e) {
+    switch (e->kind) {
+    case EX_NAME: sb_printf(sb, "%s", e->as.name.name); break;
+    case EX_FIELD:
+        place_text(sb, e->as.field.object);
+        sb_printf(sb, ".%s", e->as.field.name);
+        break;
+    case EX_INDEX: {
+        place_text(sb, e->as.index.object);
+        Expr *i = e->as.index.index;
+        if (i->kind == EX_NAME) sb_printf(sb, "[%s]", i->as.name.name);
+        else if (i->kind == EX_INT) sb_printf(sb, "[%lld]", (long long)i->as.int_lit.value);
+        else if (i->kind == EX_STRING) sb_printf(sb, "[\"%.*s\"]", i->as.str.len, i->as.str.bytes);
+        else sb_printf(sb, "[...]");
+        break;
+    }
+    default: sb_printf(sb, "..."); break;
+    }
+}
+
+static void lost_fn(Checker *c, FnDecl *fn) {
+    if (!fn || fn->is_extern || fn->is_generic) return;
+    Lost x = {0};
+    lost_block(&x, &fn->body);
+    for (int i = 0; i < x.vars.len; i++) {
+        LostVar *v = &x.vars.items[i];
+        if (!v->change || v->last_read >= v->first_change) continue;
+        StrBuf sb = {0};
+        place_text(&sb, v->src);
+        enter_module(c, fn->mod);
+        diag_warning(c->diags, v->change->line, v->change->col,
+                     "this changes '%s', a copy of %s, and nothing uses '%s' afterwards: the change is lost",
+                     v->l->name, sb.data, v->l->name);
+        diag_note(c->diags, v->decl->line, v->decl->col,
+                  "values are copied, not shared; to change %s, write it back when done: %s = %s",
+                  sb.data, sb.data, v->l->name);
+        sb_free(&sb);
+    }
+    vec_free(&x.vars);
+    vec_free(&x.loop_start);
+}
+
 bool check_module(Module *m, Arena *arena, Diags *diags) {
     c_module = m;
     Checker C = {0};
@@ -4694,6 +4970,13 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     vec_free(&c->loopvars);
     vec_free(&c->deferred);
     vec_free(&c->regions);
+    /* lost changes to copies (warnings) */
+    if (diags->errors == 0) {
+        for (int i = 0; i < m->structs.len; i++)
+            for (int k = 0; k < m->structs.items[i]->methods.len; k++) lost_fn(c, m->structs.items[i]->methods.items[k]);
+        for (int i = 0; i < m->fns.len; i++) lost_fn(c, m->fns.items[i]);
+        if (m->main && m->main->is_script) lost_fn(c, m->main);
+    }
     /* 7. constants: computed now, at compile time */
     if (diags->errors == 0) eval_consts(m, arena, diags);
     return diags->errors == 0;

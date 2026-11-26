@@ -204,13 +204,14 @@ const char *intern_cstr(const char *s) { return intern(s, strlen(s)); }
 /* Diagnostics                                                         */
 /* ------------------------------------------------------------------ */
 
-static void diag_add(Diags *d, bool note, int line, int col, const char *fmt, va_list ap) {
+static void diag_add(Diags *d, bool note, bool warning, int line, int col, const char *fmt, va_list ap) {
     StrBuf sb = {0};
     sb_vprintf(&sb, fmt, ap);
     Diagnostic dg = {0};
     dg.line = line;
     dg.col = col;
     dg.is_note = note;
+    dg.is_warning = warning;
     dg.seq = d->items.len;
     dg.msg = sb.data ? sb.data : xstrdup("");
     dg.src = d->src;
@@ -222,20 +223,28 @@ static void diag_add(Diags *d, bool note, int line, int col, const char *fmt, va
         dg.sort_col = col;
     }
     vec_push(&d->items, dg);
-    if (!note) d->errors++;
+    if (warning) d->warnings++;
+    else if (!note) d->errors++;
 }
 
 void diag_error(Diags *d, int line, int col, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    diag_add(d, false, line, col, fmt, ap);
+    diag_add(d, false, false, line, col, fmt, ap);
     va_end(ap);
 }
 
 void diag_note(Diags *d, int line, int col, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    diag_add(d, true, line, col, fmt, ap);
+    diag_add(d, true, false, line, col, fmt, ap);
+    va_end(ap);
+}
+
+void diag_warning(Diags *d, int line, int col, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    diag_add(d, false, true, line, col, fmt, ap);
     va_end(ap);
 }
 
@@ -268,13 +277,13 @@ void diags_print(Diags *d, FILE *out) {
     int shown = 0;
     for (int i = 0; i < d->items.len; i++) {
         Diagnostic *dg = &d->items.items[i];
-        if (!dg->is_note && ++shown > 50) {
+        if (!dg->is_note && !dg->is_warning && ++shown > 50) {
             fprintf(out, "... stopping after 50 errors\n");
             break;
         }
         const Source *src = dg->src ? dg->src : d->src;
         const char *path = src && src->path ? src->path : "<input>";
-        fprintf(out, "%s:%d:%d: %s: %s\n", path, dg->line, dg->col, dg->is_note ? "note" : "error", dg->msg);
+        fprintf(out, "%s:%d:%d: %s: %s\n", path, dg->line, dg->col, dg->is_note ? "note" : dg->is_warning ? "warning" : "error", dg->msg);
         if (dg->line > 0) print_source_line(src, dg->line, dg->col, out);
     }
     if (d->errors)
@@ -285,6 +294,7 @@ void diags_free(Diags *d) {
     for (int i = 0; i < d->items.len; i++) free(d->items.items[i].msg);
     vec_free(&d->items);
     d->errors = 0;
+    d->warnings = 0;
 }
 
 /* ------------------------------------------------------------------ */

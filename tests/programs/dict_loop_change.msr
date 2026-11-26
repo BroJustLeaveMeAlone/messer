@@ -1,0 +1,92 @@
+# A loop that changes what it loops over and then leaves at once never sees
+# the change, so it reads the dict in place (no copy); one that goes on
+# looping still sees the dict as it was when the loop started.
+
+struct Cache:
+    cap: int
+    data: dict[txt, int] = {}
+    evicted: list[txt] = []
+
+    fn put(k: txt, v: int):
+        if len(data) >= cap and not (k in data):
+            for old in data:          # the oldest key
+                evicted.append(old)
+                data.remove(old)
+                break
+        data[k] = v
+
+    fn oldest() -> txt?:
+        for k in data:
+            return k
+        return none
+
+fn drop_first_odd(var d: dict[int, int]) -> int:
+    for k in d:
+        if k % 2 == 1:
+            d.remove(k)
+            return k
+    return -1
+
+fn main():
+    var c = Cache(3)
+    for w in ["a", "b", "c", "d", "b", "e", "f"]:
+        c.put(w, len(w))
+    print(c.data, c.evicted, c.oldest())
+
+    # evict the first entry many times (the front fills with removed entries)
+    var d: dict[int, int] = {}
+    for i in 0..100:
+        d[i] = i
+    for i in 100..20000:
+        for k in d:
+            d.remove(k)
+            break
+        d[i] = i
+    print(len(d), d.keys()[0], d.keys()[99])
+
+    var e = {1: 10, 2: 20, 3: 30, 4: 40}
+    print(drop_first_odd(e), drop_first_odd(e), drop_first_odd(e), e)
+
+    # going on after a change: the loop sees the dict as it was
+    var f = {"x": 1, "y": 2, "z": 3}
+    var seen: list[txt] = []
+    for k in f:
+        seen.append(k)
+        f.remove(k)
+        f["{k}{k}"] = 0
+    print(seen, f)
+
+    # reading the element after the change: still correct
+    var g = {"p": 1, "q": 2}
+    for k in g:
+        g.remove(k)
+        print("removed", k)
+        break
+    print(g)
+
+    # continue after a change: goes round again, so it loops over a copy
+    var h = {1: 1, 2: 2, 3: 3}
+    var n = 0
+    for k in h:
+        if k == 1:
+            h.remove(2)
+            continue
+        n += k
+    print(n, h)
+
+    # replacing the whole dict, then leaving
+    var r = {"a": 1, "b": 2}
+    for k in r:
+        if k == "a":
+            r = {"z": 26}
+            break
+    print(r)
+
+# expect: {"d": 1, "e": 1, "f": 1} ["a", "b", "c"] d
+# expect: 100 19900 19999
+# expect: 1 3 -1 {2: 20, 4: 40}
+# expect: ["x", "y", "z"] {"xx": 0, "yy": 0, "zz": 0}
+# expect: removed p
+# expect: {"q": 2}
+# expect: 5 {1: 1, 3: 3}
+# expect: {"z": 26}

@@ -115,6 +115,7 @@ static char *compile_to_c(const char *path, const CompileOpts *o) {
     if (m.modules.len == 0) {
         fprintf(o->diag_out, "messer: cannot read '%s'\n", path);
     } else if (loaded && check_module(&m, &arena, &diags)) {
+        if (diags.warnings) diags_print(&diags, o->diag_out);
         if (o->native) {
             NativeOptions no = {!o->release, base_name(path)};
             char *why = NULL;
@@ -251,7 +252,7 @@ static int cmd_parse(const char *path, bool check_only) {
     } else {
         ast_dump(&m, stdout);
     }
-    if (!ok) diags_print(&diags, stderr);
+    if (!ok || diags.warnings) diags_print(&diags, stderr);
     diags_free(&diags);
     arena_free(&arena);
     return ok ? 0 : 1;
@@ -329,6 +330,7 @@ done:
 /*                                                                     */
 /*   # expect: <line>          expected line of output, in order       */
 /*   # expect-error: <text>    compiling must fail with this message   */
+/*   # expect-warning: <text>  compiling must warn with this message    */
 /*   # expect-panic: <text>    the program must panic with this message */
 /* ------------------------------------------------------------------ */
 
@@ -337,6 +339,7 @@ typedef Vec(char *) StrList;
 typedef struct {
     StrBuf out;
     StrList errors;
+    StrList warnings;
     StrList panics;
     StrList stderr_has;
     StrList explain_has; /* # expect-explain: lines the --explain report must contain */
@@ -372,6 +375,8 @@ static void read_expectations(const char *text, Expectations *ex) {
                 sb_putc(&ex->out, '\n');
             } else if (rest >= 14 && strncmp(hash, "expect-error: ", 14) == 0) {
                 vec_push(&ex->errors, copy_n(hash + 14, rest - 14));
+            } else if (rest >= 16 && strncmp(hash, "expect-warning: ", 16) == 0) {
+                vec_push(&ex->warnings, copy_n(hash + 16, rest - 16));
             } else if (rest >= 14 && strncmp(hash, "expect-panic: ", 14) == 0) {
                 vec_push(&ex->panics, copy_n(hash + 14, rest - 14));
             } else if (rest >= 15 && strncmp(hash, "expect-stderr: ", 15) == 0) {
@@ -434,6 +439,7 @@ static char *run_one_test(const char *path, char **got_out, char **want_out, boo
         sb_free(&ex.out);
         vec_free(&ex.explain_has);
         vec_free(&ex.errors);
+        vec_free(&ex.warnings);
         vec_free(&ex.panics);
         vec_free(&ex.stderr_has);
         return NULL;
@@ -455,7 +461,14 @@ static char *run_one_test(const char *path, char **got_out, char **want_out, boo
     remove(diag_path);
     free(diag_path);
 
-    if (not_yet && !ex.errors.len) {
+    for (int i = 0; i < ex.warnings.len && !fail; i++)
+        if (!strstr(diag, ex.warnings.items[i])) {
+            fail = fmt_msg("missing warning: %s", ex.warnings.items[i]);
+            *got_out = xstrdup(diag);
+        }
+    if (fail) {
+        /* the warnings were wrong */
+    } else if (not_yet && !ex.errors.len) {
         *skipped = true;
     } else if (ex.errors.len) {
         if (c) {
@@ -530,6 +543,8 @@ static char *run_one_test(const char *path, char **got_out, char **want_out, boo
     free(diag);
     sb_free(&ex.out);
     for (int i = 0; i < ex.errors.len; i++) free(ex.errors.items[i]);
+    for (int i = 0; i < ex.warnings.len; i++) free(ex.warnings.items[i]);
+    vec_free(&ex.warnings);
     for (int i = 0; i < ex.panics.len; i++) free(ex.panics.items[i]);
     for (int i = 0; i < ex.stderr_has.len; i++) free(ex.stderr_has.items[i]);
     for (int i = 0; i < ex.explain_has.len; i++) free(ex.explain_has.items[i]);

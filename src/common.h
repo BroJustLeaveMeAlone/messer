@@ -84,6 +84,7 @@ typedef struct {
     int sort_line, sort_col; /* notes sort with the error they belong to */
     int seq;
     bool is_note;
+    bool is_warning; /* compiling goes on */
     char *msg;
     const Source *src; /* the file it's in */
 } Diagnostic;
@@ -92,10 +93,12 @@ typedef struct {
     const Source *src; /* the file new diagnostics belong to */
     Vec(Diagnostic) items;
     int errors;
+    int warnings;
 } Diags;
 
 void diag_error(Diags *d, int line, int col, const char *fmt, ...);
 void diag_note(Diags *d, int line, int col, const char *fmt, ...); /* attaches to the last error */
+void diag_warning(Diags *d, int line, int col, const char *fmt, ...); /* reported, but the program still compiles */
 void diags_print(Diags *d, FILE *out);
 void diags_free(Diags *d);
 

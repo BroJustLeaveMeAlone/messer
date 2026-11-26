@@ -784,7 +784,8 @@ struct ND {
     int64_t rc, len; /* same places as a list's, so len() is the same code */
     int64_t n, cap, icap, last, strong, kk, vk, ksz, vsz, esz;
     uint64_t *index;
-    int64_t pad[3]; /* the entries start 128 bytes in */
+    int64_t first; /* no live entry before this one (removing from the front is common) */
+    int64_t pad[2]; /* the entries start 128 bytes in */
     _Alignas(8) char e[];
 };
 #define ND_E(b, i) ((b)->e + (i) * (b)->esz)
@@ -814,7 +815,7 @@ static ND *nd_alloc(int64_t kk, int64_t vk, int64_t cap) {
     while (icap < cap * 2) icap *= 2;
     ND *b = msr_alloc(sizeof(ND) + (size_t)(cap * esz) + (size_t)icap * sizeof(uint64_t));
     b->rc = 1;
-    b->len = b->n = 0;
+    b->len = b->n = b->first = 0;
     b->cap = cap;
     b->last = -1;
     b->strong = 0;
@@ -959,6 +960,7 @@ static void nd_rebuild(ND *b) {
             j++;
         }
     b->n = j;
+    b->first = 0;
     b->last = -1;
     int64_t icap = 8;
     while (icap < b->cap * 2) icap *= 2;
@@ -1164,6 +1166,8 @@ int64_t msrn_dict_remove(ND **d, const void *k) {
     ev_release(b->kk, ND_KEY(b, x));
     ev_release(b->vk, ND_VAL(b, x));
     ND_HASH(b, x) = 0;
+    if (x == b->first)
+        while (b->first < b->n && !ND_ALIVE(b, b->first)) b->first++;
     b->len--;
     return 1;
 }
@@ -1235,6 +1239,7 @@ void msrn_tuple_list(NL **out, int64_t which, void *x, void *y, const SDesc *t) 
 /* for k in d: the next live entry at or after pos (-1: done); *key = its key */
 int64_t msrn_dict_next(ND **d, int64_t pos, void **key) {
     ND *b = *d;
+    if (b && pos < b->first) pos = b->first;
     for (; b && pos < b->n; pos++)
         if (ND_ALIVE(b, pos)) {
             *key = ND_KEY(b, pos);

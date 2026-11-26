@@ -5,6 +5,19 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Memory gaps found by testing (decisions 155-156):
+  - `for k in d: d.remove(k); break` (evicting a cache's oldest entry) no
+    longer copies the dict: a loop that leaves right after changing what it
+    loops over reads it in place. Dicts remember their first live entry, so
+    looping from the front doesn't rescan removed ones, and natively a
+    loop's own reference ends with the loop (a `remove` just after it used
+    to copy). 1 M evictions: 3.6 s -> 0.32 s (C), 14 s -> 0.48 s (native);
+    an LRU cache class: 9.0 s -> 0.56 s natively.
+  - The compiler's first warning: changing a copy that is never used again
+    (`var n = tree.nodes[i]; n.seen = true`) says the change is lost and
+    shows how to write it back. Tests can check warnings with
+    `# expect-warning:`. New tests `dict_loop_change.msr`,
+    `warn_lost_change.msr`.
 - Recursive types (decision 154): a struct can hold an optional of itself
   (`left: Node?`), and an enum's variant can hold the enum (`Add(a: Expr,
   b: Expr)`). The compiler stores such a field in a counted box of its own

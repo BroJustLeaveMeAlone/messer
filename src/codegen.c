@@ -1483,7 +1483,7 @@ static CVal gen_builtin(Gen *g, Expr *e) {
         const char *r = new_tmp(g), *i = new_tmp(g), *t = new_tmp(g);
         emit(g, "%s %s = {NULL};", L, r);
         if (b == BI_ITEMS) {
-            emit(g, "for (int64_t %s = 0; %s.b && %s < %s.b->n; %s++) {", i, xs.code, i, xs.code, i);
+            emit(g, "for (int64_t %s = %s.b ? %s.b->first : 0; %s.b && %s < %s.b->n; %s++) {", i, xs.code, xs.code, xs.code, i, xs.code, i);
             g->indent++;
             emit(g, "if (!%s.b->e[%s].alive) continue;", xs.code, i);
             emit(g, "%s %s = { %s.b->e[%s].key, %s.b->e[%s].val };", T, t, xs.code, i, xs.code, i);
@@ -2853,7 +2853,7 @@ static void gen_for_each(Gen *g, Stmt *s) {
     if (owns) add_local(g, snap, it->type);
     const char *var = local_name(g, l);
     if (s->as.for_.iter_kind == FOR_DICT) { /* keys, in insertion order */
-        emit(g, "for (int64_t %s = 0; %s < (%s.b ? %s.b->n : 0); %s++) {", i, i, snap, snap, i);
+        emit(g, "for (int64_t %s = %s.b ? %s.b->first : 0; %s < (%s.b ? %s.b->n : 0); %s++) {", i, snap, snap, i, snap, snap, i);
         g->indent++;
         emit(g, "if (!%s.b->e[%s].alive) continue;", snap, i);
         emit(g, "%s %s = %s.b->e[%s].key;", ctype(g, l->type), var, snap, i);
@@ -4718,7 +4718,7 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     /* one allocation: the entries, then the index right after them (a dict
        that grows gets an index of its own, see __set) */
     emit(g, "    d.b = msr_alloc(sizeof(%s_buf) + (size_t)cap * sizeof(%s_ent) + (size_t)icap * sizeof(uint64_t));", D, D);
-    emit(g, "    d.b->rc = 1; d.b->len = 0; d.b->n = 0; d.b->cap = cap; d.b->icap = icap; d.b->last = -1; d.b->strong = 0;");
+    emit(g, "    d.b->rc = 1; d.b->len = 0; d.b->n = 0; d.b->first = 0; d.b->cap = cap; d.b->icap = icap; d.b->last = -1; d.b->strong = 0;");
     emit(g, "    d.b->index = %s__inl(d.b);", D);
     emit(g, "    memset(d.b->index, 0, (size_t)d.b->icap * sizeof(uint64_t));");
     emit(g, "    MSR_LIVE(1);");
@@ -4781,6 +4781,7 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit(g, "    for (int64_t i = 0; i < b->n; i++)");
     emit(g, "        if (b->e[i].alive) b->e[j++] = b->e[i];");
     emit(g, "    b->n = j;");
+    emit(g, "    b->first = 0;");
     emit(g, "    b->last = -1;");
     emit(g, "    int64_t icap = 8;");
     emit(g, "    while (icap < b->cap * 2) icap *= 2;");
@@ -4895,6 +4896,8 @@ static void emit_dict_helpers(Gen *g, Type *dt) {
     emit_release(g, kt, "d->b->e[x].key");
     emit_release(g, vt, "d->b->e[x].val");
     emit(g, "d->b->e[x].alive = false;");
+    emit(g, "if (x == d->b->first) /* the next round of for k in d starts at the first live entry */");
+    emit(g, "    while (d->b->first < d->b->n && !d->b->e[d->b->first].alive) d->b->first++;");
     emit(g, "d->b->len--;");
     emit(g, "return true;");
     g->indent--;
@@ -5295,7 +5298,7 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
         Type *dt = dict_type_at(i);
         const char *D = ctype(g, dt);
         emit(g, "typedef struct { %s key; %s val; uint64_t hash; bool alive; } %s_ent;", ctype(g, dt->key), ctype(g, dt->elem), D);
-        emit(g, "struct %s_buf { int64_t rc, len, n, cap, icap, last, strong; uint64_t *index; %s_ent e[]; };", D, D); /* last: entry of the latest lookup */
+        emit(g, "struct %s_buf { int64_t rc, len, n, first, cap, icap, last, strong; uint64_t *index; %s_ent e[]; };", D, D); /* last: entry of the latest lookup */
     }
     emit(g, "");
 

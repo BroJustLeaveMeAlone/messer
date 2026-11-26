@@ -1,0 +1,47 @@
+# var x = <part of another variable> makes a copy; changing the copy and
+# never using it again loses the change. The compiler warns (and still
+# compiles); copies that are used, or written back, are fine.
+
+struct Node:
+    name: txt
+    seen: bool = false
+    tags: list[txt] = []
+
+struct Tree:
+    nodes: list[Node]
+    by_name: dict[txt, list[int]] = {}
+
+    fn mark(i: int):
+        var n = nodes[i]
+        n.seen = true             # lost: nodes[i] isn't changed
+
+fn main():
+    var t = Tree([Node("a"), Node("b")])
+    var first = t.nodes[0]
+    first.tags.append("x")        # lost
+    var groups = t.by_name.get("a") ?? []
+    groups.append(1)              # not a part: no warning (just a new list)
+
+    var second = t.nodes[1]
+    second.seen = true
+    t.nodes[1] = second           # written back: fine
+
+    var third = t.nodes[0]
+    third.name = "c"
+    print(third.name)             # used: fine
+
+    for i in 0..2:
+        var n = t.nodes[i]
+        print(n.seen)             # read before the change, but the next round...
+        n.seen = true             # ...doesn't see it either (each round copies again): lost
+
+    t.mark(0)
+    print(t.nodes[0].seen, t.nodes[1].seen, t.nodes[0].tags)
+
+# expect-warning: this changes 'n', a copy of nodes[i], and nothing uses 'n' afterwards: the change is lost
+# expect-warning: this changes 'first', a copy of t.nodes[0], and nothing uses 'first' afterwards
+# expect-warning: write it back when done: t.nodes[0] = first
+# expect: c
+# expect: false
+# expect: true
+# expect: false true []

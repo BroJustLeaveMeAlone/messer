@@ -6424,6 +6424,16 @@ static void gen_loop_body(N *g, Stmt *loop, Block *b, int brk, int cont) {
     }
 }
 
+/* The loop's own reference ends with the loop, not with the block around
+   it: d.remove(k) just after `for k in d: ... break` then changes d in place
+   instead of copying it (the release at the block's end finds nothing). */
+static void end_snapshot(N *g, Home *h) {
+    if (h->ptr || !mk_rc(h->mk)) return;
+    home_addr(g, h, "rcx");
+    call_release(g, h->mk);
+    for (int k = 0; k < mk_size(h->mk); k += 8) emit(g, "mov qword [rbp-%d], 0", h->off - k);
+}
+
 /* for c in s: the loop keeps its own reference to s; each round the runtime
    moves c to the next character (a view sharing s's buffer). */
 static void gen_for_txt(N *g, Stmt *s) {
@@ -6449,6 +6459,7 @@ static void gen_for_txt(N *g, Stmt *s) {
     gen_loop_body(g, s, &s->as.for_.body, end, cond);
     emit(g, "jmp L%d", cond);
     put_label(g, end);
+    end_snapshot(g, it);
 }
 
 /* for x in xs / for k in d: over a snapshot (the loop's own reference), so
@@ -6523,6 +6534,7 @@ static void gen_for_list(N *g, Stmt *s) {
     emit(g, "add %s, 1", home_op(g, ix));
     emit(g, "jmp L%d", cond);
     put_label(g, end);
+    end_snapshot(g, snap);
 }
 
 /* ------------------------------------------------------------------ */

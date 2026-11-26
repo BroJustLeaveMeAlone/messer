@@ -113,6 +113,18 @@ Runs in passes over the whole program:
 6. **Mutation:** methods that assign to `self` are mutating; a fixpoint spreads this
    through method calls; then calls on immutable values and interface conversions
    of mutating structs are reported.
+7. **Lost changes** (warnings, `lost_fn`): a `var x` declared as a copy of a
+   part of another variable (`copies_a_part`: `p.f`, `xs[i]`, `d[k]`, a field
+   of self; managed types only) that is changed in place (a field or element
+   assigned, a changing method or builtin called on it, passed as a `var`
+   argument, matched with `var` names) and never read after the first change
+   gets `warning: this changes 'x', a copy of P...` plus a note showing
+   `P = x`. Reads and changes are numbered in source order; a change inside a
+   loop the declaration is outside of counts from the loop's start, so a read
+   earlier in the loop sees it. A lambda capturing x or a `defer` reading it
+   counts as a read. `diag_warning` (common.c) adds a diagnostic that isn't
+   an error; the driver prints warnings even when compiling succeeds, and
+   `# expect-warning:` checks them in tests.
 
 **Key ideas**
 
@@ -439,7 +451,16 @@ or an argument is rooted at y; `self` in a method that changes it).
    next statement overwrites; `q = p` at p's last use stays a move, which is
    free). A borrowed x is never moved; storing it retains.
 3. **Loops without a snapshot**: `for x in place` gets `borrow_iter` when the
-   body never writes the place's variable.
+   body never writes the place's variable, or when every write leaves the loop
+   at once (`leaves_after_change`: paths are walked as unchanged / changed /
+   gone; after a change only `break`, `return` or `raise` may follow, with no
+   read of the element or of a managed variable declared in the body, since
+   those may point into what changed; `continue`, the end of the body, or a
+   change inside an inner loop or `defer` keeps the snapshot). For loops,
+   `Writes.place` narrows writes to the looped-over place: `self.evicted`
+   doesn't touch `self.data` (`disjoint`: they part at a field step; two
+   index steps may be the same element). Self in a changing method qualifies
+   too (every write to it is in the text).
 4. **Kept parameters** (`own_module`, once per program): a parameter of a
    plain function (not a lambda, a generic template, or a method whose name
    an interface declares, since a vtable call can't pass owned:
@@ -1047,7 +1068,12 @@ slot).
   so it isn't computed twice), and `nd_put` handles the rest. Dict literals compute each key, then its
   value. Dict comprehensions put into the checker's hidden local.
 - `for k in d` loops over a snapshot; `msrn_dict_next` skips removed entries
-  and hands back the key's address.
+  and hands back the key's address. It starts at `ND.first`: no live entry
+  is before it (removing the entry at `first` moves it on; `nd_rebuild` resets
+  it), so evicting the oldest entry again and again doesn't rescan the removed
+  ones. The C backend's dicts keep the same `first`. The loop's own reference
+  ends with the loop (`end_snapshot`), not with the block around it, so
+  `d.remove(k)` just after the loop doesn't copy the dict.
 - `d.get(k) ?? x` is compiled as one lookup (`msrn_dict_find`, NULL when
   missing) and `x` only when needed; `d.get(k)` alone fills an optional.
 - **Lean text lookups** (decision 150): `msrn_dict_find`, `msrn_dict_contains`,
