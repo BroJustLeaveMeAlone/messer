@@ -5,6 +5,11 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native: a repeated value inside a bigger repeated value is now shared in
+  every copy (it was only in the first two), so unrolled neighbor sums like
+  `g[((r + dr) % w) * w + (c + dc) % w]` compute 6 modulos instead of 15:
+  a 400x400 grid sum 139 -> 96 ms (nested lists 167 -> 110 ms, on par
+  with C).
 - Native `text.split` is 1.25x faster (2x slower than C -> 1.56x): the
   library's arguments are lent in place, its byte-length and view helpers
   are inlined, one-byte separators are searched without a compare call

@@ -1,0 +1,23 @@
+# A value written several times in one body is computed once (native), also
+# when it sits inside a bigger value that is shared too: every copy after
+# the first must still find it, with negative numbers wrapping like Python.
+
+fn around(g: list[int], w: int, r: int, c: int) -> int:
+    var n = 0
+    for dr in -1..2:
+        for dc in -1..2:
+            n += g[((r + dr) % w) * w + (c + dc) % w]
+    return n
+
+fn main():
+    w = 5
+    g = [i for i in 0..w * w]
+    print(around(g, w, 0, 0), around(g, w, 2, 2), around(g, w, 4, 4))
+    var t = 0
+    for r in 0..w:
+        for c in 0..w:
+            t += around(g, w, r, c)
+    print(t)
+
+# expect: 90 108 126
+# expect: 2700

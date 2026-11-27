@@ -366,8 +366,7 @@ static Local *pick_local(Pick *p, Expr *e) {
         if (same_expr(p->out->items[i].expr, e)) return p->out->items[i].l;
     Expr *copy = arena_new(p->h->arena, Expr);
     *copy = *e;
-    Hoisted hd = {copy, new_hidden(p->h, copy)};
-    vec_push(p->out, hd);
+    Hoisted hd = {copy, new_hidden(p->h, copy)};    vec_push(p->out, hd);
     return hd.l;
 }
 
@@ -693,9 +692,16 @@ static void share_body(H *h, Block *body) {
         if (e) count_expr(&seen, &twice, e);
     }
     /* only values nothing in the body changes (else a later copy differs) */
+    /* Copies: picking turns the body's own node into a name in place, and a
+       candidate that is that node would stop matching the later copies (its
+       children are never changed: a picked value is replaced whole). */
     int n = 0;
     for (int i = 0; i < twice.len; i++)
-        if (invariant(&w, twice.items[i])) twice.items[n++] = twice.items[i];
+        if (invariant(&w, twice.items[i])) {
+            Expr *c = arena_new(h->arena, Expr);
+            *c = *twice.items[i];
+            twice.items[n++] = c;
+        }
     twice.len = n;
     if (twice.len) {
         HoistVec out = {0};
