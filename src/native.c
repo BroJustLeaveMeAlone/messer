@@ -2808,6 +2808,7 @@ static void place_read_addr(N *g, Expr *e);
 
 static void read_place_addr(N *g, Expr *place);
 static bool read_place_ok(N *g, Expr *e, int depth);
+static bool lend_ok(N *g, Expr *e);
 static bool has_call(Expr *e);
 
 /* A place nothing in a call can change or free (the C backend's fixed_name):
@@ -2883,7 +2884,7 @@ static int pass_args(N *g, Expr **args, Type **types, const bool *var, int n, co
             continue;
         }
         if (mkind(types[i]) && (borrow || fixed_place(g, args[i])) && !(sink && sink[i]) && args[i]->kind != EX_NAME && args[i]->type == types[i] &&
-            read_place_ok(g, args[i], 0)) { /* xs[i], p.f: passed where it is (the callee only reads it), as C does */
+            lend_ok(g, args[i])) { /* xs[i], p.f: passed where it is (the callee only reads it), as C does */
             read_place_addr(g, args[i]);
             int t = push_tmp(g);
             pushed++;
@@ -4618,6 +4619,18 @@ static bool read_place_ok(N *g, Expr *e, int depth) {
     }
 }
 
+/* A place lent to a call (the callee only reads it): read_place_ok's, or a
+   boxed field of one, lent from inside its box (read_walk: box + 24, or
+   RBZ's zeros for none). Nothing in the call can replace the box: callers
+   lend only fixed places or under borrow_args. */
+static bool lend_ok(N *g, Expr *e) {
+    if (e->kind == EX_FIELD && field_boxed(e)) {
+        int mk = mkind(e->type);
+        return mk && read_place_ok(g, e->as.field.object, 0);
+    }
+    return read_place_ok(g, e, 0);
+}
+
 /* The indices and keys of a place read in place, innermost first. */
 static void read_indices(N *g, Expr *t, Indices *ix) {
     if (t->kind == EX_NAME) return;
@@ -4650,6 +4663,18 @@ static void read_walk(N *g, Expr *t, Indices *ix) {
         read_walk(g, o, ix);
         int d = field_off(o->type, t->kind == EX_FIELD ? t->as.field.field : (int)t->as.index.index->as.int_lit.value);
         if (d) emit(g, "add rax, %d", d);
+        if (t->kind == EX_FIELD && field_boxed(t)) { /* lent from inside its box (lend_ok) */
+            int size = mk_size(mkind(t->type)), z = new_label(g), done = new_label(g);
+            if (size > rbz_size) rbz_size = size;
+            emit(g, "mov rax, qword [rax]");
+            emit(g, "test rax, rax");
+            emit(g, "jz L%d", z);
+            emit(g, "add rax, 24");
+            emit(g, "jmp L%d", done);
+            put_label(g, z);
+            emit(g, "lea rax, [rel RBZ]");
+            put_label(g, done);
+        }
         return;
     }
     VList *fv = fast_of(t);
@@ -8656,7 +8681,7 @@ static bool inline_args_direct(N *g, FnDecl *fn, Expr **args, Type **types, bool
             Home *hl = home_of(g, a->as.name.local);
             if (!hl || !hl->mk || hl->bits || hl->mk != h->mk) return false;
         } else if (h->mk) {
-            if (!lends || !h->ptr || h->bits || h->mk != mkind(types[i]) || a->type != types[i] || !read_place_ok(g, a, 0)) return false;
+            if (!lends || !h->ptr || h->bits || h->mk != mkind(types[i]) || a->type != types[i] || !lend_ok(g, a)) return false;
             places = true;
         } else if (h->ptr || h->bits || !is_scalar(types[i]) || a->type != types[i]) {
             return false;

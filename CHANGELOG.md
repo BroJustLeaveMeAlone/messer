@@ -9,6 +9,8 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   its box, `var n = node` inside `if node:` moves the value out at node's
   last use, and `root = insert(root, k)` moves root in. The testers'
   binary search tree: native 328 -> 219 ms, C backend 172 -> 156 ms.
+  Natively, a boxed field passed to a function that only reads it
+  (`inorder(node.left, out)`) is lent from inside its box, as C does.
 - Speed gaps found by testing (decisions 161-163):
   - Numbers become text without the C library: same output, 7-13x faster
     (2 M ints 246 -> 33 ms, full-length floats 2,138 -> 164 ms, `{x:.2}`

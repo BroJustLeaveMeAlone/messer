@@ -439,6 +439,10 @@ unsafe code may hand it to C. `--explain` reports structs that got smaller
     the last reference to a boxed field's box releases its value with the
     type's `SX` stub and frees the box (`msrn_rbox_free`), no descriptor
     walk. Boxed field types are registered before the stubs are written.
+  - Lent in place: an argument `p.f` (f boxed, p a place `read_place_ok`
+    accepts) to a parameter that only reads it is passed as the address
+    inside the box (`+24`), or `RBZ`'s zeros for none (`lend_ok`, the box
+    step in `read_walk`): no copy, no counts. Also for inlined calls.
   - `ev_eq` compares boxes by value and `ev_repr` prints NULL as `none`.
   - Field reads (`field_tv` → `boxed_slot` + `boxed_read`) give an owned
     temporary. `read_place_ok` and `is_place` refuse boxed fields, and
