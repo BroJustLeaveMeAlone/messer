@@ -185,6 +185,8 @@ s = "hi {name}, {2 + 3} new"        # interpolation: any expression in {}
 t = "literal {{braces}}"            # {{ and }} for braces ("{" and "{}" alone are text too)
 m = """several
 lines"""
+p = r"C:\new\table.txt"             # raw: exactly as written, no escapes, no {interpolation}
+doc = r"""{"name": "Dana", "tags": ["a", "b"]}"""   # raw and multi-line: JSON, patterns
 ```
 
 **Escapes:** `\n` `\t` `\r` `\0` `\\` `\"` `\'` `\u{1F600}`, and `\` at a line end continues it.

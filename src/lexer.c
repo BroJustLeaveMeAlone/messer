@@ -433,6 +433,27 @@ static Token lex_string_body(Lexer *L, char quote, bool triple, bool first, int 
     }
 }
 
+/* r"..." / r"""..."""": the text exactly as written: no escapes, no {interpolation}. */
+static Token lex_raw_string(Lexer *L, int line, int col) {
+    L->cur++; /* the quote after r */
+    bool triple = peek(L) == '"' && peek_at(L, 1) == '"';
+    if (triple) L->cur += 2;
+    const char *text = L->cur;
+    for (;;) {
+        if (at_end(L) || (*L->cur == '\n' && !triple)) {
+            error_at(L, line, col, triple ? "unterminated raw string (missing closing \"\"\")" : "unterminated raw string (missing closing \")");
+            return emit(L, TOK_RAW_STRING, text, L->cur, line, col);
+        }
+        if (*L->cur == '"' && (!triple || (peek_at(L, 1) == '"' && peek_at(L, 2) == '"'))) {
+            const char *stop = L->cur;
+            L->cur += triple ? 3 : 1;
+            return emit(L, TOK_RAW_STRING, text, stop, line, col);
+        }
+        if (*L->cur == '\n') new_line(L);
+        L->cur++;
+    }
+}
+
 static Token lex_string(Lexer *L, char quote, int line, int col) {
     bool triple = false;
     if (quote == '"' && peek(L) == '"' && peek_at(L, 1) == '"') {
@@ -514,6 +535,7 @@ Token lexer_next(Lexer *L) {
             continue;
         }
 
+        if (c == 'r' && peek(L) == '"') return lex_raw_string(L, line, col);
         if (is_alpha(c)) {
             while (is_alnum(peek(L))) L->cur++;
             TOK(keyword_kind(start, (int)(L->cur - start)));

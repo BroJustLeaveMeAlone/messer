@@ -10,7 +10,7 @@
     X(EOF) X(NEWLINE) X(INDENT) X(DEDENT)                              \
                                                                        \
     /* names and literals */                                           \
-    X(IDENT) X(INT) X(FLOAT) X(STRING)                                 \
+    X(IDENT) X(INT) X(FLOAT) X(STRING) X(RAW_STRING)                                \
                                                                        \
     /* interpolated strings: "a {x} b {y:.2} c" lexes as               \
        INTERP_START("a ") x INTERP_MID(" b ") y FORMAT_SPEC(".2")      \

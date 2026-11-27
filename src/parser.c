@@ -56,7 +56,7 @@ static const char *describe(Parser *p, const Token *t) {
     case TOK_DEDENT: return "end of block";
     case TOK_IDENT: return arena_printf(p->arena, "name '%.*s'", t->length, t->start);
     case TOK_INT: case TOK_FLOAT: return arena_printf(p->arena, "number %.*s", t->length, t->start);
-    case TOK_STRING: case TOK_INTERP_START: return "a string";
+    case TOK_STRING: case TOK_RAW_STRING: case TOK_INTERP_START: return "a string";
     default: return arena_printf(p->arena, "'%.*s'", t->length, t->start);
     }
 }
@@ -461,6 +461,18 @@ static Expr *parse_primary(Parser *p) {
         e = new_expr(p, EX_STRING, t->line, t->col);
         e->as.str.bytes = decode_string(p, t->start, t->length, &e->as.str.len);
         return e;
+    case TOK_RAW_STRING: { /* r"...": the bytes as written (line breaks as \n) */
+        advance(p);
+        e = new_expr(p, EX_STRING, t->line, t->col);
+        char *b = arena_alloc(p->arena, (size_t)t->length + 1);
+        int n = 0;
+        for (int i = 0; i < t->length; i++)
+            if (t->start[i] != '\r') b[n++] = t->start[i];
+        b[n] = '\0';
+        e->as.str.bytes = b;
+        e->as.str.len = n;
+        return e;
+    }
     case TOK_INTERP_START:
         return parse_interp(p);
     case TOK_TRUE:
@@ -1120,7 +1132,7 @@ static bool parse_pattern(Parser *p, Pattern *pat) {
         }
         return true;
     }
-    if (t->kind == TOK_INT || t->kind == TOK_FLOAT || t->kind == TOK_STRING || t->kind == TOK_TRUE ||
+    if (t->kind == TOK_INT || t->kind == TOK_FLOAT || t->kind == TOK_STRING || t->kind == TOK_RAW_STRING || t->kind == TOK_TRUE ||
         t->kind == TOK_FALSE || t->kind == TOK_MINUS) {
         pat->kind = PAT_LITERAL;
         pat->literal = parse_prefix(p);

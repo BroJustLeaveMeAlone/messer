@@ -1,0 +1,23 @@
+# r"...": text exactly as written (no escapes, no {interpolation}):
+# Windows paths, JSON, patterns. A variable named r still works.
+import json
+
+fn main():
+    p = r"C:\new\table.txt"
+    print(p, len(p))
+    doc = r"""{"name": "Dana", "tags": ["a", "b"],
+ "nested": {"x": 1}}"""
+    d = json.parse(doc) except e:
+        print(e)
+        return
+    print(d.get("nested").get("x").int_or(0), json.dump(d))
+    r = 5
+    print(r, r"{r}", "{r}")
+    match r"\d":
+        r"\d": print("raw pattern")
+        _: print("no")
+
+# expect: C:\new\table.txt 16
+# expect: 1 {"name":"Dana","tags":["a","b"],"nested":{"x":1}}
+# expect: 5 {r} 5
+# expect: raw pattern
