@@ -777,7 +777,9 @@ c = Shape(Circle(3.0))                              # or explicitly
 ```
 
 - A struct fits when it has every method with the same parameter and return types.
-- Methods that change the struct can't be used through an interface.
+- Methods that change the struct can't be used through an interface, but a
+  method may change what it's given: `fn run(var w: World)` in the interface
+  and in each struct (`s.run(world)` changes `world`, no copy).
 - An interface value holds its own copy of the struct.
 - Interfaces have methods only (no fields); they print like the struct inside.
 

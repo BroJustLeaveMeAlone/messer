@@ -1067,9 +1067,10 @@ static const char *satisfy_problem(Checker *c, StructDecl *sd, IfaceDecl *id) {
         for (int k = 0; k < want->params.len; k++) {
             Param *hp = &have->params.items[k], *wp = &want->params.items[k];
             if (!hp->local || !wp->local) continue;
-            if (hp->local->type != wp->local->type || hp->is_var)
-                return arena_printf(c->arena, "parameter %d of %s() is %s%s, but %s needs %s", k + 1, want->name,
-                                    hp->is_var ? "var " : "", hp->local->type->name, id->name, wp->local->type->name);
+            if (hp->local->type != wp->local->type || hp->is_var != wp->is_var)
+                return arena_printf(c->arena, "parameter %d of %s() is %s%s, but %s needs %s%s", k + 1, want->name,
+                                    hp->is_var ? "var " : "", hp->local->type->name, id->name, wp->is_var ? "var " : "",
+                                    wp->local->type->name);
         }
         if (have->ret != want->ret)
             return arena_printf(c->arena, "%s() returns %s, but %s needs %s", want->name, have->ret->name, id->name,
@@ -6435,9 +6436,6 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
             for (int p = 0; p < md->params.len; p++)
                 if (md->params.items[p].default_value)
                     err(c, md->params.items[p].line, md->params.items[p].col, "interface methods can't have default values");
-            for (int p = 0; p < md->params.len; p++)
-                if (md->params.items[p].is_var)
-                    err(c, md->params.items[p].line, md->params.items[p].col, "interface methods can't take var parameters");
         }
     }
     for (int i = 0; i < m->fns.len; i++) check_signature(c, m->fns.items[i]);

@@ -1590,8 +1590,30 @@ MSR_FN int64_t msr_txt_find(msr_txt s, msr_txt sub, int64_t from) {
     return chars;
 }
 
+/* The common shapes read in place (no copy): [spaces] [+-] digits [spaces].
+   Anything else, errors included, goes the C library's way below. */
+static inline bool msr_ws(char ch) { return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'; }
+MSR_FN bool msr_parse_int_fast(msr_txt s, int64_t *out) {
+    const char *p = s.ptr, *e = s.ptr + s.len;
+    while (p < e && msr_ws(*p)) p++;
+    bool neg = false;
+    if (p < e && (*p == '-' || *p == '+')) neg = *p++ == '-';
+    if (p == e || *p < '0' || *p > '9') return false;
+    uint64_t v = 0;
+    while (p < e && *p >= '0' && *p <= '9') {
+        if (v > (UINT64_MAX - 9) / 10) return false; /* near the limits: the slow way decides */
+        v = v * 10 + (uint64_t)(*p++ - '0');
+    }
+    while (p < e && msr_ws(*p)) p++;
+    if (p != e || v > (uint64_t)INT64_MAX) return false;
+    *out = neg ? -(int64_t)v : (int64_t)v;
+    return true;
+}
+
 MSR_FN int64_t msr_parse_int(msr_txt s) {
     msr_native_failed = false;
+    int64_t fast;
+    if (msr_parse_int_fast(s, &fast)) return fast;
     char *c = msr_cstr(s), *end;
     errno = 0;
     long long v = strtoll(c, &end, 10);
@@ -1602,8 +1624,42 @@ MSR_FN int64_t msr_parse_int(msr_txt s) {
     return bad ? 0 : (int64_t)v;
 }
 
+/* [spaces] [+-] digits [. digits] [spaces], at most 15 significant digits:
+   an exact integer over an exact power of ten, so one division rounds it
+   exactly as strtod would. Anything else: strtod. */
+MSR_FN bool msr_parse_float_fast(msr_txt s, double *out) {
+    static const double p10[16] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15};
+    const char *p = s.ptr, *e = s.ptr + s.len;
+    while (p < e && msr_ws(*p)) p++;
+    bool neg = false;
+    if (p < e && (*p == '-' || *p == '+')) neg = *p++ == '-';
+    uint64_t m = 0;
+    int digits = 0, frac = 0;
+    bool any = false, dot = false;
+    for (; p < e; p++) {
+        if (*p >= '0' && *p <= '9') {
+            any = true;
+            if (m || *p != '0') digits++;
+            if (digits > 15) return false;
+            m = m * 10 + (uint64_t)(*p - '0');
+            if (dot) frac++;
+        } else if (*p == '.' && !dot) {
+            dot = true;
+        } else {
+            break;
+        }
+    }
+    while (p < e && msr_ws(*p)) p++;
+    if (!any || p != e || frac > 15) return false;
+    double v = (double)m / p10[frac];
+    *out = neg ? -v : v;
+    return true;
+}
+
 MSR_FN double msr_parse_float(msr_txt s) {
     msr_native_failed = false;
+    double fast;
+    if (msr_parse_float_fast(s, &fast)) return fast;
     char *c = msr_cstr(s), *end;
     double v = strtod(c, &end);
     while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') end++;

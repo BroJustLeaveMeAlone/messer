@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Interface methods can take `var` parameters (`fn run(var w: World)`): a
+  system changes the world it is given, with no copy.
+- `text.parse_int` / `text.parse_float` read common numbers in place (no
+  copy, no C library call; same results, checked on 4 M strings): 28 ms ->
+  under 1 ms for 200 k numbers.
+
 - Generic structs (decision 169): `struct Heap[T]:` with `Heap[int]()`,
   `var h: Heap[int] = Heap()` or `Box(5)`; instances are ordinary structs
   (methods, defaults, recursion through `Node[T]?`, modules).
