@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native `text.split` is 1.25x faster (2x slower than C -> 1.56x): the
+  library's arguments are lent in place, its byte-length and view helpers
+  are inlined, one-byte separators are searched without a compare call
+  (both backends), and the runtime writes text results in a way the
+  processor can read straight back (this helps concat, slicing, `s[i]` and
+  `for ch in s` everywhere).
 - Interface methods can take `var` parameters (`fn run(var w: World)`): a
   system changes the world it is given, with no copy.
 - `text.parse_int` / `text.parse_float` read common numbers in place (no

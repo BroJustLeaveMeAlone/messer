@@ -59,6 +59,15 @@ double msrn_mod_f64(double a, double b) { return msr_mod_f64(a, b); }
 
 typedef msr_txt T;
 
+/* A txt result stored as two words: native code copies txt as two 8-byte
+   words, and reading len+back as one word right after two 4-byte stores
+   stalls (the store can't forward to the wider load). */
+static inline void put_t(T *out, T v) {
+    uint64_t hi = (uint32_t)v.len | (uint64_t)v.back << 32;
+    out->ptr = v.ptr;
+    memcpy((char *)out + 8, &hi, 8);
+}
+
 void msrn_txt_retain(const T *s) { msr_txt_retain(*s); }
 void msrn_txt_release(T *s) { msr_txt_release(*s); }
 void msrn_put_txt(const T *s) { msr_sb_txt(&msrn_line, *s); }
@@ -69,7 +78,7 @@ void msrn_take(T *s) {
     msrn_line = msr_sb_take(s);
 }
 void msrn_finish(T *out) {
-    *out = msr_sb_finish(&msrn_line);
+    put_t(out, msr_sb_finish(&msrn_line));
     msrn_line = msr_sb_new();
 }
 /* Text that's only read (own.c): copied into the function's stack area of
@@ -84,12 +93,12 @@ void msrn_finish_on(T *out, char *area, int64_t cap) {
     if (n) memcpy(area, msrn_line.b->data, (size_t)n);
     area[n] = '\0';
     T t = {area, (int32_t)n, 0};
-    *out = t;
+    put_t(out, t);
     msrn_line.len = 0;
     if (msrn_line.b && ((msr_hdr *)msrn_line.b - 1)->in_region == 1) msrn_line = msr_sb_new(); /* region memory: freed with its region, so not kept */
 }
 
-void msrn_txt_concat(T *out, const T *a, const T *b) { *out = msr_txt_concat(*a, *b); }
+void msrn_txt_concat(T *out, const T *a, const T *b) { put_t(out, msr_txt_concat(*a, *b)); }
 void msrn_txt_append(T *s, const T *b) { msr_txt_append(s, *b); }
 int64_t msrn_txt_eq(const T *a, const T *b) { return msr_txt_eq(*a, *b); }
 int64_t msrn_txt_cmp(const T *a, const T *b) { return msr_txt_cmp(*a, *b); }
@@ -97,20 +106,20 @@ int64_t msrn_txt_len(const T *s) { return msr_txt_len(*s); }
 int64_t msrn_txt_contains(const T *s, const T *sub) { return msr_txt_contains(*s, *sub); }
 int64_t msrn_txt_starts_with(const T *s, const T *p) { return msr_txt_starts_with(*s, *p); }
 int64_t msrn_txt_ends_with(const T *s, const T *p) { return msr_txt_ends_with(*s, *p); }
-void msrn_txt_upper(T *out, const T *s) { *out = msr_txt_upper(*s); }
-void msrn_txt_lower(T *out, const T *s) { *out = msr_txt_lower(*s); }
-void msrn_txt_trim(T *out, const T *s) { *out = msr_txt_trim(*s); }
-void msrn_txt_replace(T *out, const T *s, const T *old, const T *with) { *out = msr_txt_replace(*s, *old, *with); }
-void msrn_txt_repeat(T *out, const T *s, int64_t n, int64_t line) { *out = msr_txt_repeat(*s, n, (int)line); }
+void msrn_txt_upper(T *out, const T *s) { put_t(out, msr_txt_upper(*s)); }
+void msrn_txt_lower(T *out, const T *s) { put_t(out, msr_txt_lower(*s)); }
+void msrn_txt_trim(T *out, const T *s) { put_t(out, msr_txt_trim(*s)); }
+void msrn_txt_replace(T *out, const T *s, const T *old, const T *with) { put_t(out, msr_txt_replace(*s, *old, *with)); }
+void msrn_txt_repeat(T *out, const T *s, int64_t n, int64_t line) { put_t(out, msr_txt_repeat(*s, n, (int)line)); }
 void msrn_txt_char_at(T *out, const T *s, int64_t i, int64_t line) { /* a view: +1 for the caller */
-    *out = msr_txt_char_at(*s, i, (int)line);
+    put_t(out, msr_txt_char_at(*s, i, (int)line));
     msr_txt_retain(*out);
 }
 void msrn_txt_slice(T *out, const T *s, int64_t a, int64_t b) {
-    *out = msr_txt_slice(*s, a, b);
+    put_t(out, msr_txt_slice(*s, a, b));
     msr_txt_retain(*out);
 }
-void msrn_input(T *out, const T *prompt) { *out = msr_input(*prompt); }
+void msrn_input(T *out, const T *prompt) { put_t(out, msr_input(*prompt)); }
 void msrn_assert_fail(const T *msg, int64_t line) {
     msr_panicf((int)line, "assertion failed: %.*s", (int)msg->len, msg->ptr);
 }
@@ -186,7 +195,7 @@ int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
     msr_txt_release(*c);
     T v = {s->ptr + off, (int32_t)n, s->back ? s->back + (uint32_t)off : 0};
     msr_txt_retain(v);
-    *c = v;
+    put_t(c, v);
     return off + n;
 }
 /* ---- lists ----
@@ -1462,24 +1471,24 @@ double msrn_list_sum_f32(NL **l) {
    address (borrowed) and a txt result written to the address in the first
    argument, like a Messer function's. */
 #define TXT_OUT(name, call) void msrn_lib_##name call
-TXT_OUT(fs_read, (T *out, const T *path)) { *out = msr_fs_read(*path); }
+TXT_OUT(fs_read, (T *out, const T *path)) { put_t(out, msr_fs_read(*path)); }
 void msrn_lib_fs_write(const T *path, const T *data, bool append) { msr_fs_write(*path, *data, append); }
 void msrn_lib_fs_remove(const T *path) { msr_fs_remove(*path); }
 bool msrn_lib_fs_exists(const T *path) { return msr_fs_exists(*path); }
 bool msrn_lib_native_ok(void) { return msr_native_ok(); }
-TXT_OUT(native_error, (T *out)) { *out = msr_native_error(); }
+TXT_OUT(native_error, (T *out)) { put_t(out, msr_native_error()); }
 void msrn_lib_random_seed(int64_t seed) { msr_random_seed(seed); }
 double msrn_lib_random_float(void) { return msr_random_float(); }
 int64_t msrn_lib_random_between(int64_t lo, int64_t hi) { return msr_random_between(lo, hi); }
 int64_t msrn_lib_arg_count(void) { return msr_arg_count(); }
-TXT_OUT(arg, (T *out, int64_t i)) { *out = msr_arg(i); }
-TXT_OUT(getenv, (T *out, const T *name)) { *out = msr_getenv(*name); }
+TXT_OUT(arg, (T *out, int64_t i)) { put_t(out, msr_arg(i)); }
+TXT_OUT(getenv, (T *out, const T *name)) { put_t(out, msr_getenv(*name)); }
 void msrn_lib_exit(int64_t code) { msr_exit(code); }
 int64_t msrn_lib_txt_find(const T *s, const T *sub, int64_t from) { return msr_txt_find(*s, *sub, from); }
 int64_t msrn_lib_txt_find_byte(const T *s, const T *sub, int64_t from) { return msr_txt_find_byte(*s, *sub, from); }
 int64_t msrn_lib_txt_byte_len(const T *s) { return msr_txt_byte_len(*s); }
-TXT_OUT(txt_bytes, (T *out, const T *s, int64_t a, int64_t b)) { *out = msr_txt_bytes(*s, a, b); }
-TXT_OUT(txt_view, (T *out, const T *s, int64_t a, int64_t b)) { *out = msr_txt_view(*s, a, b); }
+TXT_OUT(txt_bytes, (T *out, const T *s, int64_t a, int64_t b)) { put_t(out, msr_txt_bytes(*s, a, b)); }
+TXT_OUT(txt_view, (T *out, const T *s, int64_t a, int64_t b)) { put_t(out, msr_txt_view(*s, a, b)); }
 void msrn_lib_txt_share(const T *s, int64_t n) { msr_txt_share(*s, n); }
 int64_t msrn_lib_parse_int(const T *s) { return msr_parse_int(*s); }
 double msrn_lib_parse_float(const T *s) { return msr_parse_float(*s); }

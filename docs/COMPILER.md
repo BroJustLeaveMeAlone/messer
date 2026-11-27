@@ -1607,7 +1607,15 @@ declarations in `lib/`. `lib_fn` lists them; a call goes to the runtime's
 `msrn_lib_<name>` (runtime/native_rt.c), a one-line wrapper around the C
 function that takes `txt` by address and writes a `txt` result to the
 address passed first, so the call is made exactly like a Messer function's
-(`pass_args` with the result temporary as `out`). Other `extern` functions
+(`pass_args` with the result temporary as `out`). The library only reads its
+arguments, so they are lent in place (`borrow_args`), never copied and
+counted around the call. `msr_txt_byte_len` and `msr_txt_view` (the pieces
+of `text.split`) are inlined: a length read, and a clamped view built in
+registers whose length and `back` go out in one 8-byte store. The runtime
+writes every `txt` result the same way (`put_t` in native_rt.c): native code
+copies text as two words, and reading `len`+`back` as one word right after
+two 4-byte stores stalls the processor (the stores can't forward to the
+wider load). Other `extern` functions
 are plain C calls (numbers, bools, pointers); a `txt` parameter or result on
 one is refused.
 

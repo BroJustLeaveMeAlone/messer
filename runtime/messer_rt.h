@@ -695,6 +695,12 @@ MSR_FN int64_t msr_txt_len(msr_txt s) {
 
 static int64_t msr_find(msr_txt s, msr_txt sub, int64_t from) {
     if (sub.len == 0) return from;
+    if (sub.len == 1) { /* one byte (a comma, a newline): no compare call per candidate */
+        char c = sub.ptr[0];
+        for (int64_t i = from; i < s.len; i++)
+            if (s.ptr[i] == c) return i;
+        return -1;
+    }
     for (int64_t i = from; i + sub.len <= s.len; i++)
         if (s.ptr[i] == sub.ptr[0] && memcmp(s.ptr + i, sub.ptr, (size_t)sub.len) == 0) return i;
     return -1;

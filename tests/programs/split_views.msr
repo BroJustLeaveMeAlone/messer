@@ -1,0 +1,25 @@
+# text.split's pieces are views into the text they came from: they must stay
+# right after the source is gone, for heap text, literals, one- and
+# multi-byte separators, and pieces that are empty.
+import text
+
+fn pieces(n: int) -> list[txt]:
+    var line = ""
+    for i in 0..n:
+        line += "f{i}"
+        line += ";"
+    return text.split(line, ";")          # line is released here; the pieces keep it
+
+fn main():
+    ps = pieces(4)
+    print(ps, len(ps))
+    print(text.split("a::b::::c", "::"), text.split(",,", ","), text.split("שלום,עולם", ","))
+    var total = 0
+    for i in 0..1000:
+        parts = text.split("alpha,beta,gamma", ",")
+        total += len(parts[i % 3])
+    print(total, text.count("a,b,,c,", ","), text.split("x", "xy"))
+
+# expect: ["f0", "f1", "f2", "f3", ""] 5
+# expect: ["a", "b", "", "c"] ["", "", ""] ["שלום", "עולם"]
+# expect: 4667 4 ["x"]

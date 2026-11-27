@@ -1543,6 +1543,7 @@ static void unsupported_expr(N *g, Expr *e) {
 static bool widening(const Type *from, const Type *to);
 static bool calls(Expr *e) {
     if (!e) return false;
+    if (e->kind == EX_NAME || e->kind == EX_STRING) return false; /* read where it is: no code runs */
     if (mkind(e->type)) return true; /* txt and list work goes through the runtime */
     if (e->kind == EX_BINARY && (mkind(e->as.binary.operand_type) || mkind(e->as.binary.right->type))) return true;
     switch (e->kind) {
@@ -3226,7 +3227,37 @@ static TV gen_fn_call(N *g, Expr *e) {
                 r = new_temp(g, mkind(ret_of(fn)));
                 out = &r;
             }
+            g->borrow_args = true; /* the library only reads its arguments: places pass by address, uncounted */
             pass_args(g, args, types, var, n, out, NULL);
+            if (!strcmp(c, "msr_txt_byte_len")) { /* s at rcx: its length field */
+                emit(g, "mov eax, dword [rcx+8]");
+                return r;
+            }
+            if (!strcmp(c, "msr_txt_view")) {
+                /* msr_txt_view inline (out at rcx, s at rdx, a in r8, b in r9):
+                   a clamped to >= 0, b to <= len and >= a; the view shares s's
+                   buffer uncounted (back + a when s has one) */
+                emit(g, "xor eax, eax");
+                emit(g, "test r8, r8");
+                emit(g, "cmovs r8, rax");
+                emit(g, "mov eax, dword [rdx+8]");
+                emit(g, "cmp r9, rax");
+                emit(g, "cmovg r9, rax");
+                emit(g, "cmp r9, r8");
+                emit(g, "cmovl r9, r8");
+                emit(g, "mov rax, qword [rdx]");
+                emit(g, "add rax, r8");
+                emit(g, "mov qword [rcx], rax");
+                emit(g, "sub r9d, r8d");
+                emit(g, "mov eax, dword [rdx+12]");
+                emit(g, "lea r10d, [rax+r8]");
+                emit(g, "test eax, eax");
+                emit(g, "cmovz r10d, eax");
+                emit(g, "shl r10, 32"); /* len and back in one store: the copy that reads them as one word forwards from it */
+                emit(g, "or r9, r10");
+                emit(g, "mov qword [rcx+8], r9");
+                return r;
+            }
             emit(g, "call %s", w);
             if (is_bool(fn->ret)) emit(g, "movzx eax, al");
             return r;
