@@ -1,0 +1,428 @@
+# json: read and write JSON.
+#   import json
+#   cfg = json.parse(fs.read("config.json") except: "{}") except: json.null()
+#   port = cfg.get("server").get("port").int_or(8080)    # a missing key reads as null
+#   for user in cfg.get("users").items:
+#       print(user.get("name").txt_or("?"))
+#
+#   var out = json.object()
+#   out.set("name", json.of_txt("Dana"))
+#   out.set("scores", json.array([json.of_int(3), json.of_int(5)]))
+#   print(json.dump(out))          # {"name":"Dana","scores":[3,5]}
+#   print(json.pretty(out))        # the same, indented two spaces
+
+const NULL = 0
+const BOOL = 1
+const NUM = 2
+const STR = 3
+const ARR = 4
+const OBJ = 5
+
+# One JSON value: kind says which of the fields holds it. Objects keep their
+# keys in the order they were read or set.
+struct Json:
+    kind: int = NULL
+    b: bool = false
+    n: float = 0.0
+    s: txt = ""
+    items: list[Json] = []
+    fields: dict[txt, Json] = {}
+
+    # the value under key (null when this isn't an object or has no such key)
+    fn get(key: txt) -> Json:
+        if kind != OBJ:
+            return Json()
+        return fields.get(key) ?? Json()
+
+    # element i of an array (null when out of range or not an array)
+    fn at(i: int) -> Json:
+        if kind != ARR or i < 0 or i >= len(items):
+            return Json()
+        return items[i]
+
+    fn has(key: txt) -> bool:
+        return kind == OBJ and key in fields
+
+    fn keys() -> list[txt]:
+        return fields.keys() if kind == OBJ else []
+
+    # elements of an array, keys of an object, characters of a string; else 0
+    fn size() -> int:
+        if kind == ARR:
+            return len(items)
+        if kind == OBJ:
+            return len(fields)
+        if kind == STR:
+            return len(s)
+        return 0
+
+    fn is_null() -> bool:
+        return kind == NULL
+
+    fn txt_or(default: txt) -> txt:
+        return s if kind == STR else default
+
+    fn num_or(default: float) -> float:
+        return n if kind == NUM else default
+
+    fn int_or(default: int) -> int:
+        if kind == NUM and n >= -9.0e18 and n <= 9.0e18:
+            return int(n)
+        return default
+
+    fn bool_or(default: bool) -> bool:
+        return b if kind == BOOL else default
+
+    # put value under key (this becomes an object if it wasn't one)
+    fn set(key: txt, value: Json):
+        if kind != OBJ:
+            kind = OBJ
+            items = []
+        fields[key] = value
+
+    # add value at the end (this becomes an array if it wasn't one)
+    fn append(value: Json):
+        if kind != ARR:
+            kind = ARR
+            fields = {}
+        items.append(value)
+
+    fn remove(key: txt):
+        if kind == OBJ and key in fields:
+            fields.remove(key)
+
+# ---- making values ----
+
+fn null() -> Json:
+    return Json()
+
+fn of_bool(b: bool) -> Json:
+    return Json(kind=BOOL, b=b)
+
+fn of_num(n: float) -> Json:
+    return Json(kind=NUM, n=n)
+
+fn of_int(n: int) -> Json:
+    return Json(kind=NUM, n=float(n))
+
+fn of_txt(s: txt) -> Json:
+    return Json(kind=STR, s=s)
+
+fn array(items: list[Json]) -> Json:
+    return Json(kind=ARR, items=items)
+
+fn object() -> Json:
+    return Json(kind=OBJ)
+
+fn of_txts(xs: list[txt]) -> Json:
+    return Json(kind=ARR, items=[of_txt(x) for x in xs])
+
+fn of_nums(xs: list[float]) -> Json:
+    return Json(kind=ARR, items=[of_num(x) for x in xs])
+
+fn of_ints(xs: list[int]) -> Json:
+    return Json(kind=ARR, items=[of_int(x) for x in xs])
+
+# ---- writing ----
+
+# compact: {"a":1,"b":[true,null]}
+fn dump(v: Json) -> txt:
+    var out = ""
+    _write(out, v, -1, 0)
+    return out
+
+# indented by `indent` spaces per level, one element or key per line
+fn pretty(v: Json) -> txt:
+    var out = ""
+    _write(out, v, 2, 0)
+    return out
+
+fn _num_txt(n: float) -> txt:
+    if n != n or n > 1.7e308 or n < -1.7e308:
+        return "null"                       # NaN and infinity aren't JSON
+    if n == float(int(n)) and n > -1.0e15 and n < 1.0e15:
+        return txt(int(n))
+    return txt(n)
+
+fn quote(s: txt) -> txt:
+    var out = "\""
+    for ch in s:
+        if ch == "\"":
+            out += "\\\""
+        elif ch == "\\":
+            out += "\\\\"
+        elif ch == "\n":
+            out += "\\n"
+        elif ch == "\r":
+            out += "\\r"
+        elif ch == "\t":
+            out += "\\t"
+        elif ord(ch) < 32:
+            out += "\\u00" + "0123456789abcdef"[ord(ch) // 16] + "0123456789abcdef"[ord(ch) % 16]
+        else:
+            out += ch
+    return out + "\""
+
+fn _newline(var out: txt, indent: int, depth: int):
+    if indent >= 0:
+        out += "\n" + " " * (indent * depth)
+
+fn _write(var out: txt, v: Json, indent: int, depth: int):
+    if v.kind == NULL:
+        out += "null"
+    elif v.kind == BOOL:
+        out += "true" if v.b else "false"
+    elif v.kind == NUM:
+        out += _num_txt(v.n)
+    elif v.kind == STR:
+        out += quote(v.s)
+    elif v.kind == ARR:
+        if len(v.items) == 0:
+            out += "[]"
+            return
+        out += "["
+        for i, x in enumerate(v.items):
+            if i > 0:
+                out += ","
+            _newline(out, indent, depth + 1)
+            _write(out, x, indent, depth + 1)
+        _newline(out, indent, depth)
+        out += "]"
+    else:
+        if len(v.fields) == 0:
+            out += "{}"
+            return
+        out += "{"
+        var first = true
+        for k, x in v.fields.items():
+            if not first:
+                out += ","
+            first = false
+            _newline(out, indent, depth + 1)
+            out += quote(k)
+            out += ": " if indent >= 0 else ":"
+            _write(out, x, indent, depth + 1)
+        _newline(out, indent, depth)
+        out += "}"
+
+# ---- reading ----
+
+struct _Reader:
+    cs: list[txt]
+    pos: int = 0
+
+fn parse(s: txt) -> Json!:
+    var r = _Reader([ch for ch in s])
+    v = try _value(r, 0)
+    _skip_space(r)
+    if r.pos < len(r.cs):
+        raise _err(r, "unexpected '{r.cs[r.pos]}' after the value")
+    return v
+
+fn _err(r: _Reader, msg: txt) -> txt:
+    var line = 1
+    var col = 1
+    for i in 0..r.pos:
+        if i >= len(r.cs):
+            break
+        if r.cs[i] == "\n":
+            line += 1
+            col = 1
+        else:
+            col += 1
+    return "json: {msg} (line {line}, column {col})"
+
+fn _skip_space(var r: _Reader):
+    while r.pos < len(r.cs):
+        ch = r.cs[r.pos]
+        if ch != " " and ch != "\n" and ch != "\t" and ch != "\r":
+            return
+        r.pos += 1
+
+fn _value(var r: _Reader, depth: int) -> Json!:
+    if depth > 500:
+        raise _err(r, "nested too deeply")
+    _skip_space(r)
+    if r.pos >= len(r.cs):
+        raise _err(r, "unexpected end of the text")
+    ch = r.cs[r.pos]
+    if ch == "{":
+        return try _object(r, depth)
+    if ch == "[":
+        return try _array(r, depth)
+    if ch == "\"":
+        return of_txt(try _string(r))
+    if ch == "t":
+        try _word(r, "true")
+        return of_bool(true)
+    if ch == "f":
+        try _word(r, "false")
+        return of_bool(false)
+    if ch == "n":
+        try _word(r, "null")
+        return null()
+    if ch == "-" or (ch >= "0" and ch <= "9"):
+        return of_num(try _number(r))
+    raise _err(r, "unexpected '{ch}'")
+
+fn _word(var r: _Reader, w: txt) -> !:
+    for ch in w:
+        if r.pos >= len(r.cs) or r.cs[r.pos] != ch:
+            raise _err(r, "expected {w}")
+        r.pos += 1
+
+fn _digits(var r: _Reader) -> txt:
+    var out = ""
+    while r.pos < len(r.cs) and r.cs[r.pos] >= "0" and r.cs[r.pos] <= "9":
+        out += r.cs[r.pos]
+        r.pos += 1
+    return out
+
+fn _number(var r: _Reader) -> float!:
+    var t = ""
+    if r.cs[r.pos] == "-":
+        t += "-"
+        r.pos += 1
+    whole = _digits(r)
+    if whole == "" or (len(whole) > 1 and whole[0] == "0"):
+        raise _err(r, "bad number")
+    t += whole
+    if r.pos < len(r.cs) and r.cs[r.pos] == ".":
+        r.pos += 1
+        frac = _digits(r)
+        if frac == "":
+            raise _err(r, "bad number")
+        t += "." + frac
+    if r.pos < len(r.cs) and (r.cs[r.pos] == "e" or r.cs[r.pos] == "E"):
+        t += "e"
+        r.pos += 1
+        if r.pos < len(r.cs) and (r.cs[r.pos] == "+" or r.cs[r.pos] == "-"):
+            t += r.cs[r.pos]
+            r.pos += 1
+        ex = _digits(r)
+        if ex == "":
+            raise _err(r, "bad number")
+        t += ex
+    v = _to_float(t) except:
+        raise _err(r, "bad number")
+    return v
+
+extern "msr_parse_float" fn _parse_float(s: txt) -> float
+extern "msr_native_ok" fn _ok() -> bool
+
+fn _to_float(t: txt) -> float!:
+    v = _parse_float(t)
+    if not _ok():
+        raise "bad number"
+    return v
+
+fn _hex(var r: _Reader) -> int!:
+    var v = 0
+    for _ in 0..4:
+        if r.pos >= len(r.cs):
+            raise _err(r, "bad \\u escape")
+        ch = r.cs[r.pos]
+        var d = -1
+        if ch >= "0" and ch <= "9":
+            d = ord(ch) - 48
+        elif ch >= "a" and ch <= "f":
+            d = ord(ch) - 87
+        elif ch >= "A" and ch <= "F":
+            d = ord(ch) - 55
+        if d < 0:
+            raise _err(r, "bad \\u escape")
+        v = v * 16 + d
+        r.pos += 1
+    return v
+
+fn _string(var r: _Reader) -> txt!:
+    r.pos += 1                                  # the opening quote
+    var out = ""
+    while true:
+        if r.pos >= len(r.cs):
+            raise _err(r, "unterminated string")
+        ch = r.cs[r.pos]
+        r.pos += 1
+        if ch == "\"":
+            return out
+        if ch != "\\":
+            if ord(ch) < 32:
+                raise _err(r, "control character in a string (write it as an escape)")
+            out += ch
+            continue
+        if r.pos >= len(r.cs):
+            raise _err(r, "unterminated string")
+        e = r.cs[r.pos]
+        r.pos += 1
+        if e == "n":
+            out += "\n"
+        elif e == "t":
+            out += "\t"
+        elif e == "r":
+            out += "\r"
+        elif e == "b":
+            out += chr(8)
+        elif e == "f":
+            out += chr(12)
+        elif e == "\"" or e == "\\" or e == "/":
+            out += e
+        elif e == "u":
+            var c = try _hex(r)
+            if c >= 0xD800 and c <= 0xDBFF and r.pos + 1 < len(r.cs) and r.cs[r.pos] == "\\" and r.cs[r.pos + 1] == "u":
+                r.pos += 2
+                lo = try _hex(r)
+                if lo >= 0xDC00 and lo <= 0xDFFF:
+                    c = 0x10000 + (c - 0xD800) * 1024 + (lo - 0xDC00)
+                else:
+                    raise _err(r, "bad surrogate pair")
+            if c >= 0xD800 and c <= 0xDFFF:
+                c = 0xFFFD                       # a lone surrogate: the replacement character
+            out += chr(c)
+        else:
+            raise _err(r, "bad escape \\{e}")
+
+fn _array(var r: _Reader, depth: int) -> Json!:
+    r.pos += 1
+    var v = array([])
+    _skip_space(r)
+    if r.pos < len(r.cs) and r.cs[r.pos] == "]":
+        r.pos += 1
+        return v
+    while true:
+        v.items.append(try _value(r, depth + 1))
+        _skip_space(r)
+        if r.pos >= len(r.cs):
+            raise _err(r, "unterminated array")
+        ch = r.cs[r.pos]
+        r.pos += 1
+        if ch == "]":
+            return v
+        if ch != ",":
+            raise _err(r, "expected ',' or ']'")
+
+fn _object(var r: _Reader, depth: int) -> Json!:
+    r.pos += 1
+    var v = object()
+    _skip_space(r)
+    if r.pos < len(r.cs) and r.cs[r.pos] == "}":
+        r.pos += 1
+        return v
+    while true:
+        _skip_space(r)
+        if r.pos >= len(r.cs) or r.cs[r.pos] != "\"":
+            raise _err(r, "expected a key in quotes")
+        k = try _string(r)
+        _skip_space(r)
+        if r.pos >= len(r.cs) or r.cs[r.pos] != ":":
+            raise _err(r, "expected ':' after the key")
+        r.pos += 1
+        v.fields[k] = try _value(r, depth + 1)
+        _skip_space(r)
+        if r.pos >= len(r.cs):
+            raise _err(r, "unterminated object")
+        ch = r.cs[r.pos]
+        r.pos += 1
+        if ch == "}":
+            return v
+        if ch != ",":
+            raise _err(r, "expected ',' or '}'")

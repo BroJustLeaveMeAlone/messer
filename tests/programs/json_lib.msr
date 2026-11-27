@@ -1,0 +1,60 @@
+# import json: parse, read with forgiving accessors, build, write back.
+import json
+
+fn main():
+    src = "{{\"name\": \"Dana\", \"age\": 30, \"tags\": [\"a\", \"b\"], \"ok\": true, \"pi\": 3.25,\n \"none\": null, \"nested\": {{\"port\": 8080, \"list\": [1, -2.5e2, 0]}}, \"esc\": \"q\\\"\\\\\\n\\u00e9\\ud83d\\ude00\"}}"
+    d = json.parse(src) except e:
+        print(e)
+        return
+    print(d.get("name").txt_or("?"), d.get("age").int_or(0), d.get("tags").size(), d.get("tags").at(1).txt_or(""))
+    print(d.get("ok").bool_or(false), d.get("pi").num_or(0.0), d.get("none").is_null(), d.get("missing").get("deeper").int_or(-1))
+    print(d.get("nested").get("port").int_or(0), d.get("nested").get("list").at(1).num_or(0.0), d.keys())
+    es = d.get("esc").txt_or("")
+    print(len(es), es[0], ord(es[3]), ord(es[4]))
+    print(json.dump(d))
+
+    var out = json.object()
+    out.set("name", json.of_txt("Lior"))
+    out.set("scores", json.of_ints([3, 5]))
+    var inner = json.object()
+    inner.set("x", json.of_num(1.5))
+    inner.set("empty", json.array([]))
+    out.set("inner", inner)
+    out.set("name", json.of_txt("Noa"))
+    print(json.dump(out))
+    print(json.pretty(out))
+    back = json.parse(json.pretty(out)) except: json.null()
+    print(json.dump(back) == json.dump(out))
+
+    for bad in ["{{\"a\": }}", "[1, 2", "tru", "{{\"a\" 1}}", "\"abc", "01", "[1,]", "1 2"]:
+        r = json.parse(bad) except e:
+            print(e)
+            continue
+        print("parsed?", json.dump(r))
+
+# expect: Dana 30 2 b
+# expect: true 3.25 true -1
+# expect: 8080 -250.0 ["name", "age", "tags", "ok", "pi", "none", "nested", "esc"]
+# expect: 6 q 10 233
+# expect: {"name":"Dana","age":30,"tags":["a","b"],"ok":true,"pi":3.25,"none":null,"nested":{"port":8080,"list":[1,-250,0]},"esc":"q\"\\\né😀"}
+# expect: {"name":"Noa","scores":[3,5],"inner":{"x":1.5,"empty":[]}}
+# expect: {
+# expect:   "name": "Noa",
+# expect:   "scores": [
+# expect:     3,
+# expect:     5
+# expect:   ],
+# expect:   "inner": {
+# expect:     "x": 1.5,
+# expect:     "empty": []
+# expect:   }
+# expect: }
+# expect: true
+# expect: json: unexpected '}' (line 1, column 7)
+# expect: json: unterminated array (line 1, column 6)
+# expect: json: expected true (line 1, column 4)
+# expect: json: expected ':' after the key (line 1, column 6)
+# expect: json: unterminated string (line 1, column 5)
+# expect: json: bad number (line 1, column 3)
+# expect: json: unexpected ']' (line 1, column 4)
+# expect: json: unexpected '2' after the value (line 1, column 3)

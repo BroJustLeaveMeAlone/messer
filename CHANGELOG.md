@@ -5,6 +5,8 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Standard library: `json` (`parse`, `dump`, `pretty`, and a `Json` value
+  whose `get`/`at` give null for missing parts, so lookups chain).
 - Standard library: `os` (list, walk, make and remove folders, sizes and
   times, run programs and read their output) and `path` (join, name,
   parent, ext, normalize).

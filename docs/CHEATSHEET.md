@@ -1010,6 +1010,38 @@ Errors read like `can't read 'x.txt': No such file or directory`.
 | `choice(xs)` | random element |
 | `shuffle(var xs)` | shuffle a list in place |
 
+### `json`
+
+| Name | Result |
+|---|---|
+| `parse(s)` | `Json!` (errors say what and where: `json: expected ':' after the key (line 3, column 9)`) |
+| `dump(v)`, `pretty(v)` | compact text / indented two spaces |
+| `v.get(key)`, `v.at(i)` | the value under a key / at a position; **null when missing**, so chains never fail: `cfg.get("server").get("port")` |
+| `v.txt_or(d)`, `v.int_or(d)`, `v.num_or(d)`, `v.bool_or(d)` | the value if it is that kind, else `d` |
+| `v.has(key)`, `v.keys()`, `v.size()`, `v.is_null()` | objects keep their key order |
+| `v.items`, `v.fields` | the elements of an array (`list[Json]`) / an object (`dict[txt, Json]`), to loop over |
+| `v.kind` | `json.NULL`, `BOOL`, `NUM`, `STR`, `ARR`, `OBJ` |
+| `null()`, `of_bool(b)`, `of_num(x)`, `of_int(n)`, `of_txt(s)`, `array(items)`, `object()`, `of_txts(xs)`, `of_ints(xs)`, `of_nums(xs)` | making values |
+| `v.set(key, x)`, `v.append(x)`, `v.remove(key)` | changing a `var` value |
+| `quote(s)` | `s` as a JSON string, quotes and escapes included |
+
+```msr
+import fs
+import json
+cfg = json.parse(fs.read("config.json") except: "{}") except: json.null()
+port = cfg.get("server").get("port").int_or(8080)
+for user in cfg.get("users").items:
+    print(user.get("name").txt_or("?"))
+
+var out = json.object()
+out.set("name", json.of_txt("Dana"))
+out.set("scores", json.of_ints([3, 5]))
+fs.write("out.json", json.pretty(out)) except e: print(e)
+```
+
+Numbers are floats (as in JavaScript): whole ones print without `.0`, and
+`int_or` is exact up to 2^53.
+
 ### `os` (folders, file information, other programs)
 
 | Name | Result |
@@ -1393,7 +1425,7 @@ default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
-`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`).
+`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`, `json`).
 
 **Not yet:** passing a `ptr[S]` to C when `S` has fields narrower than 8 bytes
 (C would lay them out differently), and `txt` parameters or results of your own
