@@ -3686,9 +3686,13 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
         }
         if (!et) {
             /* infer: the widest typed element wins; literals adapt to it */
-            bool any_float = false;
+            bool any_float = false, deferred = false;
             for (int i = 0; i < items->len; i++) {
                 Expr *it = items->items[i];
+                if ((it->kind == EX_LIST && it->as.list.items.len == 0) || (it->kind == EX_DICT && it->as.dict.keys.len == 0)) {
+                    deferred = true; /* [[1, 2], [], [3]]: an empty one takes its type from the others */
+                    continue;
+                }
                 Type *t = check_expr(c, it, NULL);
                 if (is_error(t)) continue;
                 if (is_untyped(it)) {
@@ -3696,6 +3700,16 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
                     continue;
                 }
                 if (!et || widens(et, t)) et = t;
+            }
+            if (deferred) {
+                for (int i = 0; i < items->len; i++) {
+                    Expr *it = items->items[i];
+                    if (!it->type) check_expr(c, it, et); /* no type from the others: it says what it needs */
+                }
+                if (!et)
+                    for (int i = 0; i < items->len && !et; i++)
+                        if (!is_error(items->items[i]->type)) et = items->items[i]->type;
+                if (!et) return set(e, &type_error);
             }
             if (!et) et = any_float ? &type_f64 : &type_i64;
             if (et->kind == TY_VOID) {

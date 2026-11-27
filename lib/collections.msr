@@ -1,0 +1,130 @@
+# collections: a double-ended queue, counting, and list helpers.
+#   import collections
+#   var q = collections.Deque[int]()
+#   q.push_back(1)
+#   q.push_front(0)
+#   first = q.pop_front()                        # 0
+#   counts = collections.count(["a", "b", "a"])  # {"a": 2, "b": 1}
+#   top = collections.most_common(counts, 1)     # [("a", 2)]
+#   collections.chunks([1, 2, 3, 4, 5], 2)       # [[1, 2], [3, 4], [5]]
+
+# A queue you can add to and take from at both ends, each in O(1) on
+# average: the front half is kept reversed, so both ends are list ends.
+struct Deque[T]:
+    front: list[T] = []    # reversed: its last element is the deque's first
+    back: list[T] = []
+
+    fn push_back(x: T):
+        back.append(x)
+
+    fn push_front(x: T):
+        front.append(x)
+
+    # take out the first element (panics when empty, like list.pop())
+    fn pop_front() -> T:
+        if len(front) == 0:
+            _refill_front()
+        return front.pop()
+
+    # take out the last element (panics when empty)
+    fn pop_back() -> T:
+        if len(back) == 0:
+            _refill_back()
+        return back.pop()
+
+    # the first / last element, left in place (panics when empty)
+    fn first() -> T:
+        return front[len(front) - 1] if len(front) > 0 else back[0]
+
+    fn last() -> T:
+        return back[len(back) - 1] if len(back) > 0 else front[0]
+
+    fn size() -> int:
+        return len(front) + len(back)
+
+    fn is_empty() -> bool:
+        return len(front) == 0 and len(back) == 0
+
+    fn clear():
+        front.clear()
+        back.clear()
+
+    # the elements from first to last
+    fn to_list() -> list[T]:
+        var out = front[0..len(front)]
+        out.reverse()
+        for x in back:
+            out.append(x)
+        return out
+
+    # move the first half of back over to front (reversed)
+    fn _refill_front():
+        half = (len(back) + 1) // 2
+        var moved = back[0..half]
+        moved.reverse()
+        front = moved
+        back = back[half..]
+
+    fn _refill_back():
+        half = (len(front) + 1) // 2
+        var moved = front[0..half]
+        moved.reverse()
+        back = moved
+        front = front[half..]
+
+# how many times each element appears, in order of first appearance
+fn count(xs):
+    var d = {x: 0 for x in xs}
+    for x in xs:
+        d[x] += 1
+    return d
+
+# the n highest counts, highest first (ties keep their order)
+fn most_common(counts, n: int):
+    var ps = counts.items()
+    ps.sort(key=fn(p) => -p[1])
+    return ps[0..n]
+
+# the list cut into pieces of n (the last may be shorter)
+fn chunks(xs, n: int):
+    if n <= 0:
+        return [xs[0..0] for _ in 0..0]
+    return [xs[i..i + n] for i in (0..len(xs)).step(n)]
+
+# every run of n neighbors: windows([1, 2, 3], 2) == [[1, 2], [2, 3]]
+fn windows(xs, n: int):
+    if n <= 0:
+        return [xs[0..0] for _ in 0..0]
+    return [xs[i..i + n] for i in 0..len(xs) - n + 1]
+
+# one list from a list of lists
+fn flatten(xss):
+    var out = xss[0] if len(xss) > 0 else []
+    for i in 1..len(xss):
+        for x in xss[i]:
+            out.append(x)
+    return out
+
+# the elements without repeats, first appearance kept, order kept
+fn unique(xs):
+    var seen = {x: false for x in xs}
+    var out = xs[0..0]
+    for x in xs:
+        if not seen[x]:
+            seen[x] = true
+            out.append(x)
+    return out
+
+# the elements grouped by key(x), groups in order of first appearance
+fn group_by(xs, key):
+    var groups = {key(x): xs[0..0] for x in xs}
+    for x in xs:
+        groups[key(x)].append(x)
+    return groups
+
+# where x first appears, or none
+fn index_of(xs, x) -> int?:
+    for i, y in enumerate(xs):
+        if y == x:
+            return i
+    return none

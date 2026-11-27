@@ -1012,6 +1012,31 @@ Errors read like `can't read 'x.txt': No such file or directory`.
 | `choice(xs)` | random element |
 | `shuffle(var xs)` | shuffle a list in place |
 
+### `collections`
+
+| Name | Result |
+|---|---|
+| `Deque[T]()` | a queue for both ends: `push_back(x)`, `push_front(x)`, `pop_front()`, `pop_back()` (panic when empty), `first()`, `last()`, `size()`, `is_empty()`, `clear()`, `to_list()` |
+| `count(xs)` | `dict[T, int]`: how often each element appears (Python's `Counter`) |
+| `most_common(counts, n)` | `list[(T, int)]`: the n highest, highest first |
+| `chunks(xs, n)` | `[[1, 2], [3, 4], [5]]` |
+| `windows(xs, n)` | `[[1, 2, 3], [2, 3, 4]]`: every run of n neighbors |
+| `flatten(xss)` | one list from a list of lists |
+| `unique(xs)` | without repeats, first appearance and order kept |
+| `group_by(xs, key)` | `dict[K, list[T]]` by `key(x)` (give the lambda's type: `fn(w: txt) => len(w)`) |
+| `index_of(xs, x)` | `int?` |
+
+```msr
+import collections
+from collections import Deque
+var q = Deque[int]()
+q.push_back(start)
+while not q.is_empty():
+    u = q.pop_front()
+    ...
+top = collections.most_common(collections.count(words), 3)
+```
+
 ### `json`
 
 | Name | Result |
@@ -1427,7 +1452,7 @@ default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
-`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`, `json`).
+`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`, `json`, `collections`).
 
 **Not yet:** passing a `ptr[S]` to C when `S` has fields narrower than 8 bytes
 (C would lay them out differently), and `txt` parameters or results of your own

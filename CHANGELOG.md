@@ -5,6 +5,10 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Standard library: `collections` (`Deque[T]`, `count`/`most_common`, `chunks`,
+  `windows`, `flatten`, `unique`, `group_by`, `index_of`).
+- List literals type an empty `[]` or `{}` element from its neighbors:
+  `[[1, 2], [], [3]]`.
 - Raw strings: `r"C:\new\file.txt"` and `r"""..."""` keep the text exactly as written (no
   escapes, no `{interpolation}`), for Windows paths and JSON in the source.
 - Standard library: `json` (`parse`, `dump`, `pretty`, and a `Json` value

@@ -108,7 +108,7 @@ Naive recursive `fib(35)` on the development machine:
 - **`defer`** and **`with arena`** (everything allocated in the block is freed
   in one go, and the compiler proves nothing escapes)
 - **Standard library** written in Messer: `math`, `text`, `fs`, `time`,
-  `random`, `sys`, `heap`, `log`, `os`, `path`, `json`; `extern fn` calls C directly
+  `random`, `sys`, `heap`, `log`, `os`, `path`, `json`, `collections`; `extern fn` calls C directly
 - **`unsafe:`** when you want C: `alloc[u8](4096)`, `free`, raw `p[i]`, buffers
   for C functions, no bounds or overflow checks; pointers can't escape the block
 - **`--explain`:** `messer explain app.msr` shows, line by line, what was moved,
@@ -180,7 +180,7 @@ src/
   codegen.c   syntax tree -> C, including all memory management (+ --explain)
   process.c   running gcc and programs (Windows + POSIX)
   main.c      the `messer` command
-lib/                  the standard library, written in Messer (math, text, fs, time, random, sys, heap, log, os, path, json)
+lib/                  the standard library, written in Messer (math, text, fs, time, random, sys, heap, log, os, path, json, collections)
 runtime/messer_rt.h   embedded in every program: text, math, printing, panics
 tools/embed.c         bakes the runtime into the compiler
 tests/                lexer unit tests + Messer test programs
