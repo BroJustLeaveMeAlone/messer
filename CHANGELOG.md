@@ -5,6 +5,7 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Standard library: `csv` (RFC 4180 reading and writing, records by header).
 - Standard library: `datetime` (`now`, `parse` ISO dates and times, strftime-style
   `format`, `add_days`/`add_months`, differences, local time zones).
 - Standard library: `collections` (`Deque[T]`, `count`/`most_common`, `chunks`,

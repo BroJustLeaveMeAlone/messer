@@ -1,0 +1,110 @@
+# csv: comma-separated values, quoting done right (RFC 4180).
+#   import csv
+#   rows = csv.read("scores.csv") except e: ...       # list[list[txt]]
+#   for r in csv.records(rows):                       # the first row names the columns
+#       print(r["name"], r["score"])
+#   csv.write("out.csv", [["name", "note"], ["Dana", "says \"hi\", twice"]]) except e: print(e)
+# Fields with the separator, a quote or a line break are written in quotes,
+# quotes doubled; reading undoes that. Line ends may be \n or \r\n.
+import fs
+
+# rows of fields, separated by commas
+fn parse(text: txt) -> list[list[txt]]!:
+    return try parse_with(text, ",")
+
+# rows of fields with another separator (";", "\t", "|")
+fn parse_with(text: txt, sep: txt) -> list[list[txt]]!:
+    var rows: list[list[txt]] = []
+    var row: list[txt] = []
+    var field = ""
+    var quoted = false       # inside "..."
+    var was_quoted = false   # the field started with a quote
+    var after_quote = false  # just saw a quote inside a quoted field
+    var line = 1
+    for ch in text:
+        if quoted:
+            if after_quote:
+                after_quote = false
+                if ch == "\"":
+                    field += "\""            # "" inside quotes: one quote
+                    continue
+                quoted = false               # the closing quote; ch is handled below
+            elif ch == "\"":
+                after_quote = true
+                continue
+            else:
+                if ch == "\n":
+                    line += 1
+                field += ch
+                continue
+        if ch == sep:
+            row.append(field)
+            field = ""
+            was_quoted = false
+        elif ch == "\n":
+            row.append(field)
+            rows.append(row)
+            row = []
+            field = ""
+            was_quoted = false
+            line += 1
+        elif ch == "\r":
+            continue
+        elif ch == "\"" and field == "" and not was_quoted:
+            quoted = true
+            was_quoted = true
+        else:
+            if was_quoted:
+                raise "csv: text after a closing quote on line {line}"
+            field += ch
+    if quoted and not after_quote:
+        raise "csv: a quoted field is never closed (the text ends on line {line})"
+    if field != "" or len(row) > 0 or was_quoted:
+        row.append(field)
+        rows.append(row)
+    return rows
+
+# a file's rows
+fn read(path: txt) -> list[list[txt]]!:
+    return try parse(try fs.read(path))
+
+# rows as dicts keyed by the first row (missing fields read as "")
+fn records(rows: list[list[txt]]) -> list[dict[txt, txt]]:
+    var out: list[dict[txt, txt]] = []
+    if len(rows) == 0:
+        return out
+    head = rows[0]
+    for i in 1..len(rows):
+        r = rows[i]
+        var d: dict[txt, txt] = {}
+        for k, name in enumerate(head):
+            d[name] = r[k] if k < len(r) else ""
+        out.append(d)
+    return out
+
+# one field, quoted when it has to be
+fn quote(field: txt, sep: txt) -> txt:
+    if not (field.contains(sep) or field.contains("\"") or field.contains("\n") or field.contains("\r")):
+        return field
+    return "\"" + field.replace("\"", "\"\"") + "\""
+
+fn format_row(row: list[txt]) -> txt:
+    return format_row_with(row, ",")
+
+fn format_row_with(row: list[txt], sep: txt) -> txt:
+    var out = ""
+    for i, f in enumerate(row):
+        if i > 0:
+            out += sep
+        out += quote(f, sep)
+    return out
+
+# rows as CSV text, each row ending in \n
+fn format(rows: list[list[txt]]) -> txt:
+    var out = ""
+    for r in rows:
+        out += format_row(r) + "\n"
+    return out
+
+fn write(path: txt, rows: list[list[txt]]) -> !:
+    try fs.write(path, format(rows))

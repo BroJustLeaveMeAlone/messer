@@ -1,0 +1,45 @@
+# import csv: quoting both ways, records by header, files.
+import csv
+import fs
+
+fn main():
+    text = "name,score,note\r\nDana,90,\"likes \"\"tea\"\", a lot\"\nLior,75,\"two\nlines\"\nNoa,,\n\"\",\"x\",y"
+    rows = csv.parse(text) except e:
+        print(e)
+        return
+    print(len(rows), rows[1], rows[2][2], rows[3], rows[4])
+    for r in csv.records(rows):
+        print(r["name"], r["score"], len(r["note"]))
+    print(csv.parse("a;b;\"c;d\"\n1;2;3") except: [], csv.parse_with("a;b;\"c;d\"\n1;2;3", ";") except: [])
+    print(csv.format_row(["plain", "a,b", "say \"hi\"", "two\nlines", ""]))
+    back = csv.parse(csv.format(rows)) except: []
+    print(back == rows, csv.parse("") except: [["?"]], csv.parse("one") except: [])
+
+    path = "csv_lib_tmp.csv"
+    csv.write(path, [["id", "text"], ["1", "a, b"], ["2", "ok"]]) except e: print(e)
+    got = csv.read(path) except: []
+    print(got, fs.read(path) except: "")
+    fs.remove(path) except: pass
+
+    for bad in ["a,\"b", "\"a\"x,b"]:
+        r = csv.parse(bad) except e:
+            print(e)
+            continue
+        print("parsed?", r)
+
+# expect: 5 ["Dana", "90", "likes \"tea\", a lot"] two
+# expect: lines ["Noa", "", ""] ["", "x", "y"]
+# expect: Dana 90 18
+# expect: Lior 75 9
+# expect: Noa  0
+# expect:  x 1
+# expect: [["a;b;\"c;d\""], ["1;2;3"]] [["a", "b", "c;d"], ["1", "2", "3"]]
+# expect: plain,"a,b","say ""hi""","two
+# expect: lines",
+# expect: true [] [["one"]]
+# expect: [["id", "text"], ["1", "a, b"], ["2", "ok"]] id,text
+# expect: 1,"a, b"
+# expect: 2,ok
+# expect:
+# expect: csv: a quoted field is never closed (the text ends on line 1)
+# expect: csv: text after a closing quote on line 1

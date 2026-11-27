@@ -1012,6 +1012,24 @@ Errors read like `can't read 'x.txt': No such file or directory`.
 | `choice(xs)` | random element |
 | `shuffle(var xs)` | shuffle a list in place |
 
+### `csv`
+
+| Name | Result |
+|---|---|
+| `parse(text)`, `parse_with(text, sep)` | `list[list[txt]]!`: rows of fields (quotes, `""`, line breaks inside quotes, `\r\n` all handled) |
+| `read(path)`, `write(path, rows)` | from / to a file |
+| `records(rows)` | `list[dict[txt, txt]]` keyed by the first row |
+| `format(rows)`, `format_row(row)`, `format_row_with(row, sep)`, `quote(field, sep)` | CSV text, quoting only where needed |
+
+```msr
+import csv
+rows = csv.read("scores.csv") except e:
+    print(e)
+    return
+for r in csv.records(rows):
+    print(r["name"], r["score"])
+```
+
 ### `datetime`
 
 `DateTime(year, month=1, day=1, hour=0, minute=0, second=0, micro=0, offset=0)`:
@@ -1480,7 +1498,7 @@ default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
-`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`, `json`, `collections`, `datetime`).
+`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`, `json`, `collections`, `datetime`, `csv`).
 
 **Not yet:** passing a `ptr[S]` to C when `S` has fields narrower than 8 bytes
 (C would lay them out differently), and `txt` parameters or results of your own
