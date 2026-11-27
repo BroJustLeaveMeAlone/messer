@@ -5,6 +5,9 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Standard library: `scan` (a `Scanner` cursor with line/column, readers for
+  names, numbers and strings, and `tokenize` with operators, keywords and
+  comments): what Flex is used for, without generated code.
 - Standard library: `csv` (RFC 4180 reading and writing, records by header).
 - Standard library: `datetime` (`now`, `parse` ISO dates and times, strftime-style
   `format`, `add_days`/`add_months`, differences, local time zones).

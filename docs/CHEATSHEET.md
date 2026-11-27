@@ -1012,6 +1012,46 @@ Errors read like `can't read 'x.txt': No such file or directory`.
 | `choice(xs)` | random element |
 | `shuffle(var xs)` | shuffle a list in place |
 
+### `scan` (reading text piece by piece: parsers, interpreters, config formats)
+
+`scan.new(text)` gives a `Scanner` (keep it in a `var`; pass it on as `var s: Scanner`).
+It counts `line` and `col` (both from 1) as it goes.
+
+| Method | Does |
+|---|---|
+| `done()`, `peek()`, `peek_at(k)`, `next()` | the end? / the next character (`""` at the end) / k ahead / take one |
+| `looking_at(t)`, `take(t)`, `expect(t)` | does `t` come next? / take it if so (`bool`) / take it or fail (`!`) |
+| `skip_space()`, `skip_blanks()`, `skip_line()` | spaces, tabs and line breaks / without line breaks / to the line's end |
+| `read_name()`, `read_digits()`, `read_int()`, `read_number()`, `read_number_text()` | `""` / `none` when there isn't one here |
+| `read_string()` | `txt!`: `"..."` or `'...'`, escapes undone |
+| `read_while(keep)`, `read_until(t)`, `read_line()`, `rest()` | runs of text |
+| `error(msg)` | `"line 3, column 7: msg"` at the current place, to `raise` |
+| `save()`, `restore(at)` | come back to a place (to try something) |
+
+`scan.tokenize(text, scan.Rules(ops=[...], comment="#", newlines=false, keywords=[...]))`
+gives `list[Token]!`, each with `kind` (`"name"`, `"keyword"`, `"int"`, `"float"`,
+`"str"`, `"op"`, `"newline"`, `"end"`), `text`, `line` and `col`. Operators match
+longest first (`==` before `=`); anything else fails with its position.
+
+```msr
+import scan
+from scan import Scanner
+
+fn number_list(var s: Scanner) -> list[int]!:      # "[1, 2, 3]"
+    var out: list[int] = []
+    try s.expect("[")
+    while true:
+        s.skip_space()
+        n = s.read_int()
+        if n == none:
+            raise s.error("expected a number")
+        out.append(n)
+        s.skip_space()
+        if s.take("]"):
+            return out
+        try s.expect(",")
+```
+
 ### `csv`
 
 | Name | Result |
@@ -1498,7 +1538,7 @@ default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
-`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`, `json`, `collections`, `datetime`, `csv`).
+`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`, `json`, `collections`, `datetime`, `csv`, `scan`).
 
 **Not yet:** passing a `ptr[S]` to C when `S` has fields narrower than 8 bytes
 (C would lay them out differently), and `txt` parameters or results of your own

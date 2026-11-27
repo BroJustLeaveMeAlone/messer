@@ -1,0 +1,118 @@
+# import scan: a cursor over text (a small calculator parsed with it) and
+# tokenize (a whole text into tokens).
+import scan
+from scan import Scanner
+
+# expr := term (("+" | "-") term)*   term := factor (("*" | "/") factor)*
+# factor := number | "(" expr ")" | "-" factor
+fn expr(var s: Scanner) -> float!:
+    var v = try term(s)
+    while true:
+        s.skip_space()
+        if s.take("+"):
+            v += try term(s)
+        elif s.take("-"):
+            v -= try term(s)
+        else:
+            return v
+
+fn term(var s: Scanner) -> float!:
+    var v = try factor(s)
+    while true:
+        s.skip_space()
+        if s.take("*"):
+            v *= try factor(s)
+        elif s.take("/"):
+            d = try factor(s)
+            if d == 0.0:
+                raise s.error("division by zero")
+            v /= d
+        else:
+            return v
+
+fn factor(var s: Scanner) -> float!:
+    s.skip_space()
+    if s.take("("):
+        v = try expr(s)
+        s.skip_space()
+        try s.expect(")")
+        return v
+    if s.take("-"):
+        return -(try factor(s))
+    n = s.read_number()
+    if n == none:
+        raise s.error("expected a number")
+    return n
+
+fn calc(src: txt) -> txt:
+    var s = scan.new(src)
+    v = expr(s) except e:
+        return "{e}"
+    s.skip_space()
+    if not s.done():
+        return s.error("unexpected '{s.peek()}'")
+    return txt(v)
+
+fn main():
+    for src in ["1 + 2 * 3", "(1 + 2) * 3", "-2.5e1 / 5", "2 * (3 + ", "4 / (2 - 2)", "7 7", "1 +\n  x"]:
+        print(calc(src))
+
+    var s = scan.new("name_1 = 'it\\'s'  # rest\nnext 12 -7 3.5")
+    print(s.read_name(), s.peek() == " ")
+    s.skip_space()
+    print(s.looking_at("= "), s.take("="), s.col)
+    s.skip_space()
+    print(s.read_string() except e: "{e}", s.read_until("#").trim() == "", s.read_line(), s.next() == "\n", s.line)
+    at = s.save()
+    print(s.read_name(), s.read_while(fn(c: txt) => c == " "), s.read_int(), s.read_number_text(), "|")
+    s.restore(at)
+    print(s.read_name(), s.rest(), s.read_int(), s.peek_at(0), s.done())
+
+    rules = scan.Rules(ops=["=", "==", "+", "(", ")", ":", "->", ","], keywords=["fn", "return"], newlines=true)
+    toks = scan.tokenize("fn add(a, b) -> int:\n  return a+b == 3.0 # sum\n'x\\n'", rules) except e:
+        print(e)
+        return
+    print(len(toks))
+    for t in toks:
+        print(t.kind, t.text.replace("\n", "\\n"), t.line, t.col)
+    for bad in ["a $ b", "'open"]:
+        r = scan.tokenize(bad, scan.Rules()) except e:
+            print(e)
+            continue
+        print("tokens?", len(r))
+
+# expect: 7.0
+# expect: 9.0
+# expect: -5.0
+# expect: line 1, column 10: expected a number
+# expect: line 1, column 12: division by zero
+# expect: line 1, column 3: unexpected '7'
+# expect: line 2, column 3: expected a number
+# expect: name_1 true
+# expect: true true 9
+# expect: it's true # rest true 2
+# expect: next   12  |
+# expect: next  12 -7 3.5 none   false
+# expect: 20
+# expect: keyword fn 1 1
+# expect: name add 1 4
+# expect: op ( 1 7
+# expect: name a 1 8
+# expect: op , 1 9
+# expect: name b 1 11
+# expect: op ) 1 12
+# expect: op -> 1 14
+# expect: name int 1 17
+# expect: op : 1 20
+# expect: newline \n 1 21
+# expect: keyword return 2 3
+# expect: name a 2 10
+# expect: op + 2 11
+# expect: name b 2 12
+# expect: op == 2 14
+# expect: float 3.0 2 17
+# expect: newline \n 2 26
+# expect: str x\n 3 1
+# expect: end  3 6
+# expect: line 1, column 3: unexpected '$'
+# expect: line 1, column 1: the string isn't closed

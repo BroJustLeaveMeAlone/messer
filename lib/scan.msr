@@ -1,0 +1,292 @@
+# scan: reading text piece by piece, for parsers, interpreters and config
+# formats (what Flex is used for, without generating code).
+#   import scan
+#   var s = scan.new("x = 42 + y")
+#   name = s.read_name()            # "x"
+#   s.skip_space()
+#   if s.take("="): ...
+#   n = s.read_int() ?? 0
+#
+# Or cut a whole text into tokens in one call:
+#   toks = scan.tokenize("x = 42 + y # note", scan.Rules(ops=["=", "+"])) except e: ...
+#   for t in toks:
+#       print(t.kind, t.text, t.line, t.col)      # name x 1 1 / op = 1 3 / int 42 1 5 ...
+
+# A cursor over a text, counting lines and columns (both from 1).
+struct Scanner:
+    cs: list[txt]          # the characters
+    pos: int = 0
+    line: int = 1
+    col: int = 1
+
+    fn done() -> bool:
+        return pos >= len(cs)
+
+    # the next character, or "" at the end
+    fn peek() -> txt:
+        return cs[pos] if pos < len(cs) else ""
+
+    # the character k ahead (0 is peek()), or ""
+    fn peek_at(k: int) -> txt:
+        i = pos + k
+        return cs[i] if i >= 0 and i < len(cs) else ""
+
+    # take one character ("" at the end)
+    fn next() -> txt:
+        if pos >= len(cs):
+            return ""
+        ch = cs[pos]
+        pos += 1
+        if ch == "\n":
+            line += 1
+            col = 1
+        else:
+            col += 1
+        return ch
+
+    # does the text continue with t?
+    fn looking_at(t: txt) -> bool:
+        var i = pos
+        for ch in t:
+            if i >= len(cs) or cs[i] != ch:
+                return false
+            i += 1
+        return true
+
+    # take t if the text continues with it
+    fn take(t: txt) -> bool:
+        if not looking_at(t):
+            return false
+        for _ in 0..len(t):
+            next()
+        return true
+
+    # take t, or fail with where and what was found
+    fn expect(t: txt) -> !:
+        if not take(t):
+            found = "the end" if done() else "'{peek()}'"
+            raise error("expected '{t}', found {found}")
+
+    # "line 3, column 7: msg" at the current place
+    fn error(msg: txt) -> txt:
+        return "line {line}, column {col}: {msg}"
+
+    # spaces, tabs and line breaks
+    fn skip_space():
+        while pos < len(cs) and _space(cs[pos]):
+            next()
+
+    # spaces and tabs only (line breaks stay)
+    fn skip_blanks():
+        while pos < len(cs) and (cs[pos] == " " or cs[pos] == "\t" or cs[pos] == "\r"):
+            next()
+
+    # up to (not including) the next line break
+    fn skip_line():
+        while pos < len(cs) and cs[pos] != "\n":
+            next()
+
+    # characters while keep(ch) says yes
+    fn read_while(keep: fn(txt) -> bool) -> txt:
+        var out = ""
+        while pos < len(cs) and keep(cs[pos]):
+            out += next()
+        return out
+
+    # everything up to (not including) t, or to the end
+    fn read_until(t: txt) -> txt:
+        var out = ""
+        while pos < len(cs) and not looking_at(t):
+            out += next()
+        return out
+
+    # the rest of the line, without its line break (which stays)
+    fn read_line() -> txt:
+        var out = ""
+        while pos < len(cs) and cs[pos] != "\n":
+            ch = next()
+            if ch != "\r":
+                out += ch
+        return out
+
+    # a name: a letter or _ then letters, digits and _ ("" if none here)
+    fn read_name() -> txt:
+        if pos >= len(cs) or not _name_start(cs[pos]):
+            return ""
+        var out = ""
+        while pos < len(cs) and (_name_start(cs[pos]) or _digit(cs[pos])):
+            out += next()
+        return out
+
+    # digits, as text ("" if none)
+    fn read_digits() -> txt:
+        var out = ""
+        while pos < len(cs) and _digit(cs[pos]):
+            out += next()
+        return out
+
+    # a whole number: an optional - then digits (none if not there)
+    fn read_int() -> int?:
+        neg = looking_at("-") and _digit(peek_at(1))
+        if not neg and not _digit(peek()):
+            return none
+        if neg:
+            next()
+        var n = 0
+        while pos < len(cs) and _digit(cs[pos]):
+            n = n * 10 + ord(next()) - 48
+        return -n if neg else n
+
+    # a number as text: 12, -3.5, 6.02e23 ("" if none here)
+    fn read_number_text() -> txt:
+        neg = looking_at("-") and (_digit(peek_at(1)) or (peek_at(1) == "." and _digit(peek_at(2))))
+        if not neg and not _digit(peek()) and not (peek() == "." and _digit(peek_at(1))):
+            return ""
+        var out = ""
+        if neg:
+            out += next()
+        out += read_digits()
+        if peek() == "." and _digit(peek_at(1)):
+            out += next()
+            out += read_digits()
+        if (peek() == "e" or peek() == "E") and (_digit(peek_at(1)) or ((peek_at(1) == "+" or peek_at(1) == "-") and _digit(peek_at(2)))):
+            out += next()
+            if peek() == "+" or peek() == "-":
+                out += next()
+            out += read_digits()
+        return out
+
+    # a number (none if not there)
+    fn read_number() -> float?:
+        t = read_number_text()
+        if t == "":
+            return none
+        return _parse_float(t)
+
+    # a string in "..." or '...', escapes \n \t \r \0 \\ \" \' undone
+    fn read_string() -> txt!:
+        q = peek()
+        if q != "\"" and q != "'":
+            raise error("expected a string in quotes")
+        start_line = line
+        start_col = col
+        next()
+        var out = ""
+        while true:
+            if pos >= len(cs) or cs[pos] == "\n":
+                raise "line {start_line}, column {start_col}: the string isn't closed"
+            ch = next()
+            if ch == q:
+                return out
+            if ch != "\\":
+                out += ch
+                continue
+            e = next()
+            if e == "n":
+                out += "\n"
+            elif e == "t":
+                out += "\t"
+            elif e == "r":
+                out += "\r"
+            elif e == "0":
+                out += chr(0)
+            elif e == "\\" or e == "\"" or e == "'":
+                out += e
+            else:
+                raise error("unknown escape \\{e}")
+
+    # what is left, not taken
+    fn rest() -> txt:
+        var out = ""
+        for i in pos..len(cs):
+            out += cs[i]
+        return out
+
+    # a place to come back to (with restore), for trying something
+    fn save() -> (int, int, int):
+        return pos, line, col
+
+    fn restore(at: (int, int, int)):
+        p, l, c = at
+        pos = p
+        line = l
+        col = c
+
+extern "msr_parse_float" fn _parse_float(s: txt) -> float
+
+fn new(text: txt) -> Scanner:
+    return Scanner([ch for ch in text])
+
+fn _space(ch: txt) -> bool:
+    return ch == " " or ch == "\t" or ch == "\n" or ch == "\r"
+
+fn _digit(ch: txt) -> bool:
+    return ch >= "0" and ch <= "9" and len(ch) == 1
+
+fn _name_start(ch: txt) -> bool:
+    return ch == "_" or (ch >= "a" and ch <= "z") or (ch >= "A" and ch <= "Z") or ord(ch) >= 128
+
+# ---- tokenizing ----
+
+# One token: kind is "name", "int", "float", "str", "op", "newline" or "end".
+struct Token:
+    kind: txt
+    text: txt              # the token as written ("str": its value, escapes undone)
+    line: int
+    col: int
+
+# What tokenize looks for. ops are matched longest first ("==" before "=").
+struct Rules:
+    ops: list[txt] = []
+    comment: txt = "#"         # to the end of the line; "" for none
+    newlines: bool = false     # give line breaks as "newline" tokens
+    keywords: list[txt] = []   # names given kind "keyword" instead of "name"
+
+# the tokens of text, ending with one of kind "end"
+fn tokenize(text: txt, rules: Rules) -> list[Token]!:
+    var ops = rules.ops
+    ops.sort(key=fn(o: txt) => -len(o))
+    var kw: dict[txt, bool] = {}
+    for k in rules.keywords:
+        kw[k] = true
+    var s = new(text)
+    var out: list[Token] = []
+    while true:
+        if rules.newlines:
+            s.skip_blanks()
+        else:
+            s.skip_space()
+        if rules.comment != "" and s.looking_at(rules.comment):
+            s.skip_line()
+            continue
+        line = s.line
+        col = s.col
+        if s.done():
+            out.append(Token("end", "", line, col))
+            return out
+        ch = s.peek()
+        if ch == "\n":
+            s.next()
+            out.append(Token("newline", "\n", line, col))
+            continue
+        if _name_start(ch):
+            n = s.read_name()
+            out.append(Token("keyword" if n in kw else "name", n, line, col))
+            continue
+        if _digit(ch) or (ch == "." and _digit(s.peek_at(1))):
+            t = s.read_number_text()
+            out.append(Token("float" if t.contains(".") or t.contains("e") or t.contains("E") else "int", t, line, col))
+            continue
+        if ch == "\"" or ch == "'":
+            v = try s.read_string()
+            out.append(Token("str", v, line, col))
+            continue
+        var found = ""
+        for o in ops:
+            if s.looking_at(o):
+                found = o
+                break
+        if found == "":
+            raise s.error("unexpected '{ch}'")
+        s.take(found)
+        out.append(Token("op", found, line, col))
