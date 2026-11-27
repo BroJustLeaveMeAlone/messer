@@ -1,0 +1,24 @@
+# Long sums of reads (native: a running total in a register): order,
+# minus signs and the variable itself inside its own sum all keep their meaning.
+
+fn around(g: list[list[int]], r: int, c: int) -> int:
+    up = g[r - 1]
+    mid = g[r]
+    dn = g[r + 1]
+    n = up[c - 1] + up[c] + up[c + 1] + mid[c - 1] + mid[c + 1] + dn[c - 1] + dn[c] + dn[c + 1]
+    return n
+
+fn main():
+    g = [[r * 10 + c for c in 0..5] for r in 0..5]
+    print(around(g, 1, 1), around(g, 2, 3), around(g, 3, 2))
+    xs = [5, 7, 11, 13, 17]
+    var t = 100
+    for i in 0..3:
+        t = t + xs[i] - xs[i + 1] + xs[i + 2] - xs[0]
+    print(t)
+    d = xs[4] - xs[3] - xs[2] - xs[1] + xs[0]
+    print(d)
+
+# expect: 88 184 256
+# expect: 118
+# expect: -9

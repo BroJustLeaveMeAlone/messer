@@ -1616,7 +1616,11 @@ declarations in `lib/`. `lib_fn` lists them; a call goes to the runtime's
 `msrn_lib_<name>` (runtime/native_rt.c), a one-line wrapper around the C
 function that takes `txt` by address and writes a `txt` result to the
 address passed first, so the call is made exactly like a Messer function's
-(`pass_args` with the result temporary as `out`). The library only reads its
+(`pass_args` with the result temporary as `out`). (hoist.c, also native only:
+`chain_block` turns `n = a[i] + b[j] + c[k] + ...`, four or more terms with
+two or more reads, into a hidden `var` accumulator and `+=`/`-=` steps, so the
+running total stays in a register instead of a stack slot between terms.)
+The library only reads its
 arguments, so they are lent in place (`borrow_args`), never copied and
 counted around the call. `msr_txt_byte_len` and `msr_txt_view` (the pieces
 of `text.split`) are inlined: a length read, and a clamped view built in

@@ -5,6 +5,8 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native: long sums of list reads (`up[c - 1] + up[c] + ... + dn[c + 1]`)
+  keep their running total in a register.
 - Standard library: `heap` (Python's `heapq` on a plain list: `push`, `pop`,
   `peek`, `push_pop`, `make`) for priority queues.
 - `ord(ch)` and `chr(n)`, as in Python: code points of any Unicode

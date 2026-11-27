@@ -1058,6 +1058,101 @@ static void idx_block(H *h, Block *b) {
     }
 }
 
+/* ---- long sums into an accumulator ----
+   n = up[cl] + up[c] + up[cr] + mid[cl] + ...: between terms the running
+   total of a long chain lives in a stack slot (each term may call the
+   runtime). As `var acc = up[cl]; acc += up[c]; ...` it is a variable the
+   backend keeps in a register. Same order, same overflow checks. */
+static bool is_i64t(const Type *t) { return t && t->kind == TY_INT && t->bits == 64 && t->is_signed; }
+
+static int chain_terms(Expr *e, Expr **terms, TokenKind *ops, int max) {
+    int n = 0;
+    Expr *rev[32];
+    TokenKind rop[32];
+    while (e->kind == EX_BINARY && (e->as.binary.op == TOK_PLUS || e->as.binary.op == TOK_MINUS) && !e->as.binary.wrap &&
+           is_i64t(e->type) && is_i64t(e->as.binary.operand_type) && n < max - 1) {
+        rev[n] = e->as.binary.right;
+        rop[n++] = e->as.binary.op;
+        e = e->as.binary.left;
+    }
+    terms[0] = e;
+    ops[0] = TOK_PLUS;
+    for (int i = 0; i < n; i++) {
+        terms[i + 1] = rev[n - 1 - i];
+        ops[i + 1] = rop[n - 1 - i];
+    }
+    return n + 1;
+}
+
+static Stmt *new_acc_step(H *h, Local *l, TokenKind op, Expr *v) {
+    Stmt *s = arena_new(h->arena, Stmt);
+    s->kind = ST_ASSIGN;
+    s->line = v->line;
+    s->col = v->col;
+    s->narrow_done = true;
+    Expr *t = arena_new(h->arena, Expr);
+    t->line = v->line;
+    t->col = v->col;
+    make_name(t, l);
+    s->as.assign.target = t;
+    s->as.assign.op = op == TOK_PLUS ? TOK_PLUS_EQ : TOK_MINUS_EQ;
+    s->as.assign.value = v;
+    s->as.assign.operand_type = l->type;
+    return s;
+}
+
+static void chain_block(H *h, Block *b);
+static void chain_stmt_blocks(H *h, Stmt *s) {
+    switch (s->kind) {
+    case ST_IF:
+        for (int i = 0; i < s->as.if_.blocks.len; i++) chain_block(h, &s->as.if_.blocks.items[i]);
+        if (s->as.if_.has_else) chain_block(h, &s->as.if_.else_block);
+        break;
+    case ST_WHILE: chain_block(h, &s->as.while_.body); break;
+    case ST_FOR: chain_block(h, &s->as.for_.body); break;
+    case ST_MATCH:
+        for (int i = 0; i < s->as.match.arms.len; i++) chain_block(h, &s->as.match.arms.items[i].body);
+        break;
+    case ST_ARENA: chain_block(h, &s->as.arena.body); break;
+    default: break;
+    }
+}
+
+static void chain_block(H *h, Block *b) {
+    for (int i = 0; i < b->len; i++) {
+        Stmt *s = b->items[i];
+        chain_stmt_blocks(h, s);
+        if (s->except) continue;
+        Expr **slot = NULL;
+        if (s->kind == ST_LET) slot = &s->as.let.init;
+        else if (s->kind == ST_ASSIGN && s->as.assign.op == TOK_EQ && s->as.assign.target->kind == EX_NAME &&
+                 s->as.assign.target->as.name.ref == REF_LOCAL)
+            slot = &s->as.assign.value;
+        if (!slot || !*slot || (*slot)->kind != EX_BINARY) continue;
+        Expr *terms[32];
+        TokenKind ops[32];
+        int n = chain_terms(*slot, terms, ops, 32);
+        int heavy = 0;
+        for (int k = 1; k < n; k++) heavy += terms[k]->kind != EX_NAME && terms[k]->kind != EX_INT;
+        if (n < 4 || heavy < 2) continue;
+        Local *l = new_hidden(h, terms[0]);
+        l->type = (*slot)->type;
+        l->is_var = true;
+        Block nb = {0};
+        for (int k = 0; k < i; k++) vec_push(&nb, b->items[k]);
+        vec_push(&nb, new_let(h, l, terms[0]));
+        for (int k = 1; k < n; k++) vec_push(&nb, new_acc_step(h, l, ops[k], terms[k]));
+        Expr *nm = arena_new(h->arena, Expr);
+        nm->line = (*slot)->line;
+        nm->col = (*slot)->col;
+        make_name(nm, l);
+        *slot = nm;
+        for (int k = i; k < b->len; k++) vec_push(&nb, b->items[k]);
+        i += n;
+        *b = nb;
+    }
+}
+
 static void hoist_fn(H *h, FnDecl *fn) {
     if (!fn || fn->is_extern || fn->is_generic) return;
     h->fn = fn;
@@ -1065,6 +1160,7 @@ static void hoist_fn(H *h, FnDecl *fn) {
     acc_block(h, &fn->body);
     opt_block(h, &fn->body);
     share_body(h, &fn->body);
+    chain_block(h, &fn->body);
 }
 
 void hoist_module(Module *m, Arena *arena) {
