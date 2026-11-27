@@ -12,8 +12,8 @@ struct Pair:
     rest: (int, Pair)
 
 fn main():
-    print((1, 2) < (1, 3))
+    print([1, 2] < [1, 3])
 
 # expect-error: struct Chain contains itself, so it would be infinitely large
 # expect-error: struct Pair contains itself, so it would be infinitely large
-# expect-error: can't order (int, int) values with <
+# expect-error: can't order list[int] values with <

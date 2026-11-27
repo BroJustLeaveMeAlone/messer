@@ -764,9 +764,298 @@ static void opt_block(H *h, Block *b) {
     }
 }
 
+/* ---- accessors inlined (before the loop steps) ----
+   m.get(r, c) whose method body is `return data[r * n + c]` becomes
+   m.data[r * m.n + c]; m.set(r, c, v) whose body is one assignment into
+   self becomes that assignment on m. Only for a receiver that is a variable
+   or a field path, call-free arguments, a call-free body using each
+   parameter exactly once (so each argument is still evaluated once). */
+static int param_index(FnDecl *f, const Local *l) {
+    for (int i = 0; i < f->params.len; i++)
+        if (f->params.items[i].local == l) return i;
+    return -1;
+}
+
+static void count_params(FnDecl *f, const Expr *e, int *uses) {
+    if (!e) return;
+    switch (e->kind) {
+    case EX_NAME: {
+        int i = e->as.name.ref == REF_LOCAL ? param_index(f, e->as.name.local) : -1;
+        if (i >= 0) uses[i]++;
+        else if (e->as.name.ref == REF_LOCAL) uses[63]++; /* a local of the method's own: not inlinable */
+        break;
+    }
+    case EX_UNARY: count_params(f, e->as.unary.operand, uses); break;
+    case EX_BINARY: count_params(f, e->as.binary.left, uses); count_params(f, e->as.binary.right, uses); break;
+    case EX_FIELD: count_params(f, e->as.field.object, uses); break;
+    case EX_INDEX: count_params(f, e->as.index.object, uses); count_params(f, e->as.index.index, uses); break;
+    case EX_CALL:
+        for (int i = 0; i < e->as.call.args.len; i++) count_params(f, e->as.call.args.items[i].value, uses);
+        break;
+    default: break;
+    }
+}
+
+/* Only these kinds inside an accessor (all copied by dup_expr). */
+static bool plain_body_expr(const Expr *e) {
+    if (!e) return true;
+    switch (e->kind) {
+    case EX_INT: case EX_FLOAT: case EX_BOOL: return true;
+    case EX_NAME: return e->as.name.ref == REF_LOCAL || e->as.name.ref == REF_FIELD || e->as.name.ref == REF_SELF || e->as.name.ref == REF_CONST;
+    case EX_UNARY: return plain_body_expr(e->as.unary.operand);
+    case EX_BINARY:
+        return e->as.binary.op != TOK_AND && e->as.binary.op != TOK_OR && e->as.binary.op != TOK_QQ &&
+               plain_body_expr(e->as.binary.left) && plain_body_expr(e->as.binary.right);
+    case EX_FIELD: return !field_boxed(e) && plain_body_expr(e->as.field.object);
+    case EX_INDEX:
+        return e->as.index.index->kind != EX_RANGE && e->as.index.object->type && e->as.index.object->type->kind == TY_LIST &&
+               plain_body_expr(e->as.index.object) && plain_body_expr(e->as.index.index);
+    default: return false;
+    }
+}
+
+static bool plain_arg(const Expr *e) {
+    switch (e->kind) {
+    case EX_INT: case EX_FLOAT: case EX_BOOL: return true;
+    case EX_NAME: return e->as.name.ref == REF_LOCAL || e->as.name.ref == REF_FIELD || e->as.name.ref == REF_CONST;
+    case EX_UNARY: return plain_arg(e->as.unary.operand);
+    case EX_BINARY: return e->as.binary.op != TOK_AND && e->as.binary.op != TOK_OR && e->as.binary.op != TOK_QQ &&
+                           plain_arg(e->as.binary.left) && plain_arg(e->as.binary.right);
+    case EX_FIELD: return !field_boxed(e) && plain_arg(e->as.field.object);
+    case EX_INDEX: return e->as.index.index->kind != EX_RANGE && plain_arg(e->as.index.object) && plain_arg(e->as.index.index);
+    default: return false;
+    }
+}
+
+/* A receiver that can be written twice: a variable, self, or fields of them. */
+static bool plain_receiver(const Expr *e) {
+    while (e->kind == EX_FIELD && !field_boxed(e)) e = e->as.field.object;
+    return e->kind == EX_NAME && (e->as.name.ref == REF_LOCAL || e->as.name.ref == REF_SELF || e->as.name.ref == REF_FIELD) &&
+           !(e->as.name.ref == REF_LOCAL && e->as.name.local && e->as.name.local->narrowed_from);
+}
+
+/* The method's body expression with the call's receiver and arguments put in. */
+static void put_in(H *h, FnDecl *f, Expr *e, Expr *recv, Expr **args) {
+    if (!e) return;
+    switch (e->kind) {
+    case EX_NAME: {
+        int i = e->as.name.ref == REF_LOCAL ? param_index(f, e->as.name.local) : -1;
+        if (i >= 0) {
+            *e = *dup_expr(h, args[i]);
+        } else if (e->as.name.ref == REF_SELF) {
+            *e = *dup_expr(h, recv);
+        } else if (e->as.name.ref == REF_FIELD) { /* data -> recv.data */
+            Expr *obj = dup_expr(h, recv);
+            const char *name = e->as.name.name;
+            int field = e->as.name.field;
+            Type *t = e->type;
+            int line = e->line, col = e->col;
+            memset(e, 0, sizeof *e);
+            e->kind = EX_FIELD;
+            e->line = line;
+            e->col = col;
+            e->type = t;
+            e->as.field.object = obj;
+            e->as.field.name = name;
+            e->as.field.field = field;
+        }
+        break;
+    }
+    case EX_UNARY: put_in(h, f, e->as.unary.operand, recv, args); break;
+    case EX_BINARY: put_in(h, f, e->as.binary.left, recv, args); put_in(h, f, e->as.binary.right, recv, args); break;
+    case EX_FIELD: put_in(h, f, e->as.field.object, recv, args); break;
+    case EX_INDEX: put_in(h, f, e->as.index.object, recv, args); put_in(h, f, e->as.index.index, recv, args); break;
+    default: break;
+    }
+}
+
+/* The method f is an accessor this can inline: one `return v` (a number) or
+   one assignment into self, plain, each parameter used once. */
+static Stmt *accessor_body(FnDecl *f, bool want_value) {
+    if (!f || !f->owner || f->is_extern || f->is_generic || f->is_lambda || f->body.len != 1 || f->params.len > 8) return NULL;
+    Stmt *s = f->body.items[0];
+    if (s->except) return NULL;
+    for (int i = 0; i < f->params.len; i++)
+        if (f->params.items[i].is_var || f->params.items[i].default_value) return NULL;
+    int uses[64] = {0};
+    if (want_value) {
+        if (s->kind != ST_RETURN || !s->as.ret.value || !is_num(s->as.ret.value->type) || !f->ret || f->ret != s->as.ret.value->type ||
+            !plain_body_expr(s->as.ret.value))
+            return NULL;
+        count_params(f, s->as.ret.value, uses);
+    } else {
+        if (s->kind != ST_ASSIGN || s->as.assign.declares || !plain_body_expr(s->as.assign.value) || !plain_body_expr(s->as.assign.target))
+            return NULL;
+        const Expr *r = place_root(s->as.assign.target);
+        if (r->kind != EX_NAME || (r->as.name.ref != REF_FIELD && r->as.name.ref != REF_SELF)) return NULL;
+        count_params(f, s->as.assign.target, uses);
+        count_params(f, s->as.assign.value, uses);
+    }
+    if (uses[63]) return NULL;
+    for (int i = 0; i < f->params.len; i++)
+        if (uses[i] != 1) return NULL;
+    return s;
+}
+
+static bool call_args_ok(Expr *call, FnDecl *f, Expr **args) {
+    if (call->as.call.args.len != f->params.len || !call->as.call.receiver || !plain_receiver(call->as.call.receiver)) return false;
+    for (int i = 0; i < f->params.len; i++) {
+        args[i] = call->as.call.args.items[i].value;
+        if (args[i]->type != f->params.items[i].local->type || !plain_arg(args[i])) return false;
+    }
+    return true;
+}
+
+static void acc_block(H *h, Block *b);
+static void acc_expr(H *h, Expr *e) {
+    if (!e) return;
+    switch (e->kind) {
+    case EX_CALL: {
+        for (int i = 0; i < e->as.call.args.len; i++) acc_expr(h, e->as.call.args.items[i].value);
+        FnDecl *f = e->as.call.fn;
+        Expr *args[8];
+        if (e->as.call.kind != CALL_METHOD || !f || f->is_mutating) break;
+        Stmt *s = accessor_body(f, true);
+        if (!s || !call_args_ok(e, f, args)) break;
+        Expr *v = dup_expr(h, s->as.ret.value);
+        put_in(h, f, v, e->as.call.receiver, args);
+        *e = *v;
+        break;
+    }
+    case EX_UNARY: acc_expr(h, e->as.unary.operand); break;
+    case EX_BINARY: acc_expr(h, e->as.binary.left); acc_expr(h, e->as.binary.right); break;
+    case EX_COND: acc_expr(h, e->as.cond.cond); acc_expr(h, e->as.cond.then); acc_expr(h, e->as.cond.els); break;
+    case EX_FIELD: case EX_SAFE_FIELD: acc_expr(h, e->as.field.object); break;
+    case EX_INDEX: acc_expr(h, e->as.index.object); acc_expr(h, e->as.index.index); break;
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++) acc_expr(h, e->as.interp.parts.items[i].expr);
+        break;
+    case EX_LIST: case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++) acc_expr(h, e->as.list.items.items[i]);
+        break;
+    default: break; /* not into lambdas or comprehensions */
+    }
+}
+
+static void acc_stmt(H *h, Stmt *s) {
+    switch (s->kind) {
+    case ST_EXPR: {
+        Expr *e = s->as.expr.expr;
+        acc_expr(h, e);
+        FnDecl *f = e->kind == EX_CALL ? e->as.call.fn : NULL;
+        Expr *args[8];
+        if (s->except || e->kind != EX_CALL || e->as.call.kind != CALL_METHOD || !f || !f->is_mutating) break;
+        Stmt *body = accessor_body(f, false);
+        if (!body || !call_args_ok(e, f, args)) break;
+        Expr *t = dup_expr(h, body->as.assign.target), *v = dup_expr(h, body->as.assign.value);
+        put_in(h, f, t, e->as.call.receiver, args);
+        put_in(h, f, v, e->as.call.receiver, args);
+        s->kind = ST_ASSIGN; /* m.set(r, c, x)  ->  m.data[r * m.n + c] = x */
+        memset(&s->as, 0, sizeof s->as);
+        s->as.assign.target = t;
+        s->as.assign.op = body->as.assign.op;
+        s->as.assign.value = v;
+        s->as.assign.operand_type = body->as.assign.operand_type;
+        break;
+    }
+    case ST_LET: acc_expr(h, s->as.let.init); break;
+    case ST_ASSIGN: acc_expr(h, s->as.assign.target); acc_expr(h, s->as.assign.value); break;
+    case ST_RETURN: acc_expr(h, s->as.ret.value); break;
+    case ST_IF:
+        for (int i = 0; i < s->as.if_.conds.len; i++) {
+            acc_expr(h, s->as.if_.conds.items[i]);
+            acc_block(h, &s->as.if_.blocks.items[i]);
+        }
+        if (s->as.if_.has_else) acc_block(h, &s->as.if_.else_block);
+        break;
+    case ST_WHILE: acc_expr(h, s->as.while_.cond); acc_block(h, &s->as.while_.body); break;
+    case ST_FOR: acc_block(h, &s->as.for_.body); break;
+    case ST_MATCH:
+        for (int i = 0; i < s->as.match.arms.len; i++) acc_block(h, &s->as.match.arms.items[i].body);
+        break;
+    case ST_ARENA: acc_block(h, &s->as.arena.body); break;
+    default: break;
+    }
+}
+
+static void acc_block(H *h, Block *b) {
+    for (int i = 0; i < b->len; i++) acc_stmt(h, b->items[i]);
+}
+
+/* ---- indexes with calls in compound assignments ----
+   heat[int(p.y)][int(p.x)] += 1.0: the native backend reads the target
+   twice (old value, then the store), so an index that calls something goes
+   into a hidden variable first. Only when the value calls nothing (else the
+   calls' order could show). */
+static bool has_call_expr(const Expr *e) {
+    if (!e) return false;
+    switch (e->kind) {
+    case EX_CALL: case EX_COMP: case EX_LAMBDA: case EX_SPAWN: case EX_TRY: return true;
+    case EX_UNARY: return has_call_expr(e->as.unary.operand);
+    case EX_BINARY: return has_call_expr(e->as.binary.left) || has_call_expr(e->as.binary.right);
+    case EX_COND: return has_call_expr(e->as.cond.cond) || has_call_expr(e->as.cond.then) || has_call_expr(e->as.cond.els);
+    case EX_FIELD: case EX_SAFE_FIELD: return has_call_expr(e->as.field.object);
+    case EX_INDEX: return has_call_expr(e->as.index.object) || has_call_expr(e->as.index.index);
+    case EX_INTERP:
+        for (int i = 0; i < e->as.interp.parts.len; i++)
+            if (has_call_expr(e->as.interp.parts.items[i].expr)) return true;
+        return false;
+    case EX_LIST: case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++)
+            if (has_call_expr(e->as.list.items.items[i])) return true;
+        return false;
+    default: return false;
+    }
+}
+
+static void idx_block(H *h, Block *b);
+static void idx_stmt_blocks(H *h, Stmt *s) {
+    switch (s->kind) {
+    case ST_IF:
+        for (int i = 0; i < s->as.if_.blocks.len; i++) idx_block(h, &s->as.if_.blocks.items[i]);
+        if (s->as.if_.has_else) idx_block(h, &s->as.if_.else_block);
+        break;
+    case ST_WHILE: idx_block(h, &s->as.while_.body); break;
+    case ST_FOR: idx_block(h, &s->as.for_.body); break;
+    case ST_MATCH:
+        for (int i = 0; i < s->as.match.arms.len; i++) idx_block(h, &s->as.match.arms.items[i].body);
+        break;
+    case ST_ARENA: idx_block(h, &s->as.arena.body); break;
+    case ST_DEFER: idx_block(h, &s->as.defer.body); break;
+    default: break;
+    }
+}
+
+static void idx_block(H *h, Block *b) {
+    for (int i = 0; i < b->len; i++) {
+        Stmt *s = b->items[i];
+        idx_stmt_blocks(h, s);
+        if (s->kind != ST_ASSIGN || s->as.assign.op == TOK_EQ || s->except || has_call_expr(s->as.assign.value)) continue;
+        Block lets = {0};
+        for (Expr *t = s->as.assign.target; t->kind == EX_INDEX || t->kind == EX_FIELD;
+             t = t->kind == EX_INDEX ? t->as.index.object : t->as.field.object) {
+            if (t->kind != EX_INDEX || !has_call_expr(t->as.index.index) || t->as.index.index->kind == EX_RANGE) continue;
+            Expr *ix = t->as.index.index, *copy = arena_new(h->arena, Expr);
+            *copy = *ix;
+            Local *l = new_hidden(h, copy);
+            make_name(ix, l);
+            vec_push(&lets, new_let(h, l, copy));
+        }
+        if (!lets.len) continue;
+        Block nb = {0}; /* the outermost index was found first: it runs last, as it did */
+        for (int k = 0; k < i; k++) vec_push(&nb, b->items[k]);
+        for (int k = lets.len - 1; k >= 0; k--) vec_push(&nb, lets.items[k]);
+        for (int k = i; k < b->len; k++) vec_push(&nb, b->items[k]);
+        i += lets.len;
+        *b = nb;
+    }
+}
+
 static void hoist_fn(H *h, FnDecl *fn) {
     if (!fn || fn->is_extern || fn->is_generic) return;
     h->fn = fn;
+    idx_block(h, &fn->body);
+    acc_block(h, &fn->body);
     opt_block(h, &fn->body);
     share_body(h, &fn->body);
 }

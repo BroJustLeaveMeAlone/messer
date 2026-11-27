@@ -1,0 +1,33 @@
+# The lost-change warning also covers plain structs, copies of a whole
+# variable, and a variable re-pointed at a part (the Python trie habit),
+# where only the last change goes nowhere.
+
+struct N:
+    seen: bool = false
+
+struct T:
+    nodes: list[N]
+
+struct TrieNode:
+    children: dict[txt, TrieNode] = {}
+    is_word: bool = false
+
+fn main():
+    var tree = T([N(), N()])
+    var n = tree.nodes[0]
+    n.seen = true                     # lost: a plain struct now counts too
+    var root = TrieNode()
+    for word in ["cat", "car"]:
+        var node = root
+        for ch in word:
+            if ch not in node.children:
+                node.children[ch] = TrieNode()
+            node = node.children[ch]
+        node.is_word = true           # lost: node is a copy of node.children[ch]
+    var keep = tree
+    keep.nodes[1].seen = true
+    print(keep.nodes[1].seen, tree.nodes[0].seen, len(root.children))
+
+# expect-warning: this changes 'n', a copy of tree.nodes[0]
+# expect-warning: this changes 'node', a copy of node.children[ch]
+# expect: true false 0

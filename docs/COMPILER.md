@@ -122,7 +122,11 @@ Runs in passes over the whole program:
    `P = x`. Reads and changes are numbered in source order; a change inside a
    loop the declaration is outside of counts from the loop's start, so a read
    earlier in the loop sees it. A lambda capturing x or a `defer` reading it
-   counts as a read. `diag_warning` (common.c) adds a diagnostic that isn't
+   counts as a read. Since decision 168 a candidate is any struct or counted
+   value copied from a part or a whole other variable (`copies_a_value`),
+   `x = <part>` re-points the copy (`src`), and a change after the last read
+   warns too, naming what the variable copied then (`last_src`).
+   `diag_warning` (common.c) adds a diagnostic that isn't
    an error; the driver prints warnings even when compiling succeeds, and
    `# expect-warning:` checks them in tests.
 
@@ -156,6 +160,22 @@ Runs in passes over the whole program:
   restoring the caller's checker state). Copies go to `Module.instances` and are
   named `fn_add__1`, `fn_add__2`... in C. If no return type is written, the first
   `return` sets it (`infer_ret`).
+- **Generic structs** (`struct Heap[T]:`, `StructDecl.type_params`; decision
+  169): a pattern the passes skip. A type `Heap[int]` (`generic_use` in
+  `resolve_type`) or a constructor `Heap[int](...)` / `Box(5)` / `Heap()` with
+  a `Heap[int]` expected (`infer_instance`: the expected type, else the
+  fields' type expressions matched against simple arguments, `unify_te`)
+  makes an instance with `instantiate_struct`: a copy of the declaration
+  (fields' type expressions and defaults, methods via `clone_method`) with
+  `generic_of`, `bindings` and `instance_id`, typed `Heap[int]`. While its
+  types, defaults and methods are checked, `c->tbind` makes `T` resolve to
+  its binding (and bare `Heap` to itself). The instance catches up with
+  the passes already run (`inst_signatures`, `inst_layout`, `inst_defaults`
+  under `save_state`/`restore_state`); the pass loops finish the rest from
+  `c->insts`, bodies last. After pass 5 the patterns leave `Module.structs`
+  and the instances join it, so the backends see ordinary structs (C names
+  `S_Heap__g1`). Type arguments in `Pair[int, txt](...)` come from the parser
+  as an `EX_LIST` index, so `Heap[(int, txt)]` stays one tuple argument.
 - **Tuples** are `TY_TUPLE` types from `tuple_of` (C structs `T2_i64_txt` with fields`f0`,`f1`...). `a, b = v` is `ST_UNPACK`: the value is evaluated (and copied if it could change) before any name is assigned, which makes swaps work. `for a, b in xs` is rewritten to loop over a hidden tuple variable with an `ST_UNPACK` at the top of the body.
 - **Lambdas** (`EX_LAMBDA`): `check_lambda` builds a `FnDecl` for the lambda (parameter types from the lambda or the expected `fn(...)` type, result from the body) and checks the body with a `LambdaCtx` marking which locals are outside; `note_capture` records every outside variable used (for each enclosing lambda). In C, a function value is `{ fn, env }`: each lambda becomes `lam<N>(void *envp, ...)` plus a `Lam<N>_env` struct holding copies of the captures (reference counted through `msr_env`); inside the lambda, captured names read `env->cK` (`local_ref`). Lambdas are generated into a separate buffer that's placed before the program's functions. Named functions used as values get a `thunk__` wrapper with the closure signature.
 - **Comprehensions** (`EX_COMP`) are rewritten by the checker into an ordinary loop
@@ -206,6 +226,16 @@ Runs in passes over the whole program:
   that might be `var`, methods of self when it lives in self, `defer`); in
   `p = value` there, `value` is still renamed. `Stmt.narrow_done` keeps a
   statement from being rewritten twice.
+- **More rewrites (decision 167):** `h[p], h[i] = h[i], h[p]` parses as
+  `ST_UNPACK` with `targets` and `unpack_places` (in `check_block`) makes it
+  `__upN = (h[i], h[p])` then one assignment per place. Tuple `<`/`<=`/`>`/`>=`
+  (`tuple_compare`) becomes element comparisons joined by `or`/`and` (the
+  operands must be `plain_read`); `xs.sort()` of a tuple list
+  (`sort_tuples`, on the statement before it is checked) becomes stable
+  keyed sorts from the last element to the first. `"-" * n` becomes the
+  `repeat` call; `max(xs)`/`min(xs)` (`rewrite_minmax`) a value block whose
+  result is named by `comp.result_name`. `parse_format_spec` accepts a
+  final `f` or `d`. The lexer reads `"{"` and `"{}"` as text.
 - **Hints:** `fn_hint` and `txt_hints` add a note pointing Python names at
   Messer's (`args()` → `sys.args()`, `s.split` → `text.split`, `int(s)` →
   `text.parse_int`).
@@ -216,6 +246,11 @@ Runs in passes over the whole program:
 
 Writes the runtime, then: type declarations, type definitions (in dependency
 order), prototypes, per-type helpers, functions, constant setup, and `main`.
+
+A method that changes its receiver gets the receiver's address: `is_lvalue`
+places, plus any path through dict elements (`is_mut_place`: `d[k].bump()`
+goes through `__at_mut`, which unshares the dict). Before decision 166 a
+dict element was copied and the change lost.
 
 **Names in C**
 
@@ -543,6 +578,9 @@ or an argument is rooted at y; `self` in a method that changes it).
    `get`, `D__unique` then `D__find`, the default when missing); native's
    `store_taken` does the same through `lvalue_addr` or
    `msrn_dict_take_at`. Changing l then finds it unshared.
+   Any default of the right type (`?? Stats()`) works: both backends make it
+   only when the key is missing (C: an `if`/`else` with the default's
+   temporaries released inside).
 6. **Text on the stack** (`stack_text`; `reads_only_params` in
    `own_module`): an interpolation whose value is only read gets
    `interp.stack`. Reading (`reads_child`) means: an argument of `print` or
@@ -847,9 +885,15 @@ yet (tour.msr:10)"`) the first time it meets something outside the slice
 reachable from `main` are generated, so an unused standard-library function
 that uses text doesn't block a program.
 
-**Loop clean-up first (`hoist.c`, decision 162).** Before `own_module`,
+**Loop clean-up first (`hoist.c`, decisions 162, 166).** Before `own_module`,
 `hoist_module` rewrites the checked AST (native only; gcc does the same for
 the C backend; `MESSER_NO_HOIST=1` turns it off for A/B):
+- `idx_block`: `a[f(x)][g(y)] op= v` with a call-free v gets each calling
+  index in a hidden let first (native reads the target twice).
+- `acc_block`: an accessor method (one `return <number>` or one assignment
+  into self, plain, each parameter used once) called on a variable or field
+  path with call-free arguments becomes its body, with the receiver and
+  arguments put in (`m.get(r, c)` -> `m.data[r * m.n + c]`).
 - `unroll`: a `for` over constant bounds with at most 4 rounds and a body
   of assignments and `if`s that declares nothing, calls nothing but
   `len`/`abs`/`min`/`max` and doesn't jump becomes one copy per value
@@ -1108,6 +1152,9 @@ handle yet (`u8`, an optional...) makes the whole struct unsupported.
   path with 32-byte entries, falling back to `nd_put` for an empty or
   shared dict); the `get` node reads the old value through
   `g->subst` while f is computed.
+- **Rows read in place:** `t[i][j]` reads the row `t[i]` where it is when it is a
+  place and the index calls nothing (`elem_read_addr`); a counted copy of
+  the row made `t[i][j] = t[i][j - 1] + 1` copy the row on every write.
 - **Runtime shortcuts** (decision 165 and after): `msrn_dict_put` and
   `msrn_dict_remove` hash and compare int keys inline on an unshared dict
   (remove walks the index once); new entries are cleared and keys copied

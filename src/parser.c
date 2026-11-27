@@ -474,6 +474,13 @@ static Expr *parse_primary(Parser *p) {
         return new_expr(p, EX_NONE, t->line, t->col);
     case TOK_IDENT:
         advance(p);
+        if ((cur(p)->kind == TOK_STRING || cur(p)->kind == TOK_INTERP_START) && t->start[t->length] == '"' &&
+            t->length == 1 && (t->start[0] == 'f' || t->start[0] == 'r' || t->start[0] == 'b')) { /* f"x={x}" */
+            error_tok(p, t, t->start[0] == 'f' ? "every Messer string is an f-string already: drop the f (\"x={x}\")"
+                                               : "Messer has no %c\"...\" strings: write \"...\" (escape with \\)",
+                      t->start[0]);
+            return parse_primary(p);
+        }
         e = new_expr(p, EX_NAME, t->line, t->col);
         e->as.name.name = tok_name(t);
         if (e->as.name.name == intern_cstr("channel") && check(p, TOK_LBRACKET)) {
@@ -606,6 +613,11 @@ static Expr *parse_postfix(Parser *p, Expr *e) {
             e = call;
         } else if (t->kind == TOK_DOT || t->kind == TOK_QDOT) {
             advance(p);
+            if (cur(p)->kind != TOK_IDENT && cur(p)->length > 0 && ((cur(p)->start[0] >= 'a' && cur(p)->start[0] <= 'z') || cur(p)->start[0] == '_')) {
+                error_tok(p, cur(p), "'%.*s' is a reserved word in Messer, so it can't name a field or method; pick another name",
+                          cur(p)->length, cur(p)->start);
+                return e;
+            }
             Token *name = expect(p, TOK_IDENT, "a field or method name after '.'");
             if (!name) return e;
             Expr *f = new_expr(p, t->kind == TOK_DOT ? EX_FIELD : EX_SAFE_FIELD, name->line, name->col);
@@ -616,6 +628,10 @@ static Expr *parse_postfix(Parser *p, Expr *e) {
             advance(p);
             Expr *ix = new_expr(p, EX_INDEX, t->line, t->col);
             ix->as.index.object = e;
+            if (check(p, TOK_COLON)) { /* xs[:3], xs[::-1] */
+                error_tok(p, cur(p), "slices are written with ..: xs[..3], xs[2..], xs[a..b]; for a reversed copy: var r = xs, then r.reverse()");
+                return e;
+            }
             if (check(p, TOK_DOTDOT) || check(p, TOK_DOTDOTEQ)) { /* xs[..3]: from the start */
                 Token *op = advance(p);
                 Expr *r = new_expr(p, EX_RANGE, op->line, op->col);
@@ -624,6 +640,16 @@ static Expr *parse_postfix(Parser *p, Expr *e) {
                 ix->as.index.index = r;
             } else {
                 ix->as.index.index = parse_inner(p);
+                if (check(p, TOK_COMMA)) { /* Pair[int, txt](...): type arguments, as a tuple */
+                    Expr *tup = new_expr(p, EX_LIST, ix->as.index.index->line, ix->as.index.index->col); /* (a list: not a tuple) */
+                    vec_push(&tup->as.list.items, ix->as.index.index);
+                    while (accept(p, TOK_COMMA)) vec_push(&tup->as.list.items, parse_inner(p));
+                    ix->as.index.index = tup;
+                }
+                if (check(p, TOK_COLON)) { /* xs[1:3] */
+                    error_tok(p, cur(p), "slices are written with ..: xs[a..b] (the end not included), xs[..3], xs[2..]");
+                    return e;
+                }
             }
             expect(p, TOK_RBRACKET, "']'");
             e = ix;
@@ -662,6 +688,11 @@ static Expr *parse_prefix(Parser *p) {
     }
     case TOK_TRY: {
         advance(p);
+        if (check(p, TOK_COLON)) {
+            error_tok(p, t, "Messer has no try: blocks; handle the call that can fail where it is: "
+                            "value = f() except e: fallback, or try f() to pass the error up");
+            return error_expr(p, cur(p));
+        }
         Expr *e = new_expr(p, EX_TRY, t->line, t->col);
         e->as.try_.operand = parse_binary(p, PREC_UNARY);
         return e;
@@ -686,6 +717,10 @@ static Expr *parse_binary(Parser *p, int min_prec) {
     for (;;) {
         if (p->block_ended) return left;
         Token *op = cur(p);
+        if (op->kind == TOK_IDENT && tok_name(op) == intern_cstr("is")) { /* x is None */
+            error_tok(p, op, "compare with == and != (x == none, x != none); Messer has no 'is'");
+            return left;
+        }
         if (op->kind == TOK_NOT && peek_n(p, 1)->kind == TOK_IN) { /* a not in b  ==  not (a in b) */
             if (PREC_COMPARE < min_prec) return left;
             advance(p);
@@ -919,7 +954,12 @@ static Stmt *parse_simple(Parser *p) {
         break;
     case TOK_IDENT: {
         if (peek_n(p, 1)->kind == TOK_COLON) return parse_let(p, false); /* x: int = 5 */
-        if (peek_n(p, 1)->kind == TOK_COMMA) return parse_unpack(p, false); /* a, b = ... */
+        if (peek_n(p, 1)->kind == TOK_COMMA) { /* a, b = ... (names only; places go below) */
+            int k = 0;
+            while (peek_n(p, k)->kind == TOK_IDENT && peek_n(p, k + 1)->kind == TOK_COMMA) k += 2;
+            if (peek_n(p, k)->kind == TOK_IDENT && (peek_n(p, k + 1)->kind == TOK_EQ || peek_n(p, k + 1)->kind == TOK_NEWLINE))
+                return parse_unpack(p, false);
+        }
         TokenKind nk = peek_n(p, 1)->kind;
         if (tok_name(t) == intern_cstr("assert") && nk != TOK_LPAREN && nk != TOK_NEWLINE && nk != TOK_DOT &&
             nk != TOK_LBRACKET && !is_assign_op(nk) && infix_prec(nk) == PREC_NONE) {
@@ -952,6 +992,20 @@ static Stmt *parse_simple(Parser *p) {
     }
 
     Expr *e = parse_expr(p);
+    if (check(p, TOK_COMMA) && (e->kind == EX_NAME || e->kind == EX_FIELD || e->kind == EX_INDEX)) {
+        /* h[p], h[i] = h[i], h[p]: places to unpack into */
+        Stmt *s = new_stmt(p, ST_UNPACK, e->line, e->col);
+        vec_push(&s->as.unpack.targets, e);
+        while (accept(p, TOK_COMMA)) {
+            Expr *x = parse_expr(p);
+            if (x->kind != EX_NAME && x->kind != EX_FIELD && x->kind != EX_INDEX)
+                error_at(p, x->line, x->col, "can't assign to this; each target must be a name, a field or an element");
+            vec_push(&s->as.unpack.targets, x);
+        }
+        if (!expect(p, TOK_EQ, "'=' after the targets")) return NULL;
+        s->as.unpack.value = parse_value(p);
+        return s;
+    }
     Token *op = cur(p);
     if (is_assign_op(op->kind)) {
         advance(p);
@@ -1206,7 +1260,22 @@ static void parse_statement(Parser *p, Block *out) {
         skip_block(p);
         p->panicking = false;
         return;
+    case TOK_EXCEPT:
+        error_tok(p, t, "except goes right after the call that can fail: value = f() except e: fallback (Messer has no try: blocks)");
+        break;
     default:
+        if (t->kind == TOK_IDENT && peek_n(p, 1)->kind == TOK_IDENT) { /* class A: / def f(): */
+            const char *w = tok_name(t);
+            if (w == intern_cstr("class")) {
+                error_tok(p, t, "Messer has struct, not class: struct %.*s: with fields, then methods (fn ...) inside",
+                          peek_n(p, 1)->length, peek_n(p, 1)->start);
+                break;
+            }
+            if (w == intern_cstr("def")) {
+                error_tok(p, t, "functions start with fn: fn %.*s(...):", peek_n(p, 1)->length, peek_n(p, 1)->start);
+                break;
+            }
+        }
         p->block_ended = false;
         s = parse_simple(p);
         if (s && s->except) break; /* the except block already ended the line */
@@ -1297,6 +1366,14 @@ static StructDecl *parse_struct(Parser *p) {
     sd->name = tok_name(name);
     sd->line = name->line;
     sd->col = name->col;
+    if (accept(p, TOK_LBRACKET)) { /* struct Heap[T]: generic, made per use */
+        do {
+            Token *tp = expect(p, TOK_IDENT, "a type parameter name, as in struct Box[T]:");
+            if (!tp) return NULL;
+            vec_push(&sd->type_params, tok_name(tp));
+        } while (accept(p, TOK_COMMA));
+        if (!expect(p, TOK_RBRACKET, "']' after the type parameters")) return NULL;
+    }
     if (!expect(p, TOK_COLON, "':' after the struct name")) return NULL;
     if (!expect(p, TOK_NEWLINE, "a new line after 'struct ...:'")) return NULL;
     if (!expect(p, TOK_INDENT, "indented fields and methods")) return NULL;

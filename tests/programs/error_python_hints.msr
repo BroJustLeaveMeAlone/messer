@@ -9,6 +9,8 @@ fn main():
     print(float("1.5"))
     var xs = [1, 2] * 3
     print(xs)
+    var ys = [1]
+    ys.extend([2])
 
 # expect-error: txt has no method 'split'
 # expect-error: import text, then text.split(s, ",")
@@ -18,3 +20,4 @@ fn main():
 # expect-error: text.parse_int(s): it returns int!
 # expect-error: text.parse_float(s)
 # expect-error: only a one-element list can be repeated with *
+# expect-error: add a whole list with +=: xs += ys

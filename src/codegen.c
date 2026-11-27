@@ -156,7 +156,10 @@ static const char *qual(Gen *g, ModuleInfo *m, const char *name) {
     return m && m->prefix[0] ? F("%s%s", m->prefix, name) : name;
 }
 
-static const char *struct_name(Gen *g, StructDecl *sd) { return mangle(g, "S_", qual(g, sd->mod, sd->name)); }
+static const char *struct_name(Gen *g, StructDecl *sd) {
+    const char *n = mangle(g, "S_", qual(g, sd->mod, sd->name));
+    return sd->instance_id ? F("%s__g%d", n, sd->instance_id) : n; /* Heap[int]: S_Heap__g1 */
+}
 static const char *enum_name(Gen *g, EnumDecl *ed) { return mangle(g, "E_", qual(g, ed->mod, ed->name)); }
 static const char *variant_member(Gen *g, Variant *v) { return mangle(g, "v_", v->name); }
 static const char *field_name(Gen *g, const char *name) { return mangle(g, "m_", name); }
@@ -538,8 +541,19 @@ static const char *gen_take(Gen *g, Local *l, Expr *init) {
         emit(g, "%s *%s = &%s;", D, d, gen_lvalue(g, dict));
         emit(g, "%s__unique(%s);", D, d);
         emit(g, "int64_t %s = %s->b ? %s__find(*%s, %s) : -1;", x, d, D, d, cast(g, k.code, key->type, dict->type->key));
-        emit(g, "%s %s = %s >= 0 ? %s->b->e[%s].val : %s;", T, v, x, d, x, gen_expr(g, init->as.binary.right).code);
-        emit(g, "if (%s >= 0) %s->b->e[%s].val = (%s){0};", x, d, x, T);
+        emit(g, "%s %s;", T, v);
+        emit(g, "if (%s >= 0) {", x);
+        emit(g, "    %s = %s->b->e[%s].val;", v, d, x);
+        emit(g, "    %s->b->e[%s].val = (%s){0};", d, x, T);
+        emit(g, "} else { /* the default, made only when the key is missing */");
+        g->indent++;
+        int m = stmt_begin(g);
+        Expr *dflt = init->as.binary.right;
+        const char *dv = cast(g, gen_owned(g, dflt), dflt->type, l->type);
+        emit(g, "%s = %s;", v, dv);
+        stmt_end(g, m);
+        g->indent--;
+        emit(g, "}");
     } else {
         const char *p = new_tmp(g);
         emit(g, "%s *%s = &%s;", T, p, gen_lvalue(g, init));
@@ -969,6 +983,20 @@ static bool is_lvalue(Expr *e) {
                                   e->as.name.ref == REF_FIELD || e->as.name.ref == REF_CONST);
 }
 
+/* A place a mutating method can change where it is: is_lvalue's, plus dict
+   elements on the way (d[k].bump(), self.d[k].bump(), dl[1][0].bump()):
+   gen_lvalue makes the dict unshared and gives the element's address. */
+static bool is_mut_place(Expr *e) {
+    while (e->kind == EX_FIELD ||
+           (e->kind == EX_INDEX && (e->as.index.object->type->kind == TY_LIST || e->as.index.object->type->kind == TY_DICT) &&
+            e->as.index.index->kind != EX_RANGE)) {
+        if (field_boxed(e)) return false;
+        e = e->kind == EX_FIELD ? e->as.field.object : e->as.index.object;
+    }
+    if (field_boxed(e)) return false;
+    return e->kind == EX_NAME && (e->as.name.ref == REF_LOCAL || e->as.name.ref == REF_SELF || e->as.name.ref == REF_FIELD);
+}
+
 static const char *binop(Gen *g, TokenKind op, Type *ot, const char *a, const char *b, int line) {
     bool isint = ot->kind == TY_INT;
     bool istxt = ot->kind == TY_TXT || ot->kind == TY_ERRVAL; /* an Error compares by its message */
@@ -1101,7 +1129,7 @@ static CVal gen_user_call(Gen *g, Expr *e) {
         Expr *recv = e->as.call.receiver;
         if (!recv) {
             sb_puts(&args, "self");
-        } else if (fn->is_mutating && is_lvalue(recv)) {
+        } else if (fn->is_mutating && (is_lvalue(recv) || is_mut_place(recv))) {
             sb_printf(&args, "&%s", gen_lvalue(g, recv));
         } else if (is_lvalue(recv)) { /* read-only: no copy-on-write needed */
             sb_printf(&args, "&%s", gen_expr(g, recv).code);

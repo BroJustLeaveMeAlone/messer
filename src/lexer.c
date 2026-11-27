@@ -386,9 +386,12 @@ static Token lex_string_body(Lexer *L, char quote, bool triple, bool first, int 
 
     for (;;) {
         if (at_end(L) || (*L->cur == '\n' && !triple)) {
-            error_at(L, line, col, triple ? "unterminated string (missing closing %c%c%c)"
-                                          : "unterminated string (missing closing %c)",
-                     quote, quote, quote);
+            if (!first)
+                error_at(L, line, col, "unterminated string; '{' inside a string starts a value: write {{ for a literal brace");
+            else
+                error_at(L, line, col, triple ? "unterminated string (missing closing %c%c%c)"
+                                              : "unterminated string (missing closing %c)",
+                         quote, quote, quote);
             return emit(L, done_kind, text, L->cur, line, col);
         }
         char c = *L->cur;
@@ -404,6 +407,13 @@ static Token lex_string_body(Lexer *L, char quote, bool triple, bool first, int 
         if (c == '{') {
             if (peek_at(L, 1) == '{') { /* "{{" is a literal brace */
                 L->cur += 2;
+                continue;
+            }
+            /* "{" and "{}" can't be interpolations: text. ("{" is told from
+               "{"nested"}" by what follows the quote: the string's end.) */
+            char after = L->cur + 2 < L->end ? L->cur[2] : '\n';
+            if ((peek_at(L, 1) == quote && !triple && strchr("),:]} \t\r\n;", after)) || peek_at(L, 1) == '}') {
+                L->cur += peek_at(L, 1) == '}' ? 2 : 1;
                 continue;
             }
             if (L->interp_top >= LEXER_MAX_INTERP) {

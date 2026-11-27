@@ -1369,6 +1369,15 @@ MSR_FN msr_txt msr_input(msr_txt prompt) {
 #define MSR_OP___builtin_mul_overflow *
 #endif
 
+/* int(x) of a float out of range: the number printed as print would show it */
+static MSR_NORETURN __attribute__((unused)) void msr_float_fit_panic(double v, const char *type, int line) {
+    msr_sb sb = msr_sb_new();
+    if (isfinite(v) && (double)(float)v == v) msr_sb_f32(&sb, (float)v); /* an f32's value: as f32 prints */
+    else msr_sb_f64(&sb, v);
+    msr_sb_putc(&sb, '\0');
+    msr_panicf(line, "%s doesn't fit in %s", sb.b->data, type);
+}
+
 #define MSR_INT_OPS(T, CT, UT, MIN, BITS, SIGNED)                                         \
     MSR_ARITH(add_##T, __builtin_add_overflow, "+", CT, UT)                                \
     MSR_ARITH(sub_##T, __builtin_sub_overflow, "-", CT, UT)                                \
@@ -1440,7 +1449,7 @@ MSR_FN msr_txt msr_input(msr_txt prompt) {
         double lo = SIGNED ? -ldexp(1.0, BITS - 1) : 0.0;                                  \
         double hi = SIGNED ? ldexp(1.0, BITS - 1) : ldexp(1.0, BITS);                      \
         if (v != v) msr_panicf(line, "nan (not a number) can't be converted to " #T);         \
-        if (!(t >= lo && t < hi)) msr_panicf(line, "%g doesn't fit in " #T, v);             \
+        if (!(t >= lo && t < hi)) msr_float_fit_panic(v, #T, line);                        \
         return (CT)t;                                                                      \
     }
 

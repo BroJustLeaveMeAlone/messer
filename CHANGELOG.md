@@ -5,6 +5,35 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Generic structs (decision 169): `struct Heap[T]:` with `Heap[int]()`,
+  `var h: Heap[int] = Heap()` or `Box(5)`; instances are ordinary structs
+  (methods, defaults, recursion through `Node[T]?`, modules).
+- `out = out + x` is `out += x` (it copied the text every time); `text.reverse`
+  is linear.
+
+- Second round of testing (decisions 166-168):
+  - Fixed (C backend): a changing method called on a dict element
+    (`d[k].bump()`, `self.d[k].bump()`, `dl[1][0].bump()`) changed a copy.
+  - Fixed (native): `t[i][j] = t[i][j - 1] + 1` copied the row on every
+    write (the read held a reference to it): 45x slower than C, now on par.
+  - Native: small getters and setters (`m.get(r, c)`, `m.set(r, c, v)`)
+    become the field access they wrap (10x faster in a matrix solver);
+    struct field defaults built by comprehensions (`xs: list[int] = [0] * 4`)
+    and `+=` on an element whose index calls (`heat[int(y)][int(x)] += 1.0`)
+    compile.
+  - `var st = d.get(k) ?? Stats()` takes the value out and puts it back for
+    any default (it copied the struct's list every time: quadratic).
+  - The lost-change warning covers plain structs, copies of whole
+    variables, and a last change nothing reads after re-pointing a variable
+    (the Python trie habit `node = node.children[ch]` ... `node.is_word = true`).
+  - Python habits: `h[p], h[i] = h[i], h[p]`; tuples compare and sort
+    element by element (`(d1, n1) < (d2, n2)`, `pairs.sort()`); `"-" * 10`;
+    `max(xs)` / `min(xs)`; `{x:.2f}` and `{n:5d}`; `"{"` and `"{}"` in text.
+  - Hints for `class`, `def`, `f"..."`, `xs[::-1]` / `xs[1:3]`, `x is None`,
+    `try:` / `except` blocks, `xs.extend`, a keyword used as a method name,
+    a `{` that opens an interpolation, and untyped lambda parameters.
+  - `int(x)` of an out-of-range float prints the number as `print` does.
+
 - Native text and dicts closer to C (decision 165): `s.repeat(n)` fills by
   doubling (it called `memcpy` once per repetition: 1 M cache operations
   250 -> 156 ms natively); `len(s)`, `s[i]` and comparisons with a

@@ -1,0 +1,22 @@
+# Mistakes with generic structs are reported clearly.
+
+struct Box[T]:
+    value: T
+
+struct Plain:
+    n: int
+
+fn takes(b: Box) -> int:
+    return 0
+
+fn main():
+    var e = Box([])
+    var two = Box[int, txt](1)
+    var p = Plain[int](1)
+    var ok = Box[int]("no")
+
+# expect-error: Box is generic: say what it holds, e.g. Box[int]
+# expect-error: can't tell what Box holds here; say it: Box[int](...)
+# expect-error: Box takes 1 type argument, got 2
+# expect-error: 'Plain' doesn't take type arguments
+# expect-error: expected int, got txt

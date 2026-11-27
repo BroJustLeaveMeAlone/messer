@@ -1475,7 +1475,7 @@ static void x_block(Exits *x, Block *b) {
 }
 
 /* The place l = init reads, if it can be taken: init itself, or d[k] for
-   d.get(k) ?? <an empty list, an empty dict or a text literal>. */
+   d.get(k) ?? <a default of the same type> (made only when k is missing). */
 static Expr *take_source(Expr *init, Expr **dict, Expr **key) {
     *dict = *key = NULL;
     if (init->kind == EX_INDEX || init->kind == EX_FIELD) return init;
@@ -1484,9 +1484,8 @@ static Expr *take_source(Expr *init, Expr **dict, Expr **key) {
     if (g->kind != EX_CALL || g->as.call.kind != CALL_BUILTIN || g->as.call.builtin != BI_GET || !g->as.call.receiver ||
         g->as.call.args.len != 1)
         return NULL;
-    bool simple = (d->kind == EX_LIST && d->as.list.items.len == 0) || (d->kind == EX_DICT && d->as.dict.keys.len == 0) ||
-                  d->kind == EX_STRING;
-    if (!simple || d->type != init->type) return NULL;
+    if (d->type != init->type) return NULL; /* any default: both backends make it only when the key is missing */
+    (void)d;
     *dict = g->as.call.receiver;
     *key = g->as.call.args.items[0].value;
     return NULL;

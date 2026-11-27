@@ -1,0 +1,37 @@
+# A changing method called on a dict element changes the element in the
+# dict (the C backend used to change a copy and drop it).
+
+struct C:
+    n: int = 0
+    items: list[int] = []
+    fn bump():
+        n += 1
+        items.append(n)
+
+struct Holder:
+    d: dict[int, C] = {}
+    fn tick(k: int):
+        self.d[k].bump()
+        d[k].bump()
+
+fn change(var m: dict[txt, C]):
+    m["a"].bump()
+
+fn main():
+    var d: dict[txt, C] = {"a": C()}
+    d["a"].bump()
+    var shared = d                 # shared now: the next bump copies d first
+    d["a"].bump()
+    change(d)
+    print(d, shared)
+    var h = Holder()
+    h.d[7] = C()
+    h.tick(7)
+    print(h.d)
+    var dl: dict[int, list[C]] = {1: [C(), C()]}
+    dl[1][0].bump()
+    print(dl)
+
+# expect: {"a": C(n=3, items=[1, 2, 3])} {"a": C(n=1, items=[1])}
+# expect: {7: C(n=2, items=[1, 2])}
+# expect: {1: [C(n=1, items=[1]), C(n=0, items=[])]}

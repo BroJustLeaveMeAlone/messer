@@ -432,6 +432,7 @@ bool parse_format_spec(const char *s, FormatSpec *out) {
             if (out->precision > 100) return false;
         }
     }
+    if ((*s == 'f' || *s == 'd') && s[1] == '\0') s++; /* {x:.2f} / {n:5d}: Python's type letters, nothing to add here */
     return *s == '\0';
 }
 
@@ -511,6 +512,10 @@ typedef struct {
     Vec(Stmt *) chan_spoil;   /* loops around calls that might reach a channel unseen (region_chan_call) */
     bool boxed_store;         /* the next mutability() is for p.f = v, which may replace a boxed field */
     const char *n_self, *n_step, *n_main;
+    StructDecl *tbind;        /* an instance of a generic struct being checked: its type parameters' types */
+    Vec(StructDecl *) insts;  /* instances of generic structs made so far (Heap[int]) */
+    int phase;                /* the checker pass running (2 signatures .. 5 bodies) */
+    Type *call_expected;      /* the type expected of the call check_call is looking at (Box() from Box[int]) */
 } Checker;
 
 #define err(c, line, col, ...) diag_error((c)->diags, (line), (col), __VA_ARGS__)
@@ -776,13 +781,16 @@ static bool can_declare(Checker *c, const char *name, int line, int col) {
 /* ------------------------------------------------------------------ */
 
 static Type *resolve_type(Checker *c, TypeExpr *te);
+static Type *generic_use(Checker *c, TypeExpr *te, Type *t);
+static StructDecl *instantiate_struct(Checker *c, StructDecl *g, Type **types);
 
 /* A struct, enum or interface named 
 ame declared in module m. */
 static Type *lookup_type(Checker *c, ModuleInfo *m, const char *name) {
     Module *mod = c->mod;
     for (int i = 0; i < mod->structs.len; i++)
-        if (mod->structs.items[i]->mod == m && mod->structs.items[i]->name == name) return mod->structs.items[i]->type;
+        if (mod->structs.items[i]->mod == m && mod->structs.items[i]->name == name && !mod->structs.items[i]->generic_of)
+            return mod->structs.items[i]->type;
     for (int i = 0; i < mod->enums.len; i++)
         if (mod->enums.items[i]->mod == m && mod->enums.items[i]->name == name) return mod->enums.items[i]->type;
     for (int i = 0; i < mod->ifaces.len; i++)
@@ -848,6 +856,9 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
     case TE_NAME:
         break;
     }
+    if (c->tbind && !te->qualifier && !te->args.len) /* T inside Heap[int]: int */
+        for (int i = 0; i < c->tbind->generic_of->type_params.len; i++)
+            if (c->tbind->generic_of->type_params.items[i] == te->name) return c->tbind->bindings[i];
     if (te->name == intern_cstr("list")) {
         if (te->args.len != 1) {
             err(c, te->line, te->col, "list needs one element type, e.g. list[int]");
@@ -903,10 +914,6 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
         }
         return dict_of(k, v);
     }
-    if (te->args.len > 0) {
-        err(c, te->line, te->col, "'%s' doesn't take type arguments", te->name);
-        return &type_error;
-    }
     if (te->qualifier) { /* geometry.Circle */
         Resolved q = resolve_global(c, te->qualifier);
         if (q.ref != REF_MODULE) {
@@ -921,20 +928,20 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
         if (is_private(te->name))
             err(c, te->line, te->col, "'%s' is private to module %s (names starting with _ aren't exported)", te->name,
                 q.module->name);
-        return t;
+        return generic_use(c, te, t);
     }
     for (int i = 0; i < COUNT(type_names); i++)
-        if (intern_cstr(type_names[i].name) == te->name) return type_names[i].type;
+        if (intern_cstr(type_names[i].name) == te->name) return generic_use(c, te, type_names[i].type);
     {
         Type *t = lookup_type(c, c->cur_mod, te->name);
-        if (t) return t;
+        if (t) return generic_use(c, te, t);
         ModuleInfo *mi = c->cur_mod;
         for (int i = 0; mi && i < mi->imports.len; i++) { /* from geometry import Circle */
             ImportDecl *im = &mi->imports.items[i];
             if (!im->is_from || !im->target) continue;
             for (int k = 0; k < im->names.len; k++)
                 if (im->names.items[k] == te->name && !is_private(te->name) && (t = lookup_type(c, im->target, te->name)))
-                    return t;
+                    return generic_use(c, te, t);
         }
     }
     if (te->name == intern_cstr("str") || te->name == intern_cstr("string")) {
@@ -2179,7 +2186,9 @@ static Type *check_lambda(Checker *c, Expr *e, Type **want_params, int want_n, T
         Param *p = &ps->items[i];
         Type *t = p->type_expr ? resolve_value_type(c, p->type_expr) : want_params ? want_params[i] : NULL;
         if (!t) {
-            err(c, p->line, p->col, "can't tell the type of '%s' here; write it: fn(%s: int) => ...", p->name, p->name);
+            err(c, p->line, p->col, "can't tell the type of '%s' here; write it, e.g. fn(%s: <its type>) => ...", p->name, p->name);
+            diag_note(c->diags, p->line, p->col,
+                      "a lambda passed to a generic function gets no type from it; say the type, as in fn(t: (int, txt)) => t[0]");
             t = &type_error;
         } else if (p->type_expr && want_params && t != want_params[i] && !is_error(t)) {
             err(c, p->line, p->col, "'%s' is %s here, but %s is expected", p->name, t->name, want_params[i]->name);
@@ -2484,6 +2493,8 @@ static const char *fn_hint(const char *name) {
     return NULL;
 }
 
+static StructDecl *infer_instance(Checker *c, Expr *e, StructDecl *g);
+static TypeExpr *expr_to_type(Checker *c, Expr *e);
 static Type *check_call(Checker *c, Expr *e) {
     Expr *callee = e->as.call.callee;
     if (e->as.call.type_arg) { /* channel[T](): a new, empty channel */
@@ -2519,6 +2530,11 @@ static Type *check_call(Checker *c, Expr *e) {
             if (c->in_const) {
                 err(c, e->line, e->col, "constants can only hold numbers, bools and txt (for now)");
                 return &type_error;
+            }
+            if (r.strukt->type_params.len) { /* Box(5) / Heap() where Heap[int] is expected */
+                StructDecl *inst = infer_instance(c, e, r.strukt);
+                if (!inst) return &type_error;
+                return check_constructor(c, e, inst);
             }
             return check_constructor(c, e, r.strukt);
         case REF_BUILTIN:
@@ -2678,6 +2694,17 @@ static Type *check_call(Checker *c, Expr *e) {
                 return check_builtin(c, e, mb, obj);
             }
             err(c, callee->line, callee->col, "%s have no method '%s'", is_dict ? "dicts" : "lists", name);
+            if (!is_dict) {
+                const char *hint = name == intern_cstr("extend")  ? "add a whole list with +=: xs += ys"
+                                   : name == intern_cstr("remove") ? "take an element out by position: xs.pop(i)"
+                                   : name == intern_cstr("index")  ? "find a position with a loop: for i, x in enumerate(xs): ..."
+                                   : name == intern_cstr("count")  ? "count with a comprehension: len([x for x in xs if x == v])"
+                                   : name == intern_cstr("copy")   ? "lists are values: ys = xs is already a copy"
+                                                                   : NULL;
+                if (hint) diag_note(c->diags, callee->line, callee->col, "%s", hint);
+            } else if (name == intern_cstr("pop")) {
+                diag_note(c->diags, callee->line, callee->col, "take a key out with d.remove(k) (it says whether it was there)");
+            }
             return &type_error;
         }
         if (ot->kind == TY_TXT) {
@@ -2695,6 +2722,31 @@ static Type *check_call(Checker *c, Expr *e) {
         return &type_error;
     }
 
+    if (callee->kind == EX_INDEX) { /* Heap[int](...), geometry.Box[float](...) */
+        Expr *o = callee->as.index.object;
+        StructDecl *gs = NULL;
+        if (o->kind == EX_NAME && !find_local(c, o->as.name.name)) {
+            Resolved gr = resolve_ref(c, o);
+            if (gr.ref == REF_STRUCT) gs = gr.strukt;
+        } else if (o->kind == EX_FIELD && o->as.field.object->kind == EX_NAME && !find_local(c, o->as.field.object->as.name.name) &&
+                   resolve_ref(c, o->as.field.object).ref == REF_MODULE) {
+            Resolved q = resolve_ref(c, o->as.field.object);
+            Type *b = lookup_type(c, q.module, o->as.field.name);
+            if (b && b->kind == TY_STRUCT) gs = b->decl;
+        }
+        if (gs && !gs->type_params.len) {
+            err(c, callee->line, callee->col, "'%s' doesn't take type arguments", gs->name);
+            return &type_error;
+        }
+        if (gs) {
+            TypeExpr *te = expr_to_type(c, callee);
+            Type *it = te ? resolve_value_type(c, te) : NULL;
+            if (!te) err(c, callee->line, callee->col, "write the types %s holds here, as in %s[int]", gs->name, gs->name);
+            callee->type = &type_void;
+            if (!it || is_error(it)) return &type_error;
+            return check_constructor(c, e, it->decl);
+        }
+    }
     if (callee->kind == EX_INDEX && callee->as.index.object->kind == EX_NAME &&
         callee->as.index.object->as.name.name == intern_cstr("alloc") && !find_local(c, intern_cstr("alloc")))
         return check_alloc(c, e);
@@ -2943,6 +2995,231 @@ static bool rewrite_sorted(Checker *c, Expr *e) {
     return true;
 }
 
+/* (d1, n1) < (d2, n2): element by element, the first difference decides
+   (a[0] < b[0] or (a[0] == b[0] and a[1] < b[1]) ...). The operands are
+   read more than once, so they must be plain reads. Returns 1 when e was
+   rewritten (to be checked again), 2 after an error, 0 if not a case. */
+static Expr *mk_name(Checker *c, const char *name, int line, int col);
+static void block_insert(Block *b, int i, Stmt *s);
+static bool plain_read(const Expr *e) {
+    switch (e->kind) {
+    case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_STRING: case EX_NAME: return true;
+    case EX_FIELD: return plain_read(e->as.field.object);
+    case EX_INDEX: return plain_read(e->as.index.object) && plain_read(e->as.index.index);
+    case EX_UNARY: return plain_read(e->as.unary.operand);
+    case EX_BINARY: return e->as.binary.op != TOK_AND && e->as.binary.op != TOK_OR && plain_read(e->as.binary.left) && plain_read(e->as.binary.right);
+    case EX_TUPLE:
+        for (int i = 0; i < e->as.list.items.len; i++)
+            if (!plain_read(e->as.list.items.items[i])) return false;
+        return true;
+    default: return false;
+    }
+}
+
+static Expr *tuple_part(Checker *c, Expr *t, int k) {
+    if (t->kind == EX_TUPLE) return clone_expression(c->arena, t->as.list.items.items[k]);
+    Expr *ix = arena_new(c->arena, Expr);
+    ix->kind = EX_INT;
+    ix->line = t->line;
+    ix->col = t->col;
+    ix->as.int_lit.value = (uint64_t)k;
+    Expr *p = arena_new(c->arena, Expr);
+    p->kind = EX_INDEX;
+    p->line = t->line;
+    p->col = t->col;
+    p->as.index.object = clone_expression(c->arena, t);
+    p->as.index.index = ix;
+    return p;
+}
+
+static Expr *mk_binary(Checker *c, TokenKind op, Expr *l, Expr *r, int line, int col) {
+    Expr *b = arena_new(c->arena, Expr);
+    b->kind = EX_BINARY;
+    b->line = line;
+    b->col = col;
+    b->as.binary.op = op;
+    b->as.binary.left = l;
+    b->as.binary.right = r;
+    return b;
+}
+
+static int tuple_compare(Checker *c, Expr *e, TokenKind op, Expr *l, Expr *r) {
+    Type *t = l->type;
+    for (int k = 0; k < t->nelems; k++)
+        if (!type_is_orderable(t->elems[k]) && t->elems[k]->kind != TY_TUPLE) {
+            err(c, e->line, e->col, "tuples are ordered element by element, but %s has no order", t->elems[k]->name);
+            return 2;
+        }
+    if (!plain_read(l) || !plain_read(r)) {
+        err(c, e->line, e->col, "compare tuples held in variables or elements (each is read more than once)");
+        return 2;
+    }
+    if (op == TOK_GT || op == TOK_GE) { /* a > b is b < a */
+        Expr *s = l;
+        l = r;
+        r = s;
+        op = op == TOK_GT ? TOK_LT : TOK_LE;
+    }
+    int n = t->nelems, line = e->line, col = e->col;
+    Expr *acc = mk_binary(c, op, tuple_part(c, l, n - 1), tuple_part(c, r, n - 1), line, col);
+    for (int k = n - 2; k >= 0; k--) {
+        Expr *lt = mk_binary(c, TOK_LT, tuple_part(c, l, k), tuple_part(c, r, k), line, col);
+        Expr *eq = mk_binary(c, TOK_EQEQ, tuple_part(c, l, k), tuple_part(c, r, k), line, col);
+        acc = mk_binary(c, TOK_OR, lt, mk_binary(c, TOK_AND, eq, acc, line, col), line, col);
+    }
+    *e = *acc;
+    return 1;
+}
+
+/* xs.sort() of tuples: stable sorts by each element, last to first, give the
+   element-by-element order (run before the statement is checked). */
+static void sort_tuples(Checker *c, Block *b, int i) {
+    Stmt *s = b->items[i];
+    if (s->kind != ST_EXPR || s->except || s->as.expr.expr->kind != EX_CALL) return;
+    Expr *call = s->as.expr.expr, *f = call->as.call.callee;
+    if (!f || f->kind != EX_FIELD || f->as.field.name != intern_cstr("sort") || f->as.field.object->kind != EX_NAME) return;
+    for (int k = 0; k < call->as.call.args.len; k++)
+        if (call->as.call.args.items[k].name != intern_cstr("reverse")) return; /* a key of its own: as written */
+    Resolved r = resolve(c, f->as.field.object->as.name.name);
+    Type *lt = r.ref == REF_LOCAL ? r.local->type : r.ref == REF_FIELD ? r.strukt->fields.items[r.field].type : NULL;
+    if (!lt || lt->kind != TY_LIST || lt->elem->kind != TY_TUPLE) return;
+    Type *t = lt->elem;
+    for (int k = 0; k < t->nelems; k++)
+        if (!type_is_orderable(t->elems[k])) return; /* sort() reports it */
+    int line = s->line, col = s->col;
+    for (int k = t->nelems - 1; k >= 0; k--) {
+        Expr *lam = arena_new(c->arena, Expr); /* fn(__t) => __t[k] */
+        lam->kind = EX_LAMBDA;
+        lam->line = line;
+        lam->col = col;
+        Param prm = {0};
+        prm.name = intern_cstr("__t");
+        prm.line = line;
+        prm.col = col;
+        vec_push(&lam->as.lambda.params, prm);
+        Expr *ix = arena_new(c->arena, Expr);
+        ix->kind = EX_INT;
+        ix->line = line;
+        ix->col = col;
+        ix->as.int_lit.value = (uint64_t)k;
+        Expr *body = arena_new(c->arena, Expr);
+        body->kind = EX_INDEX;
+        body->line = line;
+        body->col = col;
+        body->as.index.object = mk_name(c, prm.name, line, col);
+        body->as.index.index = ix;
+        lam->as.lambda.body = body;
+        Expr *nc = arena_new(c->arena, Expr);
+        *nc = *call;
+        memset(&nc->as.call.args, 0, sizeof nc->as.call.args);
+        nc->as.call.callee = clone_expression(c->arena, f);
+        for (int a = 0; a < call->as.call.args.len; a++) vec_push(&nc->as.call.args, call->as.call.args.items[a]);
+        Arg ka = {0};
+        ka.name = intern_cstr("key");
+        ka.value = lam;
+        ka.line = line;
+        ka.col = col;
+        vec_push(&nc->as.call.args, ka);
+        Stmt *ns = arena_new(c->arena, Stmt);
+        *ns = *s;
+        ns->as.expr.expr = nc;
+        if (k == t->nelems - 1) b->items[i] = ns;
+        else block_insert(b, i + (t->nelems - 1 - k), ns);
+    }
+}
+
+/* max(xs) / min(xs) of one list: a value block { __xsN = xs; var __mN =
+   __xsN[0]; for __vN in __xsN: if __vN > __mN: __mN = __vN } (an empty
+   list panics at [0], as Python's max([]) fails). */
+static Expr *mk_name(Checker *c, const char *name, int line, int col) {
+    Expr *e = arena_new(c->arena, Expr);
+    e->kind = EX_NAME;
+    e->line = line;
+    e->col = col;
+    e->as.name.name = name;
+    return e;
+}
+
+static Stmt *mk_let(Checker *c, const char *name, bool is_var, Expr *init, int line, int col) {
+    Stmt *s = arena_new(c->arena, Stmt);
+    s->kind = ST_LET;
+    s->line = line;
+    s->col = col;
+    s->as.let.name = name;
+    s->as.let.name_line = line;
+    s->as.let.name_col = col;
+    s->as.let.is_var = is_var;
+    s->as.let.init = init;
+    return s;
+}
+
+static bool rewrite_minmax(Checker *c, Expr *e) {
+    static int counter;
+    Expr *callee = e->as.call.callee;
+    if (!callee || callee->kind != EX_NAME || callee->as.name.module || e->as.call.args.len != 1 || e->as.call.args.items[0].name)
+        return false;
+    bool is_max = callee->as.name.name == intern_cstr("max");
+    if (!is_max && callee->as.name.name != intern_cstr("min")) return false;
+    if (resolve(c, callee->as.name.name).ref != REF_BUILTIN) return false;
+    int line = e->line, col = e->col, k = ++counter;
+    const char *xs = intern_cstr(arena_printf(c->arena, "__xs%d", k)), *m = intern_cstr(arena_printf(c->arena, "__mm%d", k)),
+               *v = intern_cstr(arena_printf(c->arena, "__v%d", k));
+    Expr *zero = arena_new(c->arena, Expr);
+    zero->kind = EX_INT;
+    zero->line = line;
+    zero->col = col;
+    Expr *first = arena_new(c->arena, Expr);
+    first->kind = EX_INDEX;
+    first->line = line;
+    first->col = col;
+    first->as.index.object = mk_name(c, xs, line, col);
+    first->as.index.index = zero;
+    Expr *cmp = arena_new(c->arena, Expr);
+    cmp->kind = EX_BINARY;
+    cmp->line = line;
+    cmp->col = col;
+    cmp->as.binary.op = is_max ? TOK_GT : TOK_LT;
+    cmp->as.binary.left = mk_name(c, v, line, col);
+    cmp->as.binary.right = mk_name(c, m, line, col);
+    Stmt *set = arena_new(c->arena, Stmt);
+    set->kind = ST_ASSIGN;
+    set->line = line;
+    set->col = col;
+    set->as.assign.target = mk_name(c, m, line, col);
+    set->as.assign.op = TOK_EQ;
+    set->as.assign.value = mk_name(c, v, line, col);
+    Stmt *iff = arena_new(c->arena, Stmt);
+    iff->kind = ST_IF;
+    iff->line = line;
+    iff->col = col;
+    vec_push(&iff->as.if_.conds, cmp);
+    Block then = {0};
+    vec_push(&then, set);
+    vec_push(&iff->as.if_.blocks, then);
+    Stmt *loop = arena_new(c->arena, Stmt);
+    loop->kind = ST_FOR;
+    loop->line = line;
+    loop->col = col;
+    loop->as.for_.var = v;
+    loop->as.for_.var_line = line;
+    loop->as.for_.var_col = col;
+    loop->as.for_.iter = mk_name(c, xs, line, col);
+    loop->as.for_.synthetic = true;
+    vec_push(&loop->as.for_.body, iff);
+    Block *b = arena_new(c->arena, Block);
+    vec_push(b, mk_let(c, xs, false, e->as.call.args.items[0].value, line, col));
+    vec_push(b, mk_let(c, m, true, first, line, col));
+    vec_push(b, loop);
+    memset(e, 0, sizeof *e);
+    e->kind = EX_COMP;
+    e->line = line;
+    e->col = col;
+    e->as.comp.is_value = true;
+    e->as.comp.loop = b;
+    e->as.comp.result_name = m;
+    return true;
+}
+
 /* x = match c: / Red: 1 / Blue: 2 — a hidden variable (__mN, comp.result)
    that each case sets: the cases become assignments, the match runs as
    comp.loop, then the expression is the variable (like an except value). */
@@ -3145,6 +3422,36 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
         if (!rhint && lt->kind == TY_LIST && op != TOK_IN) rhint = lt; /* xs == [], xs + [4] */
         if (lt->kind == TY_OPTIONAL) rhint = op == TOK_QQ ? lt->elem : lt; /* p == none, p ?? 0 */
         check_expr(c, r, rhint);
+        if ((op == TOK_LT || op == TOK_LE || op == TOK_GT || op == TOK_GE) && lt->kind == TY_TUPLE && r->type == lt) {
+            int tr = tuple_compare(c, e, op, l, r);
+            if (tr == 1) return check_expr_inner(c, e, expected);
+            if (tr == 2) return set(e, &type_error);
+        }
+        if (op == TOK_STAR && ((lt->kind == TY_TXT && type_is_int(r->type)) || (type_is_int(lt) && r->type->kind == TY_TXT))) {
+            /* "-" * 10 (or 10 * "-"): "-".repeat(10) */
+            Expr *s = lt->kind == TY_TXT ? l : r, *n = s == l ? r : l;
+            if (is_untyped(n)) coerce(c, n, &type_i64, false);
+            Expr *callee = arena_new(c->arena, Expr);
+            callee->kind = EX_FIELD;
+            callee->line = e->line;
+            callee->col = e->col;
+            callee->type = &type_void;
+            callee->as.field.object = s;
+            callee->as.field.name = intern_cstr("repeat");
+            memset(&e->as, 0, sizeof e->as);
+            e->kind = EX_CALL;
+            e->as.call.callee = callee;
+            Arg a = {0};
+            a.value = n;
+            a.line = n->line;
+            a.col = n->col;
+            vec_push(&e->as.call.args, a);
+            e->as.call.kind = CALL_BUILTIN;
+            e->as.call.builtin = BI_REPEAT;
+            e->as.call.receiver = s;
+            if (n->type != &type_i64) expect_type(c, n, &type_i64, "count");
+            return set(e, &type_txt);
+        }
         Type *operand;
         Type *t = binary_type(c, op, l, r, e->line, e->col, &operand);
         e->as.binary.operand_type = operand;
@@ -3190,9 +3497,11 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
     }
 
     case EX_CALL: {
+        c->call_expected = expected; /* Heap() where a Heap[int] is wanted */
         rewrite_range(c, e);
         if (e->kind == EX_RANGE) return check_expr_inner(c, e, expected);
         if (rewrite_sorted(c, e)) return check_expr_inner(c, e, expected);
+        if (rewrite_minmax(c, e)) return check_expr_inner(c, e, expected);
         Type *t = check_call(c, e);
         if (e->as.call.kind == CALL_BUILTIN && e->as.call.builtin == BI_GET && e->as.call.args.len == 2 &&
             t->kind == TY_OPTIONAL) { /* d.get(k, default) -> d.get(k) ?? default */
@@ -3469,6 +3778,8 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
             check_block(c, loop);
             pop_scope(c);
             Local *res = loop->items[0]->as.let.local;
+            for (int i = 0; e->as.comp.result_name && i < loop->len; i++)
+                if (loop->items[i]->kind == ST_LET && loop->items[i]->as.let.name == e->as.comp.result_name) res = loop->items[i]->as.let.local;
             e->as.comp.result = res;
             if (!res || !res->type) return set(e, &type_error);
             return set(e, res->type);
@@ -4292,9 +4603,16 @@ static void check_stmt(Checker *c, Stmt *s) {
     case ST_LET:
         check_declaration(c, s);
         break;
-    case ST_ASSIGN:
+    case ST_ASSIGN: {
+        Expr *t = s->as.assign.target, *v = s->as.assign.value;
+        if (s->as.assign.op == TOK_EQ && !s->except && t->kind == EX_NAME && v->kind == EX_BINARY && v->as.binary.op == TOK_PLUS &&
+            v->as.binary.left->kind == EX_NAME && v->as.binary.left->as.name.name == t->as.name.name && find_local(c, t->as.name.name)) {
+            s->as.assign.op = TOK_PLUS_EQ; /* out = out + x is out += x: added in place, not copied (quadratic in a loop) */
+            s->as.assign.value = v->as.binary.right;
+        }
         check_assign(c, s);
         break;
+    }
     case ST_IF:
         for (int i = 0; i < s->as.if_.conds.len; i++) {
             Local *nl = check_if_cond(c, &s->as.if_.conds.items[i]);
@@ -4958,9 +5276,42 @@ static void narrow_rewrite(Checker *c, Block *b, int i) {
     }
 }
 
+/* h[p], h[i] = h[i], h[p]: __upN = (h[i], h[p]) first (every value read
+   before anything changes), then h[p] = __upN[0], h[i] = __upN[1]. */
+static void unpack_places(Checker *c, Block *b, int i) {
+    static int counter;
+    Stmt *s = b->items[i];
+    const char *name = intern_cstr(arena_printf(c->arena, "__up%d", ++counter));
+    b->items[i] = mk_let(c, name, false, s->as.unpack.value, s->line, s->col);
+    for (int k = s->as.unpack.targets.len - 1; k >= 0; k--) {
+        Expr *t = s->as.unpack.targets.items[k];
+        Expr *ix = arena_new(c->arena, Expr);
+        ix->kind = EX_INT;
+        ix->line = t->line;
+        ix->col = t->col;
+        ix->as.int_lit.value = (uint64_t)k;
+        Expr *part = arena_new(c->arena, Expr);
+        part->kind = EX_INDEX;
+        part->line = t->line;
+        part->col = t->col;
+        part->as.index.object = mk_name(c, name, t->line, t->col);
+        part->as.index.index = ix;
+        Stmt *a = arena_new(c->arena, Stmt);
+        a->kind = ST_ASSIGN;
+        a->line = t->line;
+        a->col = t->col;
+        a->as.assign.target = t;
+        a->as.assign.op = TOK_EQ;
+        a->as.assign.value = part;
+        block_insert(b, i + 1, a);
+    }
+}
+
 static void check_block(Checker *c, Block *b) {
     push_scope(c);
     for (int i = 0; i < b->len; i++) {
+        if (b->items[i]->kind == ST_UNPACK && b->items[i]->as.unpack.targets.len) unpack_places(c, b, i);
+        if (b->items[i]->kind == ST_EXPR) sort_tuples(c, b, i);
         if (b->items[i]->kind == ST_IF || b->items[i]->kind == ST_WHILE) {
             narrow_rewrite(c, b, i);
             while (b->items[i]->kind == ST_LET && b->items[i]->narrow_done) check_stmt(c, b->items[i++]);
@@ -5374,6 +5725,10 @@ typedef struct {
     int first_change; /* earliest position from which a read sees a change (INT_MAX: none yet) */
     int last_read;
     Expr *change;    /* the first change, for the message */
+    int last_change; /* latest position of a change (-1: none) */
+    Expr *last_at;   /* that change's variable name, for the message */
+    Expr *last_src;  /* what the variable copied then (NULL: its own value, no warning) */
+    Expr *first_src; /* what it copied at the first change */
 } LostVar;
 
 typedef struct {
@@ -5400,7 +5755,15 @@ static void lost_changed(Lost *x, LostVar *v, Expr *at) {
     if (x->loop_start.len > v->depth) pos = x->loop_start.items[v->depth];
     if (pos < v->first_change) v->first_change = pos;
     while (at->kind == EX_FIELD || at->kind == EX_INDEX) at = at->kind == EX_FIELD ? at->as.field.object : at->as.index.object;
-    if (!v->change) v->change = at; /* (the variable's name, for the message) */
+    if (!v->change) { /* (the variable's name, for the message) */
+        v->change = at;
+        v->first_src = v->src;
+    }
+    if (pos >= v->last_change) {
+        v->last_change = pos;
+        v->last_at = at;
+        v->last_src = v->src;
+    }
 }
 
 /* p.f[i].g changed: the indexes are read, the variable isn't */
@@ -5507,6 +5870,12 @@ static bool copies_a_part(Expr *e) {
     return e->kind == EX_NAME && (e->as.name.ref == REF_LOCAL || e->as.name.ref == REF_SELF || e->as.name.ref == REF_FIELD);
 }
 
+/* ... or another variable's whole value (var node = root) */
+static bool copies_a_value(Expr *e, Local *self) {
+    if (copies_a_part(e)) return true;
+    return e->kind == EX_NAME && e->as.name.ref == REF_LOCAL && e->as.name.local && e->as.name.local != self;
+}
+
 static void lost_stmt(Lost *x, Stmt *s) {
     x->seq++;
     switch (s->kind) {
@@ -5514,8 +5883,9 @@ static void lost_stmt(Lost *x, Stmt *s) {
     case ST_LET: {
         lost_expr(x, s->as.let.init);
         Local *l = s->as.let.local;
-        if (l && l->is_var && s->as.let.init && type_is_managed(l->type) && copies_a_part(s->as.let.init)) {
-            LostVar v = {l, s, s->as.let.init, x->loop_start.len, INT_MAX, -1, NULL};
+        if (l && l->is_var && s->as.let.init && (type_is_managed(l->type) || l->type->kind == TY_STRUCT) &&
+            copies_a_value(s->as.let.init, l)) {
+            LostVar v = {l, s, s->as.let.init, x->loop_start.len, INT_MAX, -1, NULL, -1, NULL, NULL, NULL};
             vec_push(&x->vars, v);
         }
         break;
@@ -5529,6 +5899,9 @@ static void lost_stmt(Lost *x, Stmt *s) {
             lost_changed(x, v, t);
         } else if (t->kind != EX_NAME) {
             lost_expr(x, t);
+        } else if (s->as.assign.op == TOK_EQ) { /* node = node.children[ch]: now a copy of that (or a value of its own) */
+            LostVar *w = lost_var(x, t);
+            if (w) w->src = copies_a_value(s->as.assign.value, w->l) ? s->as.assign.value : NULL;
         }
         break;
     }
@@ -5618,11 +5991,18 @@ static void lost_fn(Checker *c, FnDecl *fn) {
     lost_block(&x, &fn->body);
     for (int i = 0; i < x.vars.len; i++) {
         LostVar *v = &x.vars.items[i];
-        if (!v->change || v->last_read >= v->first_change) continue;
+        Expr *at = v->change, *src = v->first_src;
+        if (!v->change) continue;
+        if (v->last_read >= v->first_change) { /* read after some change: is the last change read? */
+            if (!v->last_src || v->last_read >= v->last_change) continue;
+            at = v->last_at;
+            src = v->last_src;
+        }
+        if (!src) continue;
         StrBuf sb = {0};
-        place_text(&sb, v->src);
+        place_text(&sb, src);
         enter_module(c, fn->mod);
-        diag_warning(c->diags, v->change->line, v->change->col,
+        diag_warning(c->diags, at->line, at->col,
                      "this changes '%s', a copy of %s, and nothing uses '%s' afterwards: the change is lost",
                      v->l->name, sb.data, v->l->name);
         diag_note(c->diags, v->decl->line, v->decl->col,
@@ -5632,6 +6012,336 @@ static void lost_fn(Checker *c, FnDecl *fn) {
     }
     vec_free(&x.vars);
     vec_free(&x.loop_start);
+}
+
+/* ------------------------------------------------------------------ */
+/* Generic structs: struct Heap[T] is a pattern; each use with types   */
+/* (Heap[int]) makes an instance, a struct of its own (C: S_Heap__g1)   */
+/* that goes through the passes the program's structs went through so  */
+/* far, then joins them; the backends only ever see instances.         */
+/* ------------------------------------------------------------------ */
+
+/* The checker's state around a function body, set aside while something
+   else (a struct instance's defaults) is checked in the middle of it. */
+typedef struct {
+    FnDecl *fn;
+    ModuleInfo *mod;
+    bool in_const;
+    int loop_depth, unsafe_depth, in_defer;
+    RegionList regions;
+    Expr *allow;
+    LocalList locals, loopvars;
+    IntList scopes, arenas;
+    struct LambdaCtx *lambda;
+    StructDecl *tbind;
+} Saved;
+
+static void save_state(Checker *c, Saved *s) {
+    s->fn = c->fn;
+    s->mod = c->cur_mod;
+    s->in_const = c->in_const;
+    s->loop_depth = c->loop_depth;
+    s->unsafe_depth = c->unsafe_depth;
+    s->in_defer = c->in_defer;
+    s->regions = c->regions;
+    s->allow = c->allow_result_for;
+    s->locals = c->locals;
+    s->loopvars = c->loopvars;
+    s->scopes = c->scopes;
+    s->arenas = c->arenas;
+    s->lambda = c->lambda;
+    s->tbind = c->tbind;
+    memset(&c->regions, 0, sizeof c->regions);
+    memset(&c->locals, 0, sizeof c->locals);
+    memset(&c->loopvars, 0, sizeof c->loopvars);
+    memset(&c->scopes, 0, sizeof c->scopes);
+    memset(&c->arenas, 0, sizeof c->arenas);
+    c->fn = NULL;
+    c->in_const = false;
+    c->loop_depth = c->unsafe_depth = c->in_defer = 0;
+    c->allow_result_for = NULL;
+    c->lambda = NULL;
+}
+
+static void restore_state(Checker *c, Saved *s) {
+    vec_free(&c->regions);
+    vec_free(&c->locals);
+    vec_free(&c->loopvars);
+    vec_free(&c->scopes);
+    vec_free(&c->arenas);
+    c->fn = s->fn;
+    c->in_const = s->in_const;
+    c->loop_depth = s->loop_depth;
+    c->unsafe_depth = s->unsafe_depth;
+    c->in_defer = s->in_defer;
+    c->regions = s->regions;
+    c->allow_result_for = s->allow;
+    c->locals = s->locals;
+    c->loopvars = s->loopvars;
+    c->scopes = s->scopes;
+    c->arenas = s->arenas;
+    c->lambda = s->lambda;
+    c->tbind = s->tbind;
+    enter_module(c, s->mod);
+}
+
+/* Pass 2 for an instance: field types and method signatures, with its type
+   parameters standing for its types. */
+static void inst_signatures(Checker *c, StructDecl *s) {
+    StructDecl *tb = c->tbind;
+    ModuleInfo *mod = c->cur_mod;
+    s->stage = 2;
+    c->tbind = s;
+    enter_module(c, s->mod);
+    for (int f = 0; f < s->fields.len; f++) {
+        Field *fd = &s->fields.items[f];
+        fd->type = resolve_value_type(c, fd->type_expr);
+        if (fd->type->kind == TY_PTR || ptr_nested(fd->type)) {
+            err(c, fd->line, fd->col, "struct fields can't be raw pointers (they only live inside unsafe: blocks)");
+            fd->type = &type_error;
+        }
+    }
+    for (int k = 0; k < s->methods.len; k++) check_signature(c, s->methods.items[k]);
+    c->tbind = tb;
+    enter_module(c, mod);
+}
+
+static void check_struct_layout(Checker *c, StructDecl *sd);
+static void inst_layout(Checker *c, StructDecl *s) {
+    ModuleInfo *mod = c->cur_mod;
+    s->stage = 3;
+    check_struct_layout(c, s);
+    enter_module(c, mod);
+}
+
+static void check_defaults(Checker *c, FnDecl *fn);
+static void inst_defaults(Checker *c, StructDecl *s) {
+    s->stage = 4;
+    Saved sv;
+    save_state(c, &sv);
+    c->tbind = s;
+    enter_module(c, s->mod);
+    for (int k = 0; k < s->methods.len; k++) check_defaults(c, s->methods.items[k]);
+    for (int f = 0; f < s->fields.len; f++) {
+        Field *fd = &s->fields.items[f];
+        if (!fd->default_value) continue;
+        c->fn = NULL;
+        c->locals.len = 0;
+        check_expr(c, fd->default_value, fd->type);
+        expect_type(c, fd->default_value, fd->type, arena_printf(c->arena, "default of '%s'", fd->name));
+    }
+    restore_state(c, &sv);
+}
+
+static void check_fn_body(Checker *c, FnDecl *fn);
+static void inst_bodies(Checker *c, StructDecl *s) {
+    s->stage = 5;
+    StructDecl *tb = c->tbind;
+    c->tbind = s;
+    for (int k = 0; k < s->methods.len; k++) check_fn_body(c, s->methods.items[k]);
+    c->tbind = tb;
+}
+
+/* A method of g, copied for the instance s (unchecked: the passes check it). */
+static FnDecl *clone_method(Checker *c, FnDecl *m, StructDecl *s) {
+    FnDecl *nm = arena_new(c->arena, FnDecl);
+    *nm = *m;
+    nm->owner = s;
+    nm->body = clone_block(c->arena, &m->body);
+    Param *ps = arena_alloc(c->arena, sizeof(Param) * (size_t)(m->params.len + 1));
+    for (int i = 0; i < m->params.len; i++) {
+        ps[i] = m->params.items[i];
+        ps[i].type_expr = clone_type(c->arena, m->params.items[i].type_expr);
+        ps[i].default_value = clone_expression(c->arena, m->params.items[i].default_value);
+        ps[i].local = NULL;
+    }
+    nm->params.items = ps;
+    nm->params.len = nm->params.cap = m->params.len;
+    nm->ret_expr = clone_type(c->arena, m->ret_expr);
+    nm->ret = NULL;
+    memset(&nm->instances, 0, sizeof nm->instances);
+    memset(&nm->self_calls, 0, sizeof nm->self_calls);
+    nm->local_count = 0;
+    nm->is_mutating = nm->writes_self = false;
+    return nm;
+}
+
+/* The instance of generic struct g for these types: made once, then reused. */
+static StructDecl *instantiate_struct(Checker *c, StructDecl *g, Type **types) {
+    int n = g->type_params.len;
+    for (int i = 0; i < g->instances.len; i++) {
+        StructDecl *in = g->instances.items[i];
+        bool same = true;
+        for (int k = 0; k < n && same; k++) same = in->bindings[k] == types[k];
+        if (same) return in;
+    }
+    StructDecl *s = arena_new(c->arena, StructDecl);
+    *s = *g;
+    memset(&s->type_params, 0, sizeof s->type_params);
+    memset(&s->instances, 0, sizeof s->instances);
+    s->generic_of = g;
+    s->bindings = arena_alloc(c->arena, sizeof(Type *) * (size_t)(n + 1));
+    memcpy(s->bindings, types, sizeof(Type *) * (size_t)n);
+    s->instance_id = g->instances.len + 1;
+    s->stage = 1;
+    s->visit = 0;
+    s->is_managed = false;
+    Field *fs = arena_alloc(c->arena, sizeof(Field) * (size_t)(g->fields.len + 1));
+    for (int f = 0; f < g->fields.len; f++) {
+        fs[f] = g->fields.items[f];
+        fs[f].type_expr = clone_type(c->arena, g->fields.items[f].type_expr);
+        fs[f].default_value = clone_expression(c->arena, g->fields.items[f].default_value);
+        fs[f].type = NULL;
+    }
+    s->fields.items = fs;
+    s->fields.len = s->fields.cap = g->fields.len;
+    memset(&s->methods, 0, sizeof s->methods);
+    for (int k = 0; k < g->methods.len; k++) vec_push(&s->methods, clone_method(c, g->methods.items[k], s));
+    StrBuf sb = {0};
+    sb_printf(&sb, "%s[", g->name);
+    for (int k = 0; k < n; k++) sb_printf(&sb, "%s%s", k ? ", " : "", types[k]->name);
+    sb_printf(&sb, "]");
+    Type *t = arena_new(c->arena, Type);
+    t->kind = TY_STRUCT;
+    t->name = arena_strndup(c->arena, sb.data, (size_t)sb.len);
+    sb_free(&sb);
+    t->decl = s;
+    s->type = t;
+    vec_push(&g->instances, s);
+    vec_push(&c->insts, s);
+    /* the passes already run for the program's structs (the rest: by them) */
+    if (c->phase >= 2) inst_signatures(c, s);
+    if (c->phase > 3) inst_layout(c, s);
+    if (c->phase > 4) inst_defaults(c, s);
+    return s;
+}
+
+/* A name that may be a generic struct: Heap[int] -> its instance. */
+static Type *generic_use(Checker *c, TypeExpr *te, Type *t) {
+    StructDecl *sd = t && t->kind == TY_STRUCT ? t->decl : NULL;
+    if (!sd || !sd->type_params.len) {
+        if (te->args.len) {
+            err(c, te->line, te->col, "'%s' doesn't take type arguments", te->name);
+            return &type_error;
+        }
+        return t;
+    }
+    if (!te->args.len) {
+        if (c->tbind && c->tbind->generic_of == sd) return c->tbind->type; /* Heap inside Heap[int]'s own code */
+        err(c, te->line, te->col, "%s is generic: say what it holds, e.g. %s[int]", sd->name, sd->name);
+        return &type_error;
+    }
+    if (te->args.len != sd->type_params.len) {
+        err(c, te->line, te->col, "%s takes %d type argument%s, got %d", sd->name, sd->type_params.len,
+            sd->type_params.len == 1 ? "" : "s", te->args.len);
+        return &type_error;
+    }
+    Type *types[16];
+    for (int i = 0; i < te->args.len && i < 16; i++) {
+        types[i] = resolve_value_type(c, te->args.items[i]);
+        if (is_error(types[i])) return &type_error;
+    }
+    return instantiate_struct(c, sd, types)->type;
+}
+
+/* Heap[int] written as an expression (a constructor's callee) as a type. */
+static TypeExpr *expr_to_type(Checker *c, Expr *e) {
+    TypeExpr *t = arena_new(c->arena, TypeExpr);
+    t->line = e->line;
+    t->col = e->col;
+    switch (e->kind) {
+    case EX_NAME:
+        t->kind = TE_NAME;
+        t->name = e->as.name.name;
+        return t;
+    case EX_FIELD: /* geometry.Box */
+        if (e->as.field.object->kind != EX_NAME) return NULL;
+        t->kind = TE_NAME;
+        t->qualifier = e->as.field.object->as.name.name;
+        t->name = e->as.field.name;
+        return t;
+    case EX_INDEX: {
+        TypeExpr *base = expr_to_type(c, e->as.index.object);
+        if (!base || base->kind != TE_NAME || base->args.len) return NULL;
+        Expr *ix = e->as.index.index;
+        int n = ix->kind == EX_LIST ? ix->as.list.items.len : 1; /* Pair[int, txt]: the parser's list of type arguments */
+        for (int i = 0; i < n; i++) {
+            TypeExpr *a = expr_to_type(c, ix->kind == EX_LIST ? ix->as.list.items.items[i] : ix);
+            if (!a) return NULL;
+            vec_push(&base->args, a);
+        }
+        return base;
+    }
+    case EX_TUPLE: {
+        t->kind = TE_TUPLE;
+        for (int i = 0; i < e->as.list.items.len; i++) {
+            TypeExpr *a = expr_to_type(c, e->as.list.items.items[i]);
+            if (!a) return NULL;
+            vec_push(&t->args, a);
+        }
+        return t;
+    }
+    default: return NULL;
+    }
+}
+
+/* Box(5): the type parameters found from the arguments' types, field by
+   field (T, list[T], T?, dict[K, V], tuples). Only arguments that can be
+   checked twice harmlessly (literals, names, fields) are looked at. */
+static bool simple_arg(const Expr *e) {
+    return e->kind == EX_INT || e->kind == EX_FLOAT || e->kind == EX_STRING || e->kind == EX_BOOL || e->kind == EX_NAME ||
+           (e->kind == EX_FIELD && simple_arg(e->as.field.object)) || (e->kind == EX_UNARY && simple_arg(e->as.unary.operand));
+}
+
+static void unify_te(StructDecl *g, TypeExpr *te, Type *t, Type **out) {
+    if (!te || !t || is_error(t)) return;
+    if (te->kind == TE_OPTIONAL) {
+        unify_te(g, te->inner, t->kind == TY_OPTIONAL ? t->elem : t, out);
+        return;
+    }
+    if (te->kind == TE_TUPLE && t->kind == TY_TUPLE && t->nelems == te->args.len) {
+        for (int i = 0; i < te->args.len; i++) unify_te(g, te->args.items[i], t->elems[i], out);
+        return;
+    }
+    if (te->kind != TE_NAME) return;
+    if (!te->args.len && !te->qualifier) {
+        for (int k = 0; k < g->type_params.len; k++)
+            if (g->type_params.items[k] == te->name && !out[k]) out[k] = t;
+        return;
+    }
+    if (te->name == intern_cstr("list") && t->kind == TY_LIST && te->args.len == 1) unify_te(g, te->args.items[0], t->elem, out);
+    if (te->name == intern_cstr("dict") && t->kind == TY_DICT && te->args.len == 2) {
+        unify_te(g, te->args.items[0], t->key, out);
+        unify_te(g, te->args.items[1], t->elem, out);
+    }
+}
+
+static StructDecl *infer_instance(Checker *c, Expr *e, StructDecl *g) {
+    Type *want = c->call_expected;
+    if (want && want->kind == TY_OPTIONAL) want = want->elem;
+    if (want && want->kind == TY_STRUCT && want->decl->generic_of == g) return want->decl;
+    Type *out[16] = {0};
+    int n = e->as.call.args.len;
+    for (int i = 0; i < n; i++) {
+        Arg *a = &e->as.call.args.items[i];
+        int f = -1;
+        if (a->name) {
+            for (int k = 0; k < g->fields.len; k++)
+                if (g->fields.items[k].name == a->name) f = k;
+        } else {
+            f = i;
+        }
+        if (f < 0 || f >= g->fields.len || !simple_arg(a->value)) continue;
+        Type *t = check_expr(c, a->value, NULL);
+        unify_te(g, g->fields.items[f].type_expr, t, out);
+    }
+    for (int k = 0; k < g->type_params.len; k++)
+        if (!out[k]) {
+            err(c, e->line, e->col, "can't tell what %s holds here; say it: %s[%s](...)", g->name, g->name,
+                g->type_params.len == 1 ? "int" : "int, txt");
+            return NULL;
+        }
+    return instantiate_struct(c, g, out);
 }
 
 bool check_module(Module *m, Arena *arena, Diags *diags) {
@@ -5685,8 +6395,10 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     check_duplicates(c);
 
     /* 2. signatures */
+    c->phase = 2;
     for (int i = 0; i < m->structs.len; i++) {
         StructDecl *sd = m->structs.items[i];
+        if (sd->type_params.len) continue; /* generic: per instance */
         enter_module(c, sd->mod);
         for (int f = 0; f < sd->fields.len; f++) {
             Field *fd = &sd->fields.items[f];
@@ -5739,15 +6451,23 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
             err(c, mn->line, mn->col, "main must return nothing, int (the exit code), or ! (can fail)");
     }
 
+    for (int i = 0; i < c->insts.len; i++)
+        if (c->insts.items[i]->stage < 2) inst_signatures(c, c->insts.items[i]);
+
     /* 3. layouts */
-    for (int i = 0; i < m->structs.len; i++) check_struct_layout(c, m->structs.items[i]);
+    c->phase = 3;
+    for (int i = 0; i < m->structs.len; i++)
+        if (!m->structs.items[i]->type_params.len) check_struct_layout(c, m->structs.items[i]);
+    for (int i = 0; i < c->insts.len; i++)
+        if (c->insts.items[i]->stage < 3) inst_layout(c, c->insts.items[i]);
     for (int i = 0; i < m->enums.len; i++) check_enum_layout(c, m->enums.items[i]);
 
     /* 4. parameter defaults, constants and field defaults (types are all known now) */
+    c->phase = 4;
     c->fn = NULL;
     c->locals.len = 0;
     for (int i = 0; i < m->structs.len; i++)
-        for (int k = 0; k < m->structs.items[i]->methods.len; k++) {
+        for (int k = 0; k < m->structs.items[i]->methods.len && !m->structs.items[i]->type_params.len; k++) {
             enter_module(c, m->structs.items[i]->mod);
             check_defaults(c, m->structs.items[i]->methods.items[k]);
         }
@@ -5759,6 +6479,7 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
     for (int i = 0; i < m->consts.len; i++) check_const(c, m->consts.items[i]);
     for (int i = 0; i < m->structs.len; i++) {
         StructDecl *sd = m->structs.items[i];
+        if (sd->type_params.len) continue;
         enter_module(c, sd->mod);
         for (int f = 0; f < sd->fields.len; f++) {
             Field *fd = &sd->fields.items[f];
@@ -5770,12 +6491,27 @@ bool check_module(Module *m, Arena *arena, Diags *diags) {
         }
     }
 
+    for (int i = 0; i < c->insts.len; i++)
+        if (c->insts.items[i]->stage < 4) inst_defaults(c, c->insts.items[i]);
+
     /* 5. bodies */
+    c->phase = 5;
     for (int i = 0; i < m->structs.len; i++)
-        for (int k = 0; k < m->structs.items[i]->methods.len; k++) check_fn_body(c, m->structs.items[i]->methods.items[k]);
+        for (int k = 0; k < m->structs.items[i]->methods.len && !m->structs.items[i]->type_params.len; k++)
+            check_fn_body(c, m->structs.items[i]->methods.items[k]);
     for (int i = 0; i < m->fns.len; i++)
         if (!m->fns.items[i]->is_generic && !m->fns.items[i]->is_extern) check_fn_body(c, m->fns.items[i]); /* generics: checked per use */
     if (m->main && m->main->is_script) check_fn_body(c, m->main);
+    for (int i = 0; i < c->insts.len; i++) /* (checking a body can make more) */
+        if (c->insts.items[i]->stage < 5) inst_bodies(c, c->insts.items[i]);
+    { /* from here on the instances are the program's structs, and the patterns are gone */
+        int k = 0;
+        for (int i = 0; i < m->structs.len; i++)
+            if (!m->structs.items[i]->type_params.len) m->structs.items[k++] = m->structs.items[i];
+        m->structs.len = k;
+        for (int i = 0; i < c->insts.len; i++) vec_push(&m->structs, c->insts.items[i]);
+        vec_free(&c->insts);
+    }
 
     /* 6. which methods mutate self, then calls that need a mutable receiver */
     Vec(FnDecl *) methods = {0};

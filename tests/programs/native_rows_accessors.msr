@@ -1,0 +1,46 @@
+# Nested list rows read in place (t[i][j] = t[i][j - 1] + 1 must not copy
+# the row on every write), and small getters/setters inlined natively
+# (m.set(r, c, m.get(r, c) - f * m.get(k, c))). Same results as written.
+
+struct M:
+    n: int
+    data: list[float]
+
+    fn get(r: int, c: int) -> float:
+        return data[r * n + c]
+
+    fn set(r: int, c: int, v: float):
+        data[r * n + c] = v
+
+    fn total() -> float:
+        return sum(data)
+
+fn lcs(a: txt, b: txt) -> int:
+    var t = [[0] * (len(b) + 1) for _ in 0..len(a) + 1]
+    for i in 1..len(a) + 1:
+        for j in 1..len(b) + 1:
+            if a[i - 1] == b[j - 1]:
+                t[i][j] = t[i - 1][j - 1] + 1
+            else:
+                t[i][j] = max(t[i - 1][j], t[i][j - 1])
+    return t[len(a)][len(b)]
+
+fn main():
+    print(lcs("ABCBDAB", "BDCABA"), lcs("kitten sitting", "sitting kitten"))
+    var t = [[0] * 5 for _ in 0..3]
+    var keep = t[1]                         # shares row 1: writes must copy it, once
+    for i in 0..3:
+        for j in 1..5:
+            t[i][j] = t[i][j - 1] + i + 1
+    print(t, keep)
+    var m = M(3, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0])
+    var before = m
+    for r in 1..3:
+        f = m.get(r, 0) / m.get(0, 0)
+        for c in 0..3:
+            m.set(r, c, m.get(r, c) - f * m.get(0, c))
+    print(m.data, before.data, m.total())
+
+# expect: 4 9
+# expect: [[0, 1, 2, 3, 4], [0, 2, 4, 6, 8], [0, 3, 6, 9, 12]] [0, 0, 0, 0, 0]
+# expect: [1.0, 2.0, 3.0, 0.0, -3.0, -6.0, 0.0, -6.0, -12.0] [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0] -21.0

@@ -1,0 +1,21 @@
+# Generic structs from another module: mod_stack.Stack[T].
+
+import mod_stack
+from mod_stack import Stack
+
+fn drain(var s: Stack[txt]) -> txt:
+    var out = ""
+    while s.size() > 0:
+        out += s.pop() ?? "?"
+    return out
+
+fn main():
+    var a = mod_stack.Stack[int]()
+    a.push(1)
+    a.push(2)
+    var b: Stack[txt] = Stack()
+    for w in ["x", "y", "z"]:
+        b.push(w)
+    print(a.pop(), a.pop(), a.pop(), drain(b), b.size())
+
+# expect: 2 1 none zyx 0

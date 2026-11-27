@@ -4905,6 +4905,25 @@ static void elem_read_addr(N *g, Expr *e) {
         g->tmp -= pushed;
         return;
     }
+    Expr *obj = e->as.index.object;
+    if (obj->kind == EX_INDEX && !has_call(e->as.index.index) && read_place_ok(g, obj, 0)) {
+        /* t[i][j]: the row read where it is, not copied out with a reference
+           of its own (that reference made t[i][j] = t[i][j - 1] + 1 copy the
+           row on every write) */
+        read_place_addr(g, obj);
+        int slot = push_tmp(g);
+        emit(g, "mov %s, rax", tmp_op(g, slot));
+        const char *ix = iop(g, e->as.index.index, false);
+        if (!ix) {
+            gen_int(g, e->as.index.index);
+            emit(g, "mov r8, rax");
+            ix = "r8";
+        }
+        emit(g, "mov r9, %s", tmp_op(g, slot));
+        elem_at(g, ix, elem_size(elem_kind(e->type)), false, e->line);
+        g->tmp--;
+        return;
+    }
     TV o = gen_list(g, e->as.index.object);
     int pushed = 0;
     const char *i = iop(g, e->as.index.index, false);
@@ -8886,6 +8905,15 @@ static void scan_expr(N *g, Expr *e) {
         if (e->as.call.kind == CALL_METHOD && !e->as.call.receiver) use(g, g->fn, 1); /* a method of self */
         if (e->as.call.kind == CALL_VALUE) scan_expr(g, e->as.call.callee);
         for (int i = 0; i < e->as.call.args.len; i++) scan_expr(g, e->as.call.args.items[i].value);
+        if (e->as.call.kind == CALL_CONSTRUCT && e->as.call.strukt) { /* defaults filled in here ([0] * 4 has a loop of its own) */
+            StructDecl *sd = e->as.call.strukt;
+            for (int f = 0; f < sd->fields.len; f++)
+                if (!(e->as.call.field_values && e->as.call.field_values[f])) scan_expr(g, sd->fields.items[f].default_value);
+        } else if (e->as.call.kind == CALL_VARIANT && e->as.call.enum_decl) {
+            FieldList *fl = &e->as.call.enum_decl->variants.items[e->as.call.variant].fields;
+            for (int f = 0; f < fl->len; f++)
+                if (!(e->as.call.field_values && e->as.call.field_values[f])) scan_expr(g, fl->items[f].default_value);
+        }
         scan_inline(g, e);
         return;
     case EX_LAMBDA: /* its body is a function of its own; here it reads the captured variables */

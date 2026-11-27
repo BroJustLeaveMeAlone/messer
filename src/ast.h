@@ -373,6 +373,7 @@ struct Expr {
             bool is_value; /* value except e: fallback inside an expression: elem is the value */
             struct ExceptClause *except;
             Stmt *match; /* is_value: `match x:` whose cases are values (each case body is one expression statement) */
+            const char *result_name; /* is_value block (sorted(), max(xs)): the let that holds the value (NULL: the first) */
             Expr *key;  /* dict comprehensions */
             Expr *elem; /* the element (or the dict value) */
             Vec(CompClause) clauses;
@@ -522,6 +523,7 @@ struct Stmt {
             Vec(int) cols;
             bool is_var;
             bool synthetic; /* made for `for a, b in`: the names may reuse outer names */
+            ExprList targets; /* h[p], h[i] = ...: places instead of names (the checker makes it a tuple, then assignments) */
             Expr *value;
             /* set by the checker: per name, the local it declares or assigns (NULL for _) */
             Local **locals;
@@ -594,10 +596,16 @@ struct StructDecl {
     ModuleInfo *mod;
     FieldList fields;
     Vec(FnDecl *) methods;
+    NameList type_params; /* struct Heap[T]: T (a generic struct, made per use: Heap[int]) */
     /* set by the checker */
     Type *type;
     bool is_managed; /* contains txt (directly or nested): needs retain/release */
     int visit;       /* cycle detection */
+    StructDecl *generic_of;  /* an instance (Heap[int]): the struct it was made from */
+    Type **bindings;         /* an instance: the types its type_params stand for */
+    int instance_id;         /* an instance: 1, 2... (C names S_Heap__g1) */
+    Vec(StructDecl *) instances;
+    int stage;               /* an instance: checker passes done (2 signatures .. 5 bodies) */
 };
 
 typedef struct {

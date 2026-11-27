@@ -1,0 +1,23 @@
+# Errors for more Python habits point at Messer's way.
+
+class Point:
+    x: int
+
+def area(r):
+    return r
+
+fn main():
+    var s = "x"
+    print(f"s={s}")
+    var xs = [1, 2, 3]
+    print(xs[::-1])
+    print(xs[1:2])
+    var p: int? = none
+    if p is None:
+        print("none")
+
+# expect-error: Messer has struct, not class
+# expect-error: functions start with fn: fn area(...)
+# expect-error: every Messer string is an f-string already
+# expect-error: slices are written with ..
+# expect-error: Messer has no 'is'

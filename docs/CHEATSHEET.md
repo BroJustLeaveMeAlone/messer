@@ -177,7 +177,7 @@ tuple's parts one at a time.
 ```msr
 name = "Dana"
 s = "hi {name}, {2 + 3} new"        # interpolation: any expression in {}
-t = "literal {{braces}}"            # {{ and }} for braces
+t = "literal {{braces}}"            # {{ and }} for braces ("{" and "{}" alone are text too)
 m = """several
 lines"""
 ```
@@ -484,7 +484,8 @@ fn divmod(a: int, b: int) -> (int, int):
     return a // b, a % b              # parentheses optional when returning
 
 q, r = divmod(17, 5)                  # unpack into new variables
-a, b = b, a                           # swap (vars): the right side is evaluated first
+a, b = b, a                           # swap: the right side is evaluated first
+xs[i], xs[j] = xs[j], xs[i]           # also elements and fields
 (x, y) = (1, 2)                       # parentheses allowed
 for i, name in enumerate(names):      # unpack in loops (and comprehensions)
 for (k, v) in ages.items():           # parentheses allowed here too
@@ -496,6 +497,7 @@ _, age = pair                         # _ skips an element
 |---|---|
 | `t[0]`, `t[1]` | element (the position must be a literal number) |
 | `t == u` | element-by-element equality |
+| `t < u` (and `<=`, `>`, `>=`) | the first element that differs decides; `pairs.sort()` sorts that way |
 | `print(t)` | `(3, "three")` |
 
 - Tuples can't be changed after they're made (build a new one).
@@ -531,6 +533,12 @@ print(p)                          # Player(name="Amos", hp=120)
   (`tree.nodes[i] = n`) or change it in place (`tree.nodes[i].seen = true`).
   When a changed copy is never used again, the compiler warns: `warning: this
   changes 'n', a copy of tree.nodes[i], and nothing uses 'n' afterwards`.
+  The same goes for walking down a tree Python-style (`node =
+  node.children[ch]` ... `node.is_word = true`): `node` is a copy, so the
+  last change is lost; write a recursive function with a `var` parameter
+  (`fn insert(var node: TrieNode, word: txt, i: int)`) instead.
+- A changing method called on an element changes it in place:
+  `d[k].add(x)`, `xs[i].bump()`, `self.groups[g].push(v)`.
 - The compiler works out which methods change the struct; those can only be
   called on `var` values.
 - `==` / `!=` compare field by field.
@@ -555,6 +563,30 @@ fn insert(n: Node?, k: int) -> Node:
         return Node(n.key, n.left, insert(n.right, k))
     return Node(k)
 ```
+
+**Generic structs:** type parameters in brackets after the name.
+
+```msr
+struct Heap[T]:
+    items: list[T] = []
+
+    fn push(x: T):
+        items.append(x)
+        ...
+
+    fn pop() -> T:
+        ...
+
+var h = Heap[int]()                  # say what it holds,
+var q: Heap[(int, txt)] = Heap()     # or let the expected type say it,
+var b = Box(5)                       # or the arguments (a Box[int])
+p = Pair[txt, float]("x", 2.5)       # several: struct Pair[A, B]
+```
+
+- Each use with types (`Heap[int]`) is a struct of its own, as fast as one
+  written by hand; it prints as `Heap(items=[...])`.
+- Inside its own methods, `Heap` alone means the same `Heap[T]`.
+- Works across modules: `stack.Stack[int]()`, `from stack import Stack`.
 
 ---
 
@@ -874,6 +906,7 @@ extern "isnan" fn is_nan(x: float) -> bool        # a different C name
 | `len(x)` | length of txt (characters), list or dict | `len("abc") == 3` |
 | `abs(x)` | absolute value | `abs(-3) == 3` |
 | `min(a, b)` / `max(a, b)` | smaller / larger of two numbers | `max(1.5, 2) == 2.0` |
+| `min(xs)` / `max(xs)` | smallest / largest element of a list (panics if empty) | `max(["pear", "apple"]) == "pear"` |
 | `sum(xs)` | total of a list of numbers | `sum([1, 2]) == 3` |
 | `enumerate(xs)` | `list[(int, T)]`: each element with its position | `for i, x in enumerate(xs):` |
 | `zip(xs, ys)` | `list[(A, B)]`: pairs, as long as the shorter list | `for a, b in zip(xs, ys):` |
@@ -882,11 +915,14 @@ extern "isnan" fn is_nan(x: float) -> bool        # a different C name
 | `sorted(xs)` | a sorted copy (`key=`, `reverse=` as for `sort`) | `sorted(words, key=fn(w) => len(w))` |
 | `txt(x)` | any printable value as text | `txt(3.5) == "3.5"` |
 | `int(x)` `float(x)` `i8(x)`...`u64(x)` `f32(x)` `f64(x)` | numeric conversion (integers panic if out of range); for text use `text.parse_int(s)` / `text.parse_float(s)` | `int(-3.9) == -3` |
+| `Error(msg)` | an error value | `raise Error("bad")` |
 
 Errors point Python habits at the Messer spelling: `s.split(",")` suggests
 `text.split(s, ",")`, `args()` suggests `sys.args()`, `int("12")` suggests
-`text.parse_int`, `s.strip()` suggests `s.trim()`, and so on.
-| `Error(msg)` | an error value | `raise Error("bad")` |
+`text.parse_int`, `s.strip()` suggests `s.trim()`, `class` suggests `struct`,
+`f"..."` says every string already interpolates, `xs[1:3]` suggests `xs[1..3]`,
+`x is None` suggests `x == none`, and so on. Text repeats with `*` too:
+`"-" * 10` is `"-".repeat(10)`. Format specs accept Python's letters: `{x:.2f}`, `{n:5d}`.
 
 **How values print:** floats print the shortest form that reads back exactly
 (`0.1`, `3.0`, `1e+20`); structs print as `Player(name="Amos", hp=100)`; lists as
@@ -1088,7 +1124,7 @@ A test also fails if the program leaks memory.
 - **`text.split` pieces** share the original text's memory (no copying); all
   the pieces are counted at once, and freeing the list of pieces releases the
   original once, not once per piece.
-- **Take, change, put back:** `var l = d.get(k) ?? []`, then changes to `l`,
+- **Take, change, put back:** `var l = d.get(k) ?? []` (any default, e.g. `?? Stats()`), then changes to `l`,
   then `d[k] = l` (also with `d[k]`, `xs[i]` or `p.field`) changes the list in
   place instead of copying it, when nothing between reads `d` or leaves early
   (`return`, `raise`, `break`...): `l` takes the value out and puts it back.

@@ -1,0 +1,97 @@
+# Generic structs: struct Heap[T] is a pattern; Heap[int], Heap[(int, txt)]
+# are structs of their own, made when used. Methods, defaults, nesting,
+# inference from the expected type and from the arguments.
+
+struct Box[T]:
+    value: T
+
+    fn get() -> T:
+        return value
+
+    fn set(v: T):
+        value = v
+
+struct Pair[A, B]:
+    first: A
+    second: B
+
+    fn swap() -> Pair[B, A]:
+        return Pair[B, A](second, first)
+
+struct Heap[T]:
+    items: list[T] = []
+
+    fn push(x: T):
+        items.append(x)
+        var i = len(items) - 1
+        while i > 0:
+            p = (i - 1) // 2
+            if items[i] < items[p]:
+                items[p], items[i] = items[i], items[p]
+                i = p
+            else:
+                break
+
+    fn pop() -> T:
+        top = items[0]
+        last = items.pop()
+        if len(items) > 0:
+            items[0] = last
+            var i = 0
+            while true:
+                l = 2 * i + 1
+                r = l + 1
+                var m = i
+                if l < len(items) and items[l] < items[m]:
+                    m = l
+                if r < len(items) and items[r] < items[m]:
+                    m = r
+                if m == i:
+                    break
+                items[m], items[i] = items[i], items[m]
+                i = m
+        return top
+
+    fn size() -> int:
+        return len(items)
+
+struct Node[T]:
+    value: T
+    next: Node[T]? = none
+
+fn total(n: Node[int]?) -> int:
+    if n == none:
+        return 0
+    return n.value + total(n.next)
+
+fn main():
+    var b = Box(5)                       # Box[int], from the argument
+    b.set(b.get() + 1)
+    var s = Box[txt]("hi")
+    print(b, s, b.get(), s.get())
+    var h: Heap[int] = Heap()            # from the expected type
+    for x in [5, 3, 8, 1, 9, 2]:
+        h.push(x)
+    var out: list[int] = []
+    while h.size() > 0:
+        out.append(h.pop())
+    print(out)
+    var q = Heap[(int, txt)]()
+    q.push((3, "c"))
+    q.push((1, "a"))
+    q.push((2, "b"))
+    print(q.pop(), q.pop(), q.size())
+    p = Pair("x", 2.5)
+    print(p, p.swap(), p.swap().first + 1.0)
+    var list = Node(1, Node(2, Node(3)))
+    print(total(list))
+    var boxes = [Box(1), Box(2)]
+    boxes[1].set(7)
+    print([bx.get() for bx in boxes])
+
+# expect: Box(value=6) Box(value="hi") 6 hi
+# expect: [1, 2, 3, 5, 8, 9]
+# expect: (1, "a") (2, "b") 1
+# expect: Pair(first="x", second=2.5) Pair(first=2.5, second="x") 3.5
+# expect: 6
+# expect: [1, 7]

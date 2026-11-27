@@ -1,0 +1,15 @@
+# A generic struct in a module of its own (used by generic_module.msr).
+
+struct Stack[T]:
+    items: list[T] = []
+
+    fn push(x: T):
+        items.append(x)
+
+    fn pop() -> T?:
+        if len(items) == 0:
+            return none
+        return items.pop()
+
+    fn size() -> int:
+        return len(items)

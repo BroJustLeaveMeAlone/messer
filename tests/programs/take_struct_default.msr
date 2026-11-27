@@ -1,0 +1,23 @@
+# var st = d.get(k) ?? Stats() then d[k] = st: the value is taken out of the
+# dict and put back (no copy of its list per round), and the default is
+# made only when the key is missing.
+
+struct Stats:
+    count: int = 0
+    samples: list[float] = []
+    label: txt = "none"
+
+fn main():
+    var d: dict[txt, Stats] = {}
+    for i in 0..30000:
+        key = "k{i % 3}"
+        var st = d.get(key) ?? Stats(label="new " + key)
+        st.count += 1
+        st.samples.append(i * 0.5)
+        d[key] = st
+    for k in d:
+        print(k, d[k].count, len(d[k].samples), d[k].samples[0], d[k].label)
+
+# expect: k0 10000 10000 0.0 new k0
+# expect: k1 10000 10000 0.5 new k1
+# expect: k2 10000 10000 1.0 new k2

@@ -82,9 +82,12 @@ fn join(parts: list[txt], sep: txt) -> txt:
     return out
 
 fn reverse(s: txt) -> txt:
+    chars = [ch for ch in s]          # characters once, then appended backwards: linear
     var out = ""
-    for ch in s:
-        out = ch + out
+    var i = len(chars) - 1
+    while i >= 0:
+        out += chars[i]
+        i -= 1
     return out
 
 fn parse_int(s: txt) -> int!:

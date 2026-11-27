@@ -182,6 +182,7 @@ static Stmt *clone_stmt(Arena *a, const Stmt *s) {
     case ST_UNSAFE: c->as.unsafe.body = clone_block(a, &s->as.unsafe.body); break;
     case ST_UNPACK:
         c->as.unpack.value = clone_expr(a, s->as.unpack.value);
+        clone_list(a, &c->as.unpack.targets);
         HEAP_VEC(c->as.unpack.cols);
         c->as.unpack.locals = NULL;
         c->as.unpack.declares = NULL;
