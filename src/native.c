@@ -1473,6 +1473,33 @@ static void txt_compare(N *g, TokenKind op, Expr *l, Expr *r) {
         put_label(g, done);
         return;
     }
+    Expr *fl = folded(l), *fr = folded(r);
+    bool lit_r = fr && fr->kind == EX_STRING && fr->as.str.len == 1, lit_l = !lit_r && fl && fl->kind == EX_STRING && fl->as.str.len == 1;
+    if (op != TOK_EQEQ && op != TOK_BANGEQ && (lit_r || lit_l)) { /* ch >= "0": one byte, inline (msr_txt_cmp's order) */
+        Expr *lit = lit_r ? fr : fl, *other = lit_r ? l : r;
+        TV v = gen_txt(g, other);
+        tv_addr(g, v, "rcx");
+        int empty = new_label(g), done = new_label(g);
+        emit(g, "mov edx, dword [rcx+8]");
+        emit(g, "test edx, edx");
+        emit(g, "jz L%d", empty);
+        emit(g, "mov r8, qword [rcx]");
+        emit(g, "movzx eax, byte [r8]");
+        emit(g, "sub eax, %d", (unsigned char)lit->as.str.bytes[0]);
+        emit(g, "jnz L%d", done);
+        emit(g, "cmp edx, 1"); /* the same first byte: longer is greater */
+        emit(g, "seta al");
+        emit(g, "movzx eax, al");
+        emit(g, "jmp L%d", done);
+        put_label(g, empty);
+        emit(g, "mov eax, -1");
+        put_label(g, done);
+        if (lit_l) emit(g, "neg eax"); /* "0" <= ch: the other way round */
+        emit(g, "cmp eax, 0");
+        emit(g, "set%s al", op == TOK_LT ? "l" : op == TOK_LE ? "le" : op == TOK_GT ? "g" : "ge");
+        emit(g, "movzx eax, al");
+        return;
+    }
     txt_pair(g, l, r);
     if (op == TOK_EQEQ || op == TOK_BANGEQ) {
         emit(g, "call msrn_txt_eq");
@@ -3851,7 +3878,21 @@ static void gen_builtin(N *g, Expr *e) {
         if (a0 && is_txt(a0->type)) {
             TV s = gen_txt(g, a0);
             tv_addr(g, s, "rcx");
+            /* a buffer known to be ASCII (msr_strbuf.ascii, at +16): characters
+               are bytes, the length is the view's; else the runtime counts */
+            int slow = new_label(g), done = new_label(g);
+            emit(g, "mov eax, dword [rcx+12]");
+            emit(g, "test eax, eax");
+            emit(g, "jz L%d", slow);
+            emit(g, "neg rax");
+            emit(g, "add rax, qword [rcx]");
+            emit(g, "cmp qword [rax+16], 1");
+            emit(g, "jne L%d", slow);
+            emit(g, "mov eax, dword [rcx+8]");
+            emit(g, "jmp L%d", done);
+            put_label(g, slow);
             emit(g, "call msrn_txt_len");
+            put_label(g, done);
             return;
         }
         break;
@@ -4227,8 +4268,32 @@ static TV gen_txt(N *g, Expr *e) {
         emit(g, "mov r8, %s", i);
         tv_addr(g, t, "rcx");
         tv_addr(g, s, "rdx");
+        /* inline for a buffer known to be ASCII and 0 <= i < len: a one-byte
+           view into the same buffer, +1; anything else (negative, out of
+           range, non-ASCII, a literal) goes to the runtime */
+        int slow = new_label(g), done = new_label(g);
+        emit(g, "mov r9d, dword [rdx+12]");
+        emit(g, "test r9d, r9d");
+        emit(g, "jz L%d", slow);
+        emit(g, "mov r10, qword [rdx]");
+        emit(g, "mov rax, r10");
+        emit(g, "sub rax, r9");
+        emit(g, "cmp qword [rax+16], 1");
+        emit(g, "jne L%d", slow);
+        emit(g, "mov r11d, dword [rdx+8]");
+        emit(g, "cmp r8, r11");
+        emit(g, "jae L%d", slow);
+        emit(g, "add r10, r8");
+        emit(g, "mov qword [rcx], r10");
+        emit(g, "add r9d, r8d");
+        emit(g, "mov dword [rcx+8], 1");
+        emit(g, "mov dword [rcx+12], r9d");
+        emit_inc(g);
+        emit(g, "jmp L%d", done);
+        put_label(g, slow);
         emit(g, "mov r9d, %d", x->line);
         emit(g, "call msrn_txt_char_at");
+        put_label(g, done);
         g->tmp -= pushed;
         return t;
     }

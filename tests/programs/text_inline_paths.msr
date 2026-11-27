@@ -1,0 +1,40 @@
+# len(s), s[i] and comparisons with one-character literals: the native
+# backend does ASCII text inline and leaves the rest to the runtime; both
+# must agree everywhere.
+
+fn kind(ch: txt) -> txt:
+    if ch >= "0" and ch <= "9":
+        return "digit"
+    if "a" <= ch and ch <= "z":
+        return "lower"
+    if ch > "~":
+        return "high"
+    if ch < " ":
+        return "control"
+    return "other"
+
+fn main():
+    var s = "ab" + "c9Z"                    # a buffer of its own
+    print(len(s), s[0], s[4], s[-1], s[-5])
+    var u = "שלום" + "!"                     # not ASCII: characters, not bytes
+    print(len(u), u[0], u[4], u[-2])
+    var parts: list[txt] = []
+    for i in 0..len(s):
+        parts.append(kind(s[i]))
+    print(parts)
+    print(kind("é"), kind(""), kind("\t"), kind("~"), kind("5x"))
+    print("" < "a", "a" < "ab", "ab" > "a", "b" >= "b", "B" < "b")
+    var big = "x".repeat(10) + "y"
+    print(len(big), big[10], "ab".repeat(3), "[" + "".repeat(4) + "q".repeat(0) + "]")
+    var lit = "hello"
+    print(len(lit), lit[1])
+    print(s[5])
+
+# expect: 5 a Z Z a
+# expect: 5 ש ! ם
+# expect: ["lower", "lower", "lower", "digit", "other"]
+# expect: high control control other digit
+# expect: true true true true true
+# expect: 11 y ababab []
+# expect: 5 e
+# expect-panic: index 5 is out of range (length 5)

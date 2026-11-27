@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Native text and dicts closer to C (decision 165): `s.repeat(n)` fills by
+  doubling (it called `memcpy` once per repetition: 1 M cache operations
+  250 -> 156 ms natively); `len(s)`, `s[i]` and comparisons with a
+  one-character literal (`ch >= "0"`) are inline for ASCII text (a tester's
+  calculator 422 -> 281 ms, C 219); `d.remove(k)` searches once.
+
 - Trees (decision 164): `n.left = insert(n.left, k)` moves the child out of
   its box, `var n = node` inside `if node:` moves the value out at node's
   last use, and `root = insert(root, k)` moves root in. The testers'

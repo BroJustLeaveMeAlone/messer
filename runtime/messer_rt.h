@@ -761,7 +761,17 @@ MSR_FN msr_txt msr_txt_repeat(msr_txt s, int64_t n, int line) {
     if (n > INT64_MAX / s.len) msr_panic("repeat() result is too large", line);
     char *p;
     msr_txt t = msr_txt_new(s.len * n, &p);
-    for (int64_t i = 0; i < n; i++) memcpy(p + i * s.len, s.ptr, (size_t)s.len);
+    size_t total = (size_t)(s.len * n), done = (size_t)s.len;
+    if (s.len == 1) { /* one character: a fill */
+        memset(p, s.ptr[0], total);
+        return t;
+    }
+    memcpy(p, s.ptr, (size_t)s.len); /* then the filled part doubles: log n copies, not n */
+    while (done < total) {
+        size_t c = done < total - done ? done : total - done;
+        memcpy(p + done, p, c);
+        done += c;
+    }
     return t;
 }
 

@@ -1209,16 +1209,35 @@ void *msrn_dict_find(ND **d, const void *k) {
 }
 
 int64_t msrn_dict_remove(ND **d, const void *k) {
-    if (nd_find(*d, k) < 0) return 0;
-    nd_unique(d);
     ND *b = *d;
-    int64_t x = nd_find(b, k);
-    uint64_t mask = (uint64_t)b->icap - 1;
-    for (uint64_t i = ND_HASH(b, x) & mask;; i = (i + 1) & mask)
-        if ((uint32_t)b->index[i] == (uint32_t)(x + 2)) {
-            b->index[i] = 1;
-            break;
+    if (!b || !b->len) return 0;
+    int64_t x = -1;
+    uint64_t mask = (uint64_t)b->icap - 1, slot = 0;
+    if (b->rc == 1) { /* unshared: one walk finds the entry and its index slot */
+        uint64_t h = nd_hash(b, k), tag = h & 0xFFFFFFFF00000000ull;
+        for (uint64_t i = h & mask;; i = (i + 1) & mask) {
+            uint64_t s = b->index[i];
+            if (s == 0) return 0;
+            if ((s & 0xFFFFFFFF00000000ull) == tag && (uint32_t)s >= 2 && nd_key_eq(b->kk, ND_KEY(b, (int64_t)(uint32_t)s - 2), k)) {
+                x = (int64_t)(uint32_t)s - 2;
+                slot = i;
+                break;
+            }
         }
+    } else {
+        if (nd_find(b, k) < 0) return 0;
+        nd_unique(d);
+        b = *d;
+        mask = (uint64_t)b->icap - 1;
+        x = nd_find(b, k);
+        for (uint64_t i = ND_HASH(b, x) & mask;; i = (i + 1) & mask)
+            if ((uint32_t)b->index[i] == (uint32_t)(x + 2)) {
+                slot = i;
+                break;
+            }
+    }
+    b->index[slot] = 1;
+    if (b->last == x) b->last = -1;
     ev_release(b->kk, ND_KEY(b, x));
     ev_release(b->vk, ND_VAL(b, x));
     ND_HASH(b, x) = 0;
