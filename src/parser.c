@@ -324,8 +324,8 @@ static int infix_prec(TokenKind k) {
     case TOK_CARET: return PREC_BITXOR;
     case TOK_AMP: return PREC_BITAND;
     case TOK_SHL: case TOK_SHR: return PREC_SHIFT;
-    case TOK_PLUS: case TOK_MINUS: return PREC_ADD;
-    case TOK_STAR: case TOK_SLASH: case TOK_SLASHSLASH: case TOK_PERCENT: return PREC_MUL;
+    case TOK_PLUS: case TOK_MINUS: case TOK_PLUS_WRAP: case TOK_MINUS_WRAP: return PREC_ADD;
+    case TOK_STAR_WRAP: case TOK_STAR: case TOK_SLASH: case TOK_SLASHSLASH: case TOK_PERCENT: return PREC_MUL;
     case TOK_STARSTAR: return PREC_POWER;
     default: return PREC_NONE;
     }
@@ -755,6 +755,10 @@ static Expr *parse_binary(Parser *p, int min_prec) {
 
         Expr *b = new_expr(p, EX_BINARY, op->line, op->col);
         b->as.binary.op = op->kind;
+        if (op->kind == TOK_PLUS_WRAP || op->kind == TOK_MINUS_WRAP || op->kind == TOK_STAR_WRAP) { /* +% -% *%: the operator, wrapping */
+            b->as.binary.op = op->kind == TOK_PLUS_WRAP ? TOK_PLUS : op->kind == TOK_MINUS_WRAP ? TOK_MINUS : TOK_STAR;
+            b->as.binary.wrap = true;
+        }
         b->as.binary.left = left;
         b->as.binary.right = right;
         left = b;

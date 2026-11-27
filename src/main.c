@@ -434,16 +434,7 @@ static char *run_one_test(const char *path, char **got_out, char **want_out, boo
     free(text);
     char *fail = NULL;
     bool not_yet = false;
-    if (native && ex.explain_has.len) { /* --explain reports come from the C backend */
-        *skipped = true;
-        sb_free(&ex.out);
-        vec_free(&ex.explain_has);
-        vec_free(&ex.errors);
-        vec_free(&ex.warnings);
-        vec_free(&ex.panics);
-        vec_free(&ex.stderr_has);
-        return NULL;
-    }
+    if (native) ex.explain_has.len = 0; /* --explain reports come from the C backend; the output is still checked */
 
     char *diag_path = temp_path(".diag");
     FILE *df = fopen(diag_path, "wb");

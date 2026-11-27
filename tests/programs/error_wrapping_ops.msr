@@ -1,0 +1,9 @@
+# +% -% *% are for integers only.
+
+fn main():
+    x = 1.5 +% 2.0
+    s = "a" *% 3
+    print(x, s)
+
+# expect-error: +% works on integers (it wraps around instead of overflowing), not float
+# expect-error: *% works on integers (it wraps around instead of overflowing), not txt

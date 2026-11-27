@@ -1,0 +1,42 @@
+# +% -% *% wrap around instead of overflowing (hashes, random number
+# generators, checksums); + - * still stop the program on overflow.
+
+const K = 9223372036854775807 +% 2    # computed at compile time, wrapping too
+
+fn fnv1a(data: list[int]) -> u64:
+    var h: u64 = 14695981039346656037
+    for b in data:
+        h = (h ^ u64(b)) *% 1099511628211
+    return h
+
+fn lcg(var x: i32) -> i32:
+    x = x *% 1103515245 +% 12345
+    return x
+
+fn main():
+    print(fnv1a([]), fnv1a([97]), fnv1a([109, 101, 115, 115, 101, 114]))
+    big = 9223372036854775807
+    print(big +% 1, -big -% 2, big *% 3)
+    var x: i32 = 1
+    for i in 0..3:
+        x = lcg(x)
+        print(x)
+    b: u8 = 250
+    print(b +% 10, b -% 251, b *% 2, u8(3) -% u8(5))
+    small: i8 = 100
+    print(small *% 2, small +% small +% small)
+    var h = 0
+    for ch in "abc":
+        h = h *% 31 +% len(ch) +% 7
+    print(h)
+    print(K)
+
+# expect: 14695981039346656037 12638187200555641996 7927264349880849870
+# expect: -9223372036854775808 9223372036854775807 9223372036854775805
+# expect: 1103527590
+# expect: -1770082073
+# expect: 662824084
+# expect: 4 255 244 254
+# expect: -56 44
+# expect: 7944
+# expect: -9223372036854775807

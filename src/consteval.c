@@ -561,6 +561,32 @@ static Value call_builtin(Eval *ev, Expr *e) {
         for (int64_t i = 0; i < times; i++) sb_putn(&sb, s.as.s.p, (size_t)s.as.s.n);
         return finish_text(ev, &sb);
     }
+    case BI_ORD: { /* the runtime's rules, as a constant */
+        Value s = eval(ev, a0);
+        CHECK(ev);
+        const unsigned char *p = (const unsigned char *)s.as.s.p;
+        int64_t n = s.as.s.n ? (p[0] < 0x80 ? 1 : p[0] >= 0xF0 ? 4 : p[0] >= 0xE0 ? 3 : p[0] >= 0xC0 ? 2 : 1) : 0;
+        if (n == 0 || n != s.as.s.n) FAILV(ev, line, "ord() needs one character");
+        uint32_t c = n == 1 ? p[0] : p[0] & (0x7Fu >> n);
+        for (int64_t i = 1; i < n; i++) c = c << 6 | (p[i] & 0x3Fu);
+        return v_int(c, &type_i64);
+    }
+    case BI_CHR: {
+        Value k = eval(ev, a0);
+        CHECK(ev);
+        int64_t n = sv(k);
+        if (n < 0 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF)) FAILV(ev, line, "chr() needs a code point from 0 to 1114111 (not 55296-57343)");
+        StrBuf sb = {0};
+        char b[4];
+        int m = 0;
+        if (n < 0x80) b[m++] = (char)n;
+        else if (n < 0x800) b[m++] = (char)(0xC0 | n >> 6);
+        else if (n < 0x10000) { b[m++] = (char)(0xE0 | n >> 12); b[m++] = (char)(0x80 | (n >> 6 & 0x3F)); }
+        else { b[m++] = (char)(0xF0 | n >> 18); b[m++] = (char)(0x80 | (n >> 12 & 0x3F)); b[m++] = (char)(0x80 | (n >> 6 & 0x3F)); }
+        if (n >= 0x80) b[m++] = (char)(0x80 | (n & 0x3F));
+        sb_putn(&sb, b, (size_t)m);
+        return finish_text(ev, &sb);
+    }
     case BI_PRINT: FAILV(ev, line, "print() (constants can't have side effects)");
     case BI_INPUT: FAILV(ev, line, "input() (constants can't read input)");
     default: FAILV(ev, line, "this built-in function");
@@ -675,7 +701,12 @@ static Value eval(Eval *ev, Expr *e) {
         CHECK(ev);
         Value b = eval(ev, e->as.binary.right);
         CHECK(ev);
-        return binary(ev, op, a, b, e->as.binary.operand_type, e->type, e->line);
+        Type *ot = e->as.binary.operand_type;
+        if (e->as.binary.wrap && ot && ot->kind == TY_INT) { /* +% -% *%: two's complement (v_int cuts to the type) */
+            Value x = convert_implicit(a, ot), y = convert_implicit(b, ot);
+            return v_int(op == TOK_PLUS ? x.as.u + y.as.u : op == TOK_MINUS ? x.as.u - y.as.u : x.as.u * y.as.u, ot);
+        }
+        return binary(ev, op, a, b, ot, e->type, e->line);
     }
     case EX_COND: {
         Value c = eval(ev, e->as.cond.cond);

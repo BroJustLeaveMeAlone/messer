@@ -5,6 +5,13 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Standard library: `heap` (Python's `heapq` on a plain list: `push`, `pop`,
+  `peek`, `push_pop`, `make`) for priority queues.
+- `ord(ch)` and `chr(n)`, as in Python: code points of any Unicode
+  character (`ord("€") == 8364`); ASCII `chr` allocates nothing.
+- Wrapping operators `+%` `-%` `*%` for hashes, random number generators and
+  checksums: `h = (h ^ b) *% 1099511628211`. Integers only; `+ - *` keep
+  stopping the program on overflow.
 - Native: a repeated value inside a bigger repeated value is now shared in
   every copy (it was only in the first two), so unrolled neighbor sums like
   `g[((r + dr) % w) * w + (c + dc) % w]` compute 6 modulos instead of 15:

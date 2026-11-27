@@ -369,7 +369,7 @@ static const struct {
 } builtin_fns[] = {
     {"print", BI_PRINT}, {"len", BI_LEN},       {"abs", BI_ABS},     {"min", BI_MIN},
     {"max", BI_MAX},     {"assert", BI_ASSERT}, {"input", BI_INPUT}, {"sum", BI_SUM},
-    {"enumerate", BI_ENUMERATE}, {"zip", BI_ZIP}, {"free", BI_FREE},
+    {"enumerate", BI_ENUMERATE}, {"zip", BI_ZIP}, {"free", BI_FREE}, {"ord", BI_ORD}, {"chr", BI_CHR},
 };
 
 static const struct {
@@ -1772,6 +1772,14 @@ static Type *check_builtin(Checker *c, Expr *e, Builtin b, Expr *recv) {
         if (n >= 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, &type_bool), &type_bool), "assert condition");
         if (n >= 2) expect_type(c, e->as.call.args.items[1].value, (arg_type(c, e, 1, &type_txt), &type_txt), "assert message");
         return &type_void;
+    case BI_ORD:
+        check_args_count(c, e, 1, 1, "ord");
+        if (n == 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, &type_txt), &type_txt), "ord() argument (one character)");
+        return &type_i64;
+    case BI_CHR:
+        check_args_count(c, e, 1, 1, "chr");
+        if (n == 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, &type_i64), &type_i64), "chr() argument (a code point)");
+        return &type_txt;
     case BI_INPUT:
         check_args_count(c, e, 0, 1, "input");
         if (n >= 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, &type_txt), &type_txt), "input prompt");
@@ -3405,7 +3413,7 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
     }
 
     case EX_BINARY: {
-        if (e->as.binary.op == TOK_STAR) {
+        if (e->as.binary.op == TOK_STAR && !e->as.binary.wrap) {
             int rl = repeat_list(c, e);
             if (rl == 1) return check_expr_inner(c, e, expected);
             if (rl == 2) return set(e, &type_error);
@@ -3428,7 +3436,7 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
             if (tr == 1) return check_expr_inner(c, e, expected);
             if (tr == 2) return set(e, &type_error);
         }
-        if (op == TOK_STAR && ((lt->kind == TY_TXT && type_is_int(r->type)) || (type_is_int(lt) && r->type->kind == TY_TXT))) {
+        if (op == TOK_STAR && !e->as.binary.wrap && ((lt->kind == TY_TXT && type_is_int(r->type)) || (type_is_int(lt) && r->type->kind == TY_TXT))) {
             /* "-" * 10 (or 10 * "-"): "-".repeat(10) */
             Expr *s = lt->kind == TY_TXT ? l : r, *n = s == l ? r : l;
             if (is_untyped(n)) coerce(c, n, &type_i64, false);
@@ -3454,6 +3462,11 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
             return set(e, &type_txt);
         }
         Type *operand;
+        if (e->as.binary.wrap && !is_error(lt) && !is_error(r->type) && (!type_is_int(lt) || !type_is_int(r->type))) {
+            err(c, e->line, e->col, "%s%% works on integers (it wraps around instead of overflowing), not %s",
+                op == TOK_PLUS ? "+" : op == TOK_MINUS ? "-" : "*", type_is_int(lt) ? r->type->name : lt->name);
+            return set(e, &type_error);
+        }
         Type *t = binary_type(c, op, l, r, e->line, e->col, &operand);
         e->as.binary.operand_type = operand;
         return set(e, t);
@@ -4606,7 +4619,7 @@ static void check_stmt(Checker *c, Stmt *s) {
         break;
     case ST_ASSIGN: {
         Expr *t = s->as.assign.target, *v = s->as.assign.value;
-        if (s->as.assign.op == TOK_EQ && !s->except && t->kind == EX_NAME && v->kind == EX_BINARY && v->as.binary.op == TOK_PLUS &&
+        if (s->as.assign.op == TOK_EQ && !s->except && t->kind == EX_NAME && v->kind == EX_BINARY && v->as.binary.op == TOK_PLUS && !v->as.binary.wrap &&
             v->as.binary.left->kind == EX_NAME && v->as.binary.left->as.name.name == t->as.name.name && find_local(c, t->as.name.name)) {
             s->as.assign.op = TOK_PLUS_EQ; /* out = out + x is out += x: added in place, not copied (quadratic in a loop) */
             s->as.assign.value = v->as.binary.right;

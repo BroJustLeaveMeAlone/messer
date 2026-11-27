@@ -836,6 +836,15 @@ frees.
   `msr_raw_alloc` (calloc, panics on a negative count or out of memory) and
   `free` calls `msr_raw_free`: raw memory is outside regions, reference
   counting and the leak counter.
+- Wrapping operators `+%` `-%` `*%` reuse this for one operator: the lexer
+  has `TOK_PLUS_WRAP` etc., the parser turns them into the plain operator with
+  `binary.wrap` set, and the checker allows only integers (and skips the
+  `[x] * n` / `"-" * n` / `s = s + x` rewrites for them). The C backend turns
+  `Gen.unsafe` on just around that `binop` (operands were generated before, so
+  they keep their checks); native's `gen_int_binary` uses `ck = checks(g) &&
+  !wrap`, and `int_tree` leaves a wrapping node to it when checks are on.
+  consteval computes them in `uint64_t` and `v_int` cuts to the type. hoist.c's
+  `same_expr` tells `a +% b` from `a + b`.
 
 ## 7b. Compile-time constants (`consteval.c`)
 
@@ -1771,7 +1780,12 @@ mingw32-make test        # or: make test
 1. `ast.h`: add `BI_ROUND` to `Builtin`.
 2. `check.c`: add it to `builtin_fns[]` and type it in `check_builtin`.
 3. `codegen.c`: emit it in `gen_builtin` (add a runtime helper if needed).
-4. Add a test program, and a row in the cheat sheet §17.
+4. `native.c`: generate it in the builtin switch of its result kind (numbers
+   next to `BI_ABS`, text next to `BI_INPUT`), calling an `msrn_` wrapper in
+   `runtime/native_rt.c` (text results through `put_t`) that is listed in the
+   externs table. `ord` / `chr` are a small example of both.
+5. `consteval.c`: compute it for constants, or fail with a reason.
+6. Add a test program, and a row in the cheat sheet §17.
 
 **Add a library function:** if it can be written in Messer, add it to the
 module in `lib/`. If it needs C, add a `MSR_FN` native to the runtime (take

@@ -119,6 +119,8 @@ void msrn_txt_slice(T *out, const T *s, int64_t a, int64_t b) {
     put_t(out, msr_txt_slice(*s, a, b));
     msr_txt_retain(*out);
 }
+int64_t msrn_ord(const T *s, int64_t line) { return msr_ord(*s, (int)line); }
+void msrn_chr(T *out, int64_t n, int64_t line) { put_t(out, msr_chr(n, (int)line)); }
 void msrn_input(T *out, const T *prompt) { put_t(out, msr_input(*prompt)); }
 void msrn_assert_fail(const T *msg, int64_t line) {
     msr_panicf((int)line, "assertion failed: %.*s", (int)msg->len, msg->ptr);

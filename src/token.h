@@ -32,6 +32,7 @@
     /* arithmetic and bitwise */                                       \
     X(PLUS) X(MINUS) X(STAR) X(STARSTAR) X(SLASH) X(SLASHSLASH)        \
     X(PERCENT) X(AMP) X(PIPE) X(CARET) X(TILDE) X(SHL) X(SHR)          \
+    X(PLUS_WRAP) X(MINUS_WRAP) X(STAR_WRAP) /* +% -% *%: wrap around */ \
                                                                        \
     /* comparison and assignment */                                    \
     X(EQ) X(EQEQ) X(BANG) X(BANGEQ) X(LT) X(LE) X(GT) X(GE)            \

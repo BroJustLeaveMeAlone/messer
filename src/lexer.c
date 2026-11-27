@@ -554,12 +554,16 @@ Token lexer_next(Lexer *L) {
         case '.':
             if (match(L, '.')) TOK(match(L, '=') ? TOK_DOTDOTEQ : TOK_DOTDOT);
             TOK(TOK_DOT);
-        case '+': TOK(match(L, '=') ? TOK_PLUS_EQ : TOK_PLUS);
+        case '+':
+            if (match(L, '%')) TOK(TOK_PLUS_WRAP);
+            TOK(match(L, '=') ? TOK_PLUS_EQ : TOK_PLUS);
         case '-':
             if (match(L, '>')) TOK(TOK_ARROW);
+            if (match(L, '%')) TOK(TOK_MINUS_WRAP);
             TOK(match(L, '=') ? TOK_MINUS_EQ : TOK_MINUS);
         case '*':
             if (match(L, '*')) TOK(TOK_STARSTAR);
+            if (match(L, '%')) TOK(TOK_STAR_WRAP);
             TOK(match(L, '=') ? TOK_STAR_EQ : TOK_STAR);
         case '/':
             if (match(L, '/')) TOK(match(L, '=') ? TOK_SLASHSLASH_EQ : TOK_SLASHSLASH);

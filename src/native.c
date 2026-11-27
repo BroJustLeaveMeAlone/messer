@@ -2050,6 +2050,7 @@ static void gen_int_binary(N *g, Expr *e) {
         unsupported(g, e->line, "this operator on %s values", ot ? ot->name : "these");
         return;
     }
+    bool ck = checks(g) && !e->as.binary.wrap; /* +% -% *% wrap around: no check */
     switch (op) {
     case TOK_PLUS:
     case TOK_MINUS:
@@ -2071,17 +2072,17 @@ static void gen_int_binary(N *g, Expr *e) {
         if (op != TOK_PLUS && op != TOK_MINUS) return; /* & | ^ keep values in their type's range */
         const char *msg = op == TOK_PLUS ? "integer overflow in +" : "integer overflow in -";
         if (is_u64(ot)) {
-            if (checks(g)) emit(g, "jc L%d", panic_label(g, msg, e->line));
+            if (ck) emit(g, "jc L%d", panic_label(g, msg, e->line));
         } else if (is_narrow(ot)) {
-            fit(g, ot, checks(g), msg, e->line); /* can't overflow 64 bits: only the type's range */
-        } else if (checks(g)) {
+            fit(g, ot, ck, msg, e->line); /* can't overflow 64 bits: only the type's range */
+        } else if (ck) {
             emit(g, "jo L%d", panic_label(g, msg, e->line));
         }
         return;
     }
     case TOK_STAR: {
         const char *rop = iop(g, r, true);
-        if (is_u64(ot) && checks(g)) { /* unsigned: mul sets OF when the high half isn't 0 */
+        if (is_u64(ot) && ck) { /* unsigned: mul sets OF when the high half isn't 0 */
             load2(g, l, r);
             emit(g, "mul rcx");
             emit(g, "jo L%d", panic_label(g, "integer overflow in *", e->line));
@@ -2097,8 +2098,8 @@ static void gen_int_binary(N *g, Expr *e) {
             load2(g, l, r);
             emit(g, "imul rax, rcx");
         }
-        if (is_narrow(ot)) fit(g, ot, checks(g), "integer overflow in *", e->line); /* a 64-bit overflow is out of range too */
-        else if (checks(g) && !is_u64(ot)) emit(g, "jo L%d", panic_label(g, "integer overflow in *", e->line));
+        if (is_narrow(ot)) fit(g, ot, ck, "integer overflow in *", e->line); /* a 64-bit overflow is out of range too */
+        else if (ck && !is_u64(ot)) emit(g, "jo L%d", panic_label(g, "integer overflow in *", e->line));
         return;
     }
     case TOK_SLASHSLASH:
@@ -2182,6 +2183,7 @@ static bool int_tree(N *g, Expr *e, const char *d, bool *reads) {
     case EX_BINARY: {
         TokenKind o = e->as.binary.op;
         if (!itree_ins(o) || !is_i64(e->as.binary.operand_type) || is_get_or(e) || is_coalesce(e)) return false;
+        if (e->as.binary.wrap && checks(g)) return false; /* +% -% *%: gen_int_binary leaves out the check */
         if (o == TOK_SHL || o == TOK_SHR) {
             int64_t c;
             return lit_int(e->as.binary.right, &c) && c >= 0 && c < 64 && int_tree(g, e->as.binary.left, d, reads);
@@ -3937,6 +3939,13 @@ static void gen_builtin(N *g, Expr *e) {
             return;
         }
         break;
+    case BI_ORD: {
+        TV s = gen_txt(g, a0);
+        tv_addr(g, s, "rcx");
+        emit(g, "mov edx, %d", e->line);
+        emit(g, "call msrn_ord");
+        return;
+    }
     case BI_ABS:
         if (is_flt(e->type)) {
             gen_flt(g, a0);
@@ -4197,6 +4206,15 @@ static TV gen_managed_call(N *g, Expr *e) {
         emit(g, "mov r9d, %d", e->line);
         emit(g, "call msrn_txt_repeat");
         g->tmp -= pushed;
+        return t;
+    }
+    case BI_CHR: {
+        gen_int(g, a0);
+        TV t = new_temp(g, MK_TXT);
+        emit(g, "mov rdx, rax");
+        tv_addr(g, t, "rcx");
+        emit(g, "mov r8d, %d", e->line);
+        emit(g, "call msrn_chr");
         return t;
     }
     case BI_INPUT: {
@@ -9785,7 +9803,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_floordiv_f64", "msrn_mod_f64", "msrn_txt_retain", "msrn_txt_release", "msrn_put_txt", "msrn_finish",
     "msrn_txt_concat", "msrn_txt_append", "msrn_txt_eq", "msrn_txt_cmp", "msrn_txt_len", "msrn_txt_contains",
     "msrn_txt_starts_with", "msrn_txt_ends_with", "msrn_txt_upper", "msrn_txt_lower", "msrn_txt_trim",
-    "msrn_txt_replace", "msrn_txt_repeat", "msrn_txt_char_at", "msrn_txt_slice", "msrn_input", "msrn_assert_fail",
+    "msrn_txt_replace", "msrn_txt_repeat", "msrn_txt_char_at", "msrn_txt_slice", "msrn_input", "msrn_ord", "msrn_chr", "msrn_assert_fail",
     "msrn_txt_next", "msrn_take", "msrn_list_retain", "msrn_list_release", "msrn_list_reserve", "msrn_list_fill", "msrn_list_push",
     "msrn_list_at", "msrn_list_at_mut", "msrn_list_pop", "msrn_list_insert", "msrn_list_clear", "msrn_list_reverse",
     "msrn_list_sort", "msrn_list_sort_keyed", "msrn_list_slice", "msrn_list_concat", "msrn_list_eq", "msrn_list_contains", "msrn_put_list",

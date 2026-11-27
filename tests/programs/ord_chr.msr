@@ -1,0 +1,37 @@
+# ord(ch) gives a character's code point, chr(n) the character: Caesar
+# ciphers, hashes, letter counts. Any Unicode character works.
+
+const A = ord("A")
+const SNOWMAN = chr(9731)
+
+fn caesar(s: txt, k: int) -> txt:
+    var out = ""
+    for ch in s:
+        if ch >= "a" and ch <= "z":
+            out += chr((ord(ch) - ord("a") + k) % 26 + ord("a"))
+        else:
+            out += ch
+    return out
+
+fn main():
+    print(ord("a"), ord("Z"), ord(" "), ord("\n"), ord("é"), ord("ש"), ord("€"), ord("😀"))
+    print(chr(97), chr(1513) + chr(1500), chr(8364), chr(128512), len(chr(128512)))
+    print(A, SNOWMAN, ord(SNOWMAN))
+    print(caesar("hello, world", 3), caesar(caesar("messer", 13), 13))
+    var counts = [0] * 26
+    for ch in "the quick brown fox jumps over the lazy dog":
+        if ch != " ":
+            counts[ord(ch) - ord("a")] += 1
+    print(counts[0..5], sum(counts))
+    var all_ok = true
+    for n in [0, 65, 127, 128, 2047, 2048, 65535, 65536, 1114111]:
+        if ord(chr(n)) != n:
+            all_ok = false
+    print(all_ok)
+
+# expect: 97 90 32 10 233 1513 8364 128512
+# expect: a של € 😀 1
+# expect: 65 ☃ 9731
+# expect: khoor, zruog messer
+# expect: [1, 1, 1, 1, 3] 35
+# expect: true

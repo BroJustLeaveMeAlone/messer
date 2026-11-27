@@ -313,7 +313,7 @@ static void dump_expr(const Expr *e, FILE *out) {
         fputc(')', out);
         break;
     case EX_BINARY:
-        fprintf(out, "(%s ", token_kind_name(e->as.binary.op));
+        fprintf(out, "(%s%s ", token_kind_name(e->as.binary.op), e->as.binary.wrap ? "_WRAP" : "");
         dump_expr(e->as.binary.left, out);
         fputc(' ', out);
         dump_expr(e->as.binary.right, out);

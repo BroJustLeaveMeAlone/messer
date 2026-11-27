@@ -232,6 +232,8 @@ typedef enum {
     BI_MAX,
     BI_ASSERT,
     BI_INPUT,
+    BI_ORD, /* ord(ch): code point */
+    BI_CHR, /* chr(n): one character */
     /* txt methods */
     BI_UPPER,
     BI_LOWER,
@@ -310,6 +312,7 @@ struct Expr {
             TokenKind op;
             Expr *left, *right;
             Type *operand_type; /* set by the checker: both sides become this */
+            bool wrap;          /* +% -% *%: integers wrap around instead of overflowing */
         } binary;
         struct {
             Expr *cond, *then, *els;

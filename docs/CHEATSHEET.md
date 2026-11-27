@@ -146,8 +146,8 @@ const NAME = "build " + txt(LIMIT)
 | 1 | `x(...)` `x.f` `x[i]` `x?.f` | call, field, index/slice, optional field |
 | 2 | `**` | power, right-associative: `2 ** 3 ** 2 == 512`; `-2 ** 2 == -4` |
 | 3 | `-x` `+x` `~x` | negate, plus, bitwise not |
-| 4 | `*` `/` `//` `%` | `/` always gives a float; `//` and `%` round toward −∞ |
-| 5 | `+` `-` | `+` also joins txt and lists |
+| 4 | `*` `/` `//` `%` `*%` | `/` always gives a float; `//` and `%` round toward −∞ |
+| 5 | `+` `-` `+%` `-%` | `+` also joins txt and lists |
 | 6 | `<<` `>>` | shifts (panic if the amount is negative or too big) |
 | 7 | `&` | bitwise and |
 | 8 | `^` | bitwise xor |
@@ -161,6 +161,11 @@ const NAME = "build " + txt(LIMIT)
 | 16 | `a if cond else b` | conditional expression |
 
 **Math like Python:** `7 / 2 == 3.5`, `7 // 2 == 3`, `-7 // 2 == -4`, `-7 % 3 == 2`.
+
+**Wrapping math:** `+` `-` `*` stop the program when a result doesn't fit its type.
+For hashes, random number generators and checksums, `+%` `-%` `*%` wrap around
+instead (two's complement, like C): `h = (h ^ b) *% 1099511628211`,
+`x = x *% 1103515245 +% 12345`, `u8(250) +% 10 == 4`. Integers only.
 
 **Assignment operators:** `=` `+=` `-=` `*=` `/=` `//=` `%=` `&=` `|=` `^=` `<<=` `>>=`.
 The result must keep the variable's type (`n /= 2` on an `int` is an error: use `//=`).
@@ -916,6 +921,7 @@ extern "isnan" fn is_nan(x: float) -> bool        # a different C name
 | `range(n)` / `range(a, b)` / `range(a, b, step)` | the same as `0..n` / `a..b` / `(a..b).step(step)` | `for i in range(len(xs)):` |
 | `sorted(xs)` | a sorted copy (`key=`, `reverse=` as for `sort`) | `sorted(words, key=fn(w) => len(w))` |
 | `txt(x)` | any printable value as text | `txt(3.5) == "3.5"` |
+| `ord(ch)` / `chr(n)` | a character's Unicode code point / the character of one (panic on more than one character, or an invalid code point) | `ord("a") == 97`, `chr(8364) == "€"` |
 | `int(x)` `float(x)` `i8(x)`...`u64(x)` `f32(x)` `f64(x)` | numeric conversion (integers panic if out of range); for text use `text.parse_int(s)` / `text.parse_float(s)` | `int(-3.9) == -3` |
 | `Error(msg)` | an error value | `raise Error("bad")` |
 
@@ -1004,6 +1010,28 @@ Errors read like `can't read 'x.txt': No such file or directory`.
 | `choice(xs)` | random element |
 | `shuffle(var xs)` | shuffle a list in place |
 
+### `heap` (priority queues on a plain list, like Python's `heapq`)
+
+| Name | Result |
+|---|---|
+| `push(var h, x)` | add `x` |
+| `pop(var h)` | take out the smallest (panics if empty) |
+| `peek(h)` | the smallest, left in place |
+| `push_pop(var h, x)` | push then pop, in one step |
+| `make(var h)` | put any list in heap order (linear time) |
+
+Elements are compared with `<`: numbers, text, and tuples of them (field by
+field), so `heap.push(q, (dist, node))` orders by distance first. For the
+largest first, push negated keys.
+
+```msr
+import heap
+var q: list[(int, txt)] = []
+heap.push(q, (3, "c"))
+heap.push(q, (1, "a"))
+cost, name = heap.pop(q)      # 1, "a"
+```
+
 ### `sys`
 
 | Name | Result |
@@ -1019,7 +1047,7 @@ Errors read like `can't read 'x.txt': No such file or directory`.
 
 | Message | Cause |
 |---|---|
-| `integer overflow in +` (`-`, `*`, `//`) | result doesn't fit the type (only without `--release`) |
+| `integer overflow in +` (`-`, `*`, `//`) | result doesn't fit the type (only without `--release`); use `+%` `-%` `*%` where wrapping around is what you want |
 | `division by zero` / `modulo by zero` | integer `/`, `//` or `%` by 0 |
 | `index N is out of range (length L)` | list or txt index |
 | `key not found: "k"` | `d[k]` with a missing key |
@@ -1313,7 +1341,7 @@ default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
-`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`).
+`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`).
 
 **Not yet:** passing a `ptr[S]` to C when `S` has fields narrower than 8 bytes
 (C would lay them out differently), and `txt` parameters or results of your own

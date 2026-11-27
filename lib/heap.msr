@@ -1,0 +1,66 @@
+# heap: a list kept as a binary min-heap (Python's heapq), for priority
+# queues: Dijkstra, A*, scheduling, "the k smallest".
+#   import heap
+#   var q: list[(int, txt)] = []
+#   heap.push(q, (3, "c"))
+#   heap.push(q, (1, "a"))
+#   cost, name = heap.pop(q)     # (1, "a"): the smallest first
+# Elements are compared with <, so numbers, text and tuples of them work
+# (tuples compare field by field). For the largest first, push negated keys.
+
+# add x, keeping the heap order
+fn push(var h, x):
+    h.append(x)
+    var i = len(h) - 1
+    while i > 0:
+        parent = (i - 1) // 2
+        if not (h[i] < h[parent]):
+            break
+        h[i], h[parent] = h[parent], h[i]
+        i = parent
+
+# take out the smallest element (the heap must not be empty)
+fn pop(var h):
+    last = h.pop()
+    if len(h) == 0:
+        return last
+    top = h[0]
+    h[0] = last
+    _down(h, 0)
+    return top
+
+# the smallest element, left in place (the heap must not be empty)
+fn peek(h):
+    return h[0]
+
+# push x, then pop the smallest: faster than the two calls
+fn push_pop(var h, x):
+    if len(h) == 0 or not (h[0] < x):
+        return x
+    top = h[0]
+    h[0] = x
+    _down(h, 0)
+    return top
+
+# put any list in heap order, in place (linear time)
+fn make(var h):
+    var i = len(h) // 2 - 1
+    while i >= 0:
+        _down(h, i)
+        i -= 1
+
+fn _down(var h, start: int):
+    n = len(h)
+    var i = start
+    while true:
+        l = 2 * i + 1
+        if l >= n:
+            break
+        r = l + 1
+        var c = l
+        if r < n and h[r] < h[l]:
+            c = r
+        if not (h[c] < h[i]):
+            break
+        h[i], h[c] = h[c], h[i]
+        i = c

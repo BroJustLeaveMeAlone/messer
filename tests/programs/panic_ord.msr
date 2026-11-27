@@ -1,0 +1,9 @@
+# ord() needs exactly one character.
+
+fn main():
+    s = "ab"
+    print(ord(s[0]))
+    print(ord(s))
+
+# expect: 97
+# expect-panic: ord() needs one character, got a text of length 2

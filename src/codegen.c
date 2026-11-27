@@ -1657,6 +1657,8 @@ static CVal gen_builtin(Gen *g, Expr *e) {
         emit(g, "}");
         return val("", true);
     }
+    case BI_ORD: return val(F("msr_ord(%s, %d)", gen_expr(g, a0).code, line), false);
+    case BI_CHR: return hoist(g, &type_txt, F("msr_chr(%s, %d)", gen_expr(g, a0).code, line), true);
     case BI_INPUT: {
         const char *prompt = "MSR_LIT(\"\", 0)";
         if (a0) prompt = gen_expr(g, a0).code;
@@ -2177,7 +2179,10 @@ static CVal gen_expr(Gen *g, Expr *e) {
             emit(g, "msr_sb_txt(&%s, %s);", sb, rv.code);
             return hoist(g, &type_txt, F("msr_sb_finish_on(&%s)", sb), true);
         }
+        bool was = g->unsafe;
+        g->unsafe |= e->as.binary.wrap; /* +% -% *%: this operator wraps (its operands were checked as usual) */
         const char *code = binop(g, op, ot, cast(g, lv.code, l->type, ot), cast(g, rv.code, r->type, rt), e->line);
+        g->unsafe = was;
         if (ot->kind == TY_TXT && op == TOK_PLUS) return hoist(g, &type_txt, code, true);
         return val(code, false);
     }

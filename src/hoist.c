@@ -245,7 +245,8 @@ static bool same_expr(const Expr *a, const Expr *b) {
                a->as.name.field == b->as.name.field;
     case EX_UNARY: return a->as.unary.op == b->as.unary.op && same_expr(a->as.unary.operand, b->as.unary.operand);
     case EX_BINARY:
-        return a->as.binary.op == b->as.binary.op && a->as.binary.operand_type == b->as.binary.operand_type &&
+        return a->as.binary.op == b->as.binary.op && a->as.binary.wrap == b->as.binary.wrap &&
+               a->as.binary.operand_type == b->as.binary.operand_type &&
                same_expr(a->as.binary.left, b->as.binary.left) && same_expr(a->as.binary.right, b->as.binary.right);
     case EX_INDEX: return same_expr(a->as.index.object, b->as.index.object) && same_expr(a->as.index.index, b->as.index.index);
     case EX_FIELD: return a->as.field.field == b->as.field.field && same_expr(a->as.field.object, b->as.field.object);

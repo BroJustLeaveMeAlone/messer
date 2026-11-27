@@ -1550,6 +1550,53 @@ MSR_FN msr_txt msr_txt_from(const char *s, int64_t n) {
 
 /* ---- text ---- */
 
+/* ord(ch): the code point of a one-character text. */
+MSR_FN int64_t msr_ord(msr_txt s, int line) {
+    if (s.len > 0) {
+        const unsigned char *p = (const unsigned char *)s.ptr;
+        int64_t n = msr_utf8_len(p[0]);
+        if (n == s.len) {
+            if (n == 1) return p[0];
+            uint32_t c = p[0] & (0x7Fu >> n);
+            for (int64_t i = 1; i < n; i++) c = c << 6 | (p[i] & 0x3Fu);
+            return c;
+        }
+    }
+    msr_panicf(line, "ord() needs one character, got a text of length %" PRId64, msr_txt_len(s));
+    return 0;
+}
+
+/* chr(n): the one-character text of code point n (ASCII from a static
+   table, so chr in a loop allocates nothing for it). */
+MSR_FN msr_txt msr_chr(int64_t n, int line) {
+    static const char ascii[129] =
+        "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f"
+        " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\x7f";
+    if (n >= 0 && n < 128) {
+        msr_txt t = {ascii + n, 1, 0};
+        return t;
+    }
+    if (n < 0 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF))
+        msr_panicf(line, "chr() needs a code point from 0 to 1114111 (not 55296-57343), got %" PRId64, n);
+    char b[4];
+    int k;
+    if (n < 0x800) {
+        b[0] = (char)(0xC0 | n >> 6);
+        k = 1;
+    } else if (n < 0x10000) {
+        b[0] = (char)(0xE0 | n >> 12);
+        b[1] = (char)(0x80 | (n >> 6 & 0x3F));
+        k = 2;
+    } else {
+        b[0] = (char)(0xF0 | n >> 18);
+        b[1] = (char)(0x80 | (n >> 12 & 0x3F));
+        b[2] = (char)(0x80 | (n >> 6 & 0x3F));
+        k = 3;
+    }
+    b[k++] = (char)(0x80 | (n & 0x3F));
+    return msr_txt_from(b, k);
+}
+
 /* Byte-position helpers for the text library (split and friends work in
    bytes, so they stay linear on any text). Separators found by msr_find
    always start on a character boundary. */
