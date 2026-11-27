@@ -468,7 +468,32 @@ void msrn_list_release(NL **l) {
     NL *b = *l;
     if (!b || !MSR_RC_DROP(b->rc)) return;
     if (b->kind == EK_TXT) msr_txt_release_n((const T *)b->data, b->len);
-    else if (ek_rc(b->kind))
+    else if (IS_SD(b->kind) && (SD_OF(b->kind)->form == SD_STRUCT || SD_OF(b->kind)->form == SD_TUPLE) &&
+             SD_OF(b->kind)->managed) { /* structs: their counted fields found once, then released per element */
+        const SDesc *d = SD_OF(b->kind);
+        int64_t offs[8], kinds[8], nf = 0;
+        bool few = true;
+        for (int64_t f = 0; f < d->nfields; f++)
+            if (ek_rc(d->f[f].kind)) {
+                if (nf == 8) {
+                    few = false;
+                    break;
+                }
+                offs[nf] = d->f[f].off;
+                kinds[nf++] = d->f[f].kind;
+            }
+        for (int64_t i = 0; i < b->len; i++) {
+            char *p = NL_AT(b, i);
+            if (!few) {
+                ev_release(b->kind, p);
+                continue;
+            }
+            for (int64_t f = 0; f < nf; f++) {
+                if (kinds[f] == EK_LIST) msrn_list_release((NL **)(p + offs[f]));
+                else ev_release(kinds[f], p + offs[f]);
+            }
+        }
+    } else if (ek_rc(b->kind))
         for (int64_t i = 0; i < b->len; i++) ev_release(b->kind, NL_AT(b, i));
     msr_free(b);
     MSR_LIVE(-1);
@@ -1008,11 +1033,23 @@ static int64_t nd_index_put(ND *b, int64_t x) {
     return steps;
 }
 
+/* Small word copies and clears (sizes are multiples of 8): inline, where a
+   memset/memcpy call would go out to the C library. */
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) static inline void nd_wcopy(void *dst, const void *src, int64_t n) {
+    uint64_t *o = dst;
+    const uint64_t *i = src;
+    for (int64_t k = 0; k < n / 8; k++) o[k] = i[k];
+}
+__attribute__((optimize("no-tree-loop-distribute-patterns"))) static inline void nd_wzero(void *dst, int64_t n) {
+    uint64_t *o = dst;
+    for (int64_t k = 0; k < n / 8; k++) o[k] = 0;
+}
+
 static void nd_rebuild(ND *b) {
     int64_t j = 0;
     for (int64_t i = 0; i < b->n; i++)
         if (ND_ALIVE(b, i)) {
-            if (i != j) memcpy(ND_E(b, j), ND_E(b, i), (size_t)b->esz);
+            if (i != j) nd_wcopy(ND_E(b, j), ND_E(b, i), b->esz);
             j++;
         }
     b->n = j;
@@ -1076,9 +1113,10 @@ static __attribute__((noinline)) void *nd_insert(ND **d, const void *k, int64_t 
         }
     }
     int64_t n = b->n++;
-    memset(ND_E(b, n), 0, (size_t)b->esz);
-    memcpy(ND_KEY(b, n), k, (size_t)ek_size(kk));
-    ev_retain(kk, ND_KEY(b, n));
+    nd_wzero(ND_E(b, n), b->esz);
+    if (kk == EK_INT || kk == EK_TXT) nd_wcopy(ND_KEY(b, n), k, kk == EK_TXT ? 16 : 8);
+    else memcpy(ND_KEY(b, n), k, (size_t)ek_size(kk));
+    if (ek_rc(kk)) ev_retain(kk, ND_KEY(b, n));
     ND_HASH(b, n) = h;
     b->len++;
     if (nd_index_put(b, n) > MSR_PROBE_LIMIT && !b->strong) nd_harden(b);
@@ -1118,6 +1156,21 @@ static inline __attribute__((always_inline)) int64_t nd_find_txt_h(ND *b, const 
 
 void *msrn_dict_put(ND **d, const void *k, int64_t kk, int64_t vk) {
     ND *b = *d;
+    if (b && b->rc == 1 && kk == EK_INT && !b->strong) { /* an int key: hash and compare inline */
+        int64_t key = *(const int64_t *)k;
+        uint64_t h = msr_hash_u64((uint64_t)key) | ND_LIVE_BIT, mask = (uint64_t)b->icap - 1, tag = h & 0xFFFFFFFF00000000ull;
+        for (uint64_t i = h & mask;; i = (i + 1) & mask) {
+            uint64_t s = b->index[i];
+            if (s == 0) return nd_insert(d, k, kk, h);
+            if ((s & 0xFFFFFFFF00000000ull) == tag && (uint32_t)s >= 2) {
+                int64_t x = (int64_t)(uint32_t)s - 2;
+                if (*(const int64_t *)ND_KEY(b, x) == key) {
+                    if (ek_rc(vk)) ev_release(vk, ND_VAL(b, x));
+                    return ND_VAL(b, x);
+                }
+            }
+        }
+    }
     if (__builtin_expect(b && b->rc == 1 && kk == EK_TXT, 1)) { /* most puts: no copy, no new buffer */
         uint64_t h = nd_hash(b, k);
         int64_t x = nd_find_txt_h(b, (const T *)k, h);
@@ -1214,7 +1267,8 @@ int64_t msrn_dict_remove(ND **d, const void *k) {
     int64_t x = -1;
     uint64_t mask = (uint64_t)b->icap - 1, slot = 0;
     if (b->rc == 1) { /* unshared: one walk finds the entry and its index slot */
-        uint64_t h = nd_hash(b, k), tag = h & 0xFFFFFFFF00000000ull;
+        uint64_t h = b->kk == EK_INT && !b->strong ? msr_hash_u64(*(const uint64_t *)k) | ND_LIVE_BIT : nd_hash(b, k);
+        uint64_t tag = h & 0xFFFFFFFF00000000ull;
         for (uint64_t i = h & mask;; i = (i + 1) & mask) {
             uint64_t s = b->index[i];
             if (s == 0) return 0;
@@ -1238,8 +1292,8 @@ int64_t msrn_dict_remove(ND **d, const void *k) {
     }
     b->index[slot] = 1;
     if (b->last == x) b->last = -1;
-    ev_release(b->kk, ND_KEY(b, x));
-    ev_release(b->vk, ND_VAL(b, x));
+    if (ek_rc(b->kk)) ev_release(b->kk, ND_KEY(b, x));
+    if (ek_rc(b->vk)) ev_release(b->vk, ND_VAL(b, x));
     ND_HASH(b, x) = 0;
     if (x == b->first)
         while (b->first < b->n && !ND_ALIVE(b, b->first)) b->first++;

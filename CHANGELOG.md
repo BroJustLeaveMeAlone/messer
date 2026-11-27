@@ -10,6 +10,11 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   250 -> 156 ms natively); `len(s)`, `s[i]` and comparisons with a
   one-character literal (`ch >= "0"`) are inline for ASCII text (a tester's
   calculator 422 -> 281 ms, C 219); `d.remove(k)` searches once.
+- Native dicts with int keys hash and compare inline in `d[k] = v` and
+  `remove`, entries are copied without C library calls, and a list of
+  structs is released field by field without a descriptor walk per
+  element: a tester's cache eviction loop 547 -> 375 ms (C 328), the LRU
+  156 -> 125 ms, binarytrees 250 -> 234 ms.
 
 - Trees (decision 164): `n.left = insert(n.left, k)` moves the child out of
   its box, `var n = node` inside `if node:` moves the value out at node's

@@ -1108,6 +1108,16 @@ handle yet (`u8`, an optional...) makes the whole struct unsupported.
   path with 32-byte entries, falling back to `nd_put` for an empty or
   shared dict); the `get` node reads the old value through
   `g->subst` while f is computed.
+- **Runtime shortcuts** (decision 165 and after): `msrn_dict_put` and
+  `msrn_dict_remove` hash and compare int keys inline on an unshared dict
+  (remove walks the index once); new entries are cleared and keys copied
+  word by word (`nd_wzero`/`nd_wcopy`), releases only for kinds that
+  count (`ek_rc`); `msrn_list_release` of a list of structs collects the
+  counted fields once and releases them per element; `len(s)` and `s[i]`
+  are generated inline for a buffer whose `ascii` flag is 1 (else
+  `msrn_txt_len` / `msrn_txt_char_at`); `<`/`<=`/`>`/`>=` against a
+  one-character literal compare the first byte inline. Small fixed copies
+  avoid `memcpy`: on Windows it is a call into ucrtbase.dll.
 - **Peephole** (`peephole`, run on the finished text by `codegen_native`):
   exact whole-line rewrites only: `jcc A / jmp B / A:` becomes `jncc B / A:`,
   `jmp A / A:` loses the jump, a `jmp` right after a `jmp` goes (it can't be
