@@ -1,0 +1,54 @@
+# import datetime: the calendar, parsing, formatting and arithmetic
+# (fixed moments, so the output is the same everywhere).
+import datetime
+from datetime import DateTime
+
+fn main():
+    t = datetime.from_timestamp_at(1764252303.25, 0)      # 2025-11-27 14:05:03.25 UTC
+    print(t.iso(), t.micro, t.weekday(), t.day_of_year(), t.timestamp())
+    print(t.format("%a %d %b %Y, %H:%M:%S.%f %z | %A %B %y %I %p %j %%"))
+    il = datetime.from_timestamp_at(1764252303.0, 7200)
+    print(il.iso(), il.format("%z"), il.timestamp() == 1764252303.0, il.to_utc().iso())
+
+    print(datetime.date(2024, 1, 31).add_months(1).date_txt(), datetime.date(2023, 1, 31).add_months(1).date_txt(), datetime.date(2024, 2, 29).add_years(1).date_txt())
+    print(datetime.date(2026, 12, 31).add_days(1).date_txt(), datetime.date(2026, 3, 1).add_days(-1).date_txt(), datetime.date(2000, 1, 1).add_days(-36525).date_txt())
+    print(datetime.date(2026, 1, 1).add_hours(-1).iso(), datetime.date(2026, 1, 1).add_seconds(90.5).format("%H:%M:%S.%f"))
+
+    a = datetime.parse("2026-11-27") except: datetime.date(1, 1, 1)
+    b = datetime.parse("2026-12-25T08:30:15.5+02:00") except: datetime.date(1, 1, 1)
+    c = datetime.parse(" 2026-12-25 06:30Z ") except: datetime.date(1, 1, 1)
+    print(a.iso(), b.iso(), b.micro, b.offset, c.iso())
+    print(datetime.days_between(a, b), datetime.seconds_between(c, b), datetime.compare(a, b), datetime.compare(b, c), datetime.compare(c, c.add_seconds(-15.5)))
+    for bad in ["2026-13-01", "2026-02-30", "26-1-1", "2026-11-27 25:00", "2026-11-27x", "2026-1x-01"]:
+        r = datetime.parse(bad) except e:
+            print(e)
+            continue
+        print("parsed?", r.iso())
+
+    print(datetime.is_leap(2000), datetime.is_leap(1900), datetime.is_leap(2024), datetime.days_in_month(2025, 2))
+    var ok = true
+    for d in -800000..800000:
+        y, m, dd = datetime.civil_from_days(d)
+        if datetime.days_from_civil(y, m, dd) != d:
+            ok = false
+    print(ok, datetime.civil_from_days(0), datetime.civil_from_days(-1), datetime.days_from_civil(2000, 3, 1))
+    n = datetime.now()
+    print(n.year >= 2025, n.add_days(1).weekday() == (n.weekday() + 1) % 7)
+
+# expect: 2025-11-27 14:05:03 250000 3 331 1764252303.25
+# expect: Thu 27 Nov 2025, 14:05:03.250000 +0000 | Thursday November 25 02 PM 331 %
+# expect: 2025-11-27 16:05:03 +0200 true 2025-11-27 14:05:03
+# expect: 2024-02-29 2023-02-28 2025-02-28
+# expect: 2027-01-01 2026-02-28 1899-12-31
+# expect: 2025-12-31 23:00:00 00:01:30.500000
+# expect: 2026-11-27 00:00:00 2026-12-25 08:30:15 500000 7200 2026-12-25 06:30:00
+# expect: 28 15.5 -1 1 1
+# expect: datetime: no such date '2026-13-01'
+# expect: datetime: no such date '2026-02-30'
+# expect: datetime: expected YYYY-MM-DD, got '26-1-1'
+# expect: datetime: no such time '2026-11-27 25:00'
+# expect: datetime: unexpected 'x' in '2026-11-27x'
+# expect: datetime: expected a digit at 'x-01' in '2026-1x-01'
+# expect: true false true 28
+# expect: true (1970, 1, 1) (1969, 12, 31) 11017
+# expect: true true

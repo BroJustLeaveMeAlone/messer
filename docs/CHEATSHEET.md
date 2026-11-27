@@ -1012,6 +1012,34 @@ Errors read like `can't read 'x.txt': No such file or directory`.
 | `choice(xs)` | random element |
 | `shuffle(var xs)` | shuffle a list in place |
 
+### `datetime`
+
+`DateTime(year, month=1, day=1, hour=0, minute=0, second=0, micro=0, offset=0)`:
+a clock reading plus how many seconds that clock is ahead of UTC.
+
+| Name | Result |
+|---|---|
+| `now()`, `utc_now()` | the local / UTC time now |
+| `date(y, m, d)` | midnight that day |
+| `parse(s)` | `DateTime!` from `"2026-11-27"`, `"2026-11-27 14:05"`, `"2026-11-27T14:05:03.25+02:00"`, `...Z` |
+| `from_timestamp(t)`, `from_timestamp_at(t, offset)` | a `time.now()` value on the local clock / a given offset |
+| `d.iso()`, `d.date_txt()`, `d.time_txt()` | `"2026-11-27 14:05:03"`, `"2026-11-27"`, `"14:05:03"` |
+| `d.format(p)` | strftime codes: `%Y %m %d %H %M %S %y %I %p %b %B %a %A %j %f %z %%` |
+| `d.add_seconds(x)`, `add_minutes(n)`, `add_hours(n)` | a moment later (negative: earlier) |
+| `d.add_days(n)`, `add_months(n)`, `add_years(n)` | calendar steps (Jan 31 + 1 month = Feb 28/29) |
+| `d.weekday()`, `d.day_of_year()` | 0 = Monday; 1 = January 1st |
+| `d.timestamp()`, `d.to_local()`, `d.to_utc()`, `d.start_of_day()` | conversions |
+| `seconds_between(a, b)`, `days_between(a, b)`, `compare(a, b)` | differences; `compare` gives -1, 0 or 1 |
+| `is_leap(y)`, `days_in_month(y, m)`, `days_from_civil(y, m, d)`, `civil_from_days(n)` | the calendar |
+
+```msr
+import datetime
+now = datetime.now()
+print(now.format("%a %d %b %Y, %H:%M"))      # Fri 27 Nov 2026, 14:05
+xmas = datetime.parse("2026-12-25") except: now
+print("{datetime.days_between(now, xmas)} days to go")
+```
+
 ### `collections`
 
 | Name | Result |
@@ -1452,7 +1480,7 @@ default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
-`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`, `json`, `collections`).
+`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`, `json`, `collections`, `datetime`).
 
 **Not yet:** passing a `ptr[S]` to C when `S` has fields narrower than 8 bytes
 (C would lay them out differently), and `txt` parameters or results of your own

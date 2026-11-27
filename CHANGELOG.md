@@ -5,6 +5,8 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Standard library: `datetime` (`now`, `parse` ISO dates and times, strftime-style
+  `format`, `add_days`/`add_months`, differences, local time zones).
 - Standard library: `collections` (`Deque[T]`, `count`/`most_common`, `chunks`,
   `windows`, `flatten`, `unique`, `group_by`, `index_of`).
 - List literals type an empty `[]` or `{}` element from its neighbors:
