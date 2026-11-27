@@ -1,0 +1,24 @@
+# import log: leveled messages on stderr (times left out here so the
+# output is the same on every run).
+import log
+
+fn main():
+    print("start")
+    quiet = log.Logger("db", level=log.WARN, times=false)
+    quiet.info("not shown")
+    quiet.warn("slow query: {120} ms")
+    loud = log.Logger(level=log.DEBUG, times=false)
+    loud.debug("x = {1 + 2}")
+    loud.error("gave up")
+    print(log.level_named("Warning".lower()), log.level_named("loud"), log.level_name(log.ERROR))
+    c = log.clock(0.0)
+    print(len(c), c[2], c[5])
+    print("end")
+
+# expect: start
+# expect: 30 none ERROR
+# expect: 8 : :
+# expect: end
+# expect-stderr: WARN  [db] slow query: 120 ms
+# expect-stderr: DEBUG x = 3
+# expect-stderr: ERROR gave up

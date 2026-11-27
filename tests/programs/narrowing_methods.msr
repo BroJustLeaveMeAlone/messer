@@ -1,0 +1,18 @@
+# After `if not v: return`, an immutable optional stays narrowed through
+# method calls on it (nothing can change it); a var one still ends the
+# narrowing at a call that might change it.
+
+fn shout(v: txt?) -> txt:
+    if not v:
+        return "(nothing)"
+    return v.upper() + "!" + v.lower().trim()
+
+fn main():
+    print(shout("Hey "), shout(none))
+    name: txt? = "dana"
+    if not name:
+        return
+    print(name.upper(), len(name), name.replace("a", "o"))
+
+# expect: HEY !hey (nothing)
+# expect: DANA 4 dono

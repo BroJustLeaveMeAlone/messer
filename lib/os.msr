@@ -1,0 +1,123 @@
+# os: folders, file information and running other programs.
+#   import os
+#   for f in os.list_dir("data") except: []:
+#       print(f, os.size(path.join("data", f)) except: 0)
+#   os.make_dirs("out/2026") except e: print(e)
+#   code = os.run("git status")
+# Files themselves (read, write, remove): see fs. Paths as text: see path.
+import fs
+import path
+
+extern "msr_native_ok" fn _ok() -> bool
+extern "msr_native_error" fn _error() -> txt
+extern "msr_os_list" fn _list(dir: txt) -> txt
+extern "msr_os_is_dir" fn is_dir(p: txt) -> bool         # an existing folder?
+extern "msr_os_is_file" fn is_file(p: txt) -> bool       # an existing file?
+extern "msr_os_size" fn _size(p: txt) -> int
+extern "msr_os_mtime" fn _mtime(p: txt) -> float
+extern "msr_os_mkdir" fn _mkdir(p: txt)
+extern "msr_os_rmdir" fn _rmdir(p: txt)
+extern "msr_os_rename" fn _rename(a: txt, b: txt)
+extern "msr_os_cwd" fn cwd() -> txt                      # the current folder
+extern "msr_os_chdir" fn _chdir(p: txt)
+extern "msr_os_run" fn run(command: txt) -> int          # run in the shell; its exit code
+extern "msr_os_output" fn _output(command: txt) -> txt
+extern "msr_os_name" fn name() -> txt                    # "windows", "linux", "macos" or "unix"
+
+# a file or a folder there?
+fn exists(p: txt) -> bool:
+    return is_file(p) or is_dir(p)
+
+# the names in a folder, sorted
+fn list_dir(dir: txt) -> list[txt]!:
+    s = _list(dir)
+    if not _ok():
+        raise _error()
+    var out: list[txt] = []
+    var cur = ""
+    for ch in s:
+        if ch == "\n":
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if s != "":
+        out.append(cur)
+    out.sort()
+    return out
+
+# every file under a folder (paths from it, sorted), folders walked into
+fn walk(dir: txt) -> list[txt]!:
+    var out: list[txt] = []
+    for n in try list_dir(dir):
+        p = path.join(dir, n)
+        if is_dir(p):
+            for f in try walk(p):
+                out.append(f)
+        else:
+            out.append(p)
+    return out
+
+# bytes in a file
+fn size(p: txt) -> int!:
+    n = _size(p)
+    if not _ok():
+        raise _error()
+    return n
+
+# when a file last changed (seconds since 1970, like time.now())
+fn modified(p: txt) -> float!:
+    t = _mtime(p)
+    if not _ok():
+        raise _error()
+    return t
+
+fn make_dir(p: txt) -> !:
+    _mkdir(p)
+    if not _ok():
+        raise _error()
+
+# a folder and any missing folders above it; fine if it already exists
+fn make_dirs(p: txt) -> !:
+    if p == "" or is_dir(p):
+        return
+    up = path.parent(p)
+    if up != "" and up != p:
+        try make_dirs(up)
+    _mkdir(p)
+    if not _ok() and not is_dir(p):
+        raise _error()
+
+# an empty folder
+fn remove_dir(p: txt) -> !:
+    _rmdir(p)
+    if not _ok():
+        raise _error()
+
+# a folder with everything in it (careful: there is no undo)
+fn remove_tree(p: txt) -> !:
+    for n in try list_dir(p):
+        q = path.join(p, n)
+        if is_dir(q):
+            try remove_tree(q)
+        else:
+            try fs.remove(q)
+    try remove_dir(p)
+
+# move or rename a file or folder (replacing a file already there)
+fn rename(src: txt, dst: txt) -> !:
+    _rename(src, dst)
+    if not _ok():
+        raise _error()
+
+fn change_dir(p: txt) -> !:
+    _chdir(p)
+    if not _ok():
+        raise _error()
+
+# run in the shell and give back what it printed
+fn output(command: txt) -> txt!:
+    s = _output(command)
+    if not _ok():
+        raise _error()
+    return s

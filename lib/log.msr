@@ -1,0 +1,101 @@
+# log: messages with a level and the time, on stderr or into a file.
+#   import log
+#   log.info("listening on port {port}")      # 14:05:03 INFO  listening on port 8080
+#   log.warn("disk {pct}% full")
+# The free functions show INFO and up. Set the environment variable LOG_LEVEL
+# to debug, info, warn, error or off to change that without touching the
+# code. A Logger has settings of its own:
+#   db = log.Logger("db", level=log.DEBUG, file="db.log")
+#   db.debug("query took {ms} ms")             # 14:05:03 DEBUG [db] query took 3 ms
+import fs
+import sys
+import time
+
+const DEBUG = 10
+const INFO = 20
+const WARN = 30
+const ERROR = 40
+const OFF = 100
+
+extern "msr_eprint" fn _eprint(s: txt)
+extern "msr_time_offset" fn _offset(t: float) -> int
+
+struct Logger:
+    name: txt = ""
+    level: int = INFO
+    file: txt = ""       # "" writes to stderr
+    times: bool = true   # start each line with the local time
+
+    fn debug(msg: txt):
+        _emit(name, level, file, times, DEBUG, msg)
+
+    fn info(msg: txt):
+        _emit(name, level, file, times, INFO, msg)
+
+    fn warn(msg: txt):
+        _emit(name, level, file, times, WARN, msg)
+
+    fn error(msg: txt):
+        _emit(name, level, file, times, ERROR, msg)
+
+fn debug(msg: txt):
+    _emit("", env_level(), "", true, DEBUG, msg)
+
+fn info(msg: txt):
+    _emit("", env_level(), "", true, INFO, msg)
+
+fn warn(msg: txt):
+    _emit("", env_level(), "", true, WARN, msg)
+
+fn error(msg: txt):
+    _emit("", env_level(), "", true, ERROR, msg)
+
+# the level LOG_LEVEL names (INFO when it isn't set or isn't a level)
+fn env_level() -> int:
+    v = sys.env("LOG_LEVEL")
+    if not v:
+        return INFO
+    return level_named(v.lower()) ?? INFO
+
+# DEBUG for "debug" (and so on), or none
+fn level_named(s: txt) -> int?:
+    match s:
+        "debug": return DEBUG
+        "info": return INFO
+        "warn" | "warning": return WARN
+        "error": return ERROR
+        "off" | "none": return OFF
+        _: return none
+
+fn level_name(level: int) -> txt:
+    if level >= ERROR:
+        return "ERROR"
+    if level >= WARN:
+        return "WARN "
+    if level >= INFO:
+        return "INFO "
+    return "DEBUG"
+
+# HH:MM:SS of a time from time.now(), in the local time zone
+fn clock(t: float) -> txt:
+    s = int(t) + _offset(t)
+    day = s % 86400
+    h = day // 3600
+    m = day % 3600 // 60
+    sec = day % 60
+    return "{h:02}:{m:02}:{sec:02}"
+
+fn _emit(name: txt, threshold: int, file: txt, times: bool, level: int, msg: txt):
+    if level < threshold:
+        return
+    var line = ""
+    if times:
+        line = clock(time.now()) + " "
+    line += level_name(level) + " "
+    if name != "":
+        line += "[{name}] "
+    line += msg + "\n"
+    if file == "":
+        _eprint(line)
+    else:
+        fs.append(file, line) except e: _eprint("log: {e}\n" + line)

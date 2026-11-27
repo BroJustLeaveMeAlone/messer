@@ -1,0 +1,39 @@
+# import path (paths as text) and import os (folders, sizes, programs).
+import fs
+import os
+import path
+
+fn main():
+    print(path.join("data", "log.txt"), path.join("a/", "b"), path.join("a", "/abs"), path.join_all(["x", "y", "z.md"]))
+    print(path.name("a/b/c.txt"), path.parent("a/b/c.txt"), path.parent("c.txt") == "", path.parent("/x"))
+    print(path.ext("a/b.tar.gz"), path.ext(".bashrc") == "", path.stem("dir\\notes.txt"), path.with_ext("a/b.txt", ".md"))
+    print(path.parts("/usr//local/bin/"), path.is_absolute("C:\\x"), path.is_absolute("x/y"))
+    print(path.normalize("a/./b/../c"), path.normalize("/x/../.."), path.normalize("../a"), path.normalize("."))
+
+    base = "os_path_lib_tmp"
+    os.remove_tree(base) except: pass
+    os.make_dirs(path.join(base, "deep/er")) except e: print("make_dirs failed: {e}")
+    print(os.is_dir(base), os.is_dir(path.join(base, "deep/er")), os.exists(base))
+    fs.write(path.join(base, "a.txt"), "hello") except e: print(e)
+    fs.write(path.join(base, "deep/b.txt"), "hi") except e: print(e)
+    print(os.list_dir(base) except: [], os.size(path.join(base, "a.txt")) except: -1)
+    print([path.normalize(p) for p in (os.walk(base) except: [])])
+    os.rename(path.join(base, "a.txt"), path.join(base, "c.txt")) except e: print(e)
+    print(os.is_file(path.join(base, "c.txt")), os.is_file(path.join(base, "a.txt")))
+    print((os.modified(path.join(base, "c.txt")) except: 0.0) > 1_000_000_000.0)
+    os.remove_tree(base) except e: print(e)
+    print(os.exists(base), os.list_dir(base) except: ["gone"])
+    print((os.output("echo hi") except: "").trim(), os.run("exit 3"), os.name() != "")
+
+# expect: data/log.txt a/b /abs x/y/z.md
+# expect: c.txt a/b true /
+# expect: .gz true notes a/b.md
+# expect: ["usr", "local", "bin"] true false
+# expect: a/c / ../a .
+# expect: true true true
+# expect: ["a.txt", "deep"] 5
+# expect: ["os_path_lib_tmp/a.txt", "os_path_lib_tmp/deep/b.txt"]
+# expect: true false
+# expect: true
+# expect: false ["gone"]
+# expect: hi 3 true

@@ -5,6 +5,13 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Standard library: `os` (list, walk, make and remove folders, sizes and
+  times, run programs and read their output) and `path` (join, name,
+  parent, ext, normalize).
+- Standard library: `log` (`log.info(...)`, levels from `LOG_LEVEL`, and
+  `Logger` with a name, level and file).
+- `if not v: return` keeps an immutable optional narrowed through method
+  calls on it (`v.lower()`), since nothing can change it.
 - Native: long sums of list reads (`up[c - 1] + up[c] + ... + dn[c + 1]`)
   keep their running total in a register.
 - Standard library: `heap` (Python's `heapq` on a plain list: `push`, `pop`,

@@ -1491,6 +1491,21 @@ int64_t msrn_lib_txt_find_byte(const T *s, const T *sub, int64_t from) { return 
 int64_t msrn_lib_txt_byte_len(const T *s) { return msr_txt_byte_len(*s); }
 TXT_OUT(txt_bytes, (T *out, const T *s, int64_t a, int64_t b)) { put_t(out, msr_txt_bytes(*s, a, b)); }
 TXT_OUT(txt_view, (T *out, const T *s, int64_t a, int64_t b)) { put_t(out, msr_txt_view(*s, a, b)); }
+void msrn_lib_eprint(const T *s) { msr_eprint(*s); }
+int64_t msrn_lib_time_offset(double t) { return msr_time_offset(t); }
+TXT_OUT(os_list, (T *out, const T *path)) { put_t(out, msr_os_list(*path)); }
+bool msrn_lib_os_is_dir(const T *path) { return msr_os_is_dir(*path); }
+bool msrn_lib_os_is_file(const T *path) { return msr_os_is_file(*path); }
+int64_t msrn_lib_os_size(const T *path) { return msr_os_size(*path); }
+double msrn_lib_os_mtime(const T *path) { return msr_os_mtime(*path); }
+void msrn_lib_os_mkdir(const T *path) { msr_os_mkdir(*path); }
+void msrn_lib_os_rmdir(const T *path) { msr_os_rmdir(*path); }
+void msrn_lib_os_rename(const T *from, const T *to) { msr_os_rename(*from, *to); }
+TXT_OUT(os_cwd, (T *out)) { put_t(out, msr_os_cwd()); }
+void msrn_lib_os_chdir(const T *path) { msr_os_chdir(*path); }
+int64_t msrn_lib_os_run(const T *cmd) { return msr_os_run(*cmd); }
+TXT_OUT(os_output, (T *out, const T *cmd)) { put_t(out, msr_os_output(*cmd)); }
+TXT_OUT(os_name, (T *out)) { put_t(out, msr_os_name()); }
 void msrn_lib_txt_share(const T *s, int64_t n) { msr_txt_share(*s, n); }
 int64_t msrn_lib_parse_int(const T *s) { return msr_parse_int(*s); }
 double msrn_lib_parse_float(const T *s) { return msr_parse_float(*s); }

@@ -1855,6 +1855,209 @@ MSR_FN void msr_exit(int64_t code) {
     exit((int)code);
 }
 
+/* ---- stderr and local time (lib/log.msr, lib/datetime.msr) ---- */
+
+MSR_FN void msr_eprint(msr_txt s) { /* after what was printed so far, so the two streams read in order */
+    fflush(stdout);
+    fwrite(s.ptr, 1, (size_t)s.len, stderr);
+    fflush(stderr);
+}
+
+/* Seconds the local time zone is ahead of UTC at time t (daylight saving included). */
+MSR_FN int64_t msr_time_offset(double t) {
+    time_t s = (time_t)floor(t);
+    struct tm lt, gt;
+#ifdef _WIN32
+    localtime_s(&lt, &s);
+    gmtime_s(&gt, &s);
+#else
+    localtime_r(&s, &lt);
+    gmtime_r(&s, &gt);
+#endif
+    int64_t days = lt.tm_year != gt.tm_year ? (lt.tm_year > gt.tm_year ? 1 : -1) : lt.tm_yday - gt.tm_yday;
+    return days * 86400 + (lt.tm_hour - gt.tm_hour) * 3600 + (lt.tm_min - gt.tm_min) * 60 + (lt.tm_sec - gt.tm_sec);
+}
+
+/* ---- the operating system (lib/os.msr) ---- */
+
+#include <sys/stat.h>
+#include <dirent.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
+
+static int msr_os_stat(msr_txt path, struct stat *st) {
+    char *p = msr_cstr(path);
+    int r = stat(p, st);
+    msr_free(p);
+    return r;
+}
+
+/* The names in a directory, one per line ("." and ".." left out). */
+MSR_FN msr_txt msr_os_list(msr_txt path) {
+    msr_native_failed = false;
+    char *p = msr_cstr(path);
+    DIR *d = opendir(p);
+    if (!d) {
+        msr_native_fail("can't list '%s': %s", p, strerror(errno));
+        msr_free(p);
+        return MSR_LIT("", 0);
+    }
+    msr_sb sb = msr_sb_new();
+    struct dirent *e;
+    bool first = true;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (!first) msr_sb_putn(&sb, "\n", 1);
+        msr_sb_putn(&sb, e->d_name, (int64_t)strlen(e->d_name));
+        first = false;
+    }
+    closedir(d);
+    msr_free(p);
+    return msr_sb_finish(&sb);
+}
+
+MSR_FN bool msr_os_is_dir(msr_txt path) {
+    struct stat st;
+    return msr_os_stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+MSR_FN bool msr_os_is_file(msr_txt path) {
+    struct stat st;
+    return msr_os_stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+MSR_FN int64_t msr_os_size(msr_txt path) {
+    msr_native_failed = false;
+    struct stat st;
+    if (msr_os_stat(path, &st) != 0) {
+        msr_native_fail("can't read the size of '%.*s': %s", (int)path.len, path.ptr, strerror(errno));
+        return 0;
+    }
+    return (int64_t)st.st_size;
+}
+
+MSR_FN double msr_os_mtime(msr_txt path) {
+    msr_native_failed = false;
+    struct stat st;
+    if (msr_os_stat(path, &st) != 0) {
+        msr_native_fail("can't read the time of '%.*s': %s", (int)path.len, path.ptr, strerror(errno));
+        return 0;
+    }
+    return (double)st.st_mtime;
+}
+
+MSR_FN void msr_os_mkdir(msr_txt path) {
+    msr_native_failed = false;
+    char *p = msr_cstr(path);
+#ifdef _WIN32
+    int r = _mkdir(p);
+#else
+    int r = mkdir(p, 0777);
+#endif
+    if (r != 0) msr_native_fail("can't make the folder '%s': %s", p, strerror(errno));
+    msr_free(p);
+}
+
+MSR_FN void msr_os_rmdir(msr_txt path) {
+    msr_native_failed = false;
+    char *p = msr_cstr(path);
+#ifdef _WIN32
+    int r = _rmdir(p);
+#else
+    int r = rmdir(p);
+#endif
+    if (r != 0) msr_native_fail("can't remove the folder '%s': %s", p, strerror(errno));
+    msr_free(p);
+}
+
+MSR_FN void msr_os_rename(msr_txt from, msr_txt to) {
+    msr_native_failed = false;
+    char *a = msr_cstr(from), *b = msr_cstr(to);
+#ifdef _WIN32
+    remove(b); /* rename doesn't replace on Windows */
+#endif
+    if (rename(a, b) != 0) msr_native_fail("can't rename '%s' to '%s': %s", a, b, strerror(errno));
+    msr_free(a);
+    msr_free(b);
+}
+
+MSR_FN msr_txt msr_os_cwd(void) {
+    char buf[4096];
+#ifdef _WIN32
+    char *r = _getcwd(buf, sizeof buf);
+#else
+    char *r = getcwd(buf, sizeof buf);
+#endif
+    if (!r) return MSR_LIT("", 0);
+    return msr_txt_from(buf, (int64_t)strlen(buf));
+}
+
+MSR_FN void msr_os_chdir(msr_txt path) {
+    msr_native_failed = false;
+    char *p = msr_cstr(path);
+#ifdef _WIN32
+    int r = _chdir(p);
+#else
+    int r = chdir(p);
+#endif
+    if (r != 0) msr_native_fail("can't change to the folder '%s': %s", p, strerror(errno));
+    msr_free(p);
+}
+
+/* Run a shell command; its exit code (-1 if it couldn't start). */
+MSR_FN int64_t msr_os_run(msr_txt cmd) {
+    fflush(stdout);
+    fflush(stderr);
+    char *c = msr_cstr(cmd);
+    int r = system(c);
+    msr_free(c);
+#ifndef _WIN32
+    if (r != -1 && WIFEXITED(r)) r = WEXITSTATUS(r);
+#endif
+    return r;
+}
+
+/* Run a shell command and give back what it printed. */
+MSR_FN msr_txt msr_os_output(msr_txt cmd) {
+    msr_native_failed = false;
+    fflush(stdout);
+    char *c = msr_cstr(cmd);
+#ifdef _WIN32
+    FILE *f = _popen(c, "rb");
+#else
+    FILE *f = popen(c, "r");
+#endif
+    if (!f) {
+        msr_native_fail("can't run '%s': %s", c, strerror(errno));
+        msr_free(c);
+        return MSR_LIT("", 0);
+    }
+    msr_sb sb = msr_sb_new();
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) msr_sb_putn(&sb, buf, (int64_t)n);
+#ifdef _WIN32
+    _pclose(f);
+#else
+    pclose(f);
+#endif
+    msr_free(c);
+    return msr_sb_finish(&sb);
+}
+
+MSR_FN msr_txt msr_os_name(void) {
+#if defined(_WIN32)
+    return MSR_LIT("windows", 7);
+#elif defined(__APPLE__)
+    return MSR_LIT("macos", 5);
+#elif defined(__linux__)
+    return MSR_LIT("linux", 5);
+#else
+    return MSR_LIT("unix", 4);
+#endif
+}
+
 /* ------------------------------------------------------------------ */
 /* Crashes: recursion that's too deep, or a bad pointer in unsafe code. */
 /* Instead of dying silently (and losing buffered output), flush what  */

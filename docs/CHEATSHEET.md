@@ -1010,6 +1010,58 @@ Errors read like `can't read 'x.txt': No such file or directory`.
 | `choice(xs)` | random element |
 | `shuffle(var xs)` | shuffle a list in place |
 
+### `os` (folders, file information, other programs)
+
+| Name | Result |
+|---|---|
+| `list_dir(dir)` | `list[txt]!`: the names in a folder, sorted |
+| `walk(dir)` | `list[txt]!`: every file under a folder (paths), sorted |
+| `exists(p)`, `is_file(p)`, `is_dir(p)` | `bool` |
+| `size(p)` | `int!`: bytes |
+| `modified(p)` | `float!`: last change, seconds since 1970 (like `time.now()`) |
+| `make_dir(p)`, `make_dirs(p)` | `!`: one folder / with the missing ones above it (fine if it exists) |
+| `remove_dir(p)`, `remove_tree(p)` | `!`: an empty folder / a folder and everything in it |
+| `rename(src, dst)` | `!`: move or rename (replaces a file at `dst`) |
+| `cwd()`, `change_dir(p)` | the current folder / `!` change it |
+| `run(command)` | run in the shell; its exit code |
+| `output(command)` | `txt!`: run in the shell, what it printed |
+| `name()` | `"windows"`, `"linux"`, `"macos"` or `"unix"` |
+
+### `path` (paths as text, no disk access)
+
+| Name | Result |
+|---|---|
+| `join(a, b)`, `join_all(parts)` | `"data/log.txt"` (an absolute part starts over) |
+| `name(p)`, `parent(p)` | `"c.txt"` / `"a/b"` for `"a/b/c.txt"` |
+| `ext(p)`, `stem(p)` | `".txt"` / `"c"` |
+| `with_ext(p, e)` | `with_ext("a/b.txt", ".md") == "a/b.md"` |
+| `parts(p)` | `["a", "b", "c.txt"]` |
+| `is_absolute(p)` | `/x`, `C:\x`, `C:/x` |
+| `normalize(p)` | `"a/./b/../c"` → `"a/c"` |
+
+`\` and `/` both separate parts when reading; `join` writes `/` (Windows accepts it).
+
+### `log` (messages with a level and the time, on stderr)
+
+| Name | Result |
+|---|---|
+| `debug(msg)`, `info(msg)`, `warn(msg)`, `error(msg)` | `14:05:03 INFO  msg` on stderr; INFO and up, unless the environment variable `LOG_LEVEL` says `debug`, `info`, `warn`, `error` or `off` |
+| `Logger(name="", level=INFO, file="", times=true)` | a logger with its own settings and the same four methods; `file` appends to a file instead of stderr; `name` shows as `[name]` |
+| `DEBUG`, `INFO`, `WARN`, `ERROR`, `OFF` | the levels (numbers: 10, 20, 30, 40, 100) |
+| `level_named(s)` | `int?`: the level for `"debug"`... (or none) |
+| `clock(t)` | `"HH:MM:SS"` of a `time.now()` value, local time |
+
+```msr
+import log
+log.info("listening on port {port}")
+db = log.Logger("db", level=log.DEBUG, file="db.log")
+db.debug("query took {ms} ms")        # 14:05:03 DEBUG [db] query took 3 ms
+```
+
+Modules have no variables of their own (so a program's behavior never depends
+on hidden state), which is why the level of the free functions comes from
+`LOG_LEVEL` and a `Logger` carries its own.
+
 ### `heap` (priority queues on a plain list, like Python's `heapq`)
 
 | Name | Result |
@@ -1341,7 +1393,7 @@ default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
-`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`).
+`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`).
 
 **Not yet:** passing a `ptr[S]` to C when `S` has fields narrower than 8 bytes
 (C would lay them out differently), and `txt` parameters or results of your own

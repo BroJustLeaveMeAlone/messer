@@ -4877,6 +4877,7 @@ typedef struct {
     const char *hidden;
     int renamed;
     bool dry;         /* only count */
+    bool fixed;       /* the root is an immutable local: nothing can change it */
 } Narrow;
 
 /* Same place as n->place? (A bare field name is the same as self.name.) */
@@ -4906,7 +4907,7 @@ static bool narrow_writes_block(Narrow *n, const Block *b);
 /* Could evaluating e change the root? (Calls that could: methods on it, var
    arguments, a method of self when the place is in self.) */
 static bool narrow_writes_expr(Narrow *n, const Expr *e) {
-    if (!e) return false;
+    if (!e || n->fixed) return false;
     switch (e->kind) {
     case EX_CALL: {
         const Expr *callee = e->as.call.callee;
@@ -5202,6 +5203,8 @@ static Expr *narrow_cond_place(Checker *c, Expr *cond, bool want_none, Narrow *n
     if (!t || t->kind != TY_OPTIONAL || (!n->root && !n->self_root)) return NULL;
     n->c = c;
     n->place = p;
+    Local *rl = n->root ? find_local(c, n->root) : NULL;
+    n->fixed = rl && !rl->is_var && !rl->by_ref; /* v = f() ... if not v: return ... v.lower(): v stays as it was */
     return p;
 }
 
