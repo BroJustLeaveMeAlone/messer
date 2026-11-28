@@ -2,7 +2,7 @@
     "name":  "messer",
     "displayName":  "Messer",
     "description":  "Messer language support: syntax colors, indentation, errors as you save, run and check commands.",
-    "version":  "0.2.0",
+    "version":  "0.2.1",
     "publisher":  "messer-lang",
     "license":  "MIT",
     "engines":  {
@@ -13,7 +13,8 @@
                    ],
     "main":  "./extension.js",
     "activationEvents":  [
-                             "onLanguage:messer"
+                             "onLanguage:messer",
+                             "workspaceContains:**/*.msr"
                          ],
     "contributes":  {
                         "languages":  [
@@ -146,5 +147,12 @@
                                                         "language":  "messer"
                                                     }
                                                 ]
-                    }
+                    },
+    "capabilities":  {
+                         "untrustedWorkspaces":  {
+                                                     "supported":  "limited",
+                                                     "description":  "In Restricted Mode only colors, indentation and snippets work. Checking and running code use the Messer compiler, so they wait until you trust the folder."
+                                                 },
+                         "virtualWorkspaces":  false
+                     }
 }

@@ -51,5 +51,13 @@ compiler is (File > Preferences > Settings, search "messer"):
 "messer.compilerPath": "C:\\path\\to\\messer\\build\\messer.exe"
 ```
 
-or put `build\` on your PATH. Inside the Messer repository itself the
+or put `build\` on your PATH.
+
+## Restricted Mode
+
+If the status bar says **Restricted Mode**, VS Code doesn't trust the folder yet.
+Colors, indentation and snippets still work, but checking (errors, hover,
+go to definition) and running call the Messer compiler, so they wait: click
+**Restricted Mode** in the status bar (or run *Manage Workspace Trust*) and
+trust the folder. Inside the Messer repository itself the
 extension finds `build\messer.exe` on its own.

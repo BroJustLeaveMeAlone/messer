@@ -61,6 +61,7 @@ let warnedMissing = false;
 
 function analyze(doc) {
     if (doc.languageId !== "messer" || doc.uri.scheme !== "file") return;
+    if (!vscode.workspace.isTrusted) return; // Restricted Mode: no compiler runs until the folder is trusted
     const file = doc.uri.fsPath;
     const cwd = path.dirname(file);
     const version = doc.version;
@@ -277,7 +278,14 @@ const semantic = {
 
 // ---- commands ----
 
+function askTrust() {
+    vscode.window.showWarningMessage(
+        "Messer: this folder is in Restricted Mode, so its code can't be checked or run. Trust the folder to turn it on.",
+        "Manage Workspace Trust").then(c => { if (c) vscode.commands.executeCommand("workbench.trust.manage"); });
+}
+
 function runTask(name, args) {
+    if (!vscode.workspace.isTrusted) { askTrust(); return; }
     const ed = vscode.window.activeTextEditor;
     if (!ed || ed.document.languageId !== "messer") {
         vscode.window.showInformationMessage("Messer: open a .msr file first.");
@@ -318,6 +326,11 @@ function activate(context) {
         }),
         vscode.commands.registerCommand("messer.explain", () => runTask("explain", f => ["explain", f]))
     );
+    if (vscode.workspace.onDidGrantWorkspaceTrust)
+        context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(() => {
+            for (const d of vscode.workspace.textDocuments) schedule(d, 0);
+        }));
+    if (!vscode.workspace.isTrusted && vscode.workspace.textDocuments.some(d => d.languageId === "messer")) askTrust();
     for (const d of vscode.workspace.textDocuments) if (live()) schedule(d, 0);
 }
 

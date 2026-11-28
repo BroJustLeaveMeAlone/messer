@@ -1,0 +1,4 @@
+fn main():
+    name = "Dana"
+    age = 30
+    print("{name} is {age}")
