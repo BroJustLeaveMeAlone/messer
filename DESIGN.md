@@ -393,22 +393,27 @@ passes `ps` without copying, and bulk-frees `summarize`'s temporaries every fram
 ## 8. Compiler architecture
 
 - **Implementation language:** C (C11), no external dependencies beyond a C compiler.
-- **Backend (initial):** emit C, then call `gcc` / `clang -O2`. We get decades of optimizer work for free and C-level speed immediately.
-- **Backend (later):** native x86-64 assembly via NASM, for full independence.
+- **Backend (default):** emit C, then call `gcc` / `clang -O2`. We get decades of optimizer work for free and C-level speed immediately.
+- **Backend (`--native`):** x86-64 assembly written by the compiler itself, assembled with NASM, for full independence.
 
-### Pipeline
+### Pipeline (as built)
 
 ```
 source (.msr)
-  → Lexer          text → tokens; emits INDENT / DEDENT / NEWLINE for Python-style blocks
-  → Parser         tokens → AST (recursive descent + Pratt parsing for expressions)
-  → Resolver       names → declarations, module imports
-  → Type checker   inference, generic specialization, T? / T! checks, interface conformance
-  → Ownership pass escape analysis, moves, memory tier selection
-  → IR             simple typed intermediate representation
-  → Optimizer      layout decisions, inlining, reuse analysis
-  → Backend        C code (phase 1) / NASM assembly (later)
+  → Loader         the main file and every module it imports (once each, cycles reported)
+  → Lexer          text → tokens; INDENT / DEDENT / NEWLINE for Python-style blocks
+  → Parser         tokens → AST (recursive descent + precedence climbing), docstrings
+  → Checker        names, inference, generics made per use, narrowing, T? / T!,
+                   interfaces, mutability; rewrites Python habits into plain Messer
+  → Consteval      runs every const at compile time
+  → Ownership      moves at last use, borrows, hand-overs, regions (shared by both backends)
+  → C backend      one C file (runtime + program) → gcc
+  → or: Hoist      loop clean-up (unroll, hoist, share) → native backend → NASM → link
 ```
+
+There is no separate IR: both backends read the checked, annotated AST. `messer
+ide` stops after the checker and reports what it knows about each name to
+editors.
 
 ---
 
@@ -423,7 +428,8 @@ Every phase produces a working language.
 | **3** ✅ | Generics by default ✅, comprehensions ✅, tuples ✅, standard library ✅ (math, text, fs, time, random, sys), `defer` ✅, lambdas ✅, `with arena` ✅ | `with arena` regions ✅ (inferred regions moved to phase 4) | C |
 | **4** ✅ | `--explain` ✅, compile-time execution ✅ (constants), `unsafe` ✅ | Moves on last use ✅, in-place `txt +=` ✅ (first reuse analysis), inferred regions for loops ✅ | C |
 | **5** ✅ | Loops checked once + SIMD through the C compiler ✅, field reordering ✅, automatic SoA layout ✅ | | C |
-| **6** 🚧 | Native backend: scalar core ✅ (ints, floats, bools, functions, loops, print), text ✅, lists ✅, structs ✅, dicts ✅, enums and optionals ✅, errors ✅, tuples ✅, lambdas ✅, defer ✅, interfaces ✅, sized numbers ✅, `var` number parameters and `ptr[T]` ✅, the standard library ✅, optimizer passes ✅ (loop versioning, memory regions per loop iteration, `while` versioning); fewer reference counts (ownership inference) next | Text and lists: compiler-inserted reference counting in the generated assembly; one runtime for every list type | NASM x86-64 |
+| **6** 🚧 | Native backend: the whole language ✅ (every test program, example and library module, same output as the C backend), ownership inference ✅, optimizer passes ✅ (loop versioning, regions per iteration, unrolling, hoisting, inlining), 0.96× C on the benchmarks; left: struct-of-arrays lists natively, Linux/macOS targets | Same ownership pass as the C backend; reference counting only for what is really shared | NASM x86-64 |
+| **6b** 🚧 | Libraries and tooling: `os`, `path`, `json`, `csv`, `datetime`, `collections`, `heap`, `log`, `scan` ✅; VS Code extension with hover types, errors as you type, go to definition ✅ (`messer ide`); next: `regex`, command-line arguments, HTTP | | |
 | **7** | Self-hosting: rewrite the compiler in Messer | | |
 
 ### 9.1 Phase 1: what was built (2026-11-13)
@@ -527,10 +533,24 @@ slices. Result: ~1.13× C on average, 81 test programs. A speed round after it
 ### 9.5 Not built yet
 
 Regions for whole functions or call trees (only loop iterations get them so
-far), methods on enums, calling
-`Type.method()`, `except` inside a larger expression, flow-sensitive
-unwrapping (`if not p: return`); at compile time: structs, dicts, optionals,
-errors, `match` and float-to-text.
+far), methods on enums, calling `Type.method()`, `match` as a value inside
+brackets, lambdas that change captured variables (by design, they copy); at
+compile time: structs, dicts, optionals, errors, `match` and float-to-text.
+(Built since this list was first written: `except` inside expressions,
+narrowing after `if not p: return`, generic structs, wrapping operators.)
+
+### 9.5b Libraries and tooling (2026-11-27/28)
+
+After two rounds of outside testers, the work turned to what makes the
+language pleasant day to day (decisions 171–177): wrapping operators
+`+% -% *%`, `ord`/`chr`, raw strings, docstrings, and narrowing that holds
+through method calls; standard modules `os`, `path`, `json`, `csv`,
+`datetime`, `collections`, `heap`, `log` and `scan`, all written in Messer
+(each one also found a compiler gap that was fixed rather than worked
+around); `messer ide` and a VS Code extension (hover types, errors as you
+type, go to definition, colors by meaning); and the benchmarks re-run with
+the native backend and peak memory: 0.80× C (C backend), 0.96× C (native),
+about 28× faster than Python, memory close to C.
 
 ### 9.6 Phase 6 (in progress): the native backend
 

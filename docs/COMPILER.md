@@ -10,11 +10,16 @@ through it, and how to add to it. For the language itself see
 ## 1. The big picture
 
 ```
-main.msr ──► loader ──► lexer ──► parser ──► checker ──► codegen ──► gcc ──► executable
-             (imports)   tokens    syntax     types,      one C file
-                                   tree       names,      (runtime +
-                                              ownership   program)
+main.msr ──► loader ──► lexer ──► parser ──► checker ──► own ──┬─► codegen ──► gcc ──► executable
+             (imports)   tokens    syntax     types,     moves, │   one C file
+                                   tree       names      borrows│   (runtime + program)
+                                                                │
+                                                                └─► hoist ──► native ──► nasm + link ──► executable
+                                                                    (loops)   x86-64     (native_rt.o)
 ```
+
+`messer ide` stops after the checker and reports the checked tree's names
+instead (§7d).
 
 The compiler is plain C11 with no dependencies. It writes **one C file** per
 program: the runtime (`runtime/messer_rt.h`) followed by the translated
@@ -23,20 +28,25 @@ executable that depends only on the C standard library.
 
 | File | Job |
 |---|---|
-| `src/main.c` | The `messer` command: run, build, check, explain, test, lex, parse. |
+| `src/main.c` | The `messer` command: run, build, check, explain, ide, test, lex, parse. |
 | `src/loader.c` | Loads the main file and every module it imports (once each), detects cycles. |
 | `src/lexer.c` | Text → tokens. Python-style INDENT/DEDENT/NEWLINE, interpolated strings, bracket tracking. |
-| `src/parser.c` | Tokens → syntax tree (AST). Recursive descent + precedence climbing, error recovery. |
+| `src/parser.c` | Tokens → syntax tree (AST). Recursive descent + precedence climbing, error recovery, hints for Python spellings, docstrings. |
 | `src/ast.h`, `src/ast.c` | The tree's types; `ast_dump` for `messer parse`. |
-| `src/check.c` | Names, types, inference, mutability, exhaustiveness. Annotates the tree. |
+| `src/check.c` | Names, types, inference, generics (functions and structs, made per use), narrowing, mutability, exhaustiveness, warnings. Annotates the tree and rewrites Python habits into plain Messer. |
 | `src/consteval.c` | Runs every `const` at compile time (a small interpreter) and stores the result. |
+| `src/own.c` | The ownership pass both backends share: moves at last use, borrows, hand-overs to kept parameters (§6g). |
 | `src/codegen.c` | Checked tree → C, including every memory retain/release. |
-| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6; numbers, text, lists, structs, dicts, enums, optionals, errors, tuples, lambdas, defer, interfaces, sized numbers, var numbers, raw pointers, the standard library so far). |
+| `src/hoist.c` | Native only, before code is made: tiny loops unrolled, invariant values hoisted, repeated values shared, accessors inlined, long sums accumulated. |
+| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6): the whole language. |
+| `src/ide.c` | `messer ide`: every name in a file with its kind, type, definition and docs, as JSON for editors (§7d). |
 | `src/process.c` | Running gcc and programs (Windows and POSIX), temp files. |
 | `src/common.c` | Arena allocator, growable arrays, string builder, interning, diagnostics. |
-| `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics. |
+| `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics, files, time, the OS calls the library uses. |
 | `runtime/native_rt.c` | The same runtime as an object file for `--native` programs, plus the `msrn_*` functions their assembly calls. |
 | `tools/embed.c` | Bakes the runtime into the compiler as a byte array at build time. |
+| `lib/*.msr` | The standard library, in Messer (C only through `extern` declarations of runtime functions). |
+| `editors/vscode/` | The VS Code extension (plain JavaScript over `messer ide`). |
 
 ---
 
@@ -81,6 +91,12 @@ executable that depends only on the C standard library.
   line (skipping a block the bad line opened). Syntax planned for later phases
   gives a clear `... is not supported yet (planned for phase N)`.
 - Every declaration is stamped with its `ModuleInfo` (which file it came from).
+- **Docstrings:** a string first in a function's body is kept in `FnDecl.doc`,
+  a string first in a struct's body in `StructDecl.doc`; a string on its own
+  line at the top of a file is skipped. The checker turns any string statement
+  into a `pass` (it does nothing, as in Python).
+- **Raw strings:** `r"..."` / `r"""..."""` are `TOK_RAW_STRING`: the bytes as
+  written, no escapes or interpolation.
 - Top-level statements of the main file become an implicit `main`.
 
 ---
@@ -1654,6 +1670,38 @@ both backends, in debug and release.
 
 ---
 
+## 7d. Editor support (`ide.c`, `messer ide`)
+
+`messer ide file.msr [--stdin]` loads and checks the program like `check`
+(errors go to stderr in the usual format), then `ide_report` walks the checked
+tree of the main file and prints a JSON array with one entry per name:
+
+```
+{"l":12,"c":4,"n":5,"k":"function","name":"greet","sig":"fn greet(p: Player) -> txt",
+ "doc":"Says hello to a player.","df":"path/to/file.msr","dl":12,"dc":4,"decl":true}
+```
+
+- `l`/`c`/`n`: where the name is and how long; `k`: its kind (`variable`,
+  `var`, `parameter`, `field`, `function`, `method`, `struct`, `enum`,
+  `variant`, `interface`, `constant`, `module`, `builtin`, `type`, `self`);
+  `t`: its type as the checker inferred it (narrowed optionals show the
+  narrowed type); `sig`: a function's signature; `df`/`dl`/`dc`: where it is
+  defined (also in other files, the standard library included); `decl`: this
+  is the declaration itself.
+- What it walks: constants, enums and their variants, interfaces, structs
+  with fields and methods, functions (generic ones through their instances,
+  which hold the types), and the script `main`. Names the checker made up
+  (`__h1`, `__n2`) are left out; positions come from the tokens, lengths from
+  the source text.
+- Docs: the run of `#` lines right above a declaration, a `#` comment at the
+  end of its line, and `FnDecl.doc` / `StructDecl.doc` (docstrings, with
+  their indentation taken off as Python's `inspect.cleandoc` does).
+- `--stdin`: the editor's unsaved text stands in for the file
+  (`loader_set_override`), so analysis runs as you type.
+- The VS Code extension (`editors/vscode/extension.js`) runs it after each
+  pause in typing and turns the entries into hover text, go to definition,
+  highlights, references, the outline and semantic tokens. The editor keeps the
+  first entry for a position (checker rewrites can visit a name twice).
 ## 8. Runtime (`runtime/messer_rt.h`)
 
 - Failures (C backend): a function that can fail (`T!`) and is called by

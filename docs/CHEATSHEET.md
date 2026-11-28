@@ -1510,7 +1510,7 @@ assembles it with NASM and links it with the prebuilt runtime. Programs behave
 exactly as with the C backend: same output, same panic messages and lines,
 same overflow checks.
 
-**What it compiles so far:** `int`, `float`, `bool`, the sized numbers `i8`-`u64` and `f32` (checked the same way, wrapping in `--release` and `unsafe:`), and `txt` (concatenation,
+**What it compiles:** the whole language: every test program, example and library module builds with `--native` and prints the same output as the C backend. In detail: `int`, `float`, `bool`, the sized numbers `i8`-`u64` and `f32` (checked the same way, wrapping in `--release` and `unsafe:`), and `txt` (concatenation,
 `+=`, comparisons, `in`, `len`, `s[i]`, `s[a..b]`, the text methods, f-strings,
 `txt(x)`, `for c in s`); lists of numbers, bools, text or lists (literals,
 comprehensions, `xs[i]`, `xs[i] = v`, `xs[a..b]`, `+`, `==`, `in`,
@@ -1554,9 +1554,11 @@ stops the build with a clear message (`the native backend can't compile values
 of type dict[txt, int] yet (app.msr:3)`).
 Build without `--native` for those programs.
 
-**Speed:** 1.1× to 1.7× the time of plain C on the benchmarks
-(`bench/README.md`); making and freeing many small lists (binarytrees) is
-faster than plain C. Locals live in registers, chosen by how often they are
+**Speed:** about 0.96× the time of plain C on average over the 10 benchmarks
+(`bench/README.md`, 2026-11-28); making and freeing many small lists
+(binarytrees) and building text are faster than plain C, recursion-heavy fib
+(1.8×) and field-by-field particles (1.3×, no struct-of-arrays layout natively)
+are slower. Locals live in registers, chosen by how often they are
 used inside loops, and locals whose lifetimes don't overlap (the variables of
 loops that follow one another) take turns in the same register. Arithmetic
 is computed straight into the variable's register. Text, lists and structs
@@ -1624,7 +1626,11 @@ var while with`
 
 ## 22. Not yet (planned)
 
-| Feature | Phase |
+| Feature | When |
 |---|---|
-| Automatic struct-of-arrays, SIMD | 5 |
-| Native x86-64 backend | 6 |
+| Struct-of-arrays lists in the native backend (the C backend has them) | phase 6 |
+| Native backend on Linux/macOS (it targets Windows x64 today) | phase 6 |
+| The compiler written in Messer | phase 7 |
+| `match` that gives a value inside brackets (`print(match x: ...)`); write `v = match x:` first | later |
+| Lambdas changing the variables they capture (by design: they copy them) | not planned |
+| More libraries: `regex`, command-line arguments (`argparse`-like), HTTP | next |
