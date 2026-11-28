@@ -23,6 +23,12 @@ function compiler() {
             if (fs.existsSync(p)) return p;
         }
     }
+    // Linux/macOS install.sh puts messer in ~/.local/bin, which VS Code started from
+    // the Dock or a desktop menu may not have on its PATH
+    if (process.platform !== "win32") {
+        const local = path.join(require("os").homedir(), ".local", "bin", "messer");
+        if (fs.existsSync(local)) return local;
+    }
     return "messer";
 }
 
@@ -76,7 +82,7 @@ function analyze(doc) {
         if (e.code === "ENOENT" && !warnedMissing) {
             warnedMissing = true;
             vscode.window.showWarningMessage(
-                "Messer: can't find the compiler. Set 'messer.compilerPath' to your messer.exe.", "Open Settings")
+                "Messer: can't find the compiler. Set 'messer.compilerPath' to the messer program (messer.exe on Windows).", "Open Settings")
                 .then(c => { if (c) vscode.commands.executeCommand("workbench.action.openSettings", "messer.compilerPath"); });
         }
     });

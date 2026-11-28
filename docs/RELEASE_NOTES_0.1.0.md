@@ -15,7 +15,9 @@ or download `messer-0.1.0-windows-x64.zip`, unpack it and run `install.ps1`.
 Everything is included (the C compiler and NASM Messer uses are inside), and the
 VS Code extension is set up if you have VS Code. Uninstall: Settings > Apps > Messer.
 
-**Linux / macOS** (needs a C compiler and make):
+**Linux / macOS** (ready-made for Linux x64 and arm64, and for macOS on Apple
+silicon and Intel; you need a C compiler: `sudo apt install build-essential`,
+or `xcode-select --install` on a Mac):
 
     curl -fsSL https://github.com/BroJustLeaveMeAlone/messer/releases/latest/download/install.sh | sh
 
@@ -45,9 +47,8 @@ VS Code extension is set up if you have VS Code. Uninstall: Settings > Apps > Me
 
 ## Known limits
 
-- Windows x64 has everything. Linux builds from source and passes the full test
-  suite with the C backend; macOS builds the same way (tested in CI). The
-  `--native` backend emits Windows x64 code only.
+- Windows x64 has everything. Linux and macOS have the C backend, tested on every
+  push; the `--native` backend emits Windows x64 code only.
 - Lambdas copy the variables they use (they can't change them).
 - `match` that gives a value can't be written inside brackets yet.
 - No package manager yet: modules are files next to your program.

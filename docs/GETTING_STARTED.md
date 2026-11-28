@@ -12,8 +12,9 @@ one page, see the [cheat sheet](CHEATSHEET.md).
 irm https://github.com/BroJustLeaveMeAlone/messer/releases/latest/download/install.ps1 | iex
 ```
 
-**Linux / macOS**: you need a C compiler and `make` (Ubuntu: `sudo apt install build-essential`;
-macOS: `xcode-select --install`), then:
+**Linux / macOS**: Messer compiles your programs through C, so you need a C compiler
+(Ubuntu: `sudo apt install build-essential`; macOS: `xcode-select --install`). Then
+this downloads the ready-made Messer for your computer into `~/.local`:
 
 ```sh
 curl -fsSL https://github.com/BroJustLeaveMeAlone/messer/releases/latest/download/install.sh | sh

@@ -23,6 +23,10 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   as Python does; ASCII text keeps its fast path.
 - `input()` drops the byte order mark Windows PowerShell puts before piped input
   (`"41" | messer run x.msr` read `"﻿41"`, which isn't a number).
+- Ready-made Linux (x64, arm64; linked statically) and macOS (one download for
+  Apple silicon and Intel) downloads, built by `.github/workflows/release.yml`;
+  install.sh uses them and builds from source only where there is none. The
+  benchmarks (`bench/`) are published with the README's numbers.
 - Installers find the latest release without the GitHub API (no rate limit), and
   install.ps1 no longer stops when VS Code prints a warning while installing the extension.
 - Security (see SECURITY.md): `messer audit` (shell commands built from data, `unsafe:`,

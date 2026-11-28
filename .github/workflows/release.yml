@@ -1,0 +1,81 @@
+name: release
+
+# Builds the ready-made Linux and macOS downloads and attaches them to a release.
+# Runs when a release is published, or by hand for an existing tag
+# (Actions > release > Run workflow). The Windows download is built with
+# tools/package.ps1, since it carries a gcc toolchain.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (for example v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  vsix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+      - name: Build the VS Code extension
+        shell: pwsh
+        run: ./editors/vscode/package.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vsix
+          path: editors/vscode/*.vsix
+
+  build:
+    needs: vsix
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-latest
+            # static: one download for every Linux distribution
+            make: make LDFLAGS="-lm -static"
+          - platform: linux-arm64
+            os: ubuntu-24.04-arm
+            make: make LDFLAGS="-lm -static"
+          - platform: macos
+            os: macos-latest
+            # one download for Apple silicon and Intel Macs
+            make: make CFLAGS="-std=c11 -Wall -Wextra -O2 -arch arm64 -arch x86_64 -mmacosx-version-min=11.0"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: vsix
+          path: editors/vscode
+      - name: Build
+        run: ${{ matrix.make }}
+      - name: Test
+        run: make test
+      - name: Package
+        run: sh tools/package.sh ${{ matrix.platform }}
+      - name: Check the download works on its own
+        run: |
+          mkdir -p /tmp/unpacked /tmp/elsewhere
+          tar -xzf dist/messer-*-${{ matrix.platform }}.tar.gz -C /tmp/unpacked
+          cd /tmp/elsewhere
+          printf 'from math import sqrt as root\nprint("ok", root(16.0), "héllo".upper())\n' > hello.msr
+          /tmp/unpacked/messer-*/bin/messer run hello.msr
+          file /tmp/unpacked/messer-*/bin/messer
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" dist/messer-*-${{ matrix.platform }}.tar.gz dist/messer-*-${{ matrix.platform }}.tar.gz.sha256 --clobber

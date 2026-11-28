@@ -1731,4 +1731,4 @@ var while with`
 | The compiler written in Messer | phase 7 |
 | `match` that gives a value inside brackets (`print(match x: ...)`); write `v = match x:` first | later |
 | Lambdas changing the variables they capture (by design: they copy them) | not planned |
-| More libraries: `regex`, command-line arguments (`argparse`-like), HTTP | next |
+| More libraries: HTTP and networking | next |

@@ -1,0 +1,36 @@
+#!/bin/sh
+# Linux / macOS: makes dist/messer-<version>-<platform>.tar.gz (and its .sha256)
+# from build/messer.
+#
+#   sh tools/package.sh linux-x64
+#
+# Inside (unpacked to ~/.local/share/messer by install.sh):
+#   bin/messer, lib/ (the standard library), examples/, docs/, editors/*.vsix,
+#   install.sh, README.md, LICENSE, CHANGELOG.md
+set -eu
+PLATFORM="$1"
+[ -x build/messer ] || { echo "build messer first (make)" >&2; exit 1; }
+VERSION=$(build/messer version | sed 's/[^0-9.]//g')
+NAME="messer-$VERSION-$PLATFORM"
+OUT="dist/$NAME"
+
+rm -rf "$OUT" "dist/$NAME.tar.gz" "dist/$NAME.tar.gz.sha256"
+mkdir -p "$OUT/bin" "$OUT/lib" "$OUT/editors"
+cp build/messer "$OUT/bin/messer"
+cp lib/*.msr "$OUT/lib/"
+# only files the repository holds (no local experiments)
+git ls-files examples docs | while IFS= read -r f; do
+    mkdir -p "$OUT/$(dirname "$f")"
+    cp "$f" "$OUT/$f"
+done
+cp README.md LICENSE CHANGELOG.md "$OUT/"
+cp tools/install/install.sh "$OUT/install.sh"
+for v in editors/vscode/*.vsix; do
+    [ -f "$v" ] && cp "$v" "$OUT/editors/"
+done
+
+tar -czf "dist/$NAME.tar.gz" -C dist "$NAME"
+cd dist
+if command -v sha256sum >/dev/null 2>&1; then sha256sum "$NAME.tar.gz"; else shasum -a 256 "$NAME.tar.gz"; fi > "$NAME.tar.gz.sha256"
+echo "built dist/$NAME.tar.gz"
+cat "$NAME.tar.gz.sha256"

@@ -2,7 +2,7 @@
     "name":  "messer",
     "displayName":  "Messer",
     "description":  "Messer language support: syntax colors, indentation, errors as you save, run and check commands.",
-    "version":  "0.4.1",
+    "version":  "0.4.2",
     "publisher":  "messer-lang",
     "license":  "MIT",
     "author":  "BroJustLeaveMeAlone",
@@ -93,7 +93,7 @@
                                                                  "messer.compilerPath":  {
                                                                                              "type":  "string",
                                                                                              "default":  "",
-                                                                                             "description":  "Full path to messer.exe (empty: look for \u0027messer\u0027 on PATH)."
+                                                                                             "description":  "Full path to the messer program, messer.exe on Windows (empty: look for \u0027messer\u0027 on PATH, then ~/.local/bin on Linux and macOS)."
                                                                                          },
                                                                  "messer.checkOnSave":  {
                                                                                             "type":  "boolean",

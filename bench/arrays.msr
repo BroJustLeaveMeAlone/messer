@@ -1,0 +1,18 @@
+n = 10_000
+var xs = [float(i % 100) * 0.5 for i in 0..n]
+var ys = [float(i % 7) for i in 0..n]
+var a = [i % 1000 for i in 0..n]
+var b = [(i * 7) % 1000 for i in 0..n]
+var c = [0 for _ in 0..n]
+for _ in 0..10_000:
+    for i in 0..n:
+        ys[i] = 0.5 * xs[i] + ys[i] * 0.25
+    for i in 0..n:
+        c[i] = a[i] + b[i] * 3
+var isum = 0
+for v in c:
+    isum += v
+var fsum = 0.0
+for v in ys:
+    fsum += v
+print(isum, "{fsum:.3}")

@@ -1,0 +1,27 @@
+struct Node:
+    kids: list[Node]
+
+fn make(d: int) -> Node:
+    if d == 0:
+        return Node([])
+    return Node([make(d - 1), make(d - 1)])
+
+fn check(n: Node) -> int:
+    var c = 1
+    for k in n.kids:
+        c += check(k)
+    return c
+
+max_depth = 16
+stretch = check(make(max_depth + 1))
+long_lived = make(max_depth)
+var total = stretch
+var d = 4
+while d <= max_depth:
+    iters = 1 << (max_depth - d + 4)
+    var sum = 0
+    for _ in 0..iters:
+        sum += check(make(d))
+    total += sum
+    d += 2
+print(total + check(long_lived))

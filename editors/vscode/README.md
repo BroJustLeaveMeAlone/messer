@@ -58,7 +58,9 @@ compiler is (File > Preferences > Settings, search "messer"):
 "messer.compilerPath": "C:\\path\\to\\messer\\build\\messer.exe"
 ```
 
-or put `build\` on your PATH.
+or put `build\` on your PATH. If you installed Messer with the installer, there's
+nothing to set: it's on your PATH (on Linux and macOS the extension also looks in
+`~/.local/bin`).
 
 ## Restricted Mode
 

@@ -10,7 +10,6 @@ ubsan-build/
 dist/
 
 # kept locally, not part of the published repository
-bench/
 docs/notes/
 examples/tour.py
 examples/preview.msr

@@ -49,11 +49,23 @@ Prefer to do it by hand? Download `messer-<version>-windows-x64.zip` from the
 [latest release](https://github.com/BroJustLeaveMeAlone/messer/releases/latest),
 unpack it, and run `install.ps1` inside it. To uninstall, go to Settings → Apps → Messer.
 
-**Linux and macOS** (builds from source; needs a C compiler and `make`):
+**Linux and macOS** (no sudo needed):
 
 ```sh
 curl -fsSL https://github.com/BroJustLeaveMeAlone/messer/releases/latest/download/install.sh | sh
 ```
+
+This downloads the ready-made Messer for your computer (Linux x64 or arm64, or
+macOS on Apple silicon or Intel) into `~/.local`, and sets up the VS Code
+extension if you have VS Code. Messer compiles your programs through C, so you
+also need a C compiler, which most systems have or get with one command:
+
+- **macOS:** `xcode-select --install` (Apple's Command Line Tools)
+- **Ubuntu/Debian:** `sudo apt install build-essential`
+- **Fedora:** `sudo dnf install gcc`
+
+On other systems the installer builds Messer from source instead (it needs
+`make` too). To uninstall: `rm -rf ~/.local/share/messer ~/.local/bin/messer`.
 
 Then open a new terminal and run your first program:
 
@@ -70,7 +82,7 @@ New to Messer? Start with **[Getting started](docs/GETTING_STARTED.md)**.
   If you know Python, you can read Messer today. Python spellings that don't
   exist here (`def`, `class`, `str`) get an error that names the Messer one.
 - **C's speed.** Types are inferred and checked at compile time, and code compiles
-  to a native executable. On 10 benchmarks Messer takes 0.80× the time of
+  to a native executable. On [10 benchmarks](bench) Messer takes 0.80× the time of
   plain C on average, and it's about 28× faster than Python.
 - **Memory without the work.** No garbage collector, no `free`, no lifetimes
   to annotate. The compiler inserts every release, moves values at their last use,
@@ -79,6 +91,10 @@ New to Messer? Start with **[Getting started](docs/GETTING_STARTED.md)**.
   there's no `null` (optionals are `T?` and must be checked). Errors are values (`T!`)
   that can't be silently ignored. `unsafe:` blocks are there for raw memory when you
   want it.
+- **Threads without locks.** `spawn f(x)` runs a function on another thread, and
+  `wait()` gives its result. Threads share nothing they could change under each
+  other (a value a thread changes is its own copy), so there's nothing to lock.
+  `channel[T]` passes values between them.
 - **Batteries included.** `json` (straight into your structs), `csv`, `regex`
   (linear time, no catastrophic patterns), `fs`, `os`, `path`, `args`, `datetime`,
   `random`, `math`, `collections`, `heap`, `log`, `text`, `scan`.
@@ -119,24 +135,132 @@ if age:                                 # inside, age is an int
     print("dana is {age}")
 ```
 
+Threads: four of them count primes, each on its own range.
+
+```msr
+fn count_primes(lo: int, hi: int) -> int:
+    var n = 0
+    for k in max(lo, 2)..hi:
+        var d = 2
+        while d * d <= k and k % d != 0:
+            d += 1
+        if d * d > k:
+            n += 1
+    return n
+
+var parts: list[task[int]] = []
+for k in 0..4:
+    parts.append(spawn count_primes(k * 25000, (k + 1) * 25000))   # 4 threads
+var total = 0
+for t in parts:
+    total += t.wait()          # waits for that thread and gives its result
+print(total)                   # 9592
+```
+
 More in [examples/](examples), and every feature is on one page in the
 **[cheat sheet](docs/CHEATSHEET.md)**.
 
+## Memory, without a garbage collector
+
+There's no garbage collector and nothing to free. Numbers and small structs
+live on the stack. Text, lists and dicts are reference counted, but you never
+see it: the compiler inserts every count change itself, and it avoids most of
+them. A value is moved at its last use, borrowed when code only reads it, and
+a loop whose passes keep nothing gets a memory region it throws away in one
+step. `messer explain` shows what it decided:
+
+```msr
+struct Player:
+    name: txt
+    score: int
+
+fn best(players: list[Player]) -> txt:
+    var top = players[0]
+    for p in players:
+        if p.score > top.score:
+            top = p
+    return top.name
+
+var team: list[Player] = []
+for i in 0..3:
+    name = "player{i}"
+    team.append(Player(name, i * 10))
+print(best(team))
+```
+
+```
+$ messer explain best.msr
+best.msr:7: loop reads its list in place (the body doesn't change it): no snapshot, no reference count
+best.msr:9: 'p' shared (+1 reference; it is part of another value (a list being looped over, a matched value or an unwrapped optional), which keeps it too); a write to either side copies first
+best.msr:14: 'name' is built on the heap, not the stack: line 15 keeps it (stores, returns or passes it on)
+best.msr:15: 'name' moved (its last use): no copy, no reference count change
+
+summary: 1 moved, 1 borrowed, 1 shared, 0 on the stack, 0 boxed, 0 closures, 0 vtable calls, 0 loops with regions; integer overflow checks on (use --release to turn them off)
+```
+
+Values behave like Python's to read, but each variable has its own: changing a
+copy of a list never changes the original (the copy is only made if one of
+them changes). When you do want manual control, `unsafe:` blocks give you raw
+pointers, and `with arena:` frees everything made in a block at once.
+
 ## Speed
 
-Times in milliseconds (lower is better), the same program in each language
-(Windows 10, gcc 15.2, Node 24, CPython 3.12):
+The same program in each language, written the same way (same algorithm, same
+output), in milliseconds including process start, best of 3. Windows 10,
+gcc 15.2 (C at `-O2`, Messer `--release`), Node 24, CPython 3.12:
 
 | Benchmark | Messer | C | Node | Python |
 |---|---:|---:|---:|---:|
-| binarytrees (allocation) | **184** | 707 | 418 | 1713 |
-| strbuild (text) | **53** | 140 | 495 | 392 |
-| particles (structs) | **105** | 141 | 562 | 14337 |
-| nbody (float math) | 86 | **82** | 358 | 6201 |
-| sort (3M ints) | 413 | **404** | 622 | 2019 |
+| arrays (float and int math over lists) | 110 | **106** | 496 | 11118 |
+| binarytrees (allocating small objects) | **184** | 707 | 418 | 1713 |
 | fib (recursion) | **41** | 42 | 331 | 1349 |
+| mandelbrot (float loops) | 128 | **121** | 341 | 8030 |
+| nbody (structs, float math) | 86 | **82** | 358 | 6201 |
+| particles (a list of structs) | **105** | 141 | 562 | 14337 |
+| sieve (indexing a 20M-element list) | 114 | **97** | 694 | 3662 |
+| sort (3M integers) | 413 | **404** | 622 | 2019 |
+| strbuild (building and splitting text) | **53** | 140 | 495 | 392 |
+| wordfreq (a dict with text keys) | 80 | **76** | 398 | 1071 |
 
-Memory use is close to C: 2–8× less than Python and 4–8× less than Node.
+Memory use is close to C: 2–8× less than Python and 4–8× less than Node. The
+programs, the script that runs them, the `--native` numbers and why Messer wins
+or loses each one are in **[bench/](bench)**.
+
+## How it works
+
+```
+app.msr ─► lexer ─► parser ─► type checker ─► ownership pass ─┬─► C code ─► gcc / clang ─► executable
+                                                              └─► x86-64 assembly ─► NASM ─► executable   (--native)
+```
+
+The compiler is about 32,000 lines of plain C11 with no dependencies. The type
+checker infers types (and makes generic functions per use), the ownership pass
+decides every move, borrow and release, and then one of two backends writes the
+program out:
+
+- **C backend (default):** one C file, the runtime plus your program, compiled
+  by gcc or clang. It runs everywhere a C compiler does.
+- **Native backend (`--native`):** Messer's own x86-64 code generator, with its
+  own optimizer (inlining, loop versioning, register allocation). No C compiler
+  involved; Windows only for now.
+
+Either way, the result is a single executable that depends only on the C
+standard library. The details are in [How the compiler works](docs/COMPILER.md).
+
+## Status
+
+Messer is young: this is version 0.1.0. The whole language described in the
+[cheat sheet](docs/CHEATSHEET.md) works on both backends. Every push runs the
+test suite (192 programs) on Windows, Linux and macOS, with both backends on
+Windows, plus a compiler fuzzer and a check of the runtime's regex, JSON and CSV
+against Python's. What's not there yet:
+
+- networking and HTTP in the standard library;
+- the native backend on Linux and macOS (they use the C backend);
+- a package manager: `import name` loads `name.msr` from your program's folder;
+- the compiler written in Messer itself (planned).
+
+Found a bug or something confusing? [Open an issue](https://github.com/BroJustLeaveMeAlone/messer/issues).
 
 ## Commands
 
@@ -178,14 +302,21 @@ sudo make install # Linux/macOS: /usr/local (or PREFIX=~/.local)
 | `lib/` | the standard library, written in Messer |
 | `tests/` | the test programs (each states its expected output) |
 | `editors/vscode/` | the VS Code extension |
+| `bench/` | the benchmarks, in Messer, C, JavaScript and Python |
 | `tools/` | packaging, installers and fuzzers |
 
 ## Platforms
 
-Windows x64 is the main platform: the download, both backends and the
-editor extension. Linux builds from source and passes the full test suite
-with the C backend. macOS builds from source the same way. The `--native`
-backend generates Windows x64 code only.
+| | Windows x64 | Linux (x64, arm64) | macOS (Apple silicon, Intel) |
+|---|---|---|---|
+| Download | one zip, nothing else to install | ready-made, plus a C compiler | ready-made, plus Apple's Command Line Tools |
+| C backend (default) | ✓ | ✓ | ✓ |
+| `--native` backend | ✓ | — | — |
+| VS Code extension | ✓ | ✓ | ✓ |
+| Tested on every push | ✓ | ✓ (x64) | ✓ |
+
+`--native` writes Windows x64 machine code, so it runs only on Windows. Everywhere
+else programs use the C backend, the one measured in the speed table above.
 
 ## License
 
