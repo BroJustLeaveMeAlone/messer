@@ -574,7 +574,10 @@ Token lexer_next(Lexer *L) {
         case '~': TOK(TOK_TILDE);
         case '@': TOK(TOK_AT);
         case '.':
-            if (match(L, '.')) TOK(match(L, '=') ? TOK_DOTDOTEQ : TOK_DOTDOT);
+            if (match(L, '.')) {
+                if (match(L, '.')) TOK(TOK_PASS); /* ... : a placeholder, the same as pass (as in Python) */
+                TOK(match(L, '=') ? TOK_DOTDOTEQ : TOK_DOTDOT);
+            }
             TOK(TOK_DOT);
         case '+':
             if (match(L, '%')) TOK(TOK_PLUS_WRAP);

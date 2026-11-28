@@ -1,0 +1,25 @@
+# Returning nothing, and types written before the name (Python, C, Java habits),
+# point at Messer's way.
+
+fn print_line(line: txt) -> none:
+    print(line)
+
+fn shout(line: txt) -> None:
+    print(line)
+
+fn beep() -> void:
+    print("beep")
+
+fn main():
+    txt line = "hi"
+    int n = 0
+    list[int] xs = []
+    dict[txt, int] counts = {}
+
+# expect-error: a function that returns nothing has no '->': write fn print_line(...):
+# expect-error: a function that returns nothing has no '->': write fn shout(...):
+# expect-error: a function that returns nothing has no '->': write fn beep(...):
+# expect-error: Messer puts the type after the name, and it's usually inferred: write line = ... (or line: txt = ...)
+# expect-error: write n = ... (or n: int = ...)
+# expect-error: Messer puts the type after the name: write xs: list[int] = ...
+# expect-error: write counts: dict[txt, int] = ...

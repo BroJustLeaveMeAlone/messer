@@ -4413,6 +4413,14 @@ static bool stmt_returns(const Stmt *s) {
         return true;
     case ST_UNSAFE: return block_returns(&s->as.unsafe.body);
     case ST_ARENA: return block_returns(&s->as.arena.body);
+    case ST_EXPR: { /* assert false (and a stub's body, fn f() -> int: ...) always panics */
+        const Expr *e = s->as.expr.expr;
+        if (!e || e->kind != EX_CALL || e->as.call.callee->kind != EX_NAME ||
+            e->as.call.callee->as.name.name != intern_cstr("assert") || e->as.call.args.len < 1)
+            return false;
+        const Expr *cond = e->as.call.args.items[0].value;
+        return cond->kind == EX_BOOL && !cond->as.bool_lit;
+    }
     default:
         return false;
     }
@@ -6039,9 +6047,12 @@ static void check_fn_body(Checker *c, FnDecl *fn) {
     }
     check_block(c, &fn->body);
     bool may_fall_off = fn->ret && fn->ret->kind == TY_RESULT && fn->ret->elem->kind == TY_VOID; /* -> ! */
-    if (fn->ret && fn->ret->kind != TY_VOID && !may_fall_off && !is_error(fn->ret) && !block_returns(&fn->body))
-        err(c, fn->line, fn->col, "'%s' must return %s on every path, but the end of the function can be reached",
-            fn->name, fn->ret->name);
+    if (fn->ret && fn->ret->kind != TY_VOID && !may_fall_off && !is_error(fn->ret) && !block_returns(&fn->body)) {
+        bool just_pass = fn->body.len == 1 && fn->body.items[0]->kind == ST_PASS;
+        err(c, fn->line, fn->col, "'%s' must return %s on every path, but the end of the function can be reached%s",
+            fn->name, fn->ret->name,
+            just_pass ? " (to write it later, make its body ... : it compiles, and stops the program if called)" : "");
+    }
     pop_scope(c);
     c->fn = NULL;
 }

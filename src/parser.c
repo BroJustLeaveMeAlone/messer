@@ -25,6 +25,7 @@ typedef struct {
     bool block_ended; /* a match value's cases just ended the statement's line */
     int nest;     /* > 0 inside brackets, call arguments, a lambda body or a return value: `except` there belongs to the expression */
     ModuleInfo *mod; /* stamped on every declaration */
+    Stmt *last_ellipsis; /* the latest `...` statement (a pass written as ...) */
 } Parser;
 
 /* ------------------------------------------------------------------ */
@@ -934,9 +935,12 @@ static Stmt *parse_let(Parser *p, bool is_var) {
 static Stmt *parse_simple(Parser *p) {
     Token *t = cur(p);
     switch (t->kind) {
-    case TOK_PASS:
+    case TOK_PASS: {
         advance(p);
-        return new_stmt(p, ST_PASS, t->line, t->col);
+        Stmt *s = new_stmt(p, ST_PASS, t->line, t->col);
+        if (t->length == 3) p->last_ellipsis = s; /* `...`, not `pass` */
+        return s;
+    }
     case TOK_BREAK:
         advance(p);
         return new_stmt(p, ST_BREAK, t->line, t->col);
@@ -1292,6 +1296,30 @@ static void parse_statement(Parser *p, Block *out) {
                 error_tok(p, t, "functions start with fn: fn %.*s(...):", peek_n(p, 1)->length, peek_n(p, 1)->start);
                 break;
             }
+            /* txt line = input() / int n = 0 (C, Java): the type goes after the name, if at all */
+            TokenKind after = peek_n(p, 2)->kind;
+            if (after == TOK_EQ || after == TOK_NEWLINE || after == TOK_EOF) {
+                Token *n = peek_n(p, 1);
+                error_tok(p, t, "Messer puts the type after the name, and it's usually inferred: write %.*s = ... "
+                                "(or %.*s: %s = ...)",
+                          n->length, n->start, n->length, n->start, w);
+                break;
+            }
+        }
+        if (t->kind == TOK_IDENT && peek_n(p, 1)->kind == TOK_LBRACKET) { /* list[int] xs = [] */
+            int k = 1, depth = 0;
+            for (;; k++) {
+                TokenKind kk = peek_n(p, k)->kind;
+                if (kk == TOK_LBRACKET) depth++;
+                else if (kk == TOK_RBRACKET && --depth == 0) break;
+                else if (kk == TOK_NEWLINE || kk == TOK_EOF) { k = 0; break; }
+            }
+            if (k && peek_n(p, k + 1)->kind == TOK_IDENT && peek_n(p, k + 2)->kind == TOK_EQ) {
+                Token *n = peek_n(p, k + 1);
+                error_tok(p, t, "Messer puts the type after the name: write %.*s: %.*s = ...", n->length, n->start,
+                          (int)(peek_n(p, k)->start + peek_n(p, k)->length - t->start), t->start);
+                break;
+            }
         }
         p->block_ended = false;
         s = parse_simple(p);
@@ -1355,7 +1383,18 @@ static FnDecl *parse_fn(Parser *p, StructDecl *owner, bool header_only) {
         } while (accept(p, TOK_COMMA));
     }
     if (!expect(p, TOK_RPAREN, "')' after the parameters")) return NULL;
-    if (accept(p, TOK_ARROW)) fn->ret_expr = parse_type(p);
+    if (accept(p, TOK_ARROW)) {
+        Token *rt = cur(p);
+        /* -> none / -> None (Python) / -> void (C): returning nothing is written without -> */
+        if (rt->kind == TOK_NONE || (rt->kind == TOK_IDENT && (tok_name(rt) == intern_cstr("None") ||
+                                                              tok_name(rt) == intern_cstr("void")))) {
+            error_tok(p, rt, "a function that returns nothing has no '->': write fn %s(...):"
+                             "  (one that may return nothing returns T?, as in -> txt?, and says return none)",
+                      fn->name);
+            return NULL;
+        }
+        fn->ret_expr = parse_type(p);
+    }
     if (header_only) { /* interface methods: a signature, no body */
         if (check(p, TOK_COLON)) {
             error_tok(p, cur(p), "interface methods have no body; end the line after the signature");
@@ -1369,6 +1408,30 @@ static FnDecl *parse_fn(Parser *p, StructDecl *owner, bool header_only) {
     p->fn_depth++;
     parse_block(p, &fn->body);
     p->fn_depth--;
+    if (fn->ret_expr && fn->body.len == 1 && fn->body.items[0] == p->last_ellipsis) {
+        /* fn f() -> int: ...   a stub: it compiles, and calling it stops the program
+           (assert false, "..."), until the body is written */
+        Stmt *dots = fn->body.items[0];
+        Expr *name = new_expr(p, EX_NAME, dots->line, dots->col);
+        name->as.name.name = intern_cstr("assert");
+        Expr *call = new_expr(p, EX_CALL, dots->line, dots->col);
+        call->as.call.callee = name;
+        Arg cond = {0}, msg = {0};
+        cond.value = new_expr(p, EX_BOOL, dots->line, dots->col);
+        cond.value->as.bool_lit = false;
+        msg.value = new_expr(p, EX_STRING, dots->line, dots->col);
+        char *text = arena_alloc(p->arena, strlen(fn->name) + 64);
+        sprintf(text, "%s isn't written yet (its body is ...)", fn->name);
+        msg.value->as.str.bytes = text;
+        msg.value->as.str.len = (int)strlen(text);
+        cond.line = msg.line = dots->line;
+        cond.col = msg.col = dots->col;
+        vec_push(&call->as.call.args, cond);
+        vec_push(&call->as.call.args, msg);
+        Stmt *s = new_stmt(p, ST_EXPR, dots->line, dots->col);
+        s->as.expr.expr = call;
+        fn->body.items[0] = s;
+    }
     if (fn->body.len && fn->body.items[0]->kind == ST_EXPR && fn->body.items[0]->as.expr.expr &&
         fn->body.items[0]->as.expr.expr->kind == EX_STRING) /* the checker makes the statement a pass */
         fn->doc = fn->body.items[0]->as.expr.expr->as.str.bytes;

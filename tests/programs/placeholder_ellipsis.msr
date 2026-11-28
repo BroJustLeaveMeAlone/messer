@@ -1,0 +1,32 @@
+# ... is a placeholder, the same as pass (as in Python): a body to write later.
+
+fn later():
+    ...
+
+struct Empty:
+    ...
+
+interface Shape:
+    ...
+
+enum Light:
+    Red
+    Green
+
+fn handle(l: Light) -> txt:
+    var said = "?"
+    match l:
+        Light.Red: said = "stop"
+        Light.Green: ...
+    return said
+
+later()
+print(handle(Light.Red), handle(Light.Green))
+var xs = [1, 2, 3, 4]
+for i in 0..2:
+    ...
+if len(xs) > 10: ...
+print(xs[1..3], [i for i in 1..=2])     # ranges still read .. and ..=
+
+# expect: stop ?
+# expect: [2, 3] [1, 2]

@@ -1,0 +1,21 @@
+# assert runs at compile time too: a passing one is fine, a failing one (or a
+# stub, fn f() -> T: ...) is reported with its message.
+
+fn is_prime(n: int) -> bool:
+    assert n >= 2, "needs n >= 2"
+    var d = 2
+    while d * d <= n:
+        if n % d == 0:
+            return false
+        d += 1
+    return true
+
+fn later(n: int) -> int:
+    ...
+
+const PRIMES = [n for n in 2..30 if is_prime(n)]
+const BAD = is_prime(1)
+const TODO = later(3)
+
+# expect-error: constant 'BAD' can't be computed at compile time: assertion failed: needs n >= 2
+# expect-error: constant 'TODO' can't be computed at compile time: assertion failed: later isn't written yet (its body is ...)

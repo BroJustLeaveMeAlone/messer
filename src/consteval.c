@@ -594,6 +594,22 @@ static Value call_builtin(Eval *ev, Expr *e) {
         sb_putn(&sb, b, (size_t)m);
         return finish_text(ev, &sb);
     }
+    case BI_ASSERT: { /* as at run time; a stub's body (fn f() -> T: ...) is assert false, "..." */
+        Value c = eval(ev, a0);
+        CHECK(ev);
+        if (c.k == V_BOOL && c.as.b) return v_void();
+        const char *msg = "assertion failed";
+        if (n > 1) {
+            Value t = eval(ev, e->as.call.args.items[1].value);
+            CHECK(ev);
+            if (t.k == V_TXT) {
+                char *b = xmalloc((size_t)t.as.s.n + 32);
+                sprintf(b, "assertion failed: %.*s", (int)t.as.s.n, t.as.s.p);
+                msg = b;
+            }
+        }
+        FAILV(ev, line, msg);
+    }
     case BI_PRINT: FAILV(ev, line, "print() (constants can't have side effects)");
     case BI_INPUT: FAILV(ev, line, "input() (constants can't read input)");
     default: FAILV(ev, line, "this built-in function");

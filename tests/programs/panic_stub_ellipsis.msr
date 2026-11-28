@@ -1,0 +1,23 @@
+# A function whose whole body is ... compiles even when it must return a value;
+# calling it stops the program and names it. assert false ends a path too.
+
+fn is_prime(n: int) -> bool:
+    ...
+
+struct Shop:
+    name: txt
+    fn total() -> float: ...
+
+fn sign(x: int) -> int:
+    if x > 0:
+        return 1
+    assert false, "only positive numbers here"
+
+print(sign(5))
+print(Shop("corner").name)
+print(is_prime(7))
+print("never printed")
+
+# expect: 1
+# expect: corner
+# expect-panic: is_prime isn't written yet (its body is ...)

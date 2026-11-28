@@ -21,6 +21,15 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   for every public name.
 - `upper()` / `lower()` change every letter with a case (`é` → `É`, Greek, Cyrillic),
   as Python does; ASCII text keeps its fast path.
+- `...` is a placeholder, like `pass` (as in Python): `fn todo(): ...`, an empty
+  `struct`, a `match` case that does nothing. A function whose whole body is `...`
+  is a stub even when it must return a value: it compiles, and calling it stops
+  the program with "f isn't written yet". `assert false` ends a path like
+  `return`, and `assert` works in compile-time constants.
+- Errors that name the Messer spelling for two more habits: `-> none` / `-> None`
+  / `-> void` ("a function that returns nothing has no '->'") and a type written
+  before the name, `txt line = ...` or `list[int] xs = []` ("write line = ..."
+  or "xs: list[int] = ...").
 - `input()` drops the byte order mark Windows PowerShell puts before piped input
   (`"41" | messer run x.msr` read `"﻿41"`, which isn't a number).
 - Ready-made Linux (x64, arm64; linked statically) and macOS (one download for

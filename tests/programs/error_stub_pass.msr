@@ -1,0 +1,6 @@
+# pass doesn't make a stub of a function that returns a value; the error says ... does.
+
+fn total() -> int:
+    pass
+
+# expect-error: 'total' must return int on every path, but the end of the function can be reached (to write it later, make its body ...

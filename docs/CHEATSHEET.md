@@ -88,6 +88,8 @@ print("hello {name}")
 - Variables live until the end of their **block** (not the whole function).
   Use `x = a if cond else b` to choose a value.
 - A local may shadow a built-in function name (`sum`, `max`, `input`...).
+- The type goes after the name, never before: `txt name = ...` (C, Java) is an
+  error that shows the Messer spelling.
 
 **Constants run at compile time.** A `const` can call your functions, loop and
 build lists; the compiler runs it and puts only the result in the program, so
@@ -258,7 +260,7 @@ for x in [1, 2, 3]:       # list elements
 for ch in "שלום":         # characters
 for k in ages:            # dict keys, in insertion order
 
-break       continue       pass
+break       continue       pass       ...     # pass and ... do nothing: a placeholder
 label = "big" if x > 3 else "small"
 ```
 
@@ -303,6 +305,13 @@ reset(hero)                       # the caller must pass a var variable
 ```
 
 - Parameters are read-only unless marked `var`.
+- A function that returns nothing has no `->` (not `-> none`, `-> None` or
+  `-> void`). One that may have no result returns an optional, `-> txt?`, and
+  says `return none` (§13).
+- `...` stands for a body you'll write later, even in a function that must
+  return a value: `fn score(p: Player) -> int: ...` compiles, and calling it
+  stops the program with `score isn't written yet`. (`pass` does nothing, so a
+  function that must return a value can't have `pass` as its whole body.)
 - Top-level variables of the script aren't visible inside functions; share a
   value with `const` or pass it as a parameter.
 
@@ -1359,7 +1368,8 @@ cost, name = heap.pop(q)      # 1, "a"
 | `shift amount out of range` | |
 | `range step can't be 0` | `(a..b).step(0)` |
 | `random range is empty` | `random.between(lo, hi)` with `hi < lo` |
-| `assertion failed: msg` | `assert` |
+| `assertion failed: msg` | `assert` (`assert false, msg` always stops, and ends a path like `return`) |
+| `assertion failed: f isn't written yet (its body is ...)` | calling a stub, `fn f() -> T: ...` |
 | `nan (not a number) can't be converted to i64` | `int(x)` where `x` is NaN |
 | `stack overflow: the recursion is too deep (or never ends)` | runaway recursion (programs get an 8 MB stack) |
 | `invalid memory access` | a bad pointer inside `unsafe` |
