@@ -1,3 +1,7 @@
+#if !defined(_WIN32)
+#define _DEFAULT_SOURCE 1 /* mkdtemp, setenv under -std=c11 */
+#define _XOPEN_SOURCE 700
+#endif
 #include "process.h"
 
 #include <stdio.h>
@@ -43,11 +47,36 @@ static HANDLE open_for_child(const char *path) {
     return CreateFileA(path, GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 }
 
+/* A program named without a folder ("gcc") is looked up on PATH only.
+   CreateProcess on its own would look in the current folder first, so a
+   gcc.exe dropped into a project folder would run when you compile there. */
+static char *find_on_path(const char *name) {
+    if (strpbrk(name, "\\/:")) return NULL; /* a path already: used as given */
+    char path[32767];
+    DWORD n = GetEnvironmentVariableA("PATH", path, sizeof path);
+    if (n == 0 || n >= sizeof path) return NULL;
+    bool has_ext = strchr(name, '.') != NULL;
+    for (char *dir = strtok(path, ";"); dir; dir = strtok(NULL, ";")) {
+        if (!*dir) continue;
+        for (int k = 0; k < 2; k++) {
+            if (k == 1 && has_ext) break;
+            StrBuf sb = {0};
+            sb_printf(&sb, "%s%s%s%s", dir, dir[strlen(dir) - 1] == '\\' ? "" : "\\", name, k == 0 && !has_ext ? ".exe" : "");
+            DWORD a = GetFileAttributesA(sb.data);
+            if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY)) return sb.data;
+            sb_free(&sb);
+        }
+    }
+    return NULL;
+}
+
 int run_process(const char *const *argv, const char *stdout_path, const char *stderr_path) {
+    char *exe = find_on_path(argv[0]);
+    if (!exe && !strpbrk(argv[0], "\\/:")) return -1; /* not on PATH: not found (never the current folder) */
     StrBuf cmd = {0};
     for (int i = 0; argv[i]; i++) {
         if (i) sb_putc(&cmd, ' ');
-        quote_arg(&cmd, argv[i]);
+        quote_arg(&cmd, i == 0 && exe ? exe : argv[i]);
     }
 
     STARTUPINFOA si;
@@ -67,8 +96,9 @@ int run_process(const char *const *argv, const char *stdout_path, const char *st
     }
 
     PROCESS_INFORMATION pi;
-    BOOL ok = CreateProcessA(NULL, cmd.data, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
+    BOOL ok = CreateProcessA(exe, cmd.data, NULL, NULL, TRUE, 0, NULL, NULL, &si, &pi);
     sb_free(&cmd);
+    free(exe);
     int code = -1;
     if (ok) {
         WaitForSingleObject(pi.hProcess, INFINITE);
@@ -108,11 +138,11 @@ int run_process(const char *const *argv, const char *stdout_path, const char *st
     if (pid < 0) return -1;
     if (pid == 0) {
         if (stdout_path) {
-            int fd = open(stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            int fd = open(stdout_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
             if (fd >= 0) dup2(fd, 1);
         }
         if (stderr_path) {
-            int fd = open(stderr_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            int fd = open(stderr_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
             if (fd >= 0) dup2(fd, 2);
         }
         execvp(argv[0], (char *const *)argv);
@@ -128,12 +158,32 @@ int run_process(const char *const *argv, const char *stdout_path, const char *st
     return -1;
 }
 
+/* Temporary files go into a folder only this user can open, made fresh for
+   each run (mkdtemp): in a shared /tmp, predictable names could be
+   pre-created as links to someone's files and overwritten. */
+static char *private_dir;
+
+static void remove_private_dir(void) {
+    if (private_dir) rmdir(private_dir); /* empty by now: callers remove their files */
+}
+
 char *temp_path(const char *suffix) {
     static int counter;
-    const char *dir = getenv("TMPDIR");
-    if (!dir || !*dir) dir = "/tmp";
+    if (!private_dir) {
+        const char *dir = getenv("TMPDIR");
+        if (!dir || !*dir) dir = "/tmp";
+        StrBuf sb = {0};
+        sb_printf(&sb, "%s/messer-XXXXXX", dir);
+        if (mkdtemp(sb.data)) {
+            private_dir = sb.data;
+            atexit(remove_private_dir);
+        } else {
+            sb_free(&sb);
+            private_dir = ".";
+        }
+    }
     StrBuf sb = {0};
-    sb_printf(&sb, "%s/messer-%ld-%d%s", dir, (long)getpid(), ++counter, suffix);
+    sb_printf(&sb, "%s/%d%s", private_dir, ++counter, suffix);
     return sb.data;
 }
 

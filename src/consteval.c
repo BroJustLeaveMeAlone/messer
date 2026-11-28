@@ -66,6 +66,7 @@ typedef struct {
     Frame *frame;
     Value ret;
     long steps;
+    long values; /* list elements made so far: compile-time code can't eat all memory */
     int depth;
     const char *error; /* set on failure */
     int error_line;
@@ -133,7 +134,13 @@ static Value v_list(Eval *ev, Type *t) {
     return v;
 }
 
+static Exit fail(Eval *ev, int line, const char *msg);
 static void list_push(Eval *ev, VList *l, Value x) {
+    if (ev->error) return;
+    if (++ev->values > 20000000L) {
+        fail(ev, ev->error_line, "more than 20 million values (too big to build at compile time)");
+        return;
+    }
     if (l->len == l->cap) {
         int nc = l->cap ? l->cap * 2 : 8;
         Value *n = arena_alloc(ev->arena, sizeof(Value) * (size_t)nc);
@@ -1014,7 +1021,7 @@ bool eval_consts(Module *m, Arena *arena, Diags *diags) {
             if (ev.error_fn && ev.error_fn->mod)
                 diag_error(diags, cd->line, cd->col, "constant '%s' can't be computed at compile time: %s (in %s, %s line %d)",
                            cd->name, ev.error, ev.error_fn->name, ev.error_fn->mod->src->path, ev.error_line);
-            else if (ev.error_line != cd->line)
+            else if (ev.error_line > 0 && ev.error_line != cd->line)
                 diag_error(diags, cd->line, cd->col, "constant '%s' can't be computed at compile time: %s (line %d)", cd->name,
                            ev.error, ev.error_line);
             else
