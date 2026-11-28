@@ -7,6 +7,7 @@
  * import cycles are reported with the whole chain.
  */
 
+#include <stdlib.h>
 #include <string.h>
 
 #include "parser.h"
@@ -14,6 +15,15 @@
 static const char *std_lib_dir; /* the standard library: lib/ next to the compiler */
 
 void loader_set_lib_dir(const char *dir) { std_lib_dir = dir; }
+
+/* messer ide --stdin: the editor's unsaved text stands in for one file */
+static const char *override_path, *override_text;
+static size_t override_len;
+void loader_set_override(const char *path, const char *text, size_t len) {
+    override_path = path;
+    override_text = text;
+    override_len = len;
+}
 
 static bool file_exists(const char *path) {
     FILE *f = fopen(path, "rb");
@@ -51,7 +61,15 @@ static ModuleInfo *load(Loader *L, const char *path, const char *name, bool is_r
         if (strcmp(L->out->modules.items[i]->src->path, path) == 0) return L->out->modules.items[i];
 
     size_t len;
-    char *text = read_file(path, &len);
+    char *text;
+    if (override_path && !strcmp(path, override_path)) {
+        text = malloc(override_len + 1);
+        memcpy(text, override_text, override_len);
+        text[override_len] = '\0';
+        len = override_len;
+    } else {
+        text = read_file(path, &len);
+    }
     if (!text) return NULL;
     Source *src = arena_new(L->arena, Source);
     src->path = arena_strndup(L->arena, path, strlen(path));

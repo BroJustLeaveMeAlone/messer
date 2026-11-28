@@ -4617,6 +4617,10 @@ static void check_stmt(Checker *c, Stmt *s) {
             check_except_value(c, s, e, NULL, false);
             break;
         }
+        if (e->kind == EX_STRING) { /* a docstring (or text used as a comment), as in Python: nothing to run */
+            s->kind = ST_PASS;
+            break;
+        }
         check_expr(c, e, NULL);
         if (e->kind != EX_CALL && !(e->kind == EX_TRY && e->as.try_.operand->kind == EX_CALL) && !is_error(e->type)) {
             if (e->kind == EX_SPAWN)

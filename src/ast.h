@@ -561,6 +561,7 @@ struct FnDecl {
     bool is_extern;     /* extern fn: implemented in C (no body) */
     bool is_lambda;     /* made by the checker for fn(x) => ... */
     const char *c_name; /* extern: the C function's name */
+    const char *doc;    /* """docstring""" first in the body, or NULL */
     NameList decorators;
 
     /* set by the checker */
@@ -600,6 +601,7 @@ struct StructDecl {
     FieldList fields;
     Vec(FnDecl *) methods;
     NameList type_params; /* struct Heap[T]: T (a generic struct, made per use: Heap[int]) */
+    const char *doc;      /* """docstring""" first in the body, or NULL */
     /* set by the checker */
     Type *type;
     bool is_managed; /* contains txt (directly or nested): needs retain/release */

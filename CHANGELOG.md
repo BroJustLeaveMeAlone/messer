@@ -5,6 +5,11 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Editor support: `messer ide` reports every name with its kind, type,
+  definition and docs; the VS Code extension uses it for hover types, errors as
+  you type, go to definition, highlights, the outline and colors by meaning.
+- Docstrings: `#` comments above a declaration and `"""text"""` first in a
+  function, struct or file document it (a string statement does nothing).
 - Standard library: `scan` (a `Scanner` cursor with line/column, readers for
   names, numbers and strings, and `tokenize` with operators, keywords and
   comments): what Flex is used for, without generated code.

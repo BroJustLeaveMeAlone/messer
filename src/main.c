@@ -7,10 +7,13 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #endif
 
 #include "check.h"
 #include "codegen.h"
+#include "ide.h"
 #include "lexer.h"
 #include "native.h"
 #include "parser.h"
@@ -255,6 +258,42 @@ static int cmd_parse(const char *path, bool check_only) {
     if (!ok || diags.warnings) diags_print(&diags, stderr);
     diags_free(&diags);
     arena_free(&arena);
+    return ok ? 0 : 1;
+}
+
+/* messer ide: the checked program's names as JSON on stdout, errors on stderr. */
+static int cmd_ide(const char *path, bool from_stdin) {
+    char *text = NULL;
+    if (from_stdin) {
+#ifdef _WIN32
+        _setmode(_fileno(stdin), _O_BINARY);
+#endif
+        size_t cap = 65536, len = 0, n;
+        text = malloc(cap);
+        while ((n = fread(text + len, 1, cap - len, stdin)) > 0) {
+            len += n;
+            if (len == cap) text = realloc(text, cap *= 2);
+        }
+        loader_set_override(path, text, len);
+    }
+    Diags diags = {0};
+    Arena arena = {0};
+    Module m;
+    bool ok = load_program(path, &arena, &diags, &m);
+    if (m.modules.len == 0) {
+        fprintf(stderr, "messer: cannot read '%s'\n", path);
+        return 1;
+    }
+    if (ok) {
+        ok = check_module(&m, &arena, &diags);
+        ide_report(&m, &arena, stdout);
+    } else {
+        puts("[]");
+    }
+    if (!ok || diags.warnings) diags_print(&diags, stderr);
+    diags_free(&diags);
+    arena_free(&arena);
+    free(text);
     return ok ? 0 : 1;
 }
 
@@ -617,6 +656,7 @@ static void usage(FILE *out) {
           "      --explain      report memory and performance decisions\n"
           "  messer explain <file.msr>          only the --explain report\n"
           "  messer check <file.msr>            report errors without compiling\n"
+          "  messer ide <file.msr> [--stdin]    names, types and docs as JSON (for editors; --stdin: unsaved text)\n"
           "  messer test <dir> [filter] [--native]  run test programs (# expect: ...)\n"
           "  messer lex <file.msr>              show tokens\n"
           "  messer parse <file.msr>            show the syntax tree\n"
@@ -651,6 +691,7 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "lex")) return cmd_lex(argv[2]);
     if (!strcmp(cmd, "parse")) return cmd_parse(argv[2], false);
     if (!strcmp(cmd, "check")) return cmd_parse(argv[2], true);
+    if (!strcmp(cmd, "ide")) return cmd_ide(argv[2], argc > 3 && !strcmp(argv[3], "--stdin"));
     if (!strcmp(cmd, "test")) {
         bool native = false;
         const char *filter = NULL;

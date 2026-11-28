@@ -1,15 +1,42 @@
 # Messer for VS Code
 
-- Syntax colors for `.msr` files: keywords, types, strings with `{interpolation}`
-  and format specs, raw strings, numbers, comments.
-- Python-style editing: `#` comments (Ctrl+/), indentation after a line ending in
-  `:`, folding by indentation, 4 spaces.
-- Errors and warnings underlined when you open or save a file (from
-  `messer check`), with the compiler's notes attached.
-- **Messer: Run This File** (Ctrl+F5, or the ▷ button in the editor title),
-  **Run (native backend)**, **Check**, **Explain** (the memory report).
+Everything comes from the compiler itself (`messer ide`), checked as you type:
+
+- **Hover** any name: `(variable) name: txt`, `(var) var age: int`,
+  `(parameter) amount: int`, `(field) Player.hp: int`,
+  `(function) fn greet(p: Player) -> txt`, `(method) ...`, `(constant)`,
+  `(struct)`, `(module)`, built-ins, with the documentation below it.
+- **Errors and warnings** underlined while you type, with the compiler's notes.
+- **Go to definition** (F12, Ctrl+click), also into library modules;
+  **highlight every use** of the name under the cursor; **find references**.
+- **Outline** (and breadcrumbs): constants, structs with their fields and
+  methods, functions.
+- **Colors by meaning**: functions, methods, parameters, fields, types,
+  constants, modules and built-ins each get their theme's color; immutable and
+  `var` variables are told apart (`var` ones carry the `mutable` modifier).
+- Syntax colors without the compiler too: keywords, strings with
+  `{interpolation}` and format specs, raw strings, docstrings, numbers, comments.
+- Python-style editing: `#` comments (Ctrl+/), indentation after a line ending
+  in `:`, folding by indentation, 4 spaces.
+- **Messer: Run This File** (Ctrl+F5, or ▷ in the editor title), **Run (native
+  backend)**, **Check**, **Explain** (the memory report).
 - Snippets: `main`, `fn`, `struct`, `enum`, `for`, `fore`, `while`, `if`,
   `match`, `except`, `fnerr`.
+
+## Documenting code
+
+Comments right above a declaration, a comment at the end of its line, or a
+`"""docstring"""` first in a function's or struct's body show up on hover:
+
+```msr
+# A player in the game.
+struct Player:
+    name: txt          # what others see
+
+    fn heal(amount: int):
+        """Heal by amount, up to 100."""
+        hp = min(hp + amount, 100)
+```
 
 ## Install
 
@@ -17,12 +44,12 @@
 powershell -File editors\vscode\package.ps1 -Install
 ```
 
-builds `messer-0.1.0.vsix` and installs it. Then set where the compiler is
-(File > Preferences > Settings, search "messer"):
+builds `messer-<version>.vsix` and installs it. Then tell it where the
+compiler is (File > Preferences > Settings, search "messer"):
 
 ```json
 "messer.compilerPath": "C:\\path\\to\\messer\\build\\messer.exe"
 ```
 
-Or put `build\` on your PATH. Inside the Messer repository itself the
+or put `build\` on your PATH. Inside the Messer repository itself the
 extension finds `build\messer.exe` on its own.

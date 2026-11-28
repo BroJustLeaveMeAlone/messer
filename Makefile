@@ -11,7 +11,7 @@ else
     LDFLAGS =
 endif
 
-CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/loader.c src/check.c src/consteval.c src/own.c src/hoist.c src/codegen.c src/native.c src/process.c
+CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/loader.c src/check.c src/consteval.c src/own.c src/hoist.c src/codegen.c src/native.c src/ide.c src/process.c
 HDR  = $(wildcard src/*.h)
 
 MESSER  = build/messer$(EXE)

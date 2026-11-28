@@ -16,7 +16,8 @@
   "repository": {
     "comment": {
       "match": "#.*$",
-      "name": "comment.line.number-sign.messer"
+      "name": "comment.line.number-sign.messer",
+      "captures": {}
     },
     "declaration": {
       "patterns": [
@@ -74,6 +75,12 @@
     },
     "string": {
       "patterns": [
+        {
+          "name": "string.quoted.docstring.multi.messer",
+          "begin": "^\\s*(\"\"\")",
+          "end": "\"\"\"",
+          "beginCaptures": { "1": { "name": "punctuation.definition.string.begin.messer" } }
+        },
         {
           "name": "string.quoted.raw.triple.messer",
           "begin": "\\br\"\"\"",

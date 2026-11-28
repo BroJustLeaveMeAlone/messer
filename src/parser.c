@@ -1360,6 +1360,9 @@ static FnDecl *parse_fn(Parser *p, StructDecl *owner, bool header_only) {
     p->fn_depth++;
     parse_block(p, &fn->body);
     p->fn_depth--;
+    if (fn->body.len && fn->body.items[0]->kind == ST_EXPR && fn->body.items[0]->as.expr.expr &&
+        fn->body.items[0]->as.expr.expr->kind == EX_STRING) /* the checker makes the statement a pass */
+        fn->doc = fn->body.items[0]->as.expr.expr->as.str.bytes;
     return fn;
 }
 
@@ -1413,6 +1416,10 @@ static StructDecl *parse_struct(Parser *p) {
         } else if (t->kind == TOK_PASS) {
             advance(p);
             expect(p, TOK_NEWLINE, "end of line");
+        } else if ((t->kind == TOK_STRING || t->kind == TOK_RAW_STRING) && !sd->doc && !sd->fields.len && !sd->methods.len) {
+            Expr *d = parse_expr(p); /* """docstring""" */
+            if (d && d->kind == EX_STRING) sd->doc = d->as.str.bytes;
+            expect(p, TOK_NEWLINE, "end of line after the docstring");
         } else if (t->kind == TOK_IDENT) {
             advance(p);
             Field f = {0};
@@ -1669,6 +1676,12 @@ bool parse_module(const Source *src, Arena *arena, Diags *diags, Module *out, Mo
             p->panicking = false;
             break;
         default:
+            if ((t->kind == TOK_STRING || t->kind == TOK_RAW_STRING) && p->pos + 1 < p->count &&
+                (p->toks[p->pos + 1].kind == TOK_NEWLINE || p->toks[p->pos + 1].kind == TOK_EOF)) {
+                advance(p); /* a string on its own line at the top: the file's docstring (or a comment) */
+                advance(p);
+                break;
+            }
             if (!mi->is_root) {
                 error_tok(p, t, "an imported module can only declare things (fn, struct, enum, interface, const); put this code in a function");
                 break;

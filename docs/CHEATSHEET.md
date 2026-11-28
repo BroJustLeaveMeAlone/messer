@@ -21,6 +21,7 @@ compiler: when a feature lands, it lands here too.
 | `messer build file.msr --native --emit-asm` | Also keep the generated assembly (`file.asm`). |
 | `messer build file.msr --explain` | Build, and print what the compiler decided about memory and speed (see §20b). |
 | `messer explain file.msr` | Only the `--explain` report (no C compiler needed). |
+| `messer ide file.msr [--stdin]` | Every name in the file with its kind, type, definition and docs, as JSON (what the VS Code extension uses; `--stdin` reads unsaved text). |
 | `messer check file.msr` | Report errors only; don't compile. Fast. |
 | `messer test dir [filter]` | Run every `.msr` in `dir` against its `# expect` comments (see §19). |
 | `messer test dir --native` | The same with the native backend; programs it can't compile yet are skipped. |
@@ -57,6 +58,12 @@ compiler: when a feature lands, it lands here too.
   that opens a block. A one-line block is allowed: `if x > 0: print(x)`.
 - Lines inside `()`, `[]`, `{}` can continue freely; elsewhere end a line with `\`.
 - `#` starts a comment.
+- Docs: comments right above a declaration (or at the end of its line), or a
+  `"""docstring"""` first in a function's or struct's body (or at the top of
+  a file). Editors show them on hover; a string on its own line does nothing.
+- Editing in VS Code: `powershell -File editors\vscode\package.ps1 -Install`
+  (hover types and docs, errors as you type, go to definition, colors by
+  meaning, Run button; see editors/vscode/README.md).
 
 ```msr
 # hello.msr

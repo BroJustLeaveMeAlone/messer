@@ -1,0 +1,26 @@
+"""A file can start with a docstring too (a string on its own does nothing)."""
+
+# Comments above a declaration document it (editors show them on hover);
+# so does a """docstring""" first in a function's or struct's body.
+
+struct Point:
+    """A spot on the grid."""
+    x: int
+    y: int = 0      # defaults to the first row
+
+    fn moved(dx: int) -> Point:
+        """This point, dx to the right."""
+        return Point(x + dx, y)
+
+fn area(w: int, h: int) -> int:
+    """Width times height.
+
+    Both are whole numbers."""
+    "a string in the middle of a body is fine as well"
+    return w * h
+
+fn main():
+    """Prints a few things."""
+    print(area(3, 4), Point(1).moved(2))
+
+# expect: 12 Point(x=3, y=0)
