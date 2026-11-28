@@ -1670,6 +1670,24 @@ both backends, in debug and release.
 
 ---
 
+## 7c2. Type parameters and the JSON built-ins
+
+- `fn f[T](...)`: the parser keeps `FnDecl.type_params`; `check_signature` marks the
+  function generic (every parameter must have a type). A call `f[int](...)` (an
+  `EX_INDEX` callee) goes to `check_typed_call`, which resolves the types and
+  `instantiate_typed` makes or reuses the copy for them (`FnDecl.tbindings`), checked
+  with `Checker.fbind` set so `T` resolves to its type. `TypeExpr.resolved` (and the
+  expression name `__resolved` carrying a type) lets checker-written code name a type
+  directly, even one the current module can't see.
+- `json.encode` / `json.decode` are Messer code in `lib/json.msr` over four built-ins
+  the checker accepts only in standard-library modules (`jx_intrinsic`):
+  `__json_encode(v)` and `__json_decode[T](j, path)` become calls of json.msr helpers
+  chosen by the type (`of_num(float(v))`, `_dec_list[E](j, path)`, ...; a struct:
+  `object_of({"f": encode(v.f), ...})`); `__json_new[S](j, path)` becomes a constructor
+  call with the fields that have no default; the statement `__json_patch[S](o, j, path)`
+  becomes `if j.has("f"): o.f = try _decode_at[F](...)` for those that do. The rewritten
+  code is then checked like any other, so both backends need nothing new.
+
 ## 7d. Editor support (`ide.c`, `messer ide`)
 
 `messer ide file.msr [--stdin]` loads and checks the program like `check`

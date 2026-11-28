@@ -1324,6 +1324,14 @@ static FnDecl *parse_fn(Parser *p, StructDecl *owner, bool header_only) {
     fn->line = name->line;
     fn->col = name->col;
     fn->owner = owner;
+    if (accept(p, TOK_LBRACKET)) { /* fn decode[T](...): type parameters, given at each call */
+        do {
+            Token *tp = expect(p, TOK_IDENT, "a type parameter name, as in fn first[T](xs: list[T]) -> T");
+            if (!tp) return NULL;
+            vec_push(&fn->type_params, tok_name(tp));
+        } while (accept(p, TOK_COMMA));
+        if (!expect(p, TOK_RBRACKET, "']' after the type parameters")) return NULL;
+    }
 
     if (!expect(p, TOK_LPAREN, "'(' after the function name")) return NULL;
     if (!check(p, TOK_RPAREN)) {

@@ -92,6 +92,7 @@ struct TypeExpr {
     const char *qualifier;  /* TE_NAME: geometry in geometry.Circle, or NULL */
     Vec(TypeExpr *) args;   /* TE_NAME generic arguments */
     TypeExpr *inner;        /* TE_OPTIONAL / TE_RESULT / TE_REF */
+    Type *resolved;         /* made by the checker for code it writes: the type itself, no name to look up */
 };
 
 /* ------------------------------------------------------------------ */
@@ -562,6 +563,8 @@ struct FnDecl {
     bool is_lambda;     /* made by the checker for fn(x) => ... */
     const char *c_name; /* extern: the C function's name */
     const char *doc;    /* """docstring""" first in the body, or NULL */
+    NameList type_params; /* fn decode[T](...): types given at each call, decode[Player](j) */
+    Type **tbindings;     /* an instance of such a function: what its type_params stand for */
     NameList decorators;
 
     /* set by the checker */

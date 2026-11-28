@@ -1,0 +1,67 @@
+# json.encode / json.decode[T]: your own structs to and from JSON.
+import json
+
+struct Item:
+    name: txt
+    qty: int = 1
+
+struct Player:
+    name: txt
+    hp: int = 100
+    speed: float = 1.5
+    alive: bool = true
+    items: list[Item] = []
+    tags: dict[txt, txt] = {}
+    best: int? = none
+
+struct Tree:
+    value: int
+    kids: list[Tree] = []
+
+fn main():
+    var p = Player("Dana", hp=80, items=[Item("sword"), Item("potion", qty=3)])
+    p.tags["class"] = "rogue"
+    text = json.to_text(p)
+    print(text)
+    back = json.decode_text[Player](text) except e:
+        print(e)
+        return
+    print(back == p, back.items[1].qty, back.tags["class"], back.best)
+
+    print(json.dump(json.encode([1, 2, 3])), json.dump(json.encode({"a": 1.5})), json.dump(json.encode("hi")), json.dump(json.encode(p.best)))
+    small = json.decode_text[Player](r"""{"name": "Lior"}""") except e:
+        print(e)
+        return
+    print(small)
+
+    t = Tree(1, [Tree(2), Tree(3, [Tree(4)])])
+    tt = json.to_text(t)
+    print(tt, (json.decode_text[Tree](tt) except: Tree(0)) == t)
+
+    print(json.decode_text[list[int]]("[1, 2, 3]") except e: [0], json.decode_text[dict[txt, list[float]]](r"""{"x": [1, 2.5]}""") except e: {"err": [0.0]})
+
+    for bad in [r"""{"hp": 3}""", r"""{"name": "A", "hp": "lots"}""", r"""{"name": "A", "items": [{"name": "x"}, {"qty": 2}]}""", r"""{"name": "A", "hp": 1.5}""", "[1]", r"""{"name": "A", "items": {"name": "x"}}"""]:
+        r = json.decode_text[Player](bad) except e:
+            print(e)
+            continue
+        print("decoded:", r)
+    print(json.decode_text[list[int]]("[1, \"two\"]") except e: [-1])
+    nums = json.decode_text[list[int]]("[1, \"two\"]") except e:
+        print(e)
+        return
+    print(nums)
+
+# expect: {"name":"Dana","hp":80,"speed":1.5,"alive":true,"items":[{"name":"sword","qty":1},{"name":"potion","qty":3}],"tags":{"class":"rogue"},"best":null}
+# expect: true 3 rogue none
+# expect: [1,2,3] {"a":1.5} "hi" null
+# expect: Player(name="Lior", hp=100, speed=1.5, alive=true, items=[], tags={}, best=none)
+# expect: {"value":1,"kids":[{"value":2,"kids":[]},{"value":3,"kids":[{"value":4,"kids":[]}]}]} true
+# expect: [1, 2, 3] {"x": [1.0, 2.5]}
+# expect: json: missing the field 'name'
+# expect: json: at hp: expected a whole number, got a string
+# expect: json: at items[1]: missing the field 'name'
+# expect: json: at hp: expected a whole number, got a number
+# expect: json: expected an object, got an array
+# expect: json: at items: expected an array, got an object
+# expect: [-1]
+# expect: json: at [1]: expected a whole number, got a string

@@ -1,0 +1,23 @@
+# Functions with type parameters: fn f[T](...), called f[int](...).
+fn empty_list[T]() -> list[T]:
+    var out: list[T] = []
+    return out
+
+fn first_or[T](xs: list[T], d: T) -> T:
+    if len(xs) == 0:
+        return d
+    return xs[0]
+
+fn pair_of[A, B](a: A, b: B) -> (A, B):
+    return (a, b)
+
+fn wrap[T](x: T) -> list[list[T]]:
+    return [empty_list[T](), [x]]
+
+fn main():
+    xs = empty_list[int]()
+    print(xs, len(empty_list[txt]()), first_or[int]([], 7), first_or[txt](["a", "b"], "z"))
+    print(pair_of[int, txt](1, "one"), wrap[float](2.5))
+
+# expect: [] 0 7 a
+# expect: (1, "one") [[], [2.5]]

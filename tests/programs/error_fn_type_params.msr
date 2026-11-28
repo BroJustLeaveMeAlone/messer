@@ -1,0 +1,18 @@
+# Type parameters must be given, with the right count; methods can't have them.
+
+fn make[T]() -> list[T]:
+    var out: list[T] = []
+    return out
+
+fn plain(x: int) -> int:
+    return x
+
+fn main():
+    a = make()
+    b = make[int, txt]()
+    c = plain[int](1)
+    print(a, b, c)
+
+# expect-error: make needs its type in brackets: make[T](...)
+# expect-error: make takes 1 type in brackets, got 2
+# expect-error: plain() doesn't take types in brackets

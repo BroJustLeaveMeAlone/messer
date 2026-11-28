@@ -513,6 +513,7 @@ typedef struct {
     bool boxed_store;         /* the next mutability() is for p.f = v, which may replace a boxed field */
     const char *n_self, *n_step, *n_main;
     StructDecl *tbind;        /* an instance of a generic struct being checked: its type parameters' types */
+    FnDecl *fbind;            /* an instance of fn f[T](...) being checked: what T stands for */
     Vec(StructDecl *) insts;  /* instances of generic structs made so far (Heap[int]) */
     int phase;                /* the checker pass running (2 signatures .. 5 bodies) */
     Type *call_expected;      /* the type expected of the call check_call is looking at (Box() from Box[int]) */
@@ -856,6 +857,10 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
     case TE_NAME:
         break;
     }
+    if (te->resolved) return te->resolved;
+    if (c->fbind && !te->qualifier && !te->args.len) /* T inside decode[Player]: Player */
+        for (int i = 0; i < c->fbind->generic_of->type_params.len; i++)
+            if (c->fbind->generic_of->type_params.items[i] == te->name) return c->fbind->tbindings[i];
     if (c->tbind && !te->qualifier && !te->args.len) /* T inside Heap[int]: int */
         for (int i = 0; i < c->tbind->generic_of->type_params.len; i++)
             if (c->tbind->generic_of->type_params.items[i] == te->name) return c->tbind->bindings[i];
@@ -2377,8 +2382,338 @@ static FnDecl *instantiate(Checker *c, FnDecl *g, Type **types, Expr *site) {
     return inst;
 }
 
-/* fn add(a, b): the argument types decide which copy of add is used. */
-static Type *check_generic_call(Checker *c, Expr *e, FnDecl *g) {
+static Expr *mk_name(Checker *c, const char *name, int line, int col);
+static Expr *mk_binary(Checker *c, TokenKind op, Expr *l, Expr *r, int line, int col);
+static TypeExpr *expr_to_type(Checker *c, Expr *e);
+static Type *check_constructor(Checker *c, Expr *e, StructDecl *s);
+static void check_stmt(Checker *c, Stmt *s);
+
+/* ---- JSON from and to any type (lib/json.msr) ----
+   json.msr's encode / decode are written in Messer over four built-ins that
+   only the standard library may call. Each turns a type into ordinary code
+   that the checker then checks as if it had been written out:
+     __json_encode(v)          of_num(float(v)), of_txt(v), _enc_list(v), ...;
+                               a struct: object_of({"f": encode(v.f), ...})
+     __json_decode[T](j, path) _dec_int(j, path), _dec_list[E](j, path), ...
+     __json_new[S](j, path)    S(f = try _decode_at[F](try _need(j, path, "f"), path + ".f"), ...)
+                               for the fields without a default
+     __json_patch[S](o, j, p)  if j.has("f"): o.f = try _decode_at[F](j.get("f"), p + ".f")
+                               for the fields with one (a statement) */
+static Expr *jx_new(Checker *c, ExprKind k, int line, int col) {
+    Expr *e = arena_new(c->arena, Expr);
+    e->kind = k;
+    e->line = line;
+    e->col = col;
+    return e;
+}
+static Expr *jx_str(Checker *c, const char *s, int line, int col) {
+    Expr *e = jx_new(c, EX_STRING, line, col);
+    e->as.str.bytes = s;
+    e->as.str.len = (int)strlen(s);
+    return e;
+}
+static void jx_arg(Checker *c, Expr *call, const char *name, Expr *v) {
+    Arg a = {0};
+    a.name = name ? intern_cstr(name) : NULL;
+    a.value = v;
+    a.line = v->line;
+    a.col = v->col;
+    (void)c;
+    vec_push(&call->as.call.args, a);
+}
+static Expr *jx_call(Checker *c, Expr *callee, int line, int col) {
+    Expr *e = jx_new(c, EX_CALL, line, col);
+    e->as.call.callee = callee;
+    return e;
+}
+static Expr *jx_fn(Checker *c, const char *name, int line, int col) { return jx_call(c, mk_name(c, intern_cstr(name), line, col), line, col); }
+/* name[T]( : the type given as itself, not by a name the module might not know */
+static Expr *jx_tfn(Checker *c, const char *name, Type *t, int line, int col) {
+    Expr *ix = jx_new(c, EX_INDEX, line, col);
+    ix->as.index.object = mk_name(c, intern_cstr(name), line, col);
+    Expr *ty = mk_name(c, intern_cstr("__resolved"), line, col);
+    ty->type = t;
+    ix->as.index.index = ty;
+    return jx_call(c, ix, line, col);
+}
+static Expr *jx_field(Checker *c, Expr *o, const char *name) {
+    Expr *e = jx_new(c, EX_FIELD, o->line, o->col);
+    e->as.field.object = o;
+    e->as.field.name = intern_cstr(name);
+    return e;
+}
+static Expr *jx_method(Checker *c, Expr *o, const char *name) { return jx_call(c, jx_field(c, o, name), o->line, o->col); }
+static Expr *jx_try(Checker *c, Expr *x) {
+    Expr *e = jx_new(c, EX_TRY, x->line, x->col);
+    e->as.try_.operand = x;
+    return e;
+}
+static bool jx_is_json(const Type *t) {
+    return t && t->kind == TY_STRUCT && t->decl && t->decl->name == intern_cstr("Json") && t->decl->mod && t->decl->mod->is_std;
+}
+/* the plain name an intrinsic's argument must be (json.msr passes its parameters) */
+static const char *jx_param(Checker *c, Expr *call, int i) {
+    if (i >= call->as.call.args.len || call->as.call.args.items[i].value->kind != EX_NAME) {
+        err(c, call->line, call->col, "this built-in takes plain names");
+        return NULL;
+    }
+    return call->as.call.args.items[i].value->as.name.name;
+}
+static Type *jx_type_arg(Checker *c, Expr *callee) {
+    TypeExpr *te = expr_to_type(c, callee->as.index.index);
+    return te ? resolve_value_type(c, te) : &type_error;
+}
+
+static Type *check_json_encode(Checker *c, Expr *e) {
+    const char *v = jx_param(c, e, 0);
+    if (!v) return &type_error;
+    Type *t = check_expr(c, e->as.call.args.items[0].value, NULL);
+    if (is_error(t)) return &type_error;
+    int line = e->line, col = e->col;
+    Expr *r = NULL;
+    if (t->kind == TY_INT || t->kind == TY_FLOAT) {
+        r = jx_fn(c, "of_num", line, col);
+        Expr *f = jx_fn(c, "float", line, col);
+        jx_arg(c, f, NULL, mk_name(c, v, line, col));
+        jx_arg(c, r, NULL, f);
+    } else if (t->kind == TY_BOOL || t->kind == TY_TXT) {
+        r = jx_fn(c, t->kind == TY_BOOL ? "of_bool" : "of_txt", line, col);
+        jx_arg(c, r, NULL, mk_name(c, v, line, col));
+    } else if (jx_is_json(t)) {
+        r = mk_name(c, v, line, col);
+    } else if (t->kind == TY_LIST || t->kind == TY_OPTIONAL || (t->kind == TY_DICT && t->key && (t->key->kind == TY_TXT || t->key->kind == TY_INT))) {
+        r = jx_fn(c, t->kind == TY_LIST ? "_enc_list" : t->kind == TY_OPTIONAL ? "_enc_opt" : "_enc_dict", line, col);
+        jx_arg(c, r, NULL, mk_name(c, v, line, col));
+    } else if (t->kind == TY_STRUCT && t->decl) {
+        StructDecl *s = t->decl;
+        if (!s->fields.len) {
+            r = jx_fn(c, "object", line, col);
+        } else {
+            Expr *d = jx_new(c, EX_DICT, line, col);
+            for (int i = 0; i < s->fields.len; i++) {
+                vec_push(&d->as.dict.keys, jx_str(c, s->fields.items[i].name, line, col));
+                Expr *enc = jx_fn(c, "encode", line, col);
+                jx_arg(c, enc, NULL, jx_field(c, mk_name(c, v, line, col), s->fields.items[i].name));
+                vec_push(&d->as.dict.values, enc);
+            }
+            r = jx_fn(c, "object_of", line, col);
+            jx_arg(c, r, NULL, d);
+        }
+    } else {
+        err(c, line, col, "json.encode can't turn %s into JSON (numbers, bool, txt, lists, dicts with txt or int keys, optionals and structs of these can)", t->name);
+        return &type_error;
+    }
+    *e = *r;
+    return check_expr(c, e, NULL);
+}
+
+static Type *check_json_decode(Checker *c, Expr *e) {
+    Type *t = jx_type_arg(c, e->as.call.callee);
+    const char *j = jx_param(c, e, 0), *path = jx_param(c, e, 1);
+    if (is_error(t) || !j || !path) return &type_error;
+    int line = e->line, col = e->col;
+    Expr *r = NULL;
+    if (t->kind == TY_INT && t->bits == 64 && t->is_signed) r = jx_fn(c, "_dec_int", line, col);
+    else if (t->kind == TY_FLOAT && t->bits == 64) r = jx_fn(c, "_dec_num", line, col);
+    else if (t->kind == TY_BOOL) r = jx_fn(c, "_dec_bool", line, col);
+    else if (t->kind == TY_TXT) r = jx_fn(c, "_dec_txt", line, col);
+    else if (jx_is_json(t)) r = jx_fn(c, "_dec_json", line, col);
+    else if (t->kind == TY_LIST) r = jx_tfn(c, "_dec_list", t->elem, line, col);
+    else if (t->kind == TY_OPTIONAL) r = jx_tfn(c, "_dec_opt", t->elem, line, col);
+    else if (t->kind == TY_DICT && t->key && t->key->kind == TY_TXT) r = jx_tfn(c, "_dec_dict", t->elem, line, col);
+    else if (t->kind == TY_STRUCT && t->decl) r = jx_tfn(c, "_dec_struct", t, line, col);
+    else {
+        err(c, line, col, "json.decode can't make %s from JSON (int, float, bool, txt, lists, dicts with txt keys, optionals and structs of these can)", t->name);
+        return &type_error;
+    }
+    jx_arg(c, r, NULL, mk_name(c, j, line, col));
+    jx_arg(c, r, NULL, mk_name(c, path, line, col));
+    *e = *r;
+    return check_expr(c, e, NULL);
+}
+
+/* S(...) with the fields that have no default, read from j */
+static Type *check_json_new(Checker *c, Expr *e) {
+    Type *t = jx_type_arg(c, e->as.call.callee);
+    const char *j = jx_param(c, e, 0), *path = jx_param(c, e, 1);
+    if (is_error(t) || !j || !path) return &type_error;
+    if (t->kind != TY_STRUCT || !t->decl) return &type_error;
+    StructDecl *s = t->decl;
+    int line = e->line, col = e->col;
+    Expr *callee = mk_name(c, intern_cstr("__resolved"), line, col);
+    callee->type = &type_void;
+    e->as.call.callee = callee;
+    memset(&e->as.call.args, 0, sizeof e->as.call.args);
+    for (int i = 0; i < s->fields.len; i++) {
+        Field *fd = &s->fields.items[i];
+        StructDecl *g = s->generic_of ? s->generic_of : s;
+        if (i < g->fields.len && g->fields.items[i].default_value) continue;
+        Expr *need = jx_fn(c, "_need", line, col);
+        jx_arg(c, need, NULL, mk_name(c, j, line, col));
+        jx_arg(c, need, NULL, mk_name(c, path, line, col));
+        jx_arg(c, need, NULL, jx_str(c, fd->name, line, col));
+        Expr *dec = jx_tfn(c, "_decode_at", fd->type, line, col);
+        jx_arg(c, dec, NULL, jx_try(c, need));
+        jx_arg(c, dec, NULL, mk_binary(c, TOK_PLUS, mk_name(c, path, line, col), jx_str(c, arena_printf(c->arena, ".%s", fd->name), line, col), line, col));
+        jx_arg(c, e, fd->name, jx_try(c, dec));
+    }
+    return check_constructor(c, e, s);
+}
+
+/* the statement __json_patch[S](out, j, path): fields with a default, set when j has them */
+static bool check_json_patch(Checker *c, Stmt *st) {
+    Expr *e = st->as.expr.expr;
+    Type *t = jx_type_arg(c, e->as.call.callee);
+    const char *o = jx_param(c, e, 0), *j = jx_param(c, e, 1), *path = jx_param(c, e, 2);
+    if (is_error(t) || !o || !j || !path || t->kind != TY_STRUCT || !t->decl) return false;
+    StructDecl *s = t->decl, *g = s->generic_of ? s->generic_of : s;
+    int line = st->line, col = st->col;
+    Block body = {0};
+    for (int i = 0; i < s->fields.len && i < g->fields.len; i++) {
+        if (!g->fields.items[i].default_value) continue;
+        Field *fd = &s->fields.items[i];
+        Expr *has = jx_method(c, mk_name(c, j, line, col), "has");
+        jx_arg(c, has, NULL, jx_str(c, fd->name, line, col));
+        Expr *get = jx_method(c, mk_name(c, j, line, col), "get");
+        jx_arg(c, get, NULL, jx_str(c, fd->name, line, col));
+        Expr *dec = jx_tfn(c, "_decode_at", fd->type, line, col);
+        jx_arg(c, dec, NULL, get);
+        jx_arg(c, dec, NULL, mk_binary(c, TOK_PLUS, mk_name(c, path, line, col), jx_str(c, arena_printf(c->arena, ".%s", fd->name), line, col), line, col));
+        Stmt *set = arena_new(c->arena, Stmt);
+        set->kind = ST_ASSIGN;
+        set->line = line;
+        set->col = col;
+        set->as.assign.target = jx_field(c, mk_name(c, o, line, col), fd->name);
+        set->as.assign.op = TOK_EQ;
+        set->as.assign.value = jx_try(c, dec);
+        Stmt *iff = arena_new(c->arena, Stmt);
+        iff->kind = ST_IF;
+        iff->line = line;
+        iff->col = col;
+        vec_push(&iff->as.if_.conds, has);
+        Block b = {0};
+        vec_push(&b, set);
+        vec_push(&iff->as.if_.blocks, b);
+        vec_push(&body, iff);
+    }
+    if (!body.len) {
+        st->kind = ST_PASS;
+        return true;
+    }
+    Expr *yes = jx_new(c, EX_BOOL, line, col);
+    yes->as.bool_lit = true;
+    memset(&st->as, 0, sizeof st->as);
+    st->kind = ST_IF;
+    vec_push(&st->as.if_.conds, yes);
+    vec_push(&st->as.if_.blocks, body);
+    return true;
+}
+
+static bool jx_intrinsic(Checker *c, Expr *callee, const char *name) {
+    if (!c->cur_mod || !c->cur_mod->is_std) return false;
+    Expr *n = callee->kind == EX_INDEX ? callee->as.index.object : callee;
+    return n->kind == EX_NAME && n->as.name.name == intern_cstr(name);
+}
+
+static TypeExpr *expr_to_type(Checker *c, Expr *e);
+/* Make (or reuse) the copy of fn g[T...](...) for these types. */
+static FnDecl *instantiate_typed(Checker *c, FnDecl *g, Type **targs, Expr *site) {
+    int nt = g->type_params.len;
+    for (int i = 0; i < g->instances.len; i++) {
+        FnDecl *in = g->instances.items[i];
+        bool same = true;
+        for (int k = 0; k < nt && same; k++) same = in->tbindings[k] == targs[k];
+        if (same) return in;
+    }
+    FnDecl *inst = arena_new(c->arena, FnDecl);
+    *inst = *g;
+    inst->is_generic = false;
+    inst->generic_of = g;
+    memset(&inst->instances, 0, sizeof inst->instances);
+    memset(&inst->self_calls, 0, sizeof inst->self_calls);
+    inst->local_count = 0;
+    inst->instance_id = g->instances.len + 1;
+    inst->tbindings = arena_alloc(c->arena, sizeof(Type *) * (size_t)(nt + 1));
+    memcpy(inst->tbindings, targs, sizeof(Type *) * (size_t)nt);
+    inst->body = clone_block(c->arena, &g->body);
+    Param *params = arena_alloc(c->arena, sizeof(Param) * (size_t)(g->params.len + 1));
+    memcpy(params, g->params.items, sizeof(Param) * (size_t)g->params.len);
+    inst->params.items = params;
+    inst->params.cap = inst->params.len = g->params.len;
+    ModuleInfo *mod = c->cur_mod;
+    FnDecl *fb = c->fbind;
+    StructDecl *tb = c->tbind;
+    enter_module(c, g->mod);
+    c->fbind = inst;
+    c->tbind = NULL;
+    for (int k = 0; k < g->params.len; k++) {
+        Param *p = &inst->params.items[k];
+        Local *l = arena_new(c->arena, Local);
+        l->name = p->name;
+        l->line = p->line;
+        l->col = p->col;
+        l->type = p->type_expr ? resolve_value_type(c, p->type_expr) : &type_error;
+        l->is_var = p->is_var;
+        l->is_param = true;
+        l->by_ref = p->is_var || l->type->kind == TY_STRUCT;
+        l->id = inst->local_count++;
+        p->local = l;
+    }
+    inst->infer_ret = g->ret_expr == NULL;
+    inst->ret = g->ret_expr ? resolve_type(c, g->ret_expr) : NULL;
+    vec_push(&g->instances, inst);
+    vec_push(&c->mod->instances, inst);
+    int errors = c->diags->errors;
+    check_instance_body(c, inst);
+    c->fbind = fb;
+    c->tbind = tb;
+    enter_module(c, mod);
+    if (!inst->ret) inst->ret = &type_void;
+    if (c->diags->errors > errors) {
+        StrBuf sb = {0};
+        for (int k = 0; k < nt; k++) sb_printf(&sb, "%s%s", k ? ", " : "", targs[k]->name);
+        diag_note(c->diags, site->line, site->col, "while using %s[%s] here", g->name, sb_cstr(&sb));
+        sb_free(&sb);
+    }
+    return inst;
+}
+
+/* f[int, txt](args): a function with type parameters, its types written out. */
+static Type *check_typed_call(Checker *c, Expr *e, FnDecl *g) {
+    Expr *ix = e->as.call.callee->as.index.index;
+    int n = ix->kind == EX_LIST ? ix->as.list.items.len : 1;
+    if (n != g->type_params.len) {
+        err(c, ix->line, ix->col, "%s takes %d type%s in brackets, got %d", g->name, g->type_params.len, g->type_params.len == 1 ? "" : "s", n);
+        return &type_error;
+    }
+    Type **targs = arena_alloc(c->arena, sizeof(Type *) * (size_t)(n + 1));
+    for (int i = 0; i < n; i++) {
+        Expr *a = ix->kind == EX_LIST ? ix->as.list.items.items[i] : ix;
+        TypeExpr *te = expr_to_type(c, a);
+        if (!te) {
+            err(c, a->line, a->col, "expected a type here, as in %s[int](...)", g->name);
+            return &type_error;
+        }
+        targs[i] = resolve_value_type(c, te);
+        if (is_error(targs[i])) return &type_error;
+    }
+    e->as.call.callee->type = &type_void;
+    FnDecl *inst = instantiate_typed(c, g, targs, e);
+    e->as.call.kind = CALL_FN;
+    e->as.call.fn = inst;
+    check_fn_args(c, e, inst, arena_printf(c->arena, "%s()", g->name), false);
+    return inst->ret ? inst->ret : &type_error;
+}
+
+/* fn add(a, b): the argument types decide which copy of add is used. */static Type *check_generic_call(Checker *c, Expr *e, FnDecl *g) {
+    if (g->type_params.len) {
+        StrBuf sb = {0};
+        for (int i = 0; i < g->type_params.len; i++) sb_printf(&sb, "%s%s", i ? ", " : "", g->type_params.items[i]);
+        err(c, e->line, e->col, "%s needs its type%s in brackets: %s[%s](...)", g->name, g->type_params.len > 1 ? "s" : "", g->name, sb_cstr(&sb));
+        sb_free(&sb);
+        for (int i = 0; i < e->as.call.args.len; i++) check_expr(c, e->as.call.args.items[i].value, NULL);
+        return &type_error;
+    }
     int n = e->as.call.args.len;
     if (n != g->params.len) {
         err(c, e->line, e->col, "%s() takes %d argument%s, got %d", g->name, g->params.len, g->params.len == 1 ? "" : "s", n);
@@ -2516,6 +2851,9 @@ static Type *check_call(Checker *c, Expr *e) {
         return chan_of(elem);
     }
     qualify(c, callee); /* geometry.area(...) */
+    if (callee->kind == EX_NAME && jx_intrinsic(c, callee, "__json_encode")) return check_json_encode(c, e);
+    if (callee->kind == EX_INDEX && jx_intrinsic(c, callee, "__json_decode")) return check_json_decode(c, e);
+    if (callee->kind == EX_INDEX && jx_intrinsic(c, callee, "__json_new")) return check_json_new(c, e);
 
     if (callee->kind == EX_NAME) {
         Resolved r = resolve_ref(c, callee);
@@ -2731,8 +3069,25 @@ static Type *check_call(Checker *c, Expr *e) {
         return &type_error;
     }
 
-    if (callee->kind == EX_INDEX) { /* Heap[int](...), geometry.Box[float](...) */
+    if (callee->kind == EX_INDEX) { /* decode[Player](j), json.decode[Player](j) */
         Expr *o = callee->as.index.object;
+        FnDecl *tf = NULL;
+        if (o->kind == EX_NAME && !find_local(c, o->as.name.name)) {
+            Resolved fr = resolve_ref(c, o);
+            if (fr.ref == REF_FN) tf = fr.fn;
+        } else if (o->kind == EX_FIELD && o->as.field.object->kind == EX_NAME && !find_local(c, o->as.field.object->as.name.name) &&
+                   resolve_ref(c, o->as.field.object).ref == REF_MODULE) {
+            Resolved q = resolve_ref(c, o->as.field.object);
+            Resolved fr = lookup_member(c, q.module, o->as.field.name, o->line, o->col);
+            if (fr.ref == REF_FN) tf = fr.fn;
+        }
+        if (tf && tf->type_params.len) return check_typed_call(c, e, tf);
+        if (tf) {
+            err(c, callee->line, callee->col, "%s() doesn't take types in brackets", tf->name);
+            return &type_error;
+        }
+    }
+    if (callee->kind == EX_INDEX) { /* Heap[int](...), geometry.Box[float](...) */        Expr *o = callee->as.index.object;
         StructDecl *gs = NULL;
         if (o->kind == EX_NAME && !find_local(c, o->as.name.name)) {
             Resolved gr = resolve_ref(c, o);
@@ -4617,6 +4972,10 @@ static void check_stmt(Checker *c, Stmt *s) {
             check_except_value(c, s, e, NULL, false);
             break;
         }
+        if (e->kind == EX_CALL && e->as.call.callee->kind == EX_INDEX && jx_intrinsic(c, e->as.call.callee, "__json_patch")) {
+            if (check_json_patch(c, s)) check_stmt(c, s);
+            break;
+        }
         if (e->kind == EX_STRING) { /* a docstring (or text used as a comment), as in Python: nothing to run */
             s->kind = ST_PASS;
             break;
@@ -5556,6 +5915,15 @@ static void check_defaults(Checker *c, FnDecl *fn) {
 
 static void check_signature(Checker *c, FnDecl *fn) {
     enter_module(c, fn->mod);
+    if (fn->type_params.len) { /* fn f[T](...): checked per use, with T known */
+        if (fn->owner) err(c, fn->line, fn->col, "methods can't have type parameters (the struct can: struct Box[T]:)");
+        if (fn->is_extern) err(c, fn->line, fn->col, "extern functions can't have type parameters");
+        for (int i = 0; i < fn->params.len; i++)
+            if (!fn->params.items[i].type_expr)
+                err(c, fn->params.items[i].line, fn->params.items[i].col, "parameter '%s' needs a type in a function with type parameters", fn->params.items[i].name);
+        fn->is_generic = true;
+        return;
+    }
     bool untyped = false;
     for (int i = 0; i < fn->params.len; i++) untyped |= fn->params.items[i].type_expr == NULL;
     if (fn->is_extern) { /* C functions: numbers, bools and txt cross the boundary */
@@ -6288,6 +6656,7 @@ static TypeExpr *expr_to_type(Checker *c, Expr *e) {
     case EX_NAME:
         t->kind = TE_NAME;
         t->name = e->as.name.name;
+        if (t->name == intern_cstr("__resolved")) t->resolved = e->type; /* a type the checker already knows */
         return t;
     case EX_FIELD: /* geometry.Box */
         if (e->as.field.object->kind != EX_NAME) return NULL;

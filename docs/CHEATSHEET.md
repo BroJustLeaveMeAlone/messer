@@ -352,6 +352,11 @@ fn fact(n) -> int:       # recursive generics need a return type
 - A generic function's body is checked for each use; errors point at the body and
   add `while using add(int, txt) here` at the call.
 - Methods and interface methods still need parameter types.
+- **Type parameters:** when the type can't come from the arguments (it is only in
+  the result, or you want to say it), write it: `fn empty[T]() -> list[T]`, called
+  `empty[int]()`; several: `fn pair[A, B](a: A, b: B) -> (A, B)`, `pair[int, txt](1, "x")`.
+  Every parameter of such a function needs a type, and each set of types gets its
+  own copy. `json.decode[Player](j)` is one.
 - A `var` argument can't appear twice in the same call (`f(x, x)` is an error).
 - A function with a return type must return on every path.
 
@@ -1182,6 +1187,8 @@ that come from users with `regex.check(p)` first. Compiled patterns are cached
 | `null()`, `of_bool(b)`, `of_num(x)`, `of_int(n)`, `of_txt(s)`, `array(items)`, `object()`, `object_of(dict)`, `of_txts(xs)`, `of_ints(xs)`, `of_nums(xs)` | making values |
 | `v.set(key, x)`, `v.append(x)`, `v.remove(key)` | changing a `var` value |
 | `quote(s)` | `s` as a JSON string, quotes and escapes included |
+| `encode(v)`, `to_text(v)` | any value as `Json` / as JSON text: numbers, bool, txt, lists, dicts (txt or int keys), optionals (`none`: null) and **your structs** (objects, field by field) |
+| `decode[T](j)`, `decode_text[T](s)`, `read_as[T](path)` | `T!` made from JSON: `decode_text[Player](s)`. Fields with a default may be missing; errors say where: `json: at items[1]: missing the field 'name'` |
 
 ```msr
 import fs
@@ -1197,6 +1204,17 @@ out.set("scores", json.of_ints([3, 5]))
 fs.write("out.json", json.pretty(out)) except e: print(e)
 ```
 
+```msr
+struct Player:
+    name: txt
+    hp: int = 100
+    items: list[txt] = []
+
+text = json.to_text(Player("Dana", items=["sword"]))   # {"name":"Dana","hp":100,"items":["sword"]}
+p = json.decode_text[Player](text) except e:
+    print(e)
+    return
+```n
 Numbers are floats (as in JavaScript): whole ones print without `.0`, and
 `int_or` is exact up to 2^53. Parsing reads the text in place (strings without
 escapes share it), so it is faster than Python's `json` (written in C) and uses

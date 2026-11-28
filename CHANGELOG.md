@@ -5,6 +5,11 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Functions with type parameters: `fn empty[T]() -> list[T]`, called `empty[int]()`.
+- `json.encode(v)` / `json.to_text(v)` and `json.decode[T](j)` / `decode_text[T](s)` /
+  `read_as[T](path)`: your structs (nested, recursive, with lists, dicts, optionals and
+  defaults) to and from JSON, with errors that say where (`at items[1]: missing the
+  field 'name'`).
 - Standard library: `regex`, on a linear-time engine (a Pike VM in the runtime):
   search, full/starts, find_all, matches, replace with `\1`/`\g<name>`, replace_fn,
   split, named groups, flags; no pattern can make a search hang (no backreferences

@@ -267,6 +267,114 @@ fn _write(var out: txt, v: Json, indent: int, depth: int):
         _newline(out, indent, depth)
         out += "}"
 
+# ---- your own types to and from JSON ----
+# encode(value) turns numbers, bool, txt, lists, dicts (txt or int keys),
+# optionals (none: null) and structs (objects, field by field) into Json;
+# decode[T](j) does the reverse and says where the data didn't fit:
+#   json: at players[2].hp: expected a whole number, got txt
+# Fields with a default may be missing; any others must be there.
+
+fn encode(v) -> Json:
+    return __json_encode(v)
+
+# the value as JSON text (compact)
+fn to_text(v) -> txt:
+    return dump(encode(v))
+
+# a T made from JSON
+fn decode[T](j: Json) -> T!:
+    return try _decode_at[T](j, "")
+
+# a T made from JSON text
+fn decode_text[T](s: txt) -> T!:
+    return try _decode_at[T](try parse(s), "")
+
+# a T read from a JSON file
+fn read_as[T](path: txt) -> T!:
+    return try _decode_at[T](try read(path), "")
+
+fn _enc_list(xs) -> Json:
+    return array([encode(x) for x in xs])
+
+fn _enc_dict(d) -> Json:
+    return object_of({txt(k): encode(x) for k, x in d.items()})
+
+fn _enc_opt(v) -> Json:
+    if v == none:
+        return null()
+    return encode(v)
+
+fn _decode_at[T](j: Json, path: txt) -> T!:
+    return try __json_decode[T](j, path)
+
+fn _dec_list[E](j: Json, path: txt) -> list[E]!:
+    if j.kind != ARR:
+        raise _wrong(j, path, "an array")
+    var out: list[E] = []
+    for i, x in enumerate(j.items):
+        out.append(try _decode_at[E](x, "{path}[{i}]"))
+    return out
+
+fn _dec_dict[V](j: Json, path: txt) -> dict[txt, V]!:
+    if j.kind != OBJ:
+        raise _wrong(j, path, "an object")
+    var out: dict[txt, V] = {}
+    for k, x in j.fields.items():
+        out[k] = try _decode_at[V](x, path + "." + k)
+    return out
+
+fn _dec_opt[E](j: Json, path: txt) -> E?!:
+    if j.kind == NULL:
+        return none
+    return try _decode_at[E](j, path)
+
+fn _dec_struct[S](j: Json, path: txt) -> S!:
+    if j.kind != OBJ:
+        raise _wrong(j, path, "an object")
+    var out = __json_new[S](j, path)
+    __json_patch[S](out, j, path)
+    return out
+
+fn _need(j: Json, path: txt, key: txt) -> Json!:
+    if not j.has(key):
+        raise "json: {_where(path)}missing the field '{key}'"
+    return j.get(key)
+
+fn _dec_int(j: Json, path: txt) -> int!:
+    if j.kind != NUM or j.n != float(int(j.n)) or j.n < -9.0e18 or j.n > 9.0e18:
+        raise _wrong(j, path, "a whole number")
+    return int(j.n)
+
+fn _dec_num(j: Json, path: txt) -> float!:
+    if j.kind != NUM:
+        raise _wrong(j, path, "a number")
+    return j.n
+
+fn _dec_bool(j: Json, path: txt) -> bool!:
+    if j.kind != BOOL:
+        raise _wrong(j, path, "true or false")
+    return j.b
+
+fn _dec_txt(j: Json, path: txt) -> txt!:
+    if j.kind != STR:
+        raise _wrong(j, path, "a string")
+    return j.s
+
+fn _dec_json(j: Json, path: txt) -> Json!:
+    return j
+
+fn _where(path: txt) -> txt:
+    if path == "":
+        return ""
+    return "at {path[1..] if path.starts_with(".") else path}: "
+
+fn _kind_name(j: Json) -> txt:
+    names = ["null", "true/false", "a number", "a string", "an array", "an object"]
+    return names[j.kind]
+
+fn _wrong(j: Json, path: txt, want: txt) -> txt:
+    got = _kind_name(j)
+    return "json: {_where(path)}expected {want}, got {got}"
 # ---- reading ----
 # The text is read in place: small runtime helpers do the byte loops
 # (spaces, a string's end, a number's shape, escapes), and strings without
