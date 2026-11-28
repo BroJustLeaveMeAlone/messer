@@ -623,6 +623,10 @@ static Resolved resolve_global(Checker *c, const char *name) {
         ImportDecl *im = &mi->imports.items[i];
         if (!im->target) continue;
         if (im->is_from) {
+            if (im->star && !is_private(name)) {
+                r = lookup_decl(c, im->target, name);
+                if (r.ref != REF_NONE) return r;
+            }
             for (int k = 0; k < im->names.len; k++)
                 if (im->locals.items[k] == name && !is_private(im->names.items[k])) {
                     r = lookup_decl(c, im->target, im->names.items[k]);
@@ -944,6 +948,8 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
         for (int i = 0; mi && i < mi->imports.len; i++) { /* from geometry import Circle */
             ImportDecl *im = &mi->imports.items[i];
             if (!im->is_from || !im->target) continue;
+            if (im->star && !is_private(te->name) && (t = lookup_type(c, im->target, te->name)))
+                return generic_use(c, te, t);
             for (int k = 0; k < im->names.len; k++)
                 if (im->locals.items[k] == te->name && !is_private(im->names.items[k]) &&
                     (t = lookup_type(c, im->target, im->names.items[k])))

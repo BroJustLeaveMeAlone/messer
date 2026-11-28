@@ -903,6 +903,8 @@ x: geometry.Circle = c
 - `import name` loads `name.msr` from the importing file's folder.
 - `from name import a, b as c` picks names (functions, structs, enums,
   constants, interfaces), renaming any of them with `as`.
+- `from name import *` brings in every public name (not the `_private` ones);
+  a name defined in your own file wins over an imported one.
 - Imported modules may only declare things (no top-level code).
 - Each module has its own names: two modules can both define `area`.
 - Import cycles and missing modules are reported clearly.

@@ -223,6 +223,7 @@ and use it:
 import shapes                                  # shapes.circle_area(...)
 from shapes import circle_area, PI             # or pick names
 from shapes import circle_area as area         # and rename them
+from shapes import *                           # or take every public name
 
 print(shapes.circle_area(1.0), circle_area(2.0), area(3.0), PI)
 ```

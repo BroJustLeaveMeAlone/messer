@@ -1,0 +1,11 @@
+# from module import *: every public name of the module (functions, types, constants).
+from mod_geometry import *
+from math import *
+
+fn describe(c: Circle, u: Unit) -> txt:    # this file's own describe wins over the module's
+    return "mine"
+
+c: Circle = Circle(1.0)
+print(circle_area(1.0), PI, sqrt(16.0), describe(c, Unit.Cm))
+
+# expect: 3.14159 3.14159 4.0 mine

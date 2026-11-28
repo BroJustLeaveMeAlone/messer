@@ -1,0 +1,5 @@
+# private names (starting with _) aren't brought in by *
+from mod_geometry import *
+
+print(_unit_name(Unit.Cm))
+# expect-error: undefined function '_unit_name'

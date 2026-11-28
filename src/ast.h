@@ -658,6 +658,7 @@ typedef struct {
     const char *alias;  /* the name it's used by: module, or the s name */
     int line, col;
     bool is_from;
+    bool star;      /* from ... import *: every public name */
     NameList names; /* from ... import names */
     NameList locals; /* what each is called here: the same name, or the one after 'as' */
     Vec(int) name_cols;

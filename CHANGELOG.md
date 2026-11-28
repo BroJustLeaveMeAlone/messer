@@ -17,7 +17,8 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   `<prefix>/share/messer/lib`), and regex `\w`/`\s` beyond ASCII (UTF-8 character
   tables). The compiler calls `cc` there; macOS skips the ELF-only linker flags.
   CI tests Windows, Linux and macOS.
-- `from module import name as other`: rename any imported name.
+- `from module import name as other`: rename any imported name; `from module import *`
+  for every public name.
 - `upper()` / `lower()` change every letter with a case (`é` → `É`, Greek, Cyrillic),
   as Python does; ASCII text keeps its fast path.
 - Security (see SECURITY.md): `messer audit` (shell commands built from data, `unsafe:`,

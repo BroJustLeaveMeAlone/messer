@@ -1558,7 +1558,9 @@ static void parse_import(Parser *p, ModuleInfo *mi) {
     im.alias = im.module;
     if (im.is_from) {
         if (!expect(p, TOK_IMPORT, "'import' after 'from <module>'")) return;
-        do {
+        if (accept(p, TOK_STAR)) { /* from random import *: every public name */
+            im.star = true;
+        } else do {
             Token *n = expect(p, TOK_IDENT, "a name to import");
             if (!n) return;
             vec_push(&im.names, tok_name(n));
