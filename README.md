@@ -127,18 +127,19 @@ Phase 5 (struct-of-arrays layout, field reordering, SIMD) is complete.
 the machine code itself and NASM assembles it. It compiles `int`, `float`,
 `bool`, `txt`, lists, structs, dicts, enums (with `match`), optionals and
 errors, tuples, lambdas, `defer`, interfaces and the standard library, with
-output identical to the C backend, at 1.1× to 1.7× the time of plain C (faster
-on binarytrees). Both backends share an ownership pass that borrows,
+output identical to the C backend, at about 0.96× the time of plain C on average (faster
+on binarytrees and text building). Both backends share an ownership pass that borrows,
 moves and hands values over instead of counting references wherever the
 program's text shows it is safe. Then phase 7: the compiler rewritten in Messer (see
 [DESIGN.md](DESIGN.md) §9).
 
 ## How fast
 
-Measured against C, Node and Python on 8 benchmarks (details in
-[bench/README.md](bench/README.md)): about **0.94× C** on average over 10 benchmarks, faster than C
-on allocation-heavy code, faster than Node on all 8, and about **15× faster
-than Python**.
+Measured against C, Node and Python on 10 benchmarks (2026-11-28, details in
+[bench/README.md](bench/README.md)): about **0.80× C** on average with the C backend
+and **0.96× C** with the native backend, faster than C on allocation-heavy and
+text-building code, faster than Node on all 10, and about **28× faster than Python**,
+while using about as much memory as C (2–8× less than Python, 4–8× less than Node).
 
 ## A real program
 
