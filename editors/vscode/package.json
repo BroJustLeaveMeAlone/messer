@@ -5,6 +5,11 @@
     "version":  "0.4.1",
     "publisher":  "messer-lang",
     "license":  "MIT",
+    "author":  "BroJustLeaveMeAlone",
+    "repository":  {
+                       "type":  "git",
+                       "url":  "https://github.com/BroJustLeaveMeAlone/messer"
+                   },
     "engines":  {
                     "vscode":  "^1.70.0"
                 },

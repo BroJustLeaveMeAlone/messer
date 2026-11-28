@@ -1,8 +1,0 @@
-# Find 100 000 email addresses in a 3.8 MB text.
-import regex
-
-fn main():
-    var big = ""
-    for i in 0..100000:
-        big += "user{i}@mail{i % 7}.com, some words here; "
-    print(regex.count(r"[\w.]+@\w+\.com", big))

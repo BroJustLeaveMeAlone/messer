@@ -1540,7 +1540,7 @@ static EnumDecl *parse_enum(Parser *p) {
     return ed;
 }
 
-/* import geometry [as geo]   /   from geometry import Circle, area */
+/* import geometry [as geo]   /   from geometry import Circle, area as surface */
 static void parse_import(Parser *p, ModuleInfo *mi) {
     Token *t = advance(p);
     ImportDecl im = {0};
@@ -1563,6 +1563,13 @@ static void parse_import(Parser *p, ModuleInfo *mi) {
             if (!n) return;
             vec_push(&im.names, tok_name(n));
             vec_push(&im.name_cols, n->col);
+            const char *local = tok_name(n);
+            if (accept(p, TOK_AS)) { /* from text import pad_left as pad */
+                Token *alias = expect(p, TOK_IDENT, "a name after 'as'");
+                if (!alias) return;
+                local = tok_name(alias);
+            }
+            vec_push(&im.locals, local);
         } while (accept(p, TOK_COMMA));
     } else if (accept(p, TOK_AS)) {
         Token *alias = expect(p, TOK_IDENT, "a name after 'as'");

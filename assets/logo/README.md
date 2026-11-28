@@ -22,12 +22,8 @@ and code in one mark.
 | `messer-<size>.png` | 16 to 512 px renders |
 | `messer.ico` | Windows icon (16–256 px), built into `messer.exe` |
 
-The PNGs, the `.ico` and the VS Code extension's icons are made from the same
-shapes by `tools/logo.ps1`; run it again after changing the mark:
-
-```
-powershell -File tools\logo.ps1
-```
+The PNGs, the `.ico` and the VS Code extension's icons are all rendered from
+the same shapes as `messer.svg`.
 
 Keep the mark on its teal tile, don't stretch or recolor it, and leave some
 space around it.

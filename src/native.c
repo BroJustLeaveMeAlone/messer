@@ -63,6 +63,8 @@
 #include "hoist.h"
 #include "native.h"
 
+#include <limits.h>
+
 #define N_IREGS 7
 #define N_FREGS 10
 static const char *IREG[N_IREGS] = {"rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"};

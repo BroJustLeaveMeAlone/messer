@@ -45,7 +45,9 @@ messer audit app.msr --all    # also the informational ones
   arguments passed separately, so file names can't inject commands.
 - Tools named without a folder (`gcc`, `nasm`) are looked up on `PATH` only,
   never in the current folder (a `gcc.exe` planted in a project folder isn't
-  run). `os.run_args` does the same for your programs.
+  run). `os.run_args` does the same for your programs. The Windows download's
+  own gcc and NASM (`toolchain\` in the install folder, which only you can
+  write to) come first, then `PATH`.
 - Temporary files: on Windows in your own temp folder; on Linux and macOS in a
   fresh folder only you can open (`mkdtemp`), not under predictable names in
   `/tmp`.

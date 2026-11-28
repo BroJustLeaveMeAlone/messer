@@ -659,6 +659,7 @@ typedef struct {
     int line, col;
     bool is_from;
     NameList names; /* from ... import names */
+    NameList locals; /* what each is called here: the same name, or the one after 'as' */
     Vec(int) name_cols;
     ModuleInfo *target; /* set by the loader */
 } ImportDecl;

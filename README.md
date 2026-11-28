@@ -1,12 +1,23 @@
-<p align="center"><img src="assets/logo/messer.svg" width="120" alt="Messer logo: the Hebrew letter mem with a code prompt"></p>
+<p align="center">
+  <img src="assets/logo/messer.svg" width="128" alt="Messer logo">
+</p>
 
-# Messer
+<h1 align="center">Messer</h1>
 
-**Write like Python. Run like C. Never manage memory unless you want to.**
+<p align="center">
+  <b>Write like Python. Run like C. Never manage memory unless you want to.</b>
+</p>
 
-Messer (from Hebrew מֶסֶר, *message*; pronounced **MEH-ser**) is a compiled
-programming language with Python's comfortable syntax and C's speed. The
-compiler is written in C, generates C, and produces native executables.
+<p align="center">
+  <a href="https://github.com/BroJustLeaveMeAlone/messer/releases/latest"><img src="https://img.shields.io/github/v/release/BroJustLeaveMeAlone/messer?label=download" alt="Latest release"></a>
+  <a href="https://github.com/BroJustLeaveMeAlone/messer/actions/workflows/ci.yml"><img src="https://github.com/BroJustLeaveMeAlone/messer/actions/workflows/ci.yml/badge.svg" alt="Tests"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+</p>
+
+Messer (Hebrew מֶסֶר, *message*; say **MEH-ser**) is a compiled programming
+language. You write it like Python, it compiles to a native executable that
+runs about as fast as C, and the compiler handles memory for you, with no
+garbage collector and no `free`.
 
 ```msr
 struct Player:
@@ -16,232 +27,166 @@ struct Player:
     fn heal(amount: int):
         hp += amount
 
-var p = Player("Amos")
-p.heal(20)
-print("{p.name} has {p.hp} hp")   # Amos has 120 hp
+var team = [Player("Dana"), Player("Noa", hp=80)]
+for i in 0..len(team):
+    team[i].heal(20)
+
+team.sort(key=fn(p) => p.hp, reverse=true)
+print("{team[0].name} leads with {team[0].hp} hp")   # Dana leads with 120 hp
 ```
 
-**Quick reference: [docs/CHEATSHEET.md](docs/CHEATSHEET.md).** How the compiler works: [docs/COMPILER.md](docs/COMPILER.md).
+## Install
 
-No type annotations needed for variables, no `free`, no garbage collector:
-the compiler infers types, and inserts every memory release itself.
+**Windows** (PowerShell, no administrator rights needed):
 
-## Quick start
-
-You need `gcc` and GNU make, plus NASM for the native backend. On Windows, install
-[MSYS2](https://www.msys2.org) and, in its UCRT64 shell,
-`pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-make mingw-w64-ucrt-x86_64-nasm`,
-then add `C:\msys64\ucrt64\bin` to your PATH.
-
-```bash
-mingw32-make            # or: make   (builds build/messer)
-build/messer run examples/hello.msr
-build/messer run examples/shop.msr
-build/messer run examples/calculator.msr
-build/messer build examples/fib.msr --release    # -> examples/fib.exe
+```powershell
+irm https://github.com/BroJustLeaveMeAlone/messer/releases/latest/download/install.ps1 | iex
 ```
+
+That's everything. The download includes the C compiler Messer uses, so there's
+nothing else to install. It also sets up the VS Code extension if you have VS Code.
+Prefer to do it by hand? Download `messer-<version>-windows-x64.zip` from the
+[latest release](https://github.com/BroJustLeaveMeAlone/messer/releases/latest),
+unpack it, and run `install.ps1` inside it. To uninstall, go to Settings → Apps → Messer.
+
+**Linux and macOS** (builds from source; needs a C compiler and `make`):
+
+```sh
+curl -fsSL https://github.com/BroJustLeaveMeAlone/messer/releases/latest/download/install.sh | sh
+```
+
+Then open a new terminal and run your first program:
+
+```sh
+messer run hello.msr
+```
+
+New to Messer? Start with **[Getting started](docs/GETTING_STARTED.md)**.
+
+## Why Messer
+
+- **Python's syntax.** Indentation, `for x in xs`, comprehensions, f-string style
+  `"{name}"`, `x if c else y`, `range`, `enumerate`, `zip`, `sorted(key=...)`.
+  If you know Python, you can read Messer today. Python spellings that don't
+  exist here (`def`, `class`, `str`) get an error that names the Messer one.
+- **C's speed.** Types are inferred and checked at compile time, and code compiles
+  to a native executable. On 10 benchmarks Messer takes 0.80× the time of
+  plain C on average, and it's about 28× faster than Python.
+- **Memory without the work.** No garbage collector, no `free`, no lifetimes
+  to annotate. The compiler inserts every release, moves values at their last use,
+  and borrows when it can. `messer explain` shows what it decided, line by line.
+- **Safe by default.** Lists are bounds-checked, integer overflow is caught, and
+  there's no `null` (optionals are `T?` and must be checked). Errors are values (`T!`)
+  that can't be silently ignored. `unsafe:` blocks are there for raw memory when you
+  want it.
+- **Batteries included.** `json` (straight into your structs), `csv`, `regex`
+  (linear time, no catastrophic patterns), `fs`, `os`, `path`, `args`, `datetime`,
+  `random`, `math`, `collections`, `heap`, `log`, `text`, `scan`.
+- **A real editor experience.** The VS Code extension shows types on hover, errors as
+  you type, completion, go to definition, an outline and colors by meaning, all
+  from the compiler itself.
+
+## A taste
+
+```msr
+import json
+
+struct Point:
+    x: float
+    y: float
+
+enum Shape:
+    Circle(r: float)
+    Rect(w: float, h: float)
+
+fn area(s: Shape) -> float:
+    return match s:
+        Shape.Circle(r): 3.14159 * r * r
+        Shape.Rect(w, h): w * h
+
+fn parse(text: txt) -> Point!:          # ! means: this can fail
+    return try json.decode_text[Point](text)
+
+shapes = [Shape.Circle(1.0), Shape.Rect(2.0, 3.0)]
+print(sum([area(s) for s in shapes]))   # 9.14159
+
+p = parse(r"""{"x": 1.5, "y": 2}""") except: Point(0.0, 0.0)
+print(p)                                # Point(x=1.5, y=2.0)
+
+ages = {"dana": 31, "noa": 27}
+age = ages.get("dana")                  # int?: none if missing
+if age:                                 # inside, age is an int
+    print("dana is {age}")
+```
+
+More in [examples/](examples), and every feature is on one page in the
+**[cheat sheet](docs/CHEATSHEET.md)**.
+
+## Speed
+
+Times in milliseconds (lower is better), the same program in each language
+(Windows 10, gcc 15.2, Node 24, CPython 3.12):
+
+| Benchmark | Messer | C | Node | Python |
+|---|---:|---:|---:|---:|
+| binarytrees (allocation) | **184** | 707 | 418 | 1713 |
+| strbuild (text) | **53** | 140 | 495 | 392 |
+| particles (structs) | **105** | 141 | 562 | 14337 |
+| nbody (float math) | 86 | **82** | 358 | 6201 |
+| sort (3M ints) | 413 | **404** | 622 | 2019 |
+| fib (recursion) | **41** | 42 | 331 | 1349 |
+
+Memory use is close to C: 2–8× less than Python and 4–8× less than Node.
+
+## Commands
 
 | Command | What it does |
 |---|---|
-| `messer run file.msr [args]` | compile and run |
-| `messer build file.msr [-o out] [--release] [--emit-c]` | build an executable (and optionally keep the generated C) |
-| `messer run` / `build file.msr --native [--emit-asm]` | the native backend: Messer writes x86-64 assembly itself (NASM assembles it) instead of going through C |
-| `messer check file.msr` | report errors only |
-| `messer explain file.msr` | what the compiler decided about memory, line by line |
-| `messer audit file.msr [--all]` | security report: shell commands built from data, `unsafe:`, `extern`, secrets |
-| `messer ide file.msr [--stdin]` | every name with its kind, type, definition and docs, as JSON (for editors) |
-| `messer version` | the compiler's version |
-| `messer test dir` | run test programs (see [Testing](#testing)) |
-| `messer lex` / `messer parse` | show tokens / the syntax tree |
+| `messer run app.msr [args]` | compile and run |
+| `messer build app.msr [-o out] [--release]` | make an executable (`--release`: fastest, no overflow checks) |
+| `messer check app.msr` | report errors without building |
+| `messer explain app.msr` | what the compiler decided about memory, line by line |
+| `messer audit app.msr` | security report: shell commands built from data, `unsafe:`, secrets |
+| `messer test folder` | run test programs (`# expect:` comments) |
+| `--native` (with run/build) | Messer's own x86-64 code generator instead of C (Windows) |
 
-`--release` turns off integer-overflow checks. Every executable is hardened (stack
-canaries, checked C calls, address randomization, non-executable data); `messer audit`
-reports a program's risky spots, and [SECURITY.md](SECURITY.md) says what is guaranteed.
-Set `MESSER_CC` to use a different C compiler (e.g. `clang`), `MESSER_CFLAGS` to add flags.
+## Documentation
 
-## Editor support
+- [Getting started](docs/GETTING_STARTED.md): install, your first programs, the editor
+- [Cheat sheet](docs/CHEATSHEET.md): the whole language and standard library on one page
+- [How the compiler works](docs/COMPILER.md)
+- [Design](DESIGN.md): every design decision and why
+- [Security](SECURITY.md): what's guaranteed, and how to report a problem
+- [Changelog](CHANGELOG.md)
 
-VS Code: `powershell -File editors\vscode\package.ps1 -Install` installs the Messer
-extension: hover a name to see its type and docs (`(variable) name: txt`),
-errors underlined as you type, go to definition, colors by meaning (functions,
-parameters, fields, types...), an outline, snippets and a Run button (Ctrl+F5).
-It gets all of this from the compiler (`messer ide`), so it shows exactly what
-the compiler infers. See [editors/vscode](editors/vscode/README.md).
+## Building from source
 
-## What works today (phases 1–5 are complete, phase 6 nearly)
+You need gcc (or clang) and GNU make. On Windows also NASM for `--native`; the
+easy way to get all three is [MSYS2](https://www.msys2.org):
+`pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-make mingw-w64-ucrt-x86_64-nasm`.
 
-- **Python-style syntax:** indentation blocks, `#` comments, `and`/`or`/`not`,
-  `x if cond else y`, `for i in 0..10` / `1..=10` / `(10..0).step(-2)`
-- **Variables:** `x = 5` is immutable, `var x = 5` is mutable; types are inferred
-- **Types:** `int`, `float`, `bool`, `txt`, plus `i8`–`i64`, `u8`–`u64`, `f32`, `f64`.
-  Number literals adapt to context (`pixel: u8 = 255`), small→big conversions are
-  implicit, everything else is explicit (`int(x)`, `u8(n)`), with range checks
-- **Math like Python:** `7 / 2 == 3.5`, `-7 // 2 == -4`, `-7 % 3 == 2`, `2 ** 10`.
-  Integer overflow and division by zero stop the program with a clear message;
-  `+%` `-%` `*%` wrap around instead, for hashes and random number generators
-- **Text:** `"hi {name}"` interpolation with format specs (`{x:.2}`, `{n:>5}`,
-  `{n:05}`), `+`, comparisons, `len` (counts characters, including Hebrew),
-  `upper`, `lower`, `trim`, `contains`, `starts_with`, `ends_with`, `replace`, `repeat`,
-  `ord`/`chr`, triple-quoted `"""..."""` and raw `r"C:\path"` strings
-- **Docs in the code:** `#` comments above a declaration and `"""docstrings"""` show up
-  when you hover in the editor
-- **Functions:** typed parameters, return types, recursion, `var` parameters
-  that change the caller's variable
-- **Structs:** fields with defaults, constructors with keyword arguments,
-  methods with implicit `self`, value semantics (copies are independent), and
-  printing as `Player(name="Amos", hp=100)`
-- **Mutation is checked:** the compiler infers which methods change their struct
-  and only allows calling them on `var` values
-- **Constants run at compile time:** `const PRIMES = [n for n in 2..100 if is_prime(n)]`
-  calls your function while compiling; the program only contains the finished list
-- **Lists:** `[1, 2, 3]`, `xs[-1]`, `xs[1..3]`, `append`/`pop`/`insert`/`sort`/
-  `reverse`, `in`, `+`, `==`, `sum`, `for x in xs`. Copying is cheap and safe:
-  copies share memory until one side changes (copy on write)
-- **Dicts:** `{"amos": 30}`, `d[k]`, `d[k] = v`, `get` (returns `V?`), `keys`,
-  `values`, `remove`, `in`; ordered by insertion like Python
-- **Enums and `match`:** variants that carry data, `Shape.Circle(2.0)`, and a
-  `match` the compiler checks for missing cases; literal patterns (`1 | 2:`,
-  `"quit":`) and `_`
-- **Optionals:** `Player?` and `none`; `if p:` unwraps `p` inside the block;
-  `p?.hp` and `p?.hp ?? 0`. No null crashes: a `none` can't sneak into a `Player`
-- **Errors as values:** `fn load() -> Config!`, `raise "msg"`, `try load()` to pass an
-  error up, `load() except e: fallback` to handle it. A call that can fail can't be
-  ignored, and errors cost a flag check, not stack unwinding
-- **Interfaces:** `interface Shape: fn area() -> float`. Any struct with matching
-  methods fits automatically, checked at compile time; `list[Shape]` holds mixed shapes
-- **Modules:** `import geometry` (loads `geometry.msr` next to your file),
-  `import geometry as geo`, `from geometry import Circle`; `_names` are private
-- **Generic functions and structs:** leave out parameter types (`fn add(a, b)`), or
-  write `struct Stack[T]:`; each use compiles a specialized copy, as fast as hand-typed code
-- **Python habits work:** `range()`, `sorted(xs, key=..., reverse=...)`, `a, b = b, a`,
-  `d.get(k, default)`, `[0] * n`, `match` as a value, `max(xs)`, tuples compared and sorted;
-  Python spellings that don't exist (`class`, `def`, `s.split()`...) get an error naming the Messer one
-- **Threads:** `t = spawn work(x)` then `t.wait()`, and `channel[T]` to pass values
-  between threads; the compiler rules out sharing that isn't safe
-- **Lambdas and closures:** `nums.map(fn(x) => x * x)`, `filter`, `any`, `all`,
-  function types `fn(int) -> int`
-- **Comprehensions and tuples:** `[x * x for x in xs if x > 0]`, `{k: v for ...}`,
-  `return a, b`, `q, r = divmod(17, 5)`, `enumerate`, `zip`, `d.items()`
-- **`defer`** and **`with arena`** (everything allocated in the block is freed
-  in one go, and the compiler proves nothing escapes)
-- **Standard library** written in Messer: `math`, `text`, `fs`, `time`, `random`,
-  `sys`, `os` and `path` (folders, running programs), `json`, `csv`, `regex`, `args` (command-line options), `datetime`,
-  `collections` (`Deque`, counting, chunks...), `heap` (priority queues), `log`, and
-  `scan` (tokenizers and parsers); `extern fn` calls C directly
-- **`unsafe:`** when you want C: `alloc[u8](4096)`, `free`, raw `p[i]`, buffers
-  for C functions, no bounds or overflow checks; pointers can't escape the block
-- **`--explain`:** `messer explain app.msr` shows, line by line, what was moved,
-  shared, boxed or computed at compile time, and why
-- **Helpful errors:** every error points at the code (in the right file) and many
-  suggest the fix
-
-Phase 5 (struct-of-arrays layout, field reordering, SIMD) is complete.
-**Phase 6, nearly done:** a native x86-64 backend (`--native`): Messer writes
-the machine code itself and NASM assembles it. It compiles the whole language
-(every test program, example and library module), with output identical to
-the C backend, at about 0.96× the time of plain C on average (faster
-on binarytrees and text building). Both backends share an ownership pass that borrows,
-moves and hands values over instead of counting references wherever the
-program's text shows it is safe. Left in phase 6: struct-of-arrays lists in the
-native backend, and Linux/macOS targets (it emits Windows x64 today). Then phase 7: the compiler rewritten in Messer (see
-[DESIGN.md](DESIGN.md) §9).
-
-## How fast
-
-Measured against C, Node and Python on 10 benchmarks (2026-11-28, details in
-[bench/README.md](bench/README.md)): about **0.80× C** on average with the C backend
-and **0.96× C** with the native backend, faster than C on allocation-heavy and
-text-building code, faster than Node on all 10, and about **28× faster than Python**,
-while using about as much memory as C (2–8× less than Python, 4–8× less than Node).
-
-## A real program
-
-[examples/tiny](examples/tiny) is an interpreter for a small scripting
-language (functions, recursion, lists, text), about 700 lines of Messer in
-four modules, with a hand-written C version beside it as the baseline. It runs
-as part of the tests on both backends, and `tiny_par.msr` runs several programs
-at once with threads (`spawn` / `wait()`; threads hand each other values through `channel[T]`):
-
-```
-messer run examples/tiny/tiny.msr -- examples/tiny/bench.tiny
+```sh
+make              # Windows: mingw32-make     -> build/messer
+make test         # every test program, on both backends where available
+sudo make install # Linux/macOS: /usr/local (or PREFIX=~/.local)
 ```
 
-## How memory works
+| Folder | What's inside |
+|---|---|
+| `src/` | the compiler, in C: lexer, parser, type checker, ownership pass, C and x86-64 code generators |
+| `runtime/` | the runtime every program carries (text, lists, dicts, printing, files) |
+| `lib/` | the standard library, written in Messer |
+| `tests/` | the test programs (each states its expected output) |
+| `editors/vscode/` | the VS Code extension |
+| `tools/` | packaging, installers and fuzzers |
 
-Numbers, bools, optionals and structs of them live on the stack. Text, lists
-and dicts (and anything holding them) are reference counted, and the
-**compiler** writes every
-retain/release: temporaries are freed at the end of their statement, variables
-at the end of their block, and `return`/`break`/`continue` free everything
-they leave. Nothing is left for a garbage collector. The test suite checks that
-every program ends with zero live allocations.
+## Platforms
 
-The compiler avoids most of that work, from the program text alone, with no
-annotations: a variable's last use moves its value (no counting at all), a
-variable that reads part of another one borrows it, a function that keeps a
-parameter gets it handed over, text that is only read (printed, compared,
-looked up) is built on the stack, constant lists are built once, `s += x`
-grows text in place, lists and dicts copy only when a shared one is changed,
-loops whose iterations keep nothing get a memory region per iteration
-automatically, and `with arena` does the same for any block you choose. What
-is still counted is what is really shared: binarytrees changes no reference
-count at all (it only frees, as C does). `messer explain` shows which of
-these happened where.
+Windows x64 is the main platform: the download, both backends and the
+editor extension. Linux builds from source and passes the full test suite
+with the C backend. macOS builds from source the same way. The `--native`
+backend generates Windows x64 code only.
 
-## Project layout
+## License
 
-```
-src/
-  lexer.c     text -> tokens (INDENT/DEDENT, interpolated and raw strings)
-  parser.c    tokens -> syntax tree, with error recovery and Python hints
-  loader.c    the main file plus every module it imports
-  check.c     names, type inference, generics, narrowing, mutability, errors
-  consteval.c runs constants at compile time
-  own.c       ownership: moves, borrows and hand-overs instead of counting
-  codegen.c   syntax tree -> C, including all memory management (+ --explain)
-  hoist.c     loop clean-up before native code (unrolling, shared values)
-  native.c    syntax tree -> x86-64 assembly (--native)
-  ide.c       names, types and docs for editors (messer ide)
-  process.c   running gcc, nasm and programs (Windows + POSIX)
-  main.c      the `messer` command
-lib/                  the standard library, written in Messer (math, text, fs, time, random, sys,
-                      os, path, json, csv, regex, args, datetime, collections, heap, log, scan)
-runtime/messer_rt.h   embedded in every program: text, math, printing, panics, files, OS
-runtime/native_rt.c   the same runtime for --native programs
-tools/embed.c         bakes the runtime into the compiler
-tools/logo.ps1        renders the logo's PNGs and icon
-editors/vscode/       the VS Code extension
-assets/logo/          the Messer logo (SVG, PNG, .ico; tools/logo.ps1 renders them)
-bench/                benchmarks against C, Node and Python (speed and memory)
-tests/                lexer unit tests + Messer test programs
-examples/             programs to try (examples/tiny: an interpreter in Messer)
-DESIGN.md             the language design, every decision and why, and the roadmap
-docs/CHEATSHEET.md    every command, type, operator, built-in, method and library
-docs/COMPILER.md      how the compiler works inside
-SECURITY.md           what is guaranteed, what messer audit checks, how the compiler is tested
-tools/fuzz/           fuzzers for the compiler and the runtime's parsers
-CHANGELOG.md          what each phase added
-```
-## Testing
-
-```bash
-mingw32-make test
-```
-
-runs the lexer unit tests, every program in `tests/programs/` with both backends
-(the C one and `--native`), and the `examples/tiny` interpreter. A test program
-states what it expects in comments:
-
-```msr
-print(7 // 2)
-# expect: 3
-
-x = 1
-x = 2
-# expect-error: can't change 'x': it's immutable
-
-print(1 // 0)
-# expect-panic: division by zero
-```
-
-A program also fails if it leaks memory.
+[MIT](LICENSE). Programs you write in Messer are yours, under any license you like.

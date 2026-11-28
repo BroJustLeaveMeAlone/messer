@@ -8,3 +8,12 @@ editors/vscode/*.vsix
 tools/fuzz/crashes/
 ubsan-build/
 dist/
+
+# kept locally, not part of the published repository
+bench/
+docs/notes/
+examples/tour.py
+examples/preview.msr
+examples/tiny/tiny_ref.c
+tools/logo.ps1
+testing*.msr

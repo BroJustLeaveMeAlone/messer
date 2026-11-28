@@ -1,0 +1,6 @@
+# upper() / lower() change letters beyond ASCII too, like Python; Hebrew has no case.
+print("héllo wörld".upper(), "ÉCOLE ΑΒΓ".lower(), "Привет".upper())
+print("שלום abc".upper(), "".upper() == "", "MiXeD".lower(), len("çà".upper()))
+
+# expect: HÉLLO WÖRLD école αβγ ПРИВЕТ
+# expect: שלום ABC true mixed 2

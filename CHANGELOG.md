@@ -5,6 +5,21 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Release 0.1.0 packaging: the Windows download carries its own gcc and NASM
+  (`toolchain\`, found next to `bin\` before PATH), so nothing else needs installing;
+  one-line installers (`install.ps1` for Windows with a Settings > Apps uninstaller,
+  `install.sh` for Linux/macOS); `make install` / `uninstall` with `PREFIX`.
+- Windows executables are linked statically (`-static`): a program that uses threads
+  no longer needs `libwinpthread-1.dll`, so what you build runs on any Windows PC.
+- Linux: builds and passes the whole test suite (C backend). Fixed on the way: a
+  missing `-lm` and `<limits.h>`/`<stddef.h>`, the POSIX branch of `os.run_args`,
+  finding `lib/` when run from PATH (`/proc/self/exe`; macOS `_NSGetExecutablePath`;
+  `<prefix>/share/messer/lib`), and regex `\w`/`\s` beyond ASCII (UTF-8 character
+  tables). The compiler calls `cc` there; macOS skips the ELF-only linker flags.
+  CI tests Windows, Linux and macOS.
+- `from module import name as other`: rename any imported name.
+- `upper()` / `lower()` change every letter with a case (`é` → `É`, Greek, Cyrillic),
+  as Python does; ASCII text keeps its fast path.
 - Security (see SECURITY.md): `messer audit` (shell commands built from data, `unsafe:`,
   `extern`, secrets in the source, paths and patterns from data); `os.run_args` /
   `os.output_args` run programs without a shell; every executable hardened (stack

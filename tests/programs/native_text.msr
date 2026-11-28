@@ -106,7 +106,7 @@ base += "<{base}>"
 print(base, copy)
 print("done")
 
-# expect: abc 3 5 HéLLO HEY!
+# expect: abc 3 5 HÉLLO HEY!
 # expect: abcdef!abcdef! 14
 # expect: false true true true true false
 # expect: true false true true false true

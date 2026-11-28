@@ -9,7 +9,7 @@ ifeq ($(OS),Windows_NT)
     ICON_RES = build/messer_res.o
 else
     EXE =
-    LDFLAGS =
+    LDFLAGS = -lm
     ICON_RES =
 endif
 
@@ -26,12 +26,16 @@ EMBED   = build/embed$(EXE)
 RUNTIME = build/runtime_embed.c
 TESTS   = build/test_lexer$(EXE)
 
-.PHONY: all test test-lexer test-programs test-native test-examples test-audit clean
+.PHONY: all test test-lexer test-programs test-native test-examples test-examples-c test-audit install uninstall clean
 
 # the native runtime is hardened like the programs that link it (see compile_c in main.c)
 RT_HARDEN = -fstack-protector-strong -D_FORTIFY_SOURCE=2
 
+ifeq ($(OS),Windows_NT)
 NATIVE_RT = build/native_rt.o build/native_rt_release.o build/native_rt_mt.o build/native_rt_mt_release.o
+else
+NATIVE_RT =
+endif
 
 all: $(MESSER) $(NATIVE_RT)
 
@@ -66,7 +70,12 @@ $(EMBED): tools/embed.c | build
 $(TESTS): src/token.c src/lexer.c tests/test_lexer.c $(HDR) | build
 	$(CC) $(CFLAGS) -Isrc -o $@ src/token.c src/lexer.c tests/test_lexer.c
 
+ifeq ($(OS),Windows_NT)
 test: test-lexer test-programs test-native test-examples test-audit
+else
+# Linux and macOS: the C backend (the native one emits Windows x64 code)
+test: test-lexer test-programs test-examples-c test-audit
+endif
 
 test-lexer: $(TESTS)
 	$(TESTS)
@@ -90,6 +99,24 @@ test-examples: $(MESSER) $(NATIVE_RT)
 	$(SHELL_MESSER) run examples/tiny/tiny_par.msr -- examples/tiny/bench.tiny examples/tiny/bench.tiny > build/tiny_par.out
 	$(SHELL_MESSER) run examples/tiny/tiny_par.msr --native -- examples/tiny/bench.tiny examples/tiny/bench.tiny > build/tiny_par_n.out
 	$(MESSER) run tools/same.msr -- examples/tiny/bench_par.expected build/tiny_par.out build/tiny_par_n.out
+
+test-examples-c: $(MESSER)
+	$(SHELL_MESSER) run examples/tiny/tiny.msr -- examples/tiny/bench.tiny > build/tiny_c.out
+	$(MESSER) run tools/same.msr -- examples/tiny/bench.expected build/tiny_c.out
+	$(SHELL_MESSER) run examples/tiny/tiny_par.msr -- examples/tiny/bench.tiny examples/tiny/bench.tiny > build/tiny_par.out
+	$(MESSER) run tools/same.msr -- examples/tiny/bench_par.expected build/tiny_par.out
+
+# Linux and macOS: make install [PREFIX=/usr/local]
+#   $(PREFIX)/bin/messer and the standard library in $(PREFIX)/share/messer/lib
+PREFIX ?= /usr/local
+install: $(MESSER)
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/messer/lib
+	install -m 755 $(MESSER) $(DESTDIR)$(PREFIX)/bin/messer
+	install -m 644 lib/*.msr $(DESTDIR)$(PREFIX)/share/messer/lib/
+
+uninstall:
+	rm -f $(DESTDIR)$(PREFIX)/bin/messer
+	rm -rf $(DESTDIR)$(PREFIX)/share/messer
 
 build:
 	mkdir build

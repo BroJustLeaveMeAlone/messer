@@ -36,3 +36,22 @@ jobs:
       - name: Check the runtime against Python (regex, json, csv)
         shell: pwsh
         run: python tools/fuzz/fuzz_runtime.py 2000 ${{ github.run_number }}
+
+  # Linux and macOS: the C backend (--native emits Windows x64 code)
+  unix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make
+      - name: Test
+        run: make test
+      - name: Install and run from PATH
+        run: |
+          make install PREFIX="$HOME/.local"
+          printf 'from math import sqrt as root\nprint("ok", root(16.0))\n' > /tmp/hello.msr
+          "$HOME/.local/bin/messer" run /tmp/hello.msr

@@ -11,14 +11,17 @@
 #define _CRT_RAND_S /* rand_s: the operating system's random numbers */
 #endif
 #include <inttypes.h>
+#include <locale.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <wctype.h>
 
 #ifndef MSR_OVERFLOW_CHECKS
 #define MSR_OVERFLOW_CHECKS 1
@@ -715,15 +718,73 @@ MSR_FN bool msr_txt_ends_with(msr_txt s, msr_txt p) {
     return p.len <= s.len && memcmp(s.ptr + s.len - p.len, p.ptr, (size_t)p.len) == 0;
 }
 
+/* One character of s at i, case-mapped: its new code point (or -1: copy the
+   bytes as they are) and how many bytes it took. Letters beyond ASCII (é, Ω,
+   Я...) change like Python's; Hebrew has no case and stays. */
+static int32_t msr_case_at(const unsigned char *s, int64_t len, int64_t i, int upper, int *n) {
+    unsigned char c = s[i];
+    *n = 1;
+    if (c < 0x80) return upper ? (c >= 'a' && c <= 'z' ? c - 32 : c) : (c >= 'A' && c <= 'Z' ? c + 32 : c);
+    int k = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    if (k == 1 || i + k > len) return -1;
+    for (int j = 1; j < k; j++)
+        if ((s[i + j] & 0xC0) != 0x80) return -1;
+    *n = k;
+    if (k == 4) return -1; /* beyond the BMP: no case pairs that matter */
+    int32_t cp = k == 2 ? ((c & 0x1F) << 6) | (s[i + 1] & 0x3F)
+                        : ((c & 0x0F) << 12) | ((s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F);
+    int32_t m;
+    if (cp < 0x100) { /* Latin-1 (é, ö, Ç...): by rule; Windows' tables skip this range in UTF-8 */
+        if (upper) m = cp == 0xB5 ? 0x39C : cp == 0xFF ? 0x178 : (cp >= 0xE0 && cp != 0xF7) ? cp - 32 : cp;
+        else m = (cp >= 0xC0 && cp <= 0xDE && cp != 0xD7) ? cp + 32 : cp;
+    } else {
+        m = (int32_t)(upper ? towupper((wint_t)cp) : towlower((wint_t)cp));
+    }
+    if (m == cp || m < 0x80 || m >= 0x10000 || (m >= 0xD800 && m < 0xE000)) return -1;
+    return m;
+}
+
 static msr_txt msr_txt_map(msr_txt s, int upper) {
     if (s.len == 0) return s;
+    const unsigned char *u = (const unsigned char *)s.ptr;
+    int64_t out = 0;
+    bool ascii = true;
+    for (int64_t i = 0; i < s.len;) {
+        int n;
+        int32_t m = msr_case_at(u, s.len, i, upper, &n);
+        if (u[i] >= 0x80) ascii = false;
+        out += m < 0x80 ? n : m < 0x800 ? 2 : 3;
+        i += n;
+    }
     char *p;
-    msr_txt t = msr_txt_new(s.len, &p);
-    for (int64_t i = 0; i < s.len; i++) {
-        char c = s.ptr[i];
-        if (upper && c >= 'a' && c <= 'z') c = (char)(c - 32);
-        else if (!upper && c >= 'A' && c <= 'Z') c = (char)(c + 32);
-        p[i] = c;
+    msr_txt t = msr_txt_new(out, &p);
+    if (ascii) {
+        for (int64_t i = 0; i < s.len; i++) {
+            char c = s.ptr[i];
+            if (upper && c >= 'a' && c <= 'z') c = (char)(c - 32);
+            else if (!upper && c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            p[i] = c;
+        }
+        return t;
+    }
+    int64_t o = 0;
+    for (int64_t i = 0; i < s.len;) {
+        int n;
+        int32_t m = msr_case_at(u, s.len, i, upper, &n);
+        if (m < 0) {
+            memcpy(p + o, s.ptr + i, (size_t)n);
+            o += n;
+        } else if (m < 0x80) {
+            p[o++] = (char)m;
+        } else if (m < 0x800) {
+            p[o++] = (char)(0xC0 | (m >> 6));
+            p[o++] = (char)(0x80 | (m & 0x3F));
+        } else {
+            p[o++] = (char)(0xE0 | (m >> 12));
+            p[o++] = (char)(0x80 | ((m >> 6) & 0x3F));
+            p[o++] = (char)(0x80 | (m & 0x3F));
+        }
+        i += n;
     }
     return t;
 }
@@ -3179,7 +3240,8 @@ static int64_t msr_run_argv(msr_txt joined, msr_sb *out) {
     for (int i = 0; i < k; i++) free(wargv[i]);
     free(wargv);
     return code;
-#else    int argc = 1;
+#else
+    int argc = 1;
     for (int64_t i = 0; i < joined.len; i++) argc += joined.ptr[i] == '\0';
     char *copy = malloc((size_t)joined.len + 1);
     memcpy(copy, joined.ptr, (size_t)joined.len);
@@ -3603,8 +3665,14 @@ MSR_FN void msr_rt_init(int argc, char **argv) {
 #ifdef MSR_THREADS
     msr_hash_init(); /* the seed is made before any thread can race to make it */
 #endif
+    /* letters beyond ASCII (é, Ω, Hebrew...) for upper/lower and regex \w, \s:
+       the C library's Unicode character tables (only LC_CTYPE: numbers still
+       print with a '.') */
 #ifdef _WIN32
     SetConsoleOutputCP(65001); /* UTF-8 */
+    setlocale(LC_CTYPE, ".UTF-8");
+#else
+    if (!setlocale(LC_CTYPE, "C.UTF-8") && !setlocale(LC_CTYPE, "en_US.UTF-8")) setlocale(LC_CTYPE, "");
 #endif
     setvbuf(stdout, NULL, _IOFBF, 1 << 16);
     msr_install_crash_handler();

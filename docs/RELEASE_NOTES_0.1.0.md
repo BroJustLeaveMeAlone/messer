@@ -5,11 +5,19 @@
 The first public release of Messer, a compiled language with Python's syntax,
 C's speed and memory managed by the compiler (no garbage collector, no `free`).
 
-## Download (Windows x64)
+## Install
 
-`messer-0.1.0-windows-x64.zip`: unpack it, then follow `INSTALL.txt`. You need
-gcc (and NASM for the native backend), both from MSYS2. `install.ps1` puts
-Messer on your PATH and installs the VS Code extension.
+**Windows** (PowerShell, no administrator rights):
+
+    irm https://github.com/BroJustLeaveMeAlone/messer/releases/latest/download/install.ps1 | iex
+
+or download `messer-0.1.0-windows-x64.zip`, unpack it and run `install.ps1`.
+Everything is included (the C compiler and NASM Messer uses are inside), and the
+VS Code extension is set up if you have VS Code. Uninstall: Settings > Apps > Messer.
+
+**Linux / macOS** (needs a C compiler and make):
+
+    curl -fsSL https://github.com/BroJustLeaveMeAlone/messer/releases/latest/download/install.sh | sh
 
 ## What's in it
 
@@ -37,9 +45,9 @@ Messer on your PATH and installs the VS Code extension.
 
 ## Known limits
 
-- Tested on Windows x64 only. The native backend emits Windows x64 code; the
-  compiler and the C backend have POSIX code paths (Linux, macOS) that haven't
-  been built and tested there yet.
+- Windows x64 has everything. Linux builds from source and passes the full test
+  suite with the C backend; macOS builds the same way (tested in CI). The
+  `--native` backend emits Windows x64 code only.
 - Lambdas copy the variables they use (they can't change them).
 - `match` that gives a value can't be written inside brackets yet.
 - No package manager yet: modules are files next to your program.

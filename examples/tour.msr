@@ -1,8 +1,7 @@
-# tour.msr: the Messer version of examples/tour.py.
-# Run both and compare: every line is the same except one, on purpose (part 3:
-# in Python `copy = nums` shares the list, in Messer it's a separate copy).
-#   build/messer run examples/tour.msr
-#   python examples/tour.py
+# tour.msr: a tour of Messer for Python programmers, part by part.
+# Written to print what the same program in Python would, except once, on
+# purpose (part 3: in Python `copy = nums` shares the list, in Messer it's a copy).
+#   messer run examples/tour.msr
 
 import text             # the standard text library (used in part 9); imports go first
 

@@ -226,7 +226,7 @@ doc = r"""{"name": "Dana", "tags": ["a", "b"]}"""   # raw and multi-line: JSON, 
 
 | Method | Returns |
 |---|---|
-| `s.upper()` / `s.lower()` | txt (ASCII letters) |
+| `s.upper()` / `s.lower()` | txt (every letter with a case: `"école".upper() == "ÉCOLE"`) |
 | `s.trim()` | txt without surrounding whitespace (shares memory, no copy) |
 | `s.contains(x)` | bool |
 | `s.starts_with(x)` / `s.ends_with(x)` | bool |
@@ -893,13 +893,16 @@ fn _helper():                 # _name: private to this module
 import geometry
 import geometry as geo
 from geometry import Circle, area
+from geometry import area as surface    # rename one name as you import it
 
 c = Circle(2.0)
-print(area(c), geometry.PI, geo.area(c))
+print(area(c), surface(c), geometry.PI, geo.area(c))
 x: geometry.Circle = c
 ```
 
 - `import name` loads `name.msr` from the importing file's folder.
+- `from name import a, b as c` picks names (functions, structs, enums,
+  constants, interfaces), renaming any of them with `as`.
 - Imported modules may only declare things (no top-level code).
 - Each module has its own names: two modules can both define `area`.
 - Import cycles and missing modules are reported clearly.
@@ -1648,7 +1651,7 @@ of type dict[txt, int] yet (app.msr:3)`).
 Build without `--native` for those programs.
 
 **Speed:** about 0.96× the time of plain C on average over the 10 benchmarks
-(`bench/README.md`, 2026-11-28); making and freeing many small lists
+(measured 2026-11-28); making and freeing many small lists
 (binarytrees) and building text are faster than plain C, recursion-heavy fib
 (1.8×) and field-by-field particles (1.3×, no struct-of-arrays layout natively)
 are slower. Locals live in registers, chosen by how often they are

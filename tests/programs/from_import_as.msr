@@ -1,0 +1,11 @@
+# from ... import name as other: several names, some renamed (functions, types, constants).
+from mod_geometry import Circle as Round, circle_area as area_of, PI as pi, Unit
+from math import sqrt, floor
+
+c = Round(2.0)
+shapes: list[Round] = [c, Round(1.0)]
+print(area_of(1.0), pi, sqrt(16.0), floor(2.7))
+print(shapes, Unit.Cm)
+
+# expect: 3.14159 3.14159 4.0 2.0
+# expect: [Circle(r=2.0), Circle(r=1.0)] Unit.Cm

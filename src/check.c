@@ -624,8 +624,8 @@ static Resolved resolve_global(Checker *c, const char *name) {
         if (!im->target) continue;
         if (im->is_from) {
             for (int k = 0; k < im->names.len; k++)
-                if (im->names.items[k] == name && !is_private(name)) {
-                    r = lookup_decl(c, im->target, name);
+                if (im->locals.items[k] == name && !is_private(im->names.items[k])) {
+                    r = lookup_decl(c, im->target, im->names.items[k]);
                     if (r.ref != REF_NONE) return r;
                 }
         } else if (im->alias == name) {
@@ -945,7 +945,8 @@ static Type *resolve_type(Checker *c, TypeExpr *te) {
             ImportDecl *im = &mi->imports.items[i];
             if (!im->is_from || !im->target) continue;
             for (int k = 0; k < im->names.len; k++)
-                if (im->names.items[k] == te->name && !is_private(te->name) && (t = lookup_type(c, im->target, te->name)))
+                if (im->locals.items[k] == te->name && !is_private(im->names.items[k]) &&
+                    (t = lookup_type(c, im->target, im->names.items[k])))
                     return generic_use(c, te, t);
         }
     }
@@ -6089,8 +6090,9 @@ static void check_duplicates(Checker *c) {
                     err(c, im->line, col, "module %s has no '%s'", im->module, name);
                 else if (is_private(name))
                     err(c, im->line, col, "'%s' is private to module %s (names starting with _ aren't exported)", name, im->module);
-                else if (lookup_decl(c, mi, name).ref != REF_NONE)
-                    err(c, im->line, col, "'%s' is imported from %s but also defined in this file", name, im->module);
+                else if (lookup_decl(c, mi, im->locals.items[n]).ref != REF_NONE)
+                    err(c, im->line, col, "'%s' is imported from %s but also defined in this file", im->locals.items[n],
+                        im->module);
             }
         }
     }

@@ -1,5 +1,6 @@
 /* messer: the Messer compiler driver. */
 
+#define _DEFAULT_SOURCE /* readlink */
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,6 +10,11 @@
 #include <windows.h>
 #include <fcntl.h>
 #include <io.h>
+#else
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 #endif
 
 #include "check.h"
@@ -60,8 +66,14 @@ static void find_lib_dir(const char *argv0) {
 #ifdef _WIN32
     DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
     if (n == 0 || n >= sizeof exe) snprintf(exe, sizeof exe, "%s", argv0);
+#elif defined(__APPLE__)
+    uint32_t size = sizeof exe;
+    if (_NSGetExecutablePath(exe, &size) != 0) snprintf(exe, sizeof exe, "%s", argv0);
 #else
-    snprintf(exe, sizeof exe, "%s", argv0);
+    /* run from PATH, argv[0] is just "messer": ask the system where we are */
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n > 0) exe[n] = '\0';
+    else snprintf(exe, sizeof exe, "%s", argv0);
 #endif
     char *slash = NULL;
     for (char *p = exe; *p; p++)
@@ -77,8 +89,10 @@ static void find_lib_dir(const char *argv0) {
         loader_set_lib_dir(env);
         return;
     }
-    const char *tries[2] = {"%s/lib", "%s/../lib"};
-    for (int i = 0; i < 2; i++) {
+    /* next to the compiler, one level up (this repository: build/messer), or
+       installed on Linux/macOS: <prefix>/bin/messer + <prefix>/share/messer/lib */
+    const char *tries[3] = {"%s/lib", "%s/../lib", "%s/../share/messer/lib"};
+    for (int i = 0; i < 3; i++) {
         char path[4200];
         snprintf(path, sizeof path, tries[i], dir);
         char probe[4300];
@@ -92,9 +106,33 @@ static void find_lib_dir(const char *argv0) {
     }
 }
 
+/* The Windows download carries its own gcc and NASM in toolchain\bin, next to
+   bin\ (the install folder, as trusted as messer.exe itself). Without one,
+   the tool is looked up on PATH. */
+static const char *bundled_tool(const char *name, char *buf, size_t size) {
+#ifdef _WIN32
+    snprintf(buf, size, "%s\\..\\toolchain\\bin\\%s.exe", exe_dir, name);
+    FILE *f = fopen(buf, "rb");
+    if (f) {
+        fclose(f);
+        return buf;
+    }
+#else
+    (void)buf;
+    (void)size;
+#endif
+    return name;
+}
+
 static const char *c_compiler(void) {
+    static char buf[4300];
     const char *cc = getenv("MESSER_CC");
-    return cc && *cc ? cc : "gcc";
+#ifdef _WIN32
+    return cc && *cc ? cc : bundled_tool("gcc", buf, sizeof buf);
+#else
+    (void)buf;
+    return cc && *cc ? cc : "cc"; /* the system's C compiler: gcc on Linux, clang on macOS */
+#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -147,7 +185,11 @@ static char *compile_to_c(const char *path, const CompileOpts *o) {
    data make what slips through much harder to use. */
 static const char *const harden_compile[] = {"-fstack-protector-strong", "-D_FORTIFY_SOURCE=2", NULL};
 #ifdef _WIN32
-static const char *const harden_link[] = {"-Wl,--dynamicbase", "-Wl,--nxcompat", "-Wl,--high-entropy-va", NULL};
+/* -static: the threads library and gcc's helpers go inside the executable, so
+   it runs on any Windows PC (only Windows' own C runtime DLL is used) */
+static const char *const harden_link[] = {"-static", "-Wl,--dynamicbase", "-Wl,--nxcompat", "-Wl,--high-entropy-va", NULL};
+#elif defined(__APPLE__)
+static const char *const harden_link[] = {NULL}; /* macOS: position-independent, NX and ASLR by default */
 #else
 static const char *const harden_link[] = {"-fPIE", "-pie", "-Wl,-z,relro,-z,now", "-Wl,-z,noexecstack", NULL};
 #endif
@@ -167,7 +209,8 @@ static int extra_cflags(const char **out, int max) {
    (the C compiler is only the linker here). */
 static bool assemble(const char *asm_path, const char *exe_path, bool release, const char *log_path) {
     const char *nasm = getenv("MESSER_NASM");
-    if (!nasm || !*nasm) nasm = "nasm";
+    static char nasm_buf[4300];
+    if (!nasm || !*nasm) nasm = bundled_tool("nasm", nasm_buf, sizeof nasm_buf);
     char *obj = temp_path(".obj");
     const char *nargv[] = {nasm, "-f", "win64", "-o", obj, asm_path, NULL};
     int code = run_process(nargv, log_path, log_path);

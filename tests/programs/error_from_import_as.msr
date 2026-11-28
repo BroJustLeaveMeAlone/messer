@@ -1,0 +1,7 @@
+from mod_geometry import circle_area as area
+
+fn area(x: float) -> float:
+    return x
+
+print(area(1.0))
+# expect-error: 'area' is imported from mod_geometry but also defined in this file
