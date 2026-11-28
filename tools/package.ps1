@@ -25,9 +25,12 @@ New-Item -ItemType Directory -Force "$out\bin", "$out\lib", "$out\docs", "$out\e
 Copy-Item build\messer.exe "$out\bin\"
 Copy-Item build\native_rt*.o "$out\bin\"
 Copy-Item $toolchain "$out\toolchain" -Recurse
-Copy-Item lib\*.msr "$out\lib\"
-Copy-Item docs\*.md "$out\docs\"
-Copy-Item examples\* "$out\examples\" -Recurse -Exclude *.exe, *.out
+# only what the repository holds (not local scratch files next to the examples)
+foreach ($f in git ls-files examples lib docs) {
+    $dst = Join-Path $out ($f -replace "/", "\")
+    New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
+    Copy-Item $f $dst
+}
 Copy-Item $vsix.FullName "$out\editors\"
 Copy-Item assets\logo\messer.svg, assets\logo\messer-256.png, assets\logo\messer.ico "$out\"
 Copy-Item tools\install\install.ps1, tools\install\uninstall.ps1 "$out\"
