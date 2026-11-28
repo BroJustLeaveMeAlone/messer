@@ -67,6 +67,13 @@ in the runtime); Python's are written in C. Best of 3 for both.
 | json_parse (1.4 MB, parsed 5×) | 125 | 173 | 222 | **0.56×** (1.8× faster) | 33.2 | 34.2 |
 | json_dump (20 000 records, written 5×) | 118 | 174 | 239 | **0.49×** (2× faster) | 38.5 | 28.0 |
 | csv_parse (2.5 MB, parsed 5×) | 151 | 210 | 331 | **0.46×** (2.2× faster) | 28.1 | 57.1 |
+| regex_search (100 000 emails in 3.8 MB) | 170 | 172 | 210 | **0.81×** | 21.8 | 24.9 |
+
+regex_search's total includes building the text (slow in Python); the
+search alone is about 141 ms in Messer and 95 ms in Python: Python's backtracking
+engine is quicker on easy patterns, while Messer's never slows down on hard ones
+(`(a+)+$` against 20 000 characters: 2 ms in Messer; Python takes over a second
+with only 24).
 
 `json.parse` used to turn the text into a list of characters first (305 ms,
 69.6 MB on the same data); it now reads the text in place: small runtime

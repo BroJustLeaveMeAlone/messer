@@ -1,0 +1,57 @@
+# import regex: a linear-time engine (no input can make it hang).
+import regex
+
+fn main():
+    m = regex.search(r"(\d+)-(\d+)", "pages 12-34 and 5-6")
+    if m:
+        print(m.group(), m.group(1), m.group(2), m.start(), m.end(), m.groups())
+    print(regex.find_all(r"\w+", "to be, or not to be"), regex.count(r"be", "to be or not to be"))
+    print(regex.replace(r"(\w+)@(\w+)\.com", "ann@home.com, bo@work.com", r"\2:\1"))
+    print(regex.replace(r"(?P<y>\d{4})-(?P<m>\d\d)", "2026-11 and 1999-01", r"\g<m>/\g<y>"))
+    print(regex.split(r"\s*,\s*", "a , b,c ,  d"), regex.split(r"x*", "abc"))
+    print(regex.full(r"[a-z]+\d?", "abc7") != none, regex.full(r"[a-z]+", "abc7") == none, regex.starts(r"ab", "abc") != none, regex.starts(r"bc", "abc") == none)
+    print(regex.test(r"(?i)HELLO", "say hello"), regex.test(r"^b", "a\nb"), regex.test(r"(?m)^b$", "a\nb\nc"), regex.test(r"a.b", "a\nb"), regex.test(r"(?s)a.b", "a\nb"))
+    print(regex.find_all(r"\bcat\b", "cat concat cat."), regex.find_all(r"a+?", "aaa"), regex.find_all(r"a{2,3}", "aaaaaaa"))
+    print(regex.find_all(r"[^\s,]+", "x, yy ,zzz"), regex.find_all(r"[\d.]+", "v1.25 and 3"), regex.find_all(r"\D+", "ab12cd"))
+    d = regex.search(r"(?P<word>\w+)\s+(?P<num>\d+)?", "hello there")
+    if d:
+        print(d.named("word"), d.named("num"), d.named("nope"), d.get(2), "[{d.group(2)}]")
+    h = regex.search(r"עו", "שלום עולם")
+    var at = -1
+    if h:
+        at = h.start()
+    print(regex.find_all(r"\w+", "שלום עולם, héllo"), at)
+    print(regex.replace_fn(r"\d+", "3 apples and 12 pears", fn(m: regex.Match) => "<" + m.group() + ">"))
+    print(regex.escape("a.b*c"), regex.test(regex.escape("1+1=2"), "is 1+1=2?"), regex.find_all(r"", "ab"))
+    for p in [r"a(b", r"a)b", r"[z-a]", r"*a", r"\1", r"(?=x)", r"a{5,2}", r"a**", r"\q"]:
+        print(regex.check(p) ?? "fine")
+    print(regex.check(r"\d+") ?? "fine")
+    var evil = ""
+    for _ in 0..30:
+        evil += "a"
+    print(regex.test(r"(a+)+$", evil + "!"), regex.test(r"(a|a)*b", evil))   # instant here; exponential in backtracking engines
+
+# expect: 12-34 12 34 6 11 ["12", "34"]
+# expect: ["to", "be", "or", "not", "to", "be"] 2
+# expect: home:ann, work:bo
+# expect: 11/2026 and 01/1999
+# expect: ["a", "b", "c", "d"] ["a", "b", "c"]
+# expect: true true true true
+# expect: true false true false true
+# expect: ["cat", "cat"] ["a", "a", "a"] ["aaa", "aaa"]
+# expect: ["x", "yy", "zzz"] ["1.25", "3"] ["ab", "cd"]
+# expect: hello none none none []
+# expect: ["שלום", "עולם", "héllo"] 5
+# expect: <3> apples and <12> pears
+# expect: a\.b\*c true ["", "", ""]
+# expect: regex: a '(' without its ')' at position 3 in 'a(b'
+# expect: regex: a ')' without its '(' at position 1 in 'a)b'
+# expect: regex: a range that runs backwards at position 4 in '[z-a]'
+# expect: regex: nothing to repeat at position 0 in '*a'
+# expect: regex: backreferences like \1 aren't supported (this engine never backtracks) at position 2 in '\1'
+# expect: regex: lookahead isn't supported at position 2 in '(?=x)'
+# expect: regex: a count {m,n} with n < m at position 6 in 'a{5,2}'
+# expect: regex: a repeat of a repeat (put the first in a group) at position 2 in 'a**'
+# expect: regex: an unknown escape at position 1 in '\q'
+# expect: fine
+# expect: false false

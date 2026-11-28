@@ -1,0 +1,9 @@
+# A bad pattern stops the program with the reason (check user patterns with regex.check).
+import regex
+
+fn main():
+    print(regex.test(r"a+", "caat"))
+    print(regex.test(r"a(b", "ab"))
+
+# expect: true
+# expect-panic: regex: a '(' without its ')' at position 3 in 'a(b'

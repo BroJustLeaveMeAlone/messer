@@ -1,0 +1,219 @@
+r"""Regular expressions, Python's `re` in spirit.
+
+    import regex
+    m = regex.search(r"(\d+)-(\d+)", "pages 12-34")
+    if m:
+        print(m.group(1), m.group(2))          # 12 34
+    regex.find_all(r"\w+", "to be or not")     # ["to", "be", "or", "not"]
+    regex.replace(r"(\w+)@(\w+)", "ann@home", r"\2:\1")   # "home:ann"
+    regex.split(r"\s*,\s*", "a , b,c")          # ["a", "b", "c"]
+
+Syntax: literals, `.`, `[a-z]` `[^...]`, `\d \w \s` (and `\D \W \S`), `\b`,
+`^ $ \A \Z`, groups `(...)`, `(?:...)`, `(?P<name>...)`, `|`, and
+`* + ? {m} {m,} {m,n}` (add `?` for the shortest match), flags `(?i)`
+(ignore case), `(?m)` (^ and $ at every line), `(?s)` (. matches a new line).
+
+Every search takes time proportional to the pattern times the text, never
+more: no pattern or input can make a program hang. In exchange there are no
+backreferences (\1 inside a pattern) and no lookahead/lookbehind.
+
+A bad pattern stops the program with the reason; for patterns that come from
+users, ask regex.check(p) first.
+"""
+
+extern "msr_re_check" fn _check(p: txt) -> txt
+extern "msr_re_find" fn _find(p: txt, s: txt, start: int, mode: int) -> int
+extern "msr_re_ncaps" fn _ncaps() -> int
+extern "msr_re_cap" fn _cap(i: int) -> int
+extern "msr_re_group_index" fn _group_index(p: txt, name: txt) -> int
+extern "msr_re_escape" fn _escape(s: txt) -> txt
+extern "msr_txt_bytes" fn _slice(s: txt, a: int, b: int) -> txt
+extern "msr_txt_byte_at" fn _byte(s: txt, i: int) -> int
+extern "msr_txt_byte_len" fn _blen(s: txt) -> int
+
+# One match: the text it was found in, and where each group is.
+struct Match:
+    text: txt
+    pattern: txt
+    spans: list[int]       # byte offsets, start and end per group (group 0: the whole match); -1: not in the match
+
+    # the text of group i (0: the whole match); "" if the group took no part
+    fn group(i: int = 0) -> txt:
+        if i < 0 or 2 * i + 1 >= len(spans) or spans[2 * i] < 0:
+            return ""
+        return _slice(text, spans[2 * i], spans[2 * i + 1])
+
+    # group i, or none if it took no part in the match
+    fn get(i: int) -> txt?:
+        if i < 0 or 2 * i + 1 >= len(spans) or spans[2 * i] < 0:
+            return none
+        return group(i)
+
+    # the group written (?P<name>...), or none
+    fn named(name: txt) -> txt?:
+        i = _group_index(pattern, name)
+        if i < 0:
+            return none
+        return get(i)
+
+    # every group's text, 1 and up ("" for groups that took no part)
+    fn groups() -> list[txt]:
+        return [group(i) for i in 1..len(spans) // 2]
+
+    # where group i starts / ends, in characters (-1 if it took no part)
+    fn start(i: int = 0) -> int:
+        b = spans[2 * i] if 2 * i < len(spans) else -1
+        return len(_slice(text, 0, b)) if b >= 0 else -1
+
+    fn end(i: int = 0) -> int:
+        b = spans[2 * i + 1] if 2 * i + 1 < len(spans) else -1
+        return len(_slice(text, 0, b)) if b >= 0 else -1
+
+fn _match(p: txt, s: txt) -> Match:
+    return Match(s, p, [_cap(i) for i in 0.._ncaps()])
+
+# the first match anywhere in s, or none
+fn search(p: txt, s: txt) -> Match?:
+    if _find(p, s, 0, 0) < 0:
+        return none
+    return _match(p, s)
+
+# a match that starts at the beginning of s (Python's re.match), or none
+fn starts(p: txt, s: txt) -> Match?:
+    if _find(p, s, 0, 1) < 0:
+        return none
+    return _match(p, s)
+
+# a match that covers all of s (Python's re.fullmatch), or none
+fn full(p: txt, s: txt) -> Match?:
+    if _find(p, s, 0, 2) < 0:
+        return none
+    return _match(p, s)
+
+# does p match anywhere in s?
+fn test(p: txt, s: txt) -> bool:
+    return _find(p, s, 0, 0) >= 0
+
+# every match, left to right, not overlapping
+fn matches(p: txt, s: txt) -> list[Match]:
+    var out: list[Match] = []
+    n = _blen(s)
+    var pos = 0
+    while pos <= n:
+        st = _find(p, s, pos, 0)
+        if st < 0:
+            break
+        m = _match(p, s)
+        e = m.spans[1]
+        out.append(m)
+        pos = e if e > st else e + _char_len(s, e)
+    return out
+
+# the text of every match
+fn find_all(p: txt, s: txt) -> list[txt]:
+    return [m.group(0) for m in matches(p, s)]
+
+fn count(p: txt, s: txt) -> int:
+    return len(matches(p, s))
+
+# s with every match replaced by `repl`, where \1 .. \99, \g<1> and \g<name>
+# stand for groups and \\ for a backslash (write it as r"...")
+fn replace(p: txt, s: txt, repl: txt) -> txt:
+    var out = ""
+    var last = 0
+    for m in matches(p, s):
+        out += _slice(s, last, m.spans[0])
+        out += _expand(m, repl)
+        last = m.spans[1]
+    return out + _slice(s, last, _blen(s))
+
+# s with every match replaced by what f gives for it
+fn replace_fn(p: txt, s: txt, f: fn(Match) -> txt) -> txt:
+    var out = ""
+    var last = 0
+    for m in matches(p, s):
+        out += _slice(s, last, m.spans[0])
+        out += f(m)
+        last = m.spans[1]
+    return out + _slice(s, last, _blen(s))
+
+# the pieces of s between matches
+fn split(p: txt, s: txt) -> list[txt]:
+    var out: list[txt] = []
+    var last = 0
+    for m in matches(p, s):
+        if m.spans[1] == m.spans[0] and (m.spans[0] == 0 or m.spans[0] == _blen(s)):
+            continue                          # an empty match at either end splits nothing
+        out.append(_slice(s, last, m.spans[0]))
+        last = m.spans[1]
+    out.append(_slice(s, last, _blen(s)))
+    return out
+
+# s with every special character escaped, to match it literally
+fn escape(s: txt) -> txt:
+    return _escape(s)
+
+# why p isn't a valid pattern, or none if it is
+fn check(p: txt) -> txt?:
+    e = _check(p)
+    if e == "":
+        return none
+    return e
+
+fn _char_len(s: txt, i: int) -> int:
+    b = _byte(s, i)
+    return 4 if b >= 240 else (3 if b >= 224 else (2 if b >= 192 else 1))
+
+fn _expand(m: Match, repl: txt) -> txt:
+    if not repl.contains("\\"):
+        return repl
+    var out = ""
+    n = _blen(repl)
+    var i = 0
+    while i < n:
+        b = _byte(repl, i)
+        if b != 92 or i + 1 >= n:             # not a backslash
+            k = _char_len(repl, i)
+            out += _slice(repl, i, i + k)
+            i += k
+            continue
+        nb = _byte(repl, i + 1)
+        if nb >= 48 and nb <= 57:             # \1 .. \99
+            var g = nb - 48
+            i += 2
+            if i < n and _byte(repl, i) >= 48 and _byte(repl, i) <= 57 and g * 10 + _byte(repl, i) - 48 < len(m.spans) // 2:
+                g = g * 10 + _byte(repl, i) - 48
+                i += 1
+            out += m.group(g)
+        elif nb == 103 and i + 2 < n and _byte(repl, i + 2) == 60:   # \g<...>
+            var j = i + 3
+            while j < n and _byte(repl, j) != 62:
+                j += 1
+            name = _slice(repl, i + 3, j)
+            var g = -1
+            if name != "" and _all_digits(name):
+                g = _number(name)
+            else:
+                g = _group_index(m.pattern, name)
+            if g >= 0:
+                out += m.group(g)
+            i = j + 1
+        elif nb == 92:
+            out += "\\"
+            i += 2
+        else:
+            out += _slice(repl, i, i + 2)
+            i += 2
+    return out
+
+fn _all_digits(s: txt) -> bool:
+    for ch in s:
+        if ch < "0" or ch > "9":
+            return false
+    return true
+
+fn _number(s: txt) -> int:
+    var v = 0
+    for ch in s:
+        v = v * 10 + ord(ch) - 48
+    return v

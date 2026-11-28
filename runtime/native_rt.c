@@ -1496,6 +1496,12 @@ int64_t msrn_lib_txt_byte_at(const T *s, int64_t i) { return msr_txt_byte_at(*s,
 int64_t msrn_lib_json_ws(const T *s, int64_t i) { return msr_json_ws(*s, i); }
 int64_t msrn_lib_json_str_end(const T *s, int64_t i) { return msr_json_str_end(*s, i); }
 int64_t msrn_lib_json_num_end(const T *s, int64_t i) { return msr_json_num_end(*s, i); }
+TXT_OUT(re_check, (T *out, const T *pat)) { put_t(out, msr_re_check(*pat)); }
+int64_t msrn_lib_re_find(const T *pat, const T *s, int64_t start, int64_t mode) { return msr_re_find(*pat, *s, start, mode); }
+int64_t msrn_lib_re_ncaps(void) { return msr_re_ncaps(); }
+int64_t msrn_lib_re_cap(int64_t i) { return msr_re_cap(i); }
+int64_t msrn_lib_re_group_index(const T *pat, const T *name) { return msr_re_group_index(*pat, *name); }
+TXT_OUT(re_escape, (T *out, const T *s)) { put_t(out, msr_re_escape(*s)); }
 TXT_OUT(json_quote, (T *out, const T *s)) { put_t(out, msr_json_quote(*s)); }
 TXT_OUT(json_unescape, (T *out, const T *s, int64_t a, int64_t b)) { put_t(out, msr_json_unescape(*s, a, b)); }
 int64_t msrn_lib_time_offset(double t) { return msr_time_offset(t); }

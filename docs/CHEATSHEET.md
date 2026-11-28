@@ -1130,6 +1130,41 @@ while not q.is_empty():
 top = collections.most_common(collections.count(words), 3)
 ```
 
+### `regex` (regular expressions; never slow, whatever the input)
+
+| Name | Result |
+|---|---|
+| `search(p, s)` | `Match?`: the first match anywhere |
+| `starts(p, s)`, `full(p, s)` | `Match?`: a match at the start (Python's `re.match`) / covering all of `s` (`re.fullmatch`) |
+| `test(p, s)` | `bool`: does it match anywhere |
+| `find_all(p, s)`, `matches(p, s)`, `count(p, s)` | every match's text / every `Match` / how many |
+| `replace(p, s, repl)` | `\1`..`\99`, `\g<1>`, `\g<name>` in `repl` stand for groups |
+| `replace_fn(p, s, f)` | each match replaced by `f(m)` |
+| `split(p, s)` | the pieces between matches |
+| `escape(s)`, `check(p)` | `s` matched literally / `txt?`: why `p` isn't valid (for patterns users type) |
+| `m.group(i)`, `m.get(i)`, `m.named(name)`, `m.groups()`, `m.start(i)`, `m.end(i)` | a match's parts (`get`/`named`: `none` for a group that took no part; positions in characters) |
+
+Syntax: `.`, `[a-z]`, `[^...]`, `\d \w \s` and `\D \W \S` (`\w` includes letters of
+every alphabet), `\b \B`, `^ $ \A \Z`, `(...)`, `(?:...)`, `(?P<name>...)` or `(?<name>...)`,
+`|`, `* + ? {m} {m,} {m,n}` and their shortest forms `*? +? ?? {m,n}?`, flags `(?i)`
+(ignore case), `(?m)` (`^`/`$` at every line), `(?s)` (`.` matches a new line), escapes
+`\n \t \xHH \uHHHH \u{...}`. Write patterns as raw strings: `r"(\d+)-(\d+)"`.
+
+```msr
+import regex
+m = regex.search(r"(?P<y>\d{4})-(?P<mo>\d\d)", "due 2026-11")
+if m:
+    print(m.named("y"), m.named("mo"))                   # 2026 11
+print(regex.replace(r"(\w+)@(\w+)", "ann@home", r"\2:\1"))   # home:ann
+```
+
+The engine never backtracks: every search takes time proportional to the
+pattern times the text, so no pattern or input can make a program hang
+(`(a+)+$` on 20 000 characters: 2 ms; Python's `re` needs a second for 24).
+The price is no backreferences (`\1` inside a pattern) and no lookahead or
+lookbehind. A bad pattern stops the program with the reason; check patterns
+that come from users with `regex.check(p)` first. Compiled patterns are cached
+(the last 16 per thread).
 ### `json`
 
 | Name | Result |
@@ -1550,7 +1585,7 @@ default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
-`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`, `json`, `collections`, `datetime`, `csv`, `scan`).
+`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`, `json`, `collections`, `datetime`, `csv`, `scan`, `regex`).
 
 **Not yet:** passing a `ptr[S]` to C when `S` has fields narrower than 8 bytes
 (C would lay them out differently), and `txt` parameters or results of your own

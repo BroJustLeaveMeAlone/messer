@@ -126,7 +126,8 @@ static void msr_panicf(int line, const char *fmt, ...) {
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
-    fprintf(stderr, "\n  at %s:%d\n", MSR_SOURCE_FILE, line);
+    if (line > 0) fprintf(stderr, "\n  at %s:%d\n", MSR_SOURCE_FILE, line);
+    else fputs("\n", stderr); /* from library code: no line of the program to point at */
     exit(101);
 }
 
@@ -2017,6 +2018,829 @@ MSR_FN msr_txt msr_json_quote(msr_txt s) {
     }
     if (s.len > run) msr_sb_putn(&sb, s.ptr + run, s.len - run);
     msr_sb_putn(&sb, "\"", 1);
+    return msr_sb_finish(&sb);
+}
+
+/* ---- regular expressions (lib/regex.msr) ----
+   A Pike VM (a Thompson NFA that carries captures): every search takes time
+   proportional to pattern size × text length, never exponential, so no
+   pattern or input can make a program hang (the "ReDoS" attacks backtracking
+   engines suffer). The price: no backreferences and no lookaround.
+   Patterns are compiled once and cached per thread. Matching works on UTF-8
+   code points; positions are byte offsets. */
+
+#include <wctype.h>
+
+enum { RX_CHAR, RX_ANY, RX_CLASS, RX_SPLIT, RX_JMP, RX_SAVE, RX_MATCH, RX_BOL, RX_EOL, RX_WORDB, RX_NWORDB, RX_BEGIN, RX_END, RX_ENDZ };
+enum { RXF_D = 1, RXF_ND = 2, RXF_W = 4, RXF_NW = 8, RXF_S = 16, RXF_NS = 32 };
+enum { RXK_CHAR, RXK_ANY, RXK_CLASS, RXK_CAT, RXK_ALT, RXK_REP, RXK_GROUP, RXK_ASSERT, RXK_EMPTY };
+
+#define MSR_RX_MAX_CODE 10000
+#define MSR_RX_MAX_REPEAT 1000
+#define MSR_RX_MAX_GROUPS 99
+
+typedef struct { int op, x, y; } msr_rx_inst;
+typedef struct { int32_t lo, hi; } msr_rx_range;
+typedef struct {
+    int start, count, flags;
+    bool neg;
+    bool ascii_ready;
+    uint8_t ascii[16]; /* the answer for characters 0..127, one bit each (made after compiling) */
+} msr_rx_class;
+typedef struct { int kind, x, y, greedy, child, kids, nkids; } msr_rx_node;
+
+typedef struct {
+    char *pat;
+    int64_t patlen;
+    msr_rx_inst *code;
+    int ncode, capcode;
+    msr_rx_range *ranges;
+    int nranges, capranges;
+    msr_rx_class *classes;
+    int nclasses, capclasses;
+    msr_rx_node *nodes;
+    int nnodes, capnodes;
+    int *kids;
+    int nkids, capkids;
+    int ngroups;
+    char *names[MSR_RX_MAX_GROUPS + 1];
+    bool icase, multiline, dotall;
+    bool has_first;      /* first[] is usable: a match must start with one of these bytes */
+    int *work_pcs[2];    /* the matcher's thread lists, kept between searches */
+    int64_t *work_caps[2];
+    int *work_mark[2];
+    int work_gen;
+    bool first[256];
+    const char *p, *end; /* parsing */
+    char err[200];
+    uint64_t used;
+} msr_rx;
+
+#define MSR_RX_GROW(arr, n, cap)                                                       \
+    do {                                                                               \
+        if ((n) >= (cap)) {                                                            \
+            (cap) = (cap) ? (cap) * 2 : 16;                                            \
+            (arr) = realloc((arr), (size_t)(cap) * sizeof *(arr));                     \
+        }                                                                              \
+    } while (0)
+
+static int32_t msr_rx_decode(const char *s, int64_t len, int64_t i, int *n) {
+    unsigned char c = (unsigned char)s[i];
+    int k = c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    if (i + k > len) k = 1;
+    int32_t cp = k == 1 ? c : k == 2 ? c & 0x1F : k == 3 ? c & 0x0F : c & 0x07;
+    for (int j = 1; j < k; j++) cp = cp << 6 | ((unsigned char)s[i + j] & 0x3F);
+    *n = k;
+    return cp;
+}
+
+static int32_t msr_rx_fold(int32_t c) {
+    if (c < 128) return c >= 'A' && c <= 'Z' ? c + 32 : c;
+    return c < 0x10000 ? (int32_t)towlower((wint_t)c) : c;
+}
+static bool msr_rx_word(int32_t c) {
+    if (c < 128) return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+    return c < 0x10000 && iswalnum((wint_t)c);
+}
+static bool msr_rx_space(int32_t c) {
+    if (c < 128) return c == ' ' || (c >= 9 && c <= 13);
+    return c < 0x10000 && iswspace((wint_t)c);
+}
+
+static bool msr_rx_fail(msr_rx *rx, const char *what) {
+    if (!rx->err[0])
+        snprintf(rx->err, sizeof rx->err, "regex: %s at position %d in '%.*s'", what, (int)(rx->p - rx->pat), (int)(rx->patlen > 80 ? 80 : rx->patlen), rx->pat);
+    return false;
+}
+
+static int msr_rx_node_new(msr_rx *rx, int kind, int x, int y) {
+    MSR_RX_GROW(rx->nodes, rx->nnodes, rx->capnodes);
+    msr_rx_node *n = &rx->nodes[rx->nnodes];
+    n->kind = kind;
+    n->x = x;
+    n->y = y;
+    n->greedy = 1;
+    n->child = -1;
+    n->kids = 0;
+    n->nkids = 0;
+    return rx->nnodes++;
+}
+
+static int msr_rx_list(msr_rx *rx, int kind, int *items, int n) {
+    int node = msr_rx_node_new(rx, kind, 0, 0);
+    rx->nodes[node].kids = rx->nkids;
+    rx->nodes[node].nkids = n;
+    for (int i = 0; i < n; i++) {
+        MSR_RX_GROW(rx->kids, rx->nkids, rx->capkids);
+        rx->kids[rx->nkids++] = items[i];
+    }
+    return node;
+}
+
+static void msr_rx_add_range(msr_rx *rx, int32_t lo, int32_t hi) {
+    MSR_RX_GROW(rx->ranges, rx->nranges, rx->capranges);
+    rx->ranges[rx->nranges].lo = lo;
+    rx->ranges[rx->nranges].hi = hi;
+    rx->nranges++;
+}
+
+static int msr_rx_class_new(msr_rx *rx, bool neg, int flags) {
+    MSR_RX_GROW(rx->classes, rx->nclasses, rx->capclasses);
+    msr_rx_class *c = &rx->classes[rx->nclasses];
+    c->start = rx->nranges;
+    c->count = 0;
+    c->flags = flags;
+    c->neg = neg;
+    c->ascii_ready = false;
+    return rx->nclasses++;
+}
+
+static int msr_rx_hexval(char c) {
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* After a backslash: a code point (>= 0), a class flag (-RXF_*), or -1000 on error. */
+static int32_t msr_rx_escape(msr_rx *rx, bool in_class) {
+    if (rx->p >= rx->end) return msr_rx_fail(rx, "a '\\' at the end"), -1000;
+    char c = *rx->p++;
+    switch (c) {
+    case 'd': return -RXF_D;
+    case 'D': return -RXF_ND;
+    case 'w': return -RXF_W;
+    case 'W': return -RXF_NW;
+    case 's': return -RXF_S;
+    case 'S': return -RXF_NS;
+    case 'n': return '\n';
+    case 't': return '\t';
+    case 'r': return '\r';
+    case 'f': return '\f';
+    case 'v': return '\v';
+    case '0': return 0;
+    case 'x':
+    case 'u': {
+        int digits = c == 'x' ? 2 : 4;
+        int32_t v = 0;
+        if (rx->p < rx->end && *rx->p == '{') {
+            rx->p++;
+            int n = 0;
+            while (rx->p < rx->end && *rx->p != '}' && msr_rx_hexval(*rx->p) >= 0 && n < 6) v = v * 16 + msr_rx_hexval(*rx->p++), n++;
+            if (rx->p >= rx->end || *rx->p != '}' || n == 0) return msr_rx_fail(rx, "a bad \\u{...} escape"), -1000;
+            rx->p++;
+            return v;
+        }
+        for (int i = 0; i < digits; i++) {
+            if (rx->p >= rx->end || msr_rx_hexval(*rx->p) < 0) return msr_rx_fail(rx, "a bad hex escape"), -1000;
+            v = v * 16 + msr_rx_hexval(*rx->p++);
+        }
+        return v;
+    }
+    default: break;
+    }
+    if (c >= '1' && c <= '9') return msr_rx_fail(rx, "backreferences like \\1 aren't supported (this engine never backtracks)"), -1000;
+    if (!in_class && (c == 'b' || c == 'B' || c == 'A' || c == 'Z' || c == 'z')) return -1000 - 1; /* handled by the caller */
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+        rx->p--;
+        return msr_rx_fail(rx, "an unknown escape"), -1000;
+    }
+    int n;
+    rx->p--;
+    int32_t cp = msr_rx_decode(rx->p, rx->end - rx->p, 0, &n);
+    rx->p += n;
+    return cp;
+}
+
+static int msr_rx_parse_alt(msr_rx *rx, int depth);
+
+static int msr_rx_parse_class(msr_rx *rx) {
+    bool neg = false;
+    if (rx->p < rx->end && *rx->p == '^') neg = true, rx->p++;
+    int ci = msr_rx_class_new(rx, neg, 0);
+    bool first = true;
+    for (;;) {
+        if (rx->p >= rx->end) return msr_rx_fail(rx, "a '[' without its ']'"), -1;
+        if (*rx->p == ']' && !first) {
+            rx->p++;
+            break;
+        }
+        first = false;
+        int32_t lo;
+        if (*rx->p == '\\') {
+            rx->p++;
+            lo = msr_rx_escape(rx, true);
+            if (lo == -1000) return -1;
+            if (lo < 0) {
+                rx->classes[ci].flags |= -lo;
+                continue;
+            }
+        } else {
+            int n;
+            lo = msr_rx_decode(rx->p, rx->end - rx->p, 0, &n);
+            rx->p += n;
+        }
+        int32_t hi = lo;
+        if (rx->p + 1 < rx->end && *rx->p == '-' && rx->p[1] != ']') {
+            rx->p++;
+            if (*rx->p == '\\') {
+                rx->p++;
+                hi = msr_rx_escape(rx, true);
+                if (hi < 0) return hi == -1000 ? -1 : (msr_rx_fail(rx, "a class like \\d can't end a range"), -1);
+            } else {
+                int n;
+                hi = msr_rx_decode(rx->p, rx->end - rx->p, 0, &n);
+                rx->p += n;
+            }
+            if (hi < lo) return msr_rx_fail(rx, "a range that runs backwards"), -1;
+        }
+        msr_rx_add_range(rx, lo, hi);
+        rx->classes[ci].count++;
+    }
+    return msr_rx_node_new(rx, RXK_CLASS, ci, 0);
+}
+
+static int msr_rx_parse_atom(msr_rx *rx, int depth) {
+    char c = *rx->p;
+    if (c == '(') {
+        rx->p++;
+        int group = -1;
+        if (rx->p < rx->end && *rx->p == '?') {
+            rx->p++;
+            if (rx->p < rx->end && *rx->p == ':') {
+                rx->p++;
+            } else if (rx->p < rx->end && (*rx->p == 'P' || *rx->p == '<')) {
+                if (*rx->p == 'P') rx->p++;
+                if (rx->p >= rx->end || *rx->p != '<') return msr_rx_fail(rx, "expected '<' and a group name"), -1;
+                if (rx->p + 1 < rx->end && (rx->p[1] == '=' || rx->p[1] == '!'))
+                    return msr_rx_fail(rx, "lookbehind isn't supported"), -1;
+                rx->p++;
+                const char *name = rx->p;
+                while (rx->p < rx->end && *rx->p != '>') rx->p++;
+                if (rx->p >= rx->end || rx->p == name) return msr_rx_fail(rx, "a group name needs a closing '>'"), -1;
+                if (rx->ngroups >= MSR_RX_MAX_GROUPS) return msr_rx_fail(rx, "too many groups"), -1;
+                group = ++rx->ngroups;
+                rx->names[group] = malloc((size_t)(rx->p - name) + 1);
+                memcpy(rx->names[group], name, (size_t)(rx->p - name));
+                rx->names[group][rx->p - name] = '\0';
+                rx->p++;
+            } else if (rx->p < rx->end && (*rx->p == '=' || *rx->p == '!')) {
+                return msr_rx_fail(rx, "lookahead isn't supported"), -1;
+            } else {
+                bool any = false;
+                while (rx->p < rx->end && (*rx->p == 'i' || *rx->p == 'm' || *rx->p == 's')) {
+                    if (*rx->p == 'i') rx->icase = true;
+                    if (*rx->p == 'm') rx->multiline = true;
+                    if (*rx->p == 's') rx->dotall = true;
+                    rx->p++;
+                    any = true;
+                }
+                if (!any || rx->p >= rx->end || *rx->p != ')') return msr_rx_fail(rx, "an unknown (?...) group"), -1;
+                rx->p++;
+                return msr_rx_node_new(rx, RXK_EMPTY, 0, 0);
+            }
+        } else {
+            if (rx->ngroups >= MSR_RX_MAX_GROUPS) return msr_rx_fail(rx, "too many groups"), -1;
+            group = ++rx->ngroups;
+        }
+        int inner = msr_rx_parse_alt(rx, depth + 1);
+        if (inner < 0) return -1;
+        if (rx->p >= rx->end || *rx->p != ')') return msr_rx_fail(rx, "a '(' without its ')'"), -1;
+        rx->p++;
+        int g = msr_rx_node_new(rx, RXK_GROUP, group, 0);
+        rx->nodes[g].child = inner;
+        return g;
+    }
+    if (c == '[') {
+        rx->p++;
+        return msr_rx_parse_class(rx);
+    }
+    if (c == '*' || c == '+' || c == '?' || c == '{') return msr_rx_fail(rx, "nothing to repeat"), -1;
+    rx->p++;
+    if (c == '.') return msr_rx_node_new(rx, RXK_ANY, 0, 0);
+    if (c == '^') return msr_rx_node_new(rx, RXK_ASSERT, RX_BOL, 0);
+    if (c == '$') return msr_rx_node_new(rx, RXK_ASSERT, RX_EOL, 0);
+    if (c == '\\') {
+        int32_t e = msr_rx_escape(rx, false);
+        if (e == -1000) return -1;
+        if (e == -1001) {
+            char k = rx->p[-1];
+            return msr_rx_node_new(rx, RXK_ASSERT, k == 'b' ? RX_WORDB : k == 'B' ? RX_NWORDB : k == 'A' ? RX_BEGIN : k == 'Z' ? RX_ENDZ : RX_END, 0);
+        }
+        if (e < 0) return msr_rx_node_new(rx, RXK_CLASS, msr_rx_class_new(rx, false, -e), 0);
+        return msr_rx_node_new(rx, RXK_CHAR, e, 0);
+    }
+    rx->p--;
+    int n;
+    int32_t cp = msr_rx_decode(rx->p, rx->end - rx->p, 0, &n);
+    rx->p += n;
+    return msr_rx_node_new(rx, RXK_CHAR, cp, 0);
+}
+
+static bool msr_rx_number(msr_rx *rx, int *out) {
+    if (rx->p >= rx->end || *rx->p < '0' || *rx->p > '9') return false;
+    int v = 0;
+    while (rx->p < rx->end && *rx->p >= '0' && *rx->p <= '9') {
+        v = v * 10 + (*rx->p++ - '0');
+        if (v > 100000) v = 100000;
+    }
+    *out = v;
+    return true;
+}
+
+static int msr_rx_parse_rep(msr_rx *rx, int depth) {
+    int atom = msr_rx_parse_atom(rx, depth);
+    if (atom < 0) return -1;
+    bool repeated = false;
+    while (rx->p < rx->end) {
+        char c = *rx->p;
+        const char *at = rx->p;
+        int mn, mx;
+        if (c == '*') mn = 0, mx = -1, rx->p++;
+        else if (c == '+') mn = 1, mx = -1, rx->p++;
+        else if (c == '?') mn = 0, mx = 1, rx->p++;
+        else if (c == '{') {
+            const char *save = rx->p;
+            rx->p++;
+            if (!msr_rx_number(rx, &mn)) { /* "{" that isn't a count: a plain brace */
+                rx->p = save;
+                break;
+            }
+            mx = mn;
+            if (rx->p < rx->end && *rx->p == ',') {
+                rx->p++;
+                if (!msr_rx_number(rx, &mx)) mx = -1;
+            }
+            if (rx->p >= rx->end || *rx->p != '}') {
+                rx->p = save;
+                break;
+            }
+            rx->p++;
+            if (mx >= 0 && mx < mn) return msr_rx_fail(rx, "a count {m,n} with n < m"), -1;
+            if (mn > MSR_RX_MAX_REPEAT || mx > MSR_RX_MAX_REPEAT) return msr_rx_fail(rx, "a count over 1000"), -1;
+        } else break;
+        if (repeated) {
+            rx->p = at;
+            return msr_rx_fail(rx, "a repeat of a repeat (put the first in a group)"), -1;
+        }
+        repeated = true;
+        int r = msr_rx_node_new(rx, RXK_REP, mn, mx);
+        rx->nodes[r].child = atom;
+        if (rx->p < rx->end && *rx->p == '?') rx->nodes[r].greedy = 0, rx->p++;
+        atom = r;
+    }
+    return atom;
+}
+
+static int msr_rx_parse_cat(msr_rx *rx, int depth) {
+    int buf[64], *items = buf, n = 0, cap = 64;
+    while (rx->p < rx->end && *rx->p != '|' && *rx->p != ')') {
+        int r = msr_rx_parse_rep(rx, depth);
+        if (r < 0) {
+            if (items != buf) free(items);
+            return -1;
+        }
+        if (n == cap) {
+            int *bigger = malloc(sizeof(int) * (size_t)cap * 2);
+            memcpy(bigger, items, sizeof(int) * (size_t)n);
+            if (items != buf) free(items);
+            items = bigger;
+            cap *= 2;
+        }
+        items[n++] = r;
+    }
+    int node = n == 1 ? items[0] : n == 0 ? msr_rx_node_new(rx, RXK_EMPTY, 0, 0) : msr_rx_list(rx, RXK_CAT, items, n);
+    if (items != buf) free(items);
+    return node;
+}
+
+static int msr_rx_parse_alt(msr_rx *rx, int depth) {
+    if (depth > 200) return msr_rx_fail(rx, "groups nested too deeply"), -1;
+    int buf[32], *items = buf, n = 0, cap = 32;
+    for (;;) {
+        int c = msr_rx_parse_cat(rx, depth);
+        if (c < 0) {
+            if (items != buf) free(items);
+            return -1;
+        }
+        if (n == cap) {
+            int *bigger = malloc(sizeof(int) * (size_t)cap * 2);
+            memcpy(bigger, items, sizeof(int) * (size_t)n);
+            if (items != buf) free(items);
+            items = bigger;
+            cap *= 2;
+        }
+        items[n++] = c;
+        if (rx->p < rx->end && *rx->p == '|') {
+            rx->p++;
+            continue;
+        }
+        break;
+    }
+    int node = n == 1 ? items[0] : msr_rx_list(rx, RXK_ALT, items, n);
+    if (items != buf) free(items);
+    return node;
+}
+
+static int msr_rx_emit(msr_rx *rx, int op, int x, int y) {
+    if (rx->ncode >= MSR_RX_MAX_CODE) {
+        msr_rx_fail(rx, "a pattern that is too big (repeats of repeats?)");
+        return -1;
+    }
+    MSR_RX_GROW(rx->code, rx->ncode, rx->capcode);
+    rx->code[rx->ncode].op = op;
+    rx->code[rx->ncode].x = x;
+    rx->code[rx->ncode].y = y;
+    return rx->ncode++;
+}
+
+static bool msr_rx_gen(msr_rx *rx, int node) {
+    msr_rx_node n = rx->nodes[node];
+    switch (n.kind) {
+    case RXK_CHAR: return msr_rx_emit(rx, RX_CHAR, rx->icase ? msr_rx_fold(n.x) : n.x, 0) >= 0;
+    case RXK_ANY: return msr_rx_emit(rx, RX_ANY, 0, 0) >= 0;
+    case RXK_CLASS: return msr_rx_emit(rx, RX_CLASS, n.x, 0) >= 0;
+    case RXK_EMPTY: return true;
+    case RXK_ASSERT: return msr_rx_emit(rx, n.x, 0, 0) >= 0;
+    case RXK_CAT:
+        for (int i = 0; i < n.nkids; i++)
+            if (!msr_rx_gen(rx, rx->kids[n.kids + i])) return false;
+        return true;
+    case RXK_GROUP:
+        if (n.x > 0 && msr_rx_emit(rx, RX_SAVE, 2 * n.x, 0) < 0) return false;
+        if (!msr_rx_gen(rx, n.child)) return false;
+        return n.x <= 0 || msr_rx_emit(rx, RX_SAVE, 2 * n.x + 1, 0) >= 0;
+    case RXK_ALT: {
+        int jumps[256], nj = 0;
+        for (int i = 0; i < n.nkids; i++) {
+            int split = -1;
+            if (i < n.nkids - 1) {
+                split = msr_rx_emit(rx, RX_SPLIT, 0, 0);
+                if (split < 0) return false;
+                rx->code[split].x = split + 1;
+            }
+            if (!msr_rx_gen(rx, rx->kids[n.kids + i])) return false;
+            if (i < n.nkids - 1) {
+                int j = msr_rx_emit(rx, RX_JMP, 0, 0);
+                if (j < 0) return false;
+                if (nj < 256) jumps[nj++] = j;
+                else return msr_rx_fail(rx, "too many alternatives");
+                rx->code[split].y = rx->ncode;
+            }
+        }
+        for (int i = 0; i < nj; i++) rx->code[jumps[i]].x = rx->ncode;
+        return true;
+    }
+    case RXK_REP: {
+        for (int i = 0; i < n.x; i++)
+            if (!msr_rx_gen(rx, n.child)) return false;
+        if (n.y < 0) { /* then any number more */
+            int loop = msr_rx_emit(rx, RX_SPLIT, 0, 0);
+            if (loop < 0) return false;
+            if (!msr_rx_gen(rx, n.child)) return false;
+            if (msr_rx_emit(rx, RX_JMP, loop, 0) < 0) return false;
+            int out = rx->ncode;
+            rx->code[loop].x = n.greedy ? loop + 1 : out;
+            rx->code[loop].y = n.greedy ? out : loop + 1;
+            return true;
+        }
+        int splits[MSR_RX_MAX_REPEAT + 1], ns = 0;
+        for (int i = n.x; i < n.y; i++) { /* up to y - x more, each optional */
+            int s = msr_rx_emit(rx, RX_SPLIT, 0, 0);
+            if (s < 0) return false;
+            splits[ns++] = s;
+            if (!msr_rx_gen(rx, n.child)) return false;
+        }
+        for (int i = 0; i < ns; i++) {
+            rx->code[splits[i]].x = n.greedy ? splits[i] + 1 : rx->ncode;
+            rx->code[splits[i]].y = n.greedy ? rx->ncode : splits[i] + 1;
+        }
+        return true;
+    }
+    default: return false;
+    }
+}
+
+static void msr_rx_free(msr_rx *rx) {
+    if (!rx) return;
+    free(rx->pat);
+    free(rx->code);
+    free(rx->ranges);
+    free(rx->classes);
+    free(rx->nodes);
+    free(rx->kids);
+    for (int i = 0; i <= MSR_RX_MAX_GROUPS; i++) free(rx->names[i]);
+    for (int k = 0; k < 2; k++) {
+        free(rx->work_pcs[k]);
+        free(rx->work_caps[k]);
+        free(rx->work_mark[k]);
+    }
+    free(rx);
+}
+
+static void msr_rx_first_set(msr_rx *rx);
+
+/* Compile a pattern; on failure rx->err says why. */
+static msr_rx *msr_rx_compile(const char *pat, int64_t len) {
+    msr_rx *rx = calloc(1, sizeof *rx);
+    rx->pat = malloc((size_t)len + 1);
+    memcpy(rx->pat, pat, (size_t)len);
+    rx->pat[len] = '\0';
+    rx->patlen = len;
+    rx->p = rx->pat;
+    rx->end = rx->pat + len;
+    if (len > 20000) {
+        msr_rx_fail(rx, "a pattern over 20000 bytes");
+        return rx;
+    }
+    int root = msr_rx_parse_alt(rx, 0);
+    if (root >= 0 && rx->p < rx->end) msr_rx_fail(rx, "a ')' without its '('");
+    if (rx->err[0]) return rx;
+    if (msr_rx_emit(rx, RX_SAVE, 0, 0) < 0 || !msr_rx_gen(rx, root) || msr_rx_emit(rx, RX_SAVE, 1, 0) < 0 ||
+        msr_rx_emit(rx, RX_MATCH, 0, 0) < 0)
+        msr_rx_fail(rx, "a pattern that is too big");
+    if (!rx->err[0]) msr_rx_first_set(rx);
+    free(rx->nodes); /* the tree isn't needed once there is code */
+    rx->nodes = NULL;
+    free(rx->kids);
+    rx->kids = NULL;
+    return rx;
+}
+
+static MSR_TLS msr_rx *msr_rx_cache[16];
+static MSR_TLS uint64_t msr_rx_clock;
+
+/* The compiled pattern (cached: the last 16 patterns used). */
+static msr_rx *msr_rx_get(msr_txt pat) {
+    int slot = 0;
+    for (int i = 0; i < 16; i++) {
+        msr_rx *r = msr_rx_cache[i];
+        if (r && r->patlen == pat.len && memcmp(r->pat, pat.ptr, (size_t)pat.len) == 0) {
+            r->used = ++msr_rx_clock;
+            return r;
+        }
+        if (!r) slot = i;
+        else if (msr_rx_cache[slot] && r->used < msr_rx_cache[slot]->used) slot = i;
+    }
+    msr_rx_free(msr_rx_cache[slot]);
+    msr_rx *r = msr_rx_compile(pat.ptr, pat.len);
+    r->used = ++msr_rx_clock;
+    msr_rx_cache[slot] = r;
+    return r;
+}
+
+static bool msr_rx_in_class(const msr_rx *rx, const msr_rx_class *c, int32_t ch) {
+    if (ch < 128 && c->ascii_ready) return (c->ascii[ch >> 3] >> (ch & 7)) & 1;
+    bool in = false;
+    for (int k = 0; k < 2 && !in; k++) {
+        int32_t x = ch;
+        if (k == 1) {
+            if (!rx->icase) break;
+            int32_t lower = msr_rx_fold(ch);
+            x = lower != ch ? lower : (ch < 128 ? (ch >= 'a' && ch <= 'z' ? ch - 32 : ch) : (ch < 0x10000 ? (int32_t)towupper((wint_t)ch) : ch));
+            if (x == ch) break;
+        }
+        for (int i = 0; i < c->count && !in; i++) in = x >= rx->ranges[c->start + i].lo && x <= rx->ranges[c->start + i].hi;
+        int f = c->flags;
+        if (!in && f) {
+            bool d = x >= '0' && x <= '9', w = msr_rx_word(x), s = msr_rx_space(x);
+            in = ((f & RXF_D) && d) || ((f & RXF_ND) && !d) || ((f & RXF_W) && w) || ((f & RXF_NW) && !w) || ((f & RXF_S) && s) ||
+                 ((f & RXF_NS) && !s);
+        }
+    }
+    return in != c->neg;
+}
+
+/* Which bytes can a match start with? Follows the program from its start
+   through jumps, splits, saves and assertions to the instructions that read
+   a character. Any path that can match without reading one turns it off. */
+static void msr_rx_first_walk(msr_rx *rx, int pc, char *seen, bool *any) {
+    if (*any || pc >= rx->ncode || seen[pc]) return;
+    seen[pc] = 1;
+    const msr_rx_inst *in = &rx->code[pc];
+    switch (in->op) {
+    case RX_JMP: msr_rx_first_walk(rx, in->x, seen, any); return;
+    case RX_SPLIT:
+        msr_rx_first_walk(rx, in->x, seen, any);
+        msr_rx_first_walk(rx, in->y, seen, any);
+        return;
+    case RX_MATCH: *any = true; return;
+    case RX_CHAR: {
+        int32_t c = in->x;
+        if (c >= 128 || rx->icase) { /* non-ASCII (or folded) letters: allow every lead byte */
+            for (int b = 128; b < 256; b++) rx->first[b] = true;
+        }
+        if (c < 128) {
+            rx->first[c] = true;
+            if (rx->icase && c >= 'a' && c <= 'z') rx->first[c - 32] = true;
+        }
+        return;
+    }
+    case RX_ANY:
+    case RX_CLASS:
+        for (int b = 0; b < 128; b++)
+            if (in->op == RX_ANY ? (rx->dotall || b != '\n') : msr_rx_in_class(rx, &rx->classes[in->x], b)) rx->first[b] = true;
+        for (int b = 128; b < 256; b++) rx->first[b] = true;
+        return;
+    default: msr_rx_first_walk(rx, pc + 1, seen, any); return; /* saves and assertions read nothing */
+    }
+}
+
+static void msr_rx_first_set(msr_rx *rx) {
+    for (int i = 0; i < rx->nclasses; i++) { /* ASCII answers for each class, looked up instead of worked out */
+        msr_rx_class *c = &rx->classes[i];
+        memset(c->ascii, 0, sizeof c->ascii);
+        for (int ch = 0; ch < 128; ch++)
+            if (msr_rx_in_class(rx, c, ch)) c->ascii[ch >> 3] |= (uint8_t)(1 << (ch & 7));
+        c->ascii_ready = true;
+    }
+    char *seen = calloc((size_t)rx->ncode + 1, 1);
+    bool any = false;
+    msr_rx_first_walk(rx, 0, seen, &any);
+    free(seen);
+    rx->has_first = !any;
+}
+typedef struct {
+    int *pcs;
+    int64_t *caps;
+    int n;
+    int *mark;
+    int gen;
+} msr_rx_list_t;
+
+typedef struct {
+    const msr_rx *rx;
+    const char *s;
+    int64_t len;
+    int nsave;
+} msr_rx_run_t;
+
+static bool msr_rx_is_word_at(const char *s, int64_t len, int64_t pos, bool before) {
+    if (before) {
+        if (pos <= 0) return false;
+        int64_t i = pos - 1;
+        while (i > 0 && ((unsigned char)s[i] & 0xC0) == 0x80) i--;
+        int n;
+        return msr_rx_word(msr_rx_decode(s, len, i, &n));
+    }
+    if (pos >= len) return false;
+    int n;
+    return msr_rx_word(msr_rx_decode(s, len, pos, &n));
+}
+
+static void msr_rx_add(msr_rx_run_t *R, msr_rx_list_t *l, int pc, int64_t *caps, int64_t pos) {
+    if (l->mark[pc] == l->gen) return;
+    l->mark[pc] = l->gen;
+    const msr_rx_inst *in = &R->rx->code[pc];
+    const char *s = R->s;
+    int64_t len = R->len;
+    switch (in->op) {
+    case RX_JMP: msr_rx_add(R, l, in->x, caps, pos); return;
+    case RX_SPLIT:
+        msr_rx_add(R, l, in->x, caps, pos);
+        msr_rx_add(R, l, in->y, caps, pos);
+        return;
+    case RX_SAVE: {
+        int64_t old = caps[in->x];
+        caps[in->x] = pos;
+        msr_rx_add(R, l, pc + 1, caps, pos);
+        caps[in->x] = old;
+        return;
+    }
+    case RX_BOL:
+        if (pos == 0 || (R->rx->multiline && s[pos - 1] == '\n')) msr_rx_add(R, l, pc + 1, caps, pos);
+        return;
+    case RX_EOL:
+        if (pos == len || (R->rx->multiline ? s[pos] == '\n' : (pos == len - 1 && s[pos] == '\n'))) msr_rx_add(R, l, pc + 1, caps, pos);
+        return;
+    case RX_BEGIN:
+        if (pos == 0) msr_rx_add(R, l, pc + 1, caps, pos);
+        return;
+    case RX_END:
+        if (pos == len) msr_rx_add(R, l, pc + 1, caps, pos);
+        return;
+    case RX_ENDZ:
+        if (pos == len || (pos == len - 1 && s[pos] == '\n')) msr_rx_add(R, l, pc + 1, caps, pos);
+        return;
+    case RX_WORDB:
+    case RX_NWORDB: {
+        bool b = msr_rx_is_word_at(s, len, pos, true) != msr_rx_is_word_at(s, len, pos, false);
+        if (b == (in->op == RX_WORDB)) msr_rx_add(R, l, pc + 1, caps, pos);
+        return;
+    }
+    default:
+        l->pcs[l->n] = pc;
+        int64_t *dst = l->caps + (size_t)l->n * R->nsave;
+        for (int k = 0; k < R->nsave; k++) dst[k] = caps[k];
+        l->n++;
+        return;
+    }
+}
+
+static MSR_TLS int64_t msr_rx_last[2 * (MSR_RX_MAX_GROUPS + 1)];
+static MSR_TLS int msr_rx_last_n;
+
+/* Run from byte `start`: mode 0 finds the leftmost match, 1 one that starts
+   at `start`, 2 one that covers the whole rest of the text. The match's
+   start, or -1; its groups go to msr_rx_last. */
+static int64_t msr_rx_run(msr_rx *rx, const char *s, int64_t len, int64_t start, int mode) {
+    int nsave = 2 * (rx->ngroups + 1), nc = rx->ncode;
+    msr_rx_run_t R = {rx, s, len, nsave};
+    if (!rx->work_pcs[0])
+        for (int k = 0; k < 2; k++) {
+            rx->work_pcs[k] = malloc(sizeof(int) * (size_t)nc);
+            rx->work_caps[k] = malloc(sizeof(int64_t) * (size_t)nc * (size_t)nsave);
+            rx->work_mark[k] = calloc((size_t)nc, sizeof(int));
+        }
+    if (rx->work_gen > 2000000000) { /* the marks restart before the counter overflows */
+        memset(rx->work_mark[0], 0, sizeof(int) * (size_t)nc);
+        memset(rx->work_mark[1], 0, sizeof(int) * (size_t)nc);
+        rx->work_gen = 0;
+    }
+    msr_rx_list_t a = {rx->work_pcs[0], rx->work_caps[0], 0, rx->work_mark[0], 0};
+    msr_rx_list_t b = {rx->work_pcs[1], rx->work_caps[1], 0, rx->work_mark[1], 0};
+    msr_rx_list_t *cl = &a, *nl = &b;
+    int64_t caps0[2 * (MSR_RX_MAX_GROUPS + 1)];
+    for (int i = 0; i < nsave; i++) caps0[i] = -1;
+    bool matched = false;
+    int gen = rx->work_gen;
+    cl->n = 0;
+    cl->gen = ++gen;
+    int64_t pos = start;
+    for (;;) {
+        if (!matched && mode == 0 && cl->n == 0 && rx->has_first) { /* nothing running: jump to a byte a match can start with */
+            while (pos < len && !rx->first[(unsigned char)s[pos]]) pos++;
+            if (pos >= len) break;
+        }
+        if (!matched && (mode == 0 || pos == start)) msr_rx_add(&R, cl, 0, caps0, pos);
+        if (cl->n == 0 && (matched || mode != 0 || pos >= len)) break;
+        int clen = 1;
+        int32_t c = pos < len ? msr_rx_decode(s, len, pos, &clen) : -1;
+        int32_t cf = rx->icase && c >= 0 ? msr_rx_fold(c) : c;
+        nl->n = 0;
+        nl->gen = ++gen;
+        for (int i = 0; i < cl->n; i++) {
+            int pc = cl->pcs[i];
+            int64_t *caps = cl->caps + (size_t)i * nsave;
+            const msr_rx_inst *in = &rx->code[pc];
+            bool ok = false;
+            switch (in->op) {
+            case RX_MATCH:
+                if (mode == 2 && pos != len) continue;
+                matched = true;
+                memcpy(msr_rx_last, caps, sizeof(int64_t) * (size_t)nsave);
+                msr_rx_last_n = nsave;
+                i = cl->n; /* lower-priority threads lose */
+                continue;
+            case RX_CHAR: ok = c >= 0 && cf == in->x; break;
+            case RX_ANY: ok = c >= 0 && (rx->dotall || c != '\n'); break;
+            case RX_CLASS: ok = c >= 0 && msr_rx_in_class(rx, &rx->classes[in->x], c); break;
+            default: break;
+            }
+            if (ok) msr_rx_add(&R, nl, pc + 1, caps, pos + clen);
+        }
+        if (pos >= len) break;
+        msr_rx_list_t *t = cl;
+        cl = nl;
+        nl = t;
+        pos += clen;
+    }
+    rx->work_gen = gen;
+    return matched ? msr_rx_last[0] : -1;
+}
+
+/* "" if the pattern is fine, else why not */
+MSR_FN msr_txt msr_re_check(msr_txt pat) {
+    msr_rx *rx = msr_rx_get(pat);
+    return rx->err[0] ? msr_txt_from(rx->err, (int64_t)strlen(rx->err)) : MSR_LIT("", 0);
+}
+
+/* The match of pat in s from byte `start` (mode as msr_rx_run): its start
+   byte or -1. A bad pattern stops the program with the reason. */
+MSR_FN int64_t msr_re_find(msr_txt pat, msr_txt s, int64_t start, int64_t mode) {
+    msr_rx *rx = msr_rx_get(pat);
+    if (rx->err[0]) msr_panicf(0, "%s", rx->err);
+    if (start < 0 || start > s.len) return -1;
+    return msr_rx_run(rx, s.ptr, s.len, start, (int)mode);
+}
+
+/* the last match's group boundaries: 2 per group, group 0 first; -1 = not in the match */
+MSR_FN int64_t msr_re_ncaps(void) { return msr_rx_last_n; }
+MSR_FN int64_t msr_re_cap(int64_t i) { return i >= 0 && i < msr_rx_last_n ? msr_rx_last[i] : -1; }
+
+/* the number of the group called name in pat, or -1 */
+MSR_FN int64_t msr_re_group_index(msr_txt pat, msr_txt name) {
+    msr_rx *rx = msr_rx_get(pat);
+    for (int i = 1; i <= rx->ngroups; i++)
+        if (rx->names[i] && (int64_t)strlen(rx->names[i]) == name.len && memcmp(rx->names[i], name.ptr, (size_t)name.len) == 0) return i;
+    return -1;
+}
+
+/* s with every regex special character escaped */
+MSR_FN msr_txt msr_re_escape(msr_txt s) {
+    msr_sb sb = msr_sb_new();
+    for (int64_t i = 0; i < s.len; i++) {
+        char c = s.ptr[i];
+        if (strchr("\\.^$|?*+()[]{}-", c) && c) msr_sb_putn(&sb, "\\", 1);
+        msr_sb_putn(&sb, &c, 1);
+    }
     return msr_sb_finish(&sb);
 }
 
