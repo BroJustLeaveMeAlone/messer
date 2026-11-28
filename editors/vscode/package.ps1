@@ -16,6 +16,7 @@ $manifest = @"
     <DisplayName>$($pkg.displayName)</DisplayName>
     <Description xml:space="preserve">$($pkg.description)</Description>
     <Categories>Programming Languages</Categories>
+    <Icon>extension/images/icon.png</Icon>
     <Properties>
       <Property Id="Microsoft.VisualStudio.Code.Engine" Value="$($pkg.engines.vscode)" />
     </Properties>
@@ -26,6 +27,7 @@ $manifest = @"
   <Dependencies />
   <Assets>
     <Asset Type="Microsoft.VisualStudio.Code.Manifest" Path="extension/package.json" Addressable="true" />
+    <Asset Type="Microsoft.VisualStudio.Services.Icons.Default" Path="extension/images/icon.png" Addressable="true" />
   </Assets>
 </PackageManifest>
 "@
@@ -36,6 +38,8 @@ $types = @"
   <Default Extension=".js" ContentType="application/javascript" />
   <Default Extension=".md" ContentType="text/markdown" />
   <Default Extension=".vsixmanifest" ContentType="text/xml" />
+  <Default Extension=".png" ContentType="image/png" />
+  <Default Extension=".svg" ContentType="image/svg+xml" />
 </Types>
 "@
 
@@ -49,7 +53,7 @@ function Add-Text($name, $text) {
 }
 Add-Text "extension.vsixmanifest" $manifest
 Add-Text "[Content_Types].xml" $types
-foreach ($f in "package.json", "extension.js", "language-configuration.json", "snippets.json", "README.md", "syntaxes/messer.tmLanguage.json") {
+foreach ($f in "package.json", "extension.js", "language-configuration.json", "snippets.json", "README.md", "syntaxes/messer.tmLanguage.json", "images/icon.png", "images/file-icon.svg") {
     [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $here $f), "extension/$f") | Out-Null
 }
 $zip.Dispose()

@@ -6,9 +6,11 @@ CFLAGS = -std=c11 -Wall -Wextra -Wpedantic -O2
 ifeq ($(OS),Windows_NT)
     EXE = .exe
     LDFLAGS = -Wl,--stack,67108864
+    ICON_RES = build/messer_res.o
 else
     EXE =
     LDFLAGS =
+    ICON_RES =
 endif
 
 CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/loader.c src/check.c src/consteval.c src/own.c src/hoist.c src/codegen.c src/native.c src/ide.c src/process.c
@@ -44,8 +46,12 @@ build/native_rt_mt.o: runtime/native_rt.c runtime/messer_rt.h | build
 build/native_rt_mt_release.o: runtime/native_rt.c runtime/messer_rt.h | build
 	$(CC) -std=gnu11 -O2 -w -Iruntime -DMSR_THREADS -DMSR_OVERFLOW_CHECKS=0 -c -o $@ runtime/native_rt.c
 
-$(MESSER): $(CORE) src/main.c $(HDR) $(RUNTIME) | build
-	$(CC) $(CFLAGS) -Isrc -o $@ $(CORE) src/main.c $(RUNTIME) $(LDFLAGS)
+$(MESSER): $(CORE) src/main.c $(HDR) $(RUNTIME) $(ICON_RES) | build
+	$(CC) $(CFLAGS) -Isrc -o $@ $(CORE) src/main.c $(RUNTIME) $(ICON_RES) $(LDFLAGS)
+
+# Windows: messer.exe carries the Messer icon.
+build/messer_res.o: src/messer.rc assets/logo/messer.ico | build
+	windres -i src/messer.rc -o $@
 
 # The runtime is compiled into the messer executable as a byte array.
 $(RUNTIME): runtime/messer_rt.h $(EMBED) | build

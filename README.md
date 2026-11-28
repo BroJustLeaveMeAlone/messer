@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo/messer.svg" width="120" alt="Messer logo: the Hebrew letter mem with a code prompt"></p>
+
 # Messer
 
 **Write like Python. Run like C. Never manage memory unless you want to.**
@@ -204,7 +206,9 @@ lib/                  the standard library, written in Messer (math, text, fs, t
 runtime/messer_rt.h   embedded in every program: text, math, printing, panics, files, OS
 runtime/native_rt.c   the same runtime for --native programs
 tools/embed.c         bakes the runtime into the compiler
+tools/logo.ps1        renders the logo's PNGs and icon
 editors/vscode/       the VS Code extension
+assets/logo/          the Messer logo (SVG, PNG, .ico; tools/logo.ps1 renders them)
 bench/                benchmarks against C, Node and Python (speed and memory)
 tests/                lexer unit tests + Messer test programs
 examples/             programs to try (examples/tiny: an interpreter in Messer)

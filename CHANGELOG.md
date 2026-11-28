@@ -5,6 +5,9 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- The Messer logo: the Hebrew mem (מ, for מסר, *message*) with a code prompt,
+  teal and amber (`assets/logo`). It is `messer.exe`'s icon, the VS Code extension's
+  icon and the icon of `.msr` files in VS Code.
 - Editor support: `messer ide` reports every name with its kind, type,
   definition and docs; the VS Code extension uses it for hover types, errors as
   you type, go to definition, highlights, the outline and colors by meaning.

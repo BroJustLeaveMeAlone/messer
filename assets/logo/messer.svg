@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120">
+  <title>Messer</title>
+  <!-- The Messer mark: the Hebrew letter mem (the first letter of מסר, "message")
+       with a code prompt in its open corner. Teal #0F766E, amber #FBBF24. -->
+  <rect width="120" height="120" rx="26" fill="#0F766E"/>
+  <path d="M38 38 H84 V84 H52 M44 38 L39 60" fill="none" stroke="#ffffff" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M26 70 L38 78 L26 86" fill="none" stroke="#FBBF24" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,4 +1,8 @@
+<img src="images/icon.png" width="64" alt="Messer logo">
+
 # Messer for VS Code
+
+`.msr` files get the Messer icon in the Explorer and on their tabs.
 
 Everything comes from the compiler itself (`messer ide`), checked as you type:
 

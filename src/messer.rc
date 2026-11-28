@@ -1,0 +1,2 @@
+/* Windows resources for messer.exe: the Messer icon (assets/logo, made by tools/logo.ps1). */
+1 ICON "../assets/logo/messer.ico"

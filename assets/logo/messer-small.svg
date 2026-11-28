@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="16" height="16">
+  <title>Messer</title>
+  <!-- The mark for 16-32 px (file icons): the same shapes, thicker strokes. -->
+  <rect width="120" height="120" rx="22" fill="#0F766E"/>
+  <path d="M40 34 H88 V86 H54 M46 34 L40 58" fill="none" stroke="#ffffff" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M20 70 L34 80 L20 90" fill="none" stroke="#FBBF24" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

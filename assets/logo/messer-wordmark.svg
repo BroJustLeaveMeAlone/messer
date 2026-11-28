@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 120" width="400" height="120">
+  <title>Messer</title>
+  <rect width="120" height="120" rx="26" fill="#0F766E"/>
+  <path d="M38 38 H84 V84 H52 M44 38 L39 60" fill="none" stroke="#ffffff" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M26 70 L38 78 L26 86" fill="none" stroke="#FBBF24" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="146" y="80" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="60" font-weight="600" fill="#0F766E">messer</text>
+</svg>
