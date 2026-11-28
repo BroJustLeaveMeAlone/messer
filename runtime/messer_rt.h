@@ -3430,6 +3430,8 @@ MSR_FN int msr_rt_exit(int code) {
     msr_rc_sites_print();
 #endif
 #endif
+    msr_txt_release(msr_native_err); /* the last library error nobody asked for: the runtime's, not a leak */
+    msr_native_err = MSR_LIT("", 0);
     if (getenv("MESSER_CHECK_LEAKS") && msr_live_bufs != 0) {
         fprintf(stderr, "leak check: %" PRId64 " text buffer(s) still alive at exit\n", msr_live_bufs);
         return 102;

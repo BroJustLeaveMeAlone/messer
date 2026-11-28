@@ -929,7 +929,7 @@ extern "isnan" fn is_nan(x: float) -> bool        # a different C name
 | `min(a, b)` / `max(a, b)` | smaller / larger of two numbers | `max(1.5, 2) == 2.0` |
 | `min(xs)` / `max(xs)` | smallest / largest element of a list (panics if empty) | `max(["pear", "apple"]) == "pear"` |
 | `sum(xs)` | total of a list of numbers | `sum([1, 2]) == 3` |
-| `enumerate(xs)` | `list[(int, T)]`: each element with its position | `for i, x in enumerate(xs):` |
+| `enumerate(xs)` | `list[(int, T)]`: each element (or character of a txt) with its position | `for i, x in enumerate(xs):` |
 | `zip(xs, ys)` | `list[(A, B)]`: pairs, as long as the shorter list | `for a, b in zip(xs, ys):` |
 | `assert cond` / `assert cond, msg` | panic if `cond` is false (parentheses optional) | `assert n > 0, "n must be positive"` |
 | `range(n)` / `range(a, b)` / `range(a, b, step)` | the same as `0..n` / `a..b` / `(a..b).step(step)` | `for i in range(len(xs)):` |
@@ -1135,6 +1135,38 @@ while not q.is_empty():
 top = collections.most_common(collections.count(words), 3)
 ```
 
+### `args` (command-line options, like Python's `argparse`)
+
+| Name | Does |
+|---|---|
+| `Parser(prog, about="")` | what the program accepts (keep it in a `var`) |
+| `p.flag(name, short="", help="")` | an on/off switch: `--verbose`, `-v` (several at once: `-vq`) |
+| `p.option(name, short="", help="", default="")` | a value: `--out x`, `--out=x`, `-o x`, `-ox` |
+| `p.required(name, short="", help="")` | an option that must be given |
+| `p.positional(name, help="")` | a value by position (required, in the order added) |
+| `p.rest(name, help="")` | every positional value left over, in `a.rest` |
+| `p.parse(sys.args())` | `Args!`; errors say what's wrong (`resize: --mode is required (see --help)`); `--help` / `-h` print `p.help_text()` and end the program |
+| `a.get(name)`, `a.flag(name)`, `a.get_int(name)`, `a.get_float(name)`, `a.rest` | the results (`get_int`/`get_float` fail on bad numbers) |
+
+`--` ends the options: what follows is positional even if it starts with `-`.
+
+```msr
+import args
+import sys
+
+fn main():
+    var p = args.Parser("resize", "Resizes images.")
+    p.flag("verbose", "v", "say what happens")
+    p.option("width", "w", "the new width", "800")
+    p.positional("input", "the image to read")
+    a = p.parse(sys.args()) except e:
+        print(e)
+        sys.exit(2)
+        return
+    width = a.get_int("width") except e:
+        print(e)
+        return
+```
 ### `regex` (regular expressions; never slow, whatever the input)
 
 | Name | Result |
@@ -1603,7 +1635,7 @@ default and keyword arguments, `fn main() -> int`); `if`/`elif`/`else`,
 `while`, `for` over ranges (with `..=` and `.step()`), `break`, `continue`;
 every operator on those types; `const`; `unsafe:` blocks; `print` with
 interpolation and format specs (`"{x:>8.2}"`); `abs`, `min`, `max`,
-`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`, `json`, `collections`, `datetime`, `csv`, `scan`, `regex`).
+`assert`, `int()`/`float()`, and the whole standard library (`math`, `text`, `fs`, `random`, `sys`, `time`, `heap`, `log`, `os`, `path`, `json`, `collections`, `datetime`, `csv`, `scan`, `regex`, `args`).
 
 **Not yet:** passing a `ptr[S]` to C when `S` has fields narrower than 8 bytes
 (C would lay them out differently), and `txt` parameters or results of your own

@@ -5,6 +5,10 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Standard library: `args` (flags, options with defaults, required options,
+  positionals, `rest`, `--`, `--help`, clear errors).
+- `enumerate("text")` gives its characters with their positions, as in Python.
+- The leak check no longer counts a library error message nobody read.
 - Functions with type parameters: `fn empty[T]() -> list[T]`, called `empty[int]()`.
 - `json.encode(v)` / `json.to_text(v)` and `json.decode[T](j)` / `decode_text[T](s)` /
   `read_as[T](path)`: your structs (nested, recursive, with lists, dicts, optionals and

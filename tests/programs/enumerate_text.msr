@@ -1,0 +1,11 @@
+﻿# enumerate works on text too (its characters, any alphabet), as in Python.
+
+fn main():
+    for i, ch in enumerate("héy"):
+        print(i, ch)
+    print(enumerate("ab"), [i for i, c in enumerate("שלום") if c == "ו"])
+
+# expect: 0 h
+# expect: 1 é
+# expect: 2 y
+# expect: [(0, "a"), (1, "b")] [2]

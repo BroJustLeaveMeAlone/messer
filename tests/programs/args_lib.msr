@@ -1,0 +1,79 @@
+# import args: options, flags, positionals, --help, errors.
+import args
+
+fn parser() -> args.Parser:
+    var p = args.Parser("resize", "Resizes images.")
+    p.flag("verbose", "v", "say what happens")
+    p.flag("quiet", "q", "say nothing")
+    p.option("width", "w", "the new width", "800")
+    p.option("out", "o", "where to write", "out.png")
+    p.required("mode", "m", "fit or fill")
+    p.positional("input", "the image to read")
+    p.rest("more", "other images")
+    return p
+
+fn show(argv: list[txt]):
+    p = parser()
+    a = p.parse(argv) except e:
+        print("error:", e)
+        return
+    w = a.get_int("width") except e: -1
+    print(a.get("input"), a.get("out"), w, a.get("mode"), a.flag("verbose"), a.flag("quiet"), a.rest)
+
+fn main():
+    show(["in.png", "--mode", "fit"])
+    show(["-vq", "--width=1024", "-ofinal.png", "-m", "fill", "a.png", "b.png", "c.png"])
+    show(["--out", "x.png", "--mode=fit", "--", "-weird.png"])
+    show(["a.png"])
+    show(["--mode", "fit"])
+    show(["--color", "red", "a.png"])
+    show(["-x", "a.png"])
+    show(["--mode"])
+    show(["--verbose=yes", "a.png"])
+    show(["--width", "big", "--mode", "fit", "a.png"])
+    print(parser().help_text())
+    show(["a.png", "--help"])                  # prints the help and ends the program (exit code 0)
+    print("not reached")
+
+# expect: in.png out.png 800 fit false false []
+# expect: a.png final.png 1024 fill true true ["b.png", "c.png"]
+# expect: -weird.png x.png 800 fit false false []
+# expect: error: resize: --mode is required (see --help)
+# expect: error: resize: missing <input> (see --help)
+# expect: error: resize: unknown option --color (see --help)
+# expect: error: resize: unknown option -x (see --help)
+# expect: error: resize: --mode needs a value
+# expect: error: resize: --verbose doesn't take a value
+# expect: a.png out.png -1 fit false false []
+# expect: usage: resize <input> [more...] [options]
+# expect:
+# expect: Resizes images.
+# expect:
+# expect: arguments:
+# expect:   input                the image to read
+# expect:   more                 other images
+# expect:
+# expect: options:
+# expect:   -v, --verbose        say what happens
+# expect:   -q, --quiet          say nothing
+# expect:   -w, --width <value>  the new width (default: 800)
+# expect:   -o, --out <value>    where to write (default: out.png)
+# expect:   -m, --mode <value>   fit or fill (required)
+# expect:   -h, --help           show this help
+# expect:
+# expect: usage: resize <input> [more...] [options]
+# expect:
+# expect: Resizes images.
+# expect:
+# expect: arguments:
+# expect:   input                the image to read
+# expect:   more                 other images
+# expect:
+# expect: options:
+# expect:   -v, --verbose        say what happens
+# expect:   -q, --quiet          say nothing
+# expect:   -w, --width <value>  the new width (default: 800)
+# expect:   -o, --out <value>    where to write (default: out.png)
+# expect:   -m, --mode <value>   fit or fill (required)
+# expect:   -h, --help           show this help
+# expect:

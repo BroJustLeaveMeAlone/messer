@@ -1,0 +1,220 @@
+r"""args: command-line options, like Python's argparse.
+
+    import args
+    import sys
+
+    fn main():
+        var p = args.Parser("resize", "Resizes images.")
+        p.flag("verbose", "v", "say what happens")
+        p.option("width", "w", "the new width", "800")
+        p.option("out", "o", "where to write", "out.png")
+        p.positional("input", "the image to read")
+        a = p.parse(sys.args()) except e:
+            print(e)
+            sys.exit(2)
+            return
+        w = a.get_int("width") except e: ...
+        if a.flag("verbose"): ...
+
+`--help` (or `-h`) prints what the parser knows and stops the program.
+Accepted: `--name value`, `--name=value`, `-n value`, `-nvalue`, flags `-v`,
+several flags at once `-vq`, and `--` to end the options (the rest are
+positional even if they start with `-`).
+"""
+import sys
+
+const FLAG = 0
+const OPTION = 1
+const POSITIONAL = 2
+const REST = 3
+
+struct Spec:
+    name: txt
+    short: txt = ""          # one letter, or ""
+    help: txt = ""
+    kind: int = FLAG
+    default: txt = ""
+    required: bool = false
+
+# What the program accepts. Add options in order, then parse.
+struct Parser:
+    prog: txt
+    about: txt = ""
+    specs: list[Spec] = []
+
+    # an on/off switch: --name (or -s)
+    fn flag(name: txt, short: txt = "", help: txt = ""):
+        specs.append(Spec(name, short, help, FLAG))
+
+    # a value with a default: --name value
+    fn option(name: txt, short: txt = "", help: txt = "", default: txt = ""):
+        specs.append(Spec(name, short, help, OPTION, default))
+
+    # a value that must be given: --name value
+    fn required(name: txt, short: txt = "", help: txt = ""):
+        specs.append(Spec(name, short, help, OPTION, "", true))
+
+    # a value by position (in the order they are added), required
+    fn positional(name: txt, help: txt = ""):
+        specs.append(Spec(name, "", help, POSITIONAL, "", true))
+
+    # every positional value left over (zero or more), in Args.rest
+    fn rest(name: txt, help: txt = ""):
+        specs.append(Spec(name, "", help, REST))
+
+    # the --help text
+    fn help_text() -> txt:
+        var usage = "usage: {prog}"
+        var opts = ""
+        var pos = ""
+        for s in specs:
+            if s.kind == POSITIONAL:
+                usage += " <{s.name}>"
+                pos += "  {s.name:<20} {s.help}\n"
+            elif s.kind == REST:
+                usage += " [{s.name}...]"
+                pos += "  {s.name:<20} {s.help}\n"
+            else:
+                left = ("-{s.short}, " if s.short != "" else "    ") + "--{s.name}" + (" <value>" if s.kind == OPTION else "")
+                var right = s.help
+                if s.kind == OPTION and s.required:
+                    right += " (required)"
+                elif s.kind == OPTION and s.default != "":
+                    right += " (default: {s.default})"
+                opts += "  {left:<20} {right}\n"
+        opts += "  -h, --help           show this help\n"
+        var out = usage + " [options]\n"
+        if about != "":
+            out += "\n{about}\n"
+        if pos != "":
+            out += "\narguments:\n" + pos
+        return out + "\noptions:\n" + opts
+
+    # read the command line (sys.args()); --help prints help_text() and stops
+    fn parse(argv: list[txt]) -> Args!:
+        var values: dict[txt, txt] = {}
+        var flags: dict[txt, bool] = {}
+        var rest: list[txt] = []
+        var positionals: list[txt] = []
+        var only_positional = false
+        var i = 0
+        while i < len(argv):
+            a = argv[i]
+            i += 1
+            if only_positional or not a.starts_with("-") or a == "-":
+                positionals.append(a)
+                continue
+            if a == "--":
+                only_positional = true
+                continue
+            if a == "--help" or a == "-h":
+                print(help_text())
+                sys.exit(0)
+            if a.starts_with("--"):
+                var name = a[2..]
+                var value: txt? = none
+                eq = _index_of(name, "=")
+                if eq >= 0:
+                    value = name[eq + 1..]
+                    name = name[0..eq]
+                s = _find(specs, name, "") ?? Spec("", kind=-1)
+                if s.kind < 0:
+                    raise "{prog}: unknown option --{name} (see --help)"
+                if s.kind == FLAG:
+                    if value != none:
+                        raise "{prog}: --{name} doesn't take a value"
+                    flags[s.name] = true
+                    continue
+                if value == none:
+                    if i >= len(argv):
+                        raise "{prog}: --{name} needs a value"
+                    value = argv[i]
+                    i += 1
+                values[s.name] = value ?? ""
+                continue
+            # -v, -vq, -o value, -ovalue
+            var k = 1
+            while k < len(a):
+                letter = a[k]
+                s = _find(specs, "", letter) ?? Spec("", kind=-1)
+                if s.kind < 0:
+                    raise "{prog}: unknown option -{letter} (see --help)"
+                if s.kind == FLAG:
+                    flags[s.name] = true
+                    k += 1
+                    continue
+                if k + 1 < len(a):
+                    values[s.name] = a[k + 1..]
+                elif i < len(argv):
+                    values[s.name] = argv[i]
+                    i += 1
+                else:
+                    raise "{prog}: -{letter} needs a value"
+                k = len(a)
+        var next = 0
+        for s in specs:
+            if s.kind == POSITIONAL:
+                if next >= len(positionals):
+                    raise "{prog}: missing <{s.name}> (see --help)"
+                values[s.name] = positionals[next]
+                next += 1
+            elif s.kind == OPTION:
+                if s.name not in values:
+                    if s.required:
+                        raise "{prog}: --{s.name} is required (see --help)"
+                    values[s.name] = s.default
+            elif s.kind == FLAG and s.name not in flags:
+                flags[s.name] = false
+        var has_rest = false
+        for s in specs:
+            has_rest = has_rest or s.kind == REST
+        while next < len(positionals):
+            if not has_rest:
+                raise "{prog}: unexpected argument '{positionals[next]}' (see --help)"
+            rest.append(positionals[next])
+            next += 1
+        return Args(values, flags, rest)
+
+# What parse found.
+struct Args:
+    values: dict[txt, txt]
+    flags: dict[txt, bool]
+    rest: list[txt]
+
+    # an option's or positional's value (its default if it wasn't given)
+    fn get(name: txt) -> txt:
+        return values.get(name) ?? ""
+
+    # was the flag given?
+    fn flag(name: txt) -> bool:
+        return flags.get(name) ?? false
+
+    fn get_int(name: txt) -> int!:
+        v = get(name)
+        n = _parse_int(v)
+        if not _ok():
+            raise "--{name} needs a whole number, got '{v}'"
+        return n
+
+    fn get_float(name: txt) -> float!:
+        v = get(name)
+        n = _parse_float(v)
+        if not _ok():
+            raise "--{name} needs a number, got '{v}'"
+        return n
+
+extern "msr_parse_int" fn _parse_int(s: txt) -> int
+extern "msr_parse_float" fn _parse_float(s: txt) -> float
+extern "msr_native_ok" fn _ok() -> bool
+
+fn _index_of(s: txt, ch: txt) -> int:
+    for i, c in enumerate(s):
+        if c == ch:
+            return i
+    return -1
+
+fn _find(specs: list[Spec], name: txt, short: txt) -> Spec?:
+    for s in specs:
+        if s.kind != POSITIONAL and s.kind != REST and ((name != "" and s.name == name) or (short != "" and s.short == short)):
+            return s
+    return none

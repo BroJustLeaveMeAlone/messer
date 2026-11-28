@@ -1628,6 +1628,7 @@ static Type *arg_type(Checker *c, Expr *e, int i, Type *expected) {
 }
 
 static bool repeatable(const Expr *e);
+static Expr *mk_name(Checker *c, const char *name, int line, int col);
 static Type *check_builtin(Checker *c, Expr *e, Builtin b, Expr *recv) {
     e->as.call.kind = CALL_BUILTIN;
     e->as.call.builtin = b;
@@ -1839,8 +1840,27 @@ static Type *check_builtin(Checker *c, Expr *e, Builtin b, Expr *recv) {
         check_args_count(c, e, 1, 1, "enumerate");
         Type *t = arg_type(c, e, 0, NULL);
         if (n != 1 || is_error(t)) return &type_error;
+        if (t->kind == TY_TXT) { /* enumerate("abc"): its characters, as in Python */
+            static int counter;
+            Expr *s = e->as.call.args.items[0].value;
+            Expr *comp = arena_new(c->arena, Expr);
+            comp->kind = EX_COMP;
+            comp->line = s->line;
+            comp->col = s->col;
+            const char *v = intern_cstr(arena_printf(c->arena, "__ch%d", ++counter));
+            CompClause cl = {0};
+            cl.var = v;
+            cl.line = s->line;
+            cl.col = s->col;
+            cl.expr = s;
+            vec_push(&comp->as.comp.clauses, cl);
+            comp->as.comp.elem = mk_name(c, v, s->line, s->col);
+            e->as.call.args.items[0].value = comp;
+            t = check_expr(c, comp, NULL);
+            if (is_error(t)) return &type_error;
+        }
         if (t->kind != TY_LIST) {
-            err(c, e->line, e->col, "enumerate() takes a list, got %s", t->name);
+            err(c, e->line, e->col, "enumerate() takes a list or text, got %s", t->name);
             return &type_error;
         }
         return list_of(tuple2(&type_i64, t->elem));

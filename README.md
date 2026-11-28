@@ -122,7 +122,7 @@ the compiler infers. See [editors/vscode](editors/vscode/README.md).
 - **`defer`** and **`with arena`** (everything allocated in the block is freed
   in one go, and the compiler proves nothing escapes)
 - **Standard library** written in Messer: `math`, `text`, `fs`, `time`, `random`,
-  `sys`, `os` and `path` (folders, running programs), `json`, `csv`, `regex`, `datetime`,
+  `sys`, `os` and `path` (folders, running programs), `json`, `csv`, `regex`, `args` (command-line options), `datetime`,
   `collections` (`Deque`, counting, chunks...), `heap` (priority queues), `log`, and
   `scan` (tokenizers and parsers); `extern fn` calls C directly
 - **`unsafe:`** when you want C: `alloc[u8](4096)`, `free`, raw `p[i]`, buffers
@@ -202,7 +202,7 @@ src/
   process.c   running gcc, nasm and programs (Windows + POSIX)
   main.c      the `messer` command
 lib/                  the standard library, written in Messer (math, text, fs, time, random, sys,
-                      os, path, json, csv, regex, datetime, collections, heap, log, scan)
+                      os, path, json, csv, regex, args, datetime, collections, heap, log, scan)
 runtime/messer_rt.h   embedded in every program: text, math, printing, panics, files, OS
 runtime/native_rt.c   the same runtime for --native programs
 tools/embed.c         bakes the runtime into the compiler
