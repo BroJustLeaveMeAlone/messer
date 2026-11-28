@@ -1,0 +1,68 @@
+{
+  "name": "messer",
+  "displayName": "Messer",
+  "description": "Messer language support: syntax colors, indentation, errors as you save, run and check commands.",
+  "version": "0.1.0",
+  "publisher": "messer-lang",
+  "license": "MIT",
+  "engines": { "vscode": "^1.70.0" },
+  "categories": ["Programming Languages"],
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:messer"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "messer",
+        "aliases": ["Messer", "messer"],
+        "extensions": [".msr"],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "messer",
+        "scopeName": "source.messer",
+        "path": "./syntaxes/messer.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      { "language": "messer", "path": "./snippets.json" }
+    ],
+    "commands": [
+      { "command": "messer.run", "title": "Messer: Run This File", "icon": "$(play)" },
+      { "command": "messer.runNative", "title": "Messer: Run This File (native backend)" },
+      { "command": "messer.check", "title": "Messer: Check This File" },
+      { "command": "messer.explain", "title": "Messer: Explain This File (memory report)" }
+    ],
+    "menus": {
+      "editor/title/run": [
+        { "command": "messer.run", "when": "resourceLangId == messer", "group": "navigation" }
+      ]
+    },
+    "keybindings": [
+      { "command": "messer.run", "key": "ctrl+f5", "when": "editorLangId == messer" }
+    ],
+    "configuration": {
+      "title": "Messer",
+      "properties": {
+        "messer.compilerPath": {
+          "type": "string",
+          "default": "",
+          "description": "Full path to messer.exe (empty: look for 'messer' on PATH)."
+        },
+        "messer.checkOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Run 'messer check' when a file is saved and underline the errors."
+        }
+      }
+    },
+    "configurationDefaults": {
+      "[messer]": {
+        "editor.tabSize": 4,
+        "editor.insertSpaces": true,
+        "editor.detectIndentation": false
+      }
+    }
+  }
+}

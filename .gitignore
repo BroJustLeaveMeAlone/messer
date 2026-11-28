@@ -3,3 +3,5 @@ build/
 *.o
 bench/out/
 bench/*.exe
+
+editors/vscode/*.vsix

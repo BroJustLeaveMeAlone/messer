@@ -49,6 +49,12 @@ build/messer build examples/fib.msr --release    # -> examples/fib.exe
 `--release` turns off integer-overflow checks. Set `MESSER_CC` to use a
 different C compiler (e.g. `clang`).
 
+## Editor support
+
+VS Code: `powershell -File editors\vscode\package.ps1 -Install` installs syntax colors,
+indentation, errors underlined on save and a Run button for `.msr` files (see
+[editors/vscode](editors/vscode/README.md)).
+
 ## Speed
 
 Naive recursive `fib(35)` on the development machine:

@@ -1,0 +1,13 @@
+{
+  "main function": { "prefix": "main", "body": ["fn main():", "\t$0"], "description": "fn main():" },
+  "function": { "prefix": "fn", "body": ["fn ${1:name}(${2:x: int}) -> ${3:int}:", "\t$0"], "description": "a function" },
+  "struct": { "prefix": "struct", "body": ["struct ${1:Name}:", "\t${2:field}: ${3:int}", "", "\tfn ${4:method}():", "\t\t$0"], "description": "a struct with a method" },
+  "enum": { "prefix": "enum", "body": ["enum ${1:Name}:", "\t${2:First}", "\t${3:Second}($4)"], "description": "an enum" },
+  "for range": { "prefix": "for", "body": ["for ${1:i} in ${2:0}..${3:n}:", "\t$0"], "description": "for i in 0..n:" },
+  "for each": { "prefix": "fore", "body": ["for ${1:x} in ${2:xs}:", "\t$0"], "description": "for x in xs:" },
+  "while": { "prefix": "while", "body": ["while ${1:cond}:", "\t$0"] },
+  "if": { "prefix": "if", "body": ["if ${1:cond}:", "\t$0"] },
+  "match": { "prefix": "match", "body": ["match ${1:value}:", "\t${2:pattern}:", "\t\t$0", "\t_:", "\t\tpass"] },
+  "except": { "prefix": "except", "body": ["${1:x} = ${2:call()} except e:", "\tprint(e)", "\t${3:return}"], "description": "handle an error" },
+  "failing function": { "prefix": "fnerr", "body": ["fn ${1:name}(${2}) -> ${3:int}!:", "\tif ${4:bad}:", "\t\traise \"${5:what went wrong}\"", "\treturn $0"], "description": "a function that can fail" }
+}
