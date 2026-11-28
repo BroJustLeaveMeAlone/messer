@@ -1,0 +1,197 @@
+# net: TCP and UDP connections, and the addresses of host names.
+#   import net
+#   var c = try net.connect("example.com", 80)
+#   defer c.close()
+#   try c.write("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+#   page = try c.read_all()
+# A server: s = try net.listen(8080), then c = try s.accept() for each client
+# (spawn a thread per client). Timeouts are in seconds (0: no limit); every
+# failure is an error that says what happened. Data is txt: any bytes.
+# Close what you open (defer x.close()); ending the program closes the rest.
+
+extern "msr_native_ok" fn _ok() -> bool
+extern "msr_native_error" fn _error() -> txt
+extern "msr_net_connect" fn _connect(host: txt, port: int, timeout: float) -> int
+extern "msr_net_listen" fn _listen(host: txt, port: int, backlog: int) -> int
+extern "msr_net_accept" fn _accept(h: int, timeout: float) -> int
+extern "msr_net_read" fn _read(h: int, max: int, timeout: float) -> txt
+extern "msr_net_write" fn _write(h: int, data: txt, timeout: float)
+extern "msr_net_close" fn _close(h: int)
+extern "msr_net_local_port" fn _local_port(h: int) -> int
+extern "msr_net_peer" fn _peer(h: int) -> txt
+extern "msr_net_lookup" fn _lookup(host: txt) -> txt
+extern "msr_net_udp" fn _udp(host: txt, port: int) -> int
+extern "msr_net_send_to" fn _send_to(h: int, data: txt, host: txt, port: int)
+extern "msr_net_recv_from" fn _recv_from(h: int, max: int, timeout: float) -> txt
+extern "msr_net_from_host" fn _from_host() -> txt
+extern "msr_net_from_port" fn _from_port() -> int
+extern "msr_txt_byte_len" fn _blen(s: txt) -> int
+extern "msr_txt_bytes" fn _bytes(s: txt, a: int, b: int) -> txt
+extern "msr_txt_find_byte" fn _find(s: txt, sub: txt, start: int) -> int
+
+# A TCP connection. read_line and read_exactly keep what they read past
+# the end in the connection, so use one var Conn for a connection's reads.
+struct Conn:
+    _h: int
+    timeout: float = 30.0
+    _buf: txt = ""
+
+    # what has arrived (up to 64 KB, waiting for at least a byte); "" once
+    # the other side has closed
+    fn read() -> txt!:
+        if _blen(_buf) > 0:
+            got = _buf
+            _buf = ""
+            return got
+        data = _read(_h, 65536, timeout)
+        if not _ok():
+            raise _error()
+        return data
+
+    # one line, without its "\n" or "\r\n"; none once the other side closed
+    # (a last line without "\n" still comes back)
+    fn read_line(max: int = 1048576) -> txt?!:
+        var scan = 0
+        while true:
+            at = _find(_buf, "\n", scan)
+            if at >= 0:
+                var stop = at
+                if stop > 0 and _bytes(_buf, stop - 1, stop) == "\r":
+                    stop -= 1
+                line = _bytes(_buf, 0, stop)
+                _buf = _bytes(_buf, at + 1, _blen(_buf))
+                return line
+            if _blen(_buf) > max:
+                raise "a line longer than {max} bytes"
+            scan = _blen(_buf)
+            more = _read(_h, 65536, timeout)
+            if not _ok():
+                raise _error()
+            if _blen(more) == 0:
+                if _blen(_buf) == 0:
+                    return none
+                last = _buf
+                _buf = ""
+                return last
+            _buf += more
+
+    # exactly n bytes (an error if the other side closes first)
+    fn read_exactly(n: int) -> txt!:
+        while _blen(_buf) < n:
+            more = _read(_h, 65536, timeout)
+            if not _ok():
+                raise _error()
+            if _blen(more) == 0:
+                raise "the connection closed after {_blen(_buf)} of {n} bytes"
+            _buf += more
+        got = _bytes(_buf, 0, n)
+        _buf = _bytes(_buf, n, _blen(_buf))
+        return got
+
+    # everything until the other side closes
+    fn read_all() -> txt!:
+        var all = _buf
+        _buf = ""
+        while true:
+            more = _read(_h, 65536, timeout)
+            if not _ok():
+                raise _error()
+            if _blen(more) == 0:
+                return all
+            all += more
+
+    # all of data (waits while the other side catches up)
+    fn write(data: txt) -> !:
+        _write(_h, data, timeout)
+        if not _ok():
+            raise _error()
+
+    # "ip:port" of the other side
+    fn peer() -> txt:
+        return _peer(_h)
+
+    fn close():
+        _close(_h)
+
+# A TCP server.
+struct Listener:
+    _h: int
+
+    # waits for the next client (timeout 0: as long as it takes)
+    fn accept(timeout: float = 0.0, read_timeout: float = 30.0) -> Conn!:
+        h = _accept(_h, timeout)
+        if not _ok():
+            raise _error()
+        return Conn(h, read_timeout)
+
+    # the port it listens on (useful after listen(0): the system picks one)
+    fn port() -> int:
+        return _local_port(_h)
+
+    fn close():
+        _close(_h)
+
+# A UDP packet: its data and who sent it.
+struct Packet:
+    data: txt
+    host: txt
+    port: int
+
+# A UDP socket.
+struct Udp:
+    _h: int
+
+    fn send_to(data: txt, host: txt, port: int) -> !:
+        _send_to(_h, data, host, port)
+        if not _ok():
+            raise _error()
+
+    # the next packet (timeout 0: as long as it takes)
+    fn receive(timeout: float = 0.0) -> Packet!:
+        data = _recv_from(_h, 65536, timeout)
+        if not _ok():
+            raise _error()
+        return Packet(data, _from_host(), _from_port())
+
+    fn port() -> int:
+        return _local_port(_h)
+
+    fn close():
+        _close(_h)
+
+# a TCP connection to host:port (a name or an address, IPv4 or IPv6)
+fn connect(host: txt, port: int, timeout: float = 30.0) -> Conn!:
+    h = _connect(host, port, timeout)
+    if not _ok():
+        raise _error()
+    return Conn(h, timeout)
+
+# a TCP server on port (0: any free port, see .port()); host "" listens on
+# every address, "127.0.0.1" only to this computer
+fn listen(port: int, host: txt = "", backlog: int = 128) -> Listener!:
+    h = _listen(host, port, backlog)
+    if not _ok():
+        raise _error()
+    return Listener(h)
+
+# a UDP socket on port (0: any free port)
+fn udp(port: int = 0, host: txt = "") -> Udp!:
+    h = _udp(host, port)
+    if not _ok():
+        raise _error()
+    return Udp(h)
+
+# the addresses of a host name ("localhost" -> ["127.0.0.1", "::1"])
+fn lookup(host: txt) -> list[txt]!:
+    all = _lookup(host)
+    if not _ok():
+        raise _error()
+    var out: list[txt] = []
+    var start = 0
+    while start < _blen(all):
+        var end = _find(all, "\n", start)
+        if end < 0:
+            end = _blen(all)
+        out.append(_bytes(all, start, end))
+        start = end + 1
+    return out

@@ -1,0 +1,20 @@
+# net: UDP packets over loopback, with who sent them, and a receive that
+# times out.
+import net
+
+fn main() -> !:
+    var a = try net.udp(0, host="127.0.0.1")
+    var b = try net.udp(0, host="127.0.0.1")
+    defer a.close()
+    defer b.close()
+    try a.send_to("ping", "127.0.0.1", b.port())
+    p = try b.receive(timeout=5.0)
+    print(p.data, p.host, p.port == a.port())
+    try b.send_to("pong: " + p.data, p.host, p.port)
+    q = try a.receive(timeout=5.0)
+    print(q.data)
+    a.receive(timeout=0.1) except e: print(e)
+
+# expect: ping 127.0.0.1 true
+# expect: pong: ping
+# expect: timed out after 0.1 seconds waiting for a packet

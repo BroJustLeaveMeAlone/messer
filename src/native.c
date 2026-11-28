@@ -3200,10 +3200,10 @@ static bool lib_fn(const char *c) {
         "msr_os_chdir", "msr_os_run", "msr_os_output", "msr_os_name", "msr_txt_byte_at", "msr_json_ws", "msr_json_str_end",
         "msr_json_num_end", "msr_json_unescape", "msr_json_quote",
         "msr_re_check", "msr_re_find", "msr_re_ncaps", "msr_re_cap", "msr_re_group_index", "msr_re_escape",
-        "msr_os_run_args", "msr_os_output_args"};
+        "msr_os_run_args", "msr_os_output_args", "msr_txt_of_byte"};
     for (size_t i = 0; i < sizeof names / sizeof *names; i++)
         if (!strcmp(c, names[i])) return true;
-    return false;
+    return !strncmp(c, "msr_net_", 8); /* net: every msr_net_ function has its msrn_lib_net_ wrapper */
 }
 
 /* A call of a Messer or extern function. A txt result comes back in a new

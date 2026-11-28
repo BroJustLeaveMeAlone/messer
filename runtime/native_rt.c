@@ -23,6 +23,7 @@ static void msrn_threads_start(void);
 #define MSR_THREAD_INIT() msrn_thread_init()
 #define MSR_MT_LINK /* msr_mt: the generated code checks it before counting atomically */
 #endif
+#define MSR_NET /* the networking functions (lib/net.msr) */
 #include "messer_rt.h"
 
 MSRN void msrn_start(int argc, char **argv, const char *source) {
@@ -1564,6 +1565,22 @@ MSRN int64_t msrn_lib_parse_int(const T *s) { return msr_parse_int(*s); }
 MSRN double msrn_lib_parse_float(const T *s) { return msr_parse_float(*s); }
 MSRN double msrn_lib_time_now(void) { return msr_time_now(); }
 MSRN void msrn_lib_time_sleep(double seconds) { msr_time_sleep(seconds); }
+TXT_OUT(txt_of_byte, (T *out, int64_t b)) { put_t(out, msr_txt_of_byte(b)); }
+/* net (sockets are handles: plain ints) */
+MSRN int64_t msrn_lib_net_connect(const T *host, int64_t port, double timeout) { return msr_net_connect(*host, port, timeout); }
+MSRN int64_t msrn_lib_net_listen(const T *host, int64_t port, int64_t backlog) { return msr_net_listen(*host, port, backlog); }
+MSRN int64_t msrn_lib_net_accept(int64_t h, double timeout) { return msr_net_accept(h, timeout); }
+TXT_OUT(net_read, (T *out, int64_t h, int64_t max, double timeout)) { put_t(out, msr_net_read(h, max, timeout)); }
+MSRN void msrn_lib_net_write(int64_t h, const T *data, double timeout) { msr_net_write(h, *data, timeout); }
+MSRN void msrn_lib_net_close(int64_t h) { msr_net_close(h); }
+MSRN int64_t msrn_lib_net_local_port(int64_t h) { return msr_net_local_port(h); }
+TXT_OUT(net_peer, (T *out, int64_t h)) { put_t(out, msr_net_peer(h)); }
+TXT_OUT(net_lookup, (T *out, const T *host)) { put_t(out, msr_net_lookup(*host)); }
+MSRN int64_t msrn_lib_net_udp(const T *host, int64_t port) { return msr_net_udp(*host, port); }
+MSRN void msrn_lib_net_send_to(int64_t h, const T *data, const T *host, int64_t port) { msr_net_send_to(h, *data, *host, port); }
+TXT_OUT(net_recv_from, (T *out, int64_t h, int64_t max, double timeout)) { put_t(out, msr_net_recv_from(h, max, timeout)); }
+TXT_OUT(net_from_host, (T *out)) { put_t(out, msr_net_from_host()); }
+MSRN int64_t msrn_lib_net_from_port(void) { return msr_net_from_port(); }
 
 /* ---- threads (programs that spawn: built with MSR_THREADS) ----
    A task block: the runtime's task header, the result's kind, whether the

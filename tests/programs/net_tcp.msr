@@ -1,0 +1,58 @@
+# net: a TCP server and a client over loopback (127.0.0.1), with the client
+# on a thread of its own; reading lines, exact sizes and everything; a
+# closed connection, a refused one and a timeout are errors.
+import net
+
+fn client(port: int) -> txt!:
+    var c = try net.connect("127.0.0.1", port, timeout=5.0)
+    defer c.close()
+    try c.write("hello\r\nsecond line\nabc")
+    try c.write("defXYZ")
+    reply = try c.read_line()
+    return reply ?? "(nothing)"
+
+fn main() -> !:
+    var s = try net.listen(0, host="127.0.0.1")
+    defer s.close()
+    port = s.port()
+    print(port > 0)
+    t = spawn client(port)
+    var c = try s.accept(timeout=5.0)
+    print(len(c.peer()) > 0)
+    print(try c.read_line())
+    print(try c.read_line())
+    print(try c.read_exactly(6))
+    try c.write("thanks\n")
+    print(try c.read_all())
+    print(try c.read_line())
+    c.close()
+    print(try t.wait())
+
+    # using it after close
+    c.write("x") except e: print(e)
+    # nothing listening
+    s.close()
+    net.connect("127.0.0.1", port, timeout=5.0) except e: print("refused:", "refused" in txt(e))
+    # nobody connects
+    var s2 = try net.listen(0, host="127.0.0.1")
+    s2.accept(timeout=0.2) except e: print(e)
+    s2.close()
+    net.listen(70000) except e: print(e)
+    net.lookup("no-such-host.invalid") except e: print(e)
+    ips = try net.lookup("localhost")
+    print(len(ips) > 0)
+
+# expect: true
+# expect: true
+# expect: hello
+# expect: second line
+# expect: abcdef
+# expect: XYZ
+# expect: none
+# expect: thanks
+# expect: the connection is closed
+# expect: refused: true
+# expect: timed out after 0.2 seconds waiting for a connection
+# expect: 70000 isn't a port number (0 to 65535)
+# expect: couldn't find the host 'no-such-host.invalid'
+# expect: true

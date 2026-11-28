@@ -97,7 +97,8 @@ New to Messer? Start with **[Getting started](docs/GETTING_STARTED.md)**.
   `channel[T]` passes values between them.
 - **Batteries included.** `json` (straight into your structs), `csv`, `regex`
   (linear time, no catastrophic patterns), `fs`, `os`, `path`, `args`, `datetime`,
-  `random`, `math`, `collections`, `heap`, `log`, `text`, `scan`.
+  `random`, `math`, `collections`, `heap`, `log`, `text`, `scan`, `net` (TCP and
+  UDP) and `url`.
 - **A real editor experience.** The VS Code extension shows types on hover, errors as
   you type, completion, go to definition, an outline and colors by meaning, all
   from the compiler itself.
@@ -251,11 +252,12 @@ standard library. The details are in [How the compiler works](docs/COMPILER.md).
 
 Messer is young: this is version 0.1.0. The whole language described in the
 [cheat sheet](docs/CHEATSHEET.md) works on both backends. Every push runs the
-test suite (197 programs) on Windows, Linux and macOS, with both backends on
+test suite (200 programs) on Windows, Linux and macOS, with both backends on
 Windows, x86-64 Linux and Intel Macs, plus a compiler fuzzer and a check of the
 runtime's regex, JSON and CSV against Python's. What's not there yet:
 
-- networking and HTTP in the standard library;
+- HTTP, HTTPS and WebSockets in the standard library (TCP, UDP and URLs are in;
+  the rest is underway: [docs/NETWORKING.md](docs/NETWORKING.md));
 - the native backend on ARM processors (Apple silicon, ARM Linux), which use the C backend;
 - a package manager: `import name` loads `name.msr` from your program's folder;
 - the compiler written in Messer itself (planned).

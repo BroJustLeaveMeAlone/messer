@@ -1,0 +1,50 @@
+# url: parsing URLs, building them back, quoting and query strings.
+import url
+
+fn main() -> !:
+    u = try url.parse("HTTPS://User:pw@Example.COM:8443/a/b%20c?q=hello%20world&n=1&flag#top")
+    print(u.scheme, u.host, u.port, u.path, u.raw_query, u.fragment, u.user)
+    print(u.query["q"], u.query["n"], u.query["flag"] == "")
+    print(u.target())
+    print(u.host_port())
+    print(u.text())
+
+    v = try url.parse("http://localhost")
+    print(v.host, v.port, v.path, v.target(), v.text())
+    w = try url.parse("wss://[::1]:9000/chat")
+    print(w.host, w.port, w.path, w.host_port())
+    x = try url.parse("https://api.example.com?x=1")
+    print(x.path, x.target(), x.port)
+
+    print(url.quote("a b/c&d=é"))
+    print(url.quote("a b/c", safe=""))
+    print(url.unquote("a%20b%2Fc%C3%A9"), url.unquote("100%"), url.unquote("%zz"))
+    print(url.unquote_plus("a+b%2Bc"))
+    print(url.encode({"q": "a b&c", "lang": "he"}))
+    q = url.parse_query("a=1&b=two+words&&c&a=3")
+    print(q["a"], q["b"], q["c"] == "", len(q))
+
+    for bad in ["example.com", "http://exa mple.com", "http://host:99999/", "https:///path", "http://[::1/", "ht tp://x", "http://h\r\nX-Evil: 1"]:
+        url.parse(bad) except e: print(e)
+
+# expect: https example.com 8443 /a/b%20c q=hello%20world&n=1&flag top User:pw
+# expect: hello world 1 true
+# expect: /a/b%20c?q=hello%20world&n=1&flag
+# expect: example.com:8443
+# expect: https://User:pw@example.com:8443/a/b%20c?q=hello%20world&n=1&flag#top
+# expect: localhost 80 / / http://localhost/
+# expect: ::1 9000 /chat [::1]:9000
+# expect: / /?x=1 443
+# expect: a%20b/c%26d%3D%C3%A9
+# expect: a%20b%2Fc
+# expect: a b/cé 100% %zz
+# expect: a b+c
+# expect: q=a%20b%26c&lang=he
+# expect: 3 two words true 3
+# expect: 'example.com' isn't a URL: it needs a scheme, as in https://example.com
+# expect: a URL can't contain spaces (quote them first): 'http://exa mple.com'
+# expect: '99999' isn't a port number (0 to 65535)
+# expect: 'https:///path' has no host name
+# expect: 'http://[::1/' has a '[' with no ']' around its address
+# expect: a URL can't contain spaces (quote them first): 'ht tp://x'
+# expect: a URL can't contain control characters (byte 13 at position 8)

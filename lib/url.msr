@@ -1,0 +1,227 @@
+# url: taking URLs apart and building query strings.
+#   import url
+#   u = try url.parse("https://example.com:8443/a/b?q=hello%20world#top")
+#   print(u.scheme, u.host, u.port, u.path, u.query["q"])   # https example.com 8443 /a/b hello world
+#   print(url.encode({"q": "a b", "n": "1"}))                # q=a%20b&n=1
+#   print(url.quote("a b/c"), url.unquote("a%20b"))          # a%20b/c a b
+# Spaces and control characters aren't allowed in a URL (parse says so):
+# quote the parts first.
+
+extern "msr_txt_byte_at" fn _byte(s: txt, i: int) -> int        # -1 past the end
+extern "msr_txt_byte_len" fn _blen(s: txt) -> int
+extern "msr_txt_bytes" fn _bytes(s: txt, a: int, b: int) -> txt
+extern "msr_txt_find_byte" fn _find(s: txt, sub: txt, start: int) -> int
+extern "msr_txt_of_byte" fn _of_byte(b: int) -> txt
+
+struct Url:
+    scheme: txt                   # in lower case: "https"
+    host: txt                     # "example.com", or "::1" for [::1]; lower case
+    port: int                     # the URL's port, or the scheme's (http 80, https 443); 0 if neither
+    path: txt = "/"               # still %-encoded, as sent to a server
+    raw_query: txt = ""           # after "?", still %-encoded
+    query: dict[txt, txt] = {}    # raw_query decoded (a key given twice: the last value)
+    fragment: txt = ""            # after "#"
+    user: txt = ""                # "name:password" before "@", if any
+
+    # the URL as text again
+    fn text() -> txt:
+        var s = scheme + "://"
+        if _blen(user) > 0:
+            s += user + "@"
+        s += host_port() + target()
+        if _blen(fragment) > 0:
+            s += "#" + fragment
+        return s
+
+    # the path and query, as an HTTP request names them: "/a/b?q=1"
+    fn target() -> txt:
+        if _blen(raw_query) > 0:
+            return path + "?" + raw_query
+        return path
+
+    # "host" or "host:port" (the port left out when it's the scheme's own)
+    fn host_port() -> txt:
+        var h = host
+        if _find(host, ":", 0) >= 0:
+            h = "[" + host + "]"
+        if port == 0 or port == default_port(scheme):
+            return h
+        return h + ":" + txt(port)
+
+# the port a scheme uses when the URL doesn't name one (0: not known)
+fn default_port(scheme: txt) -> int:
+    match scheme:
+        "http": return 80
+        "ws": return 80
+        "https": return 443
+        "wss": return 443
+        "ftp": return 21
+        _: return 0
+
+fn parse(s: txt) -> Url!:
+    n = _blen(s)
+    for i in 0..n:
+        b = _byte(s, i)
+        if b == 32:
+            raise "a URL can't contain spaces (quote them first): '{s}'"
+        if b < 32 or b == 127:   # not echoed: it could be a line break meant to add an HTTP header
+            raise "a URL can't contain control characters (byte {b} at position {i})"
+    sep = _find(s, "://", 0)
+    if sep <= 0:
+        raise "'{s}' isn't a URL: it needs a scheme, as in https://{s}"
+    scheme = _bytes(s, 0, sep).lower()
+    for i in 0..sep:
+        b = _byte(scheme, i)
+        if not (_is_alnum(b) or b == 43 or b == 45 or b == 46):  # + - .
+            raise "'{_bytes(s, 0, sep)}' isn't a URL scheme"
+    # the authority: up to the first / ? or #
+    start = sep + 3
+    var end = start
+    while end < n:
+        b = _byte(s, end)
+        if b == 47 or b == 63 or b == 35:
+            break
+        end += 1
+    var auth = _bytes(s, start, end)
+    var user = ""
+    var at = -1
+    for i in 0.._blen(auth):
+        if _byte(auth, i) == 64:   # @: the last one ends the user part
+            at = i
+    if at >= 0:
+        user = _bytes(auth, 0, at)
+        auth = _bytes(auth, at + 1, _blen(auth))
+    var host = auth
+    var port_text = ""
+    if _byte(auth, 0) == 91:   # [IPv6]
+        close = _find(auth, "]", 0)
+        if close < 0:
+            raise "'{s}' has a '[' with no ']' around its address"
+        host = _bytes(auth, 1, close)
+        rest = _bytes(auth, close + 1, _blen(auth))
+        if _blen(rest) > 0:
+            if _byte(rest, 0) != 58:
+                raise "'{s}' has something after its address's ']'"
+            port_text = _bytes(rest, 1, _blen(rest))
+    else:
+        colon = _find(auth, ":", 0)
+        if colon >= 0:
+            host = _bytes(auth, 0, colon)
+            port_text = _bytes(auth, colon + 1, _blen(auth))
+    var port = default_port(scheme)
+    if _blen(port_text) > 0:
+        port = 0
+        for i in 0.._blen(port_text):
+            d = _byte(port_text, i) - 48
+            if d < 0 or d > 9 or port > 65535:
+                raise "'{port_text}' isn't a port number"
+            port = port * 10 + d
+        if port > 65535:
+            raise "'{port_text}' isn't a port number (0 to 65535)"
+    if _blen(host) == 0 and default_port(scheme) != 0:
+        raise "'{s}' has no host name"
+    # path, query, fragment
+    var path = "/"
+    var raw_query = ""
+    var fragment = ""
+    var rest = _bytes(s, end, n)
+    hash = _find(rest, "#", 0)
+    if hash >= 0:
+        fragment = _bytes(rest, hash + 1, _blen(rest))
+        rest = _bytes(rest, 0, hash)
+    q = _find(rest, "?", 0)
+    if q >= 0:
+        raw_query = _bytes(rest, q + 1, _blen(rest))
+        rest = _bytes(rest, 0, q)
+    if _blen(rest) > 0:
+        path = rest
+    return Url(scheme, host.lower(), port, path, raw_query, parse_query(raw_query), fragment, user)
+
+# "a=1&b=two%20words" -> {"a": "1", "b": "two words"} (+ is a space, as forms send it)
+fn parse_query(q: txt) -> dict[txt, txt]:
+    var d: dict[txt, txt] = {}
+    var start = 0
+    n = _blen(q)
+    while start < n:
+        var stop = _find(q, "&", start)
+        if stop < 0:
+            stop = n
+        part = _bytes(q, start, stop)
+        if _blen(part) > 0:
+            eq = _find(part, "=", 0)
+            if eq >= 0:
+                d[unquote_plus(_bytes(part, 0, eq))] = unquote_plus(_bytes(part, eq + 1, _blen(part)))
+            else:
+                d[unquote_plus(part)] = ""
+        start = stop + 1
+    return d
+
+# {"q": "a b", "n": "1"} -> "q=a%20b&n=1"
+fn encode(params: dict[txt, txt]) -> txt:
+    var s = ""
+    for k in params:
+        if _blen(s) > 0:
+            s += "&"
+        s += quote(k, safe="") + "=" + quote(params[k], safe="")
+    return s
+
+# every byte but letters, digits, - _ . ~ and those in safe as %XX
+fn quote(s: txt, safe: txt = "/") -> txt:
+    var out = ""
+    n = _blen(s)
+    var plain = 0   # copy runs of plain bytes at once
+    for i in 0..n:
+        b = _byte(s, i)
+        if _is_alnum(b) or b == 45 or b == 95 or b == 46 or b == 126 or (b < 128 and _find(safe, _of_byte(b), 0) >= 0):
+            continue
+        out += _bytes(s, plain, i) + "%" + _hex(b // 16) + _hex(b % 16)
+        plain = i + 1
+    if plain == 0:
+        return s
+    return out + _bytes(s, plain, n)
+
+# %XX back to bytes (a % not followed by two hex digits stays as it is)
+fn unquote(s: txt) -> txt:
+    return _unquote(s, false)
+
+# unquote, with + as a space (query strings and forms)
+fn unquote_plus(s: txt) -> txt:
+    return _unquote(s, true)
+
+fn _unquote(s: txt, plus: bool) -> txt:
+    n = _blen(s)
+    if _find(s, "%", 0) < 0 and not (plus and _find(s, "+", 0) >= 0):
+        return s
+    var out = ""
+    var plain = 0
+    var i = 0
+    while i < n:
+        b = _byte(s, i)
+        if b == 37:   # %
+            hi = _unhex(_byte(s, i + 1))
+            lo = _unhex(_byte(s, i + 2))
+            if hi >= 0 and lo >= 0:
+                out += _bytes(s, plain, i) + _of_byte(hi * 16 + lo)
+                i += 3
+                plain = i
+                continue
+        elif plus and b == 43:   # +
+            out += _bytes(s, plain, i) + " "
+            plain = i + 1
+        i += 1
+    return out + _bytes(s, plain, n)
+
+fn _is_alnum(b: int) -> bool:
+    return (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+fn _hex(d: int) -> txt:
+    return _bytes("0123456789ABCDEF", d, d + 1)
+
+fn _unhex(b: int) -> int:
+    if b >= 48 and b <= 57:
+        return b - 48
+    if b >= 65 and b <= 70:
+        return b - 55
+    if b >= 97 and b <= 102:
+        return b - 87
+    return -1

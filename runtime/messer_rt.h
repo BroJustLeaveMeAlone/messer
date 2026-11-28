@@ -1935,6 +1935,14 @@ MSR_FN void msr_exit(int64_t code) {
 MSR_FN int64_t msr_txt_byte_at(msr_txt s, int64_t i) {
     return i >= 0 && i < s.len ? (unsigned char)s.ptr[i] : -1;
 }
+/* a txt of one byte (0-255; url decoding, WebSocket frames): not chr(), which encodes a character */
+MSR_FN msr_txt msr_txt_of_byte(int64_t b) {
+    char c = (char)(unsigned char)(b & 0xff);
+    char *p;
+    msr_txt t = msr_txt_new(1, &p);
+    p[0] = c;
+    return t;
+}
 
 /* the first position at or after i that isn't JSON whitespace */
 MSR_FN int64_t msr_json_ws(msr_txt s, int64_t i) {
@@ -3667,6 +3675,590 @@ MSR_FN void msr_chan_close(msr_chan *c) {
     msr_cond_wake(&c->cond);
     msr_unlock(&c->lock);
 }
+
+/* ---- networking (lib/net.msr): TCP, UDP, host names ----
+   Only in programs that import net (the C backend defines MSR_NET for them;
+   the native runtime always has it). The C side only moves bytes: URLs,
+   HTTP and WebSocket framing are written in Messer.
+   A socket is a handle into a table: (generation << 24) | (slot + 1), so a
+   closed or made-up handle is an error, never someone else's socket.
+   Every wait has a timeout in seconds (0 or less: wait as long as it takes).
+   Windows: ws2_32.dll is loaded on the first call, so programs that don't
+   use the network don't load it (and nothing extra is linked). */
+#ifdef MSR_NET
+#ifdef _WIN32
+typedef uintptr_t msr_sock;
+#define MSR_NO_SOCK (~(uintptr_t)0)
+struct msr_addrinfo { /* Windows' ADDRINFOA */
+    int ai_flags, ai_family, ai_socktype, ai_protocol;
+    size_t ai_addrlen;
+    char *ai_canonname;
+    void *ai_addr;
+    struct msr_addrinfo *ai_next;
+};
+struct msr_pollfd {
+    msr_sock fd;
+    short events, revents;
+};
+#define MSR_AF_UNSPEC 0
+#define MSR_AF_INET 2
+#define MSR_AF_INET6 23
+#define MSR_SOCK_STREAM 1
+#define MSR_SOCK_DGRAM 2
+#define MSR_SOL_SOCKET 0xffff
+#define MSR_SO_REUSEADDR 0
+#define MSR_SO_ERROR 0x1007
+#define MSR_IPPROTO_TCP 6
+#define MSR_TCP_NODELAY 1
+#define MSR_AI_PASSIVE 1
+#define MSR_NI_NUMERIC 10 /* NI_NUMERICHOST | NI_NUMERICSERV */
+#define MSR_POLLIN 0x0300
+#define MSR_POLLOUT 0x0010
+#define MSR_E_WOULDBLOCK 10035
+#define MSR_E_INPROGRESS 10036
+#define MSR_E_ADDRINUSE 10048
+#define MSR_E_RESET 10054
+#define MSR_E_TIMEDOUT 10060
+#define MSR_E_REFUSED 10061
+#define MSR_E_ACCESS 10013
+#define MSR_E_HOSTUNREACH 10065
+#define MSR_E_NETUNREACH 10051
+__declspec(dllimport) void *__stdcall LoadLibraryA(const char *);
+__declspec(dllimport) void *__stdcall GetProcAddress(void *, const char *);
+static struct {
+    int (*WSAStartup)(unsigned short, void *);
+    msr_sock (*socket)(int, int, int);
+    int (*connect)(msr_sock, const void *, int);
+    int (*bind)(msr_sock, const void *, int);
+    int (*listen)(msr_sock, int);
+    msr_sock (*accept)(msr_sock, void *, int *);
+    int (*send)(msr_sock, const char *, int, int);
+    int (*recv)(msr_sock, char *, int, int);
+    int (*sendto)(msr_sock, const char *, int, int, const void *, int);
+    int (*recvfrom)(msr_sock, char *, int, int, void *, int *);
+    int (*closesocket)(msr_sock);
+    int (*setsockopt)(msr_sock, int, int, const char *, int);
+    int (*getsockopt)(msr_sock, int, int, char *, int *);
+    int (*getsockname)(msr_sock, void *, int *);
+    int (*getpeername)(msr_sock, void *, int *);
+    int (*getaddrinfo)(const char *, const char *, const struct msr_addrinfo *, struct msr_addrinfo **);
+    void (*freeaddrinfo)(struct msr_addrinfo *);
+    int (*getnameinfo)(const void *, int, char *, unsigned long, char *, unsigned long, int);
+    int (*ioctlsocket)(msr_sock, long, unsigned long *);
+    int (*WSAPoll)(struct msr_pollfd *, unsigned long, int);
+    int (*WSAGetLastError)(void);
+} msr_wsock;
+#define MSR_NET_CALL(f) msr_wsock.f
+static int msr_net_errno(void) { return msr_wsock.WSAGetLastError(); }
+static bool msr_net_load(void) {
+    static volatile int state; /* 0 not yet, 1 ready, 2 failed */
+    if (state) return state == 1;
+    void *dll = LoadLibraryA("ws2_32.dll");
+    bool ok = dll != NULL;
+#define MSR_WS(name) if (ok && !(*(void **)&msr_wsock.name = GetProcAddress(dll, #name))) ok = false;
+    MSR_WS(WSAStartup) MSR_WS(socket) MSR_WS(connect) MSR_WS(bind) MSR_WS(listen) MSR_WS(accept) MSR_WS(send)
+    MSR_WS(recv) MSR_WS(sendto) MSR_WS(recvfrom) MSR_WS(closesocket) MSR_WS(setsockopt) MSR_WS(getsockopt)
+    MSR_WS(getsockname) MSR_WS(getpeername) MSR_WS(getaddrinfo) MSR_WS(freeaddrinfo) MSR_WS(getnameinfo)
+    MSR_WS(ioctlsocket) MSR_WS(WSAPoll) MSR_WS(WSAGetLastError)
+#undef MSR_WS
+    char wsa[512];
+    if (ok && msr_wsock.WSAStartup(0x0202, wsa) != 0) ok = false;
+    state = ok ? 1 : 2; /* threads racing here load the same functions: harmless */
+    return ok;
+}
+static void msr_net_close_sock(msr_sock s) { msr_wsock.closesocket(s); }
+static void msr_net_blocking(msr_sock s, bool on) {
+    unsigned long nb = on ? 0 : 1;
+    msr_wsock.ioctlsocket(s, (long)0x8004667eL /* FIONBIO */, &nb);
+}
+static const char *msr_net_strerror(int e) {
+    switch (e) {
+    case MSR_E_REFUSED: return "connection refused";
+    case MSR_E_RESET: return "connection reset by the other side";
+    case MSR_E_TIMEDOUT: return "timed out";
+    case MSR_E_ADDRINUSE: return "address already in use";
+    case MSR_E_ACCESS: return "permission denied";
+    case MSR_E_HOSTUNREACH: return "no route to host";
+    case MSR_E_NETUNREACH: return "network unreachable";
+    case 10053: return "connection aborted";
+    case 10057: return "not connected";
+    case 10040: return "message too long";
+    case 10049: return "address not available";
+    default: return "network error";
+    }
+}
+#else
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <poll.h>
+#include <fcntl.h>
+typedef int msr_sock;
+#define MSR_NO_SOCK (-1)
+#define msr_addrinfo addrinfo
+#define msr_pollfd pollfd
+#define MSR_AF_UNSPEC AF_UNSPEC
+#define MSR_AF_INET AF_INET
+#define MSR_AF_INET6 AF_INET6
+#define MSR_SOCK_STREAM SOCK_STREAM
+#define MSR_SOCK_DGRAM SOCK_DGRAM
+#define MSR_SOL_SOCKET SOL_SOCKET
+#define MSR_SO_REUSEADDR SO_REUSEADDR
+#define MSR_SO_ERROR SO_ERROR
+#define MSR_IPPROTO_TCP IPPROTO_TCP
+#define MSR_TCP_NODELAY TCP_NODELAY
+#define MSR_AI_PASSIVE AI_PASSIVE
+#define MSR_NI_NUMERIC (NI_NUMERICHOST | NI_NUMERICSERV)
+#define MSR_POLLIN POLLIN
+#define MSR_POLLOUT POLLOUT
+#define MSR_E_WOULDBLOCK EWOULDBLOCK
+#define MSR_E_INPROGRESS EINPROGRESS
+#define MSR_E_ADDRINUSE EADDRINUSE
+#define MSR_E_TIMEDOUT ETIMEDOUT
+#define MSR_E_REFUSED ECONNREFUSED
+#define MSR_NET_CALL(f) f
+#define WSAPoll poll
+#ifdef MSG_NOSIGNAL
+#define MSR_SEND_FLAGS MSG_NOSIGNAL /* a closed peer is an error, not SIGPIPE */
+#else
+#define MSR_SEND_FLAGS 0
+#endif
+static int msr_net_errno(void) { return errno; }
+static bool msr_net_load(void) { return true; }
+static void msr_net_close_sock(msr_sock s) { close(s); }
+static void msr_net_blocking(msr_sock s, bool on) {
+    int fl = fcntl(s, F_GETFL, 0);
+    fcntl(s, F_SETFL, on ? (fl & ~O_NONBLOCK) : (fl | O_NONBLOCK));
+}
+static const char *msr_net_strerror(int e) { return strerror(e); }
+#endif
+#ifndef MSR_SEND_FLAGS
+#define MSR_SEND_FLAGS 0
+#endif
+
+enum { MSR_NK_FREE, MSR_NK_TCP, MSR_NK_LISTEN, MSR_NK_UDP };
+typedef struct {
+    msr_sock s;
+    int32_t gen;
+    int32_t kind;
+} msr_net_slot;
+static msr_net_slot *msr_net_tab;
+static int64_t msr_net_cap;
+#ifdef MSR_THREADS
+#ifdef _WIN32
+static msr_lock_t msr_net_mu; /* an SRW lock: all zero is unlocked */
+#else
+static msr_lock_t msr_net_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+#define MSR_NET_LOCK() msr_lock(&msr_net_mu)
+#define MSR_NET_UNLOCK() msr_unlock(&msr_net_mu)
+#else
+#define MSR_NET_LOCK() ((void)0)
+#define MSR_NET_UNLOCK() ((void)0)
+#endif
+
+/* a new handle for socket s */
+static int64_t msr_net_add(msr_sock s, int kind) {
+    MSR_NET_LOCK();
+    int64_t i = 0;
+    while (i < msr_net_cap && msr_net_tab[i].kind != MSR_NK_FREE) i++;
+    if (i == msr_net_cap) {
+        int64_t cap = msr_net_cap ? msr_net_cap * 2 : 16;
+        msr_net_slot *t = realloc(msr_net_tab, sizeof *t * (size_t)cap);
+        if (!t) msr_panic("out of memory", 0);
+        for (int64_t k = msr_net_cap; k < cap; k++) t[k] = (msr_net_slot){MSR_NO_SOCK, 0, MSR_NK_FREE};
+        msr_net_tab = t;
+        msr_net_cap = cap;
+    }
+    if (i >= (1 << 24) - 1) {
+        MSR_NET_UNLOCK();
+        msr_net_close_sock(s);
+        msr_native_fail("too many open connections");
+        return 0;
+    }
+    msr_net_tab[i].s = s;
+    msr_net_tab[i].kind = kind;
+    msr_net_tab[i].gen = (msr_net_tab[i].gen + 1) & 0x7fffff;
+    int64_t h = ((int64_t)msr_net_tab[i].gen << 24) | (i + 1);
+    MSR_NET_UNLOCK();
+    return h;
+}
+/* the socket behind handle h, or MSR_NO_SOCK after failing with "what is closed" */
+static msr_sock msr_net_get(int64_t h, int kind, const char *what) {
+    int64_t i = (h & 0xffffff) - 1;
+    msr_sock s = MSR_NO_SOCK;
+    MSR_NET_LOCK();
+    if (i >= 0 && i < msr_net_cap && msr_net_tab[i].gen == (int32_t)(h >> 24) && msr_net_tab[i].kind == kind)
+        s = msr_net_tab[i].s;
+    MSR_NET_UNLOCK();
+    if (s == MSR_NO_SOCK) msr_native_fail("the %s is closed", what);
+    return s;
+}
+
+static int64_t msr_net_ms(double timeout) { return timeout <= 0 ? -1 : (int64_t)(timeout * 1000.0 + 0.5); }
+/* waits until s can be read (or written); false after a timeout */
+static int msr_net_wait(msr_sock s, bool for_write, int64_t ms) {
+    struct msr_pollfd p = {0};
+    p.fd = s;
+    p.events = for_write ? MSR_POLLOUT : MSR_POLLIN;
+    for (;;) {
+        int r = MSR_NET_CALL(WSAPoll)(&p, 1, ms < 0 ? -1 : (int)(ms > 2000000000 ? 2000000000 : ms));
+#ifndef _WIN32
+        if (r < 0 && errno == EINTR) continue;
+#endif
+        return r; /* 1 ready, 0 timed out, -1 failed */
+    }
+}
+static char *msr_net_secs(double timeout, char *buf, size_t n) {
+    snprintf(buf, n, "%g second%s", timeout, timeout == 1 ? "" : "s");
+    return buf;
+}
+
+/* host names: "" or "*" means any address (servers) */
+static struct msr_addrinfo *msr_net_resolve(msr_txt host, int64_t port, int socktype, bool passive) {
+    if (port < 0 || port > 65535) {
+        msr_native_fail("%" PRId64 " isn't a port number (0 to 65535)", port);
+        return NULL;
+    }
+    if (!msr_net_load()) {
+        msr_native_fail("the network isn't available (ws2_32.dll didn't load)");
+        return NULL;
+    }
+    char *h = msr_cstr(host);
+    char ps[16];
+    snprintf(ps, sizeof ps, "%" PRId64, port);
+    struct msr_addrinfo hints = {0}, *res = NULL;
+    hints.ai_family = MSR_AF_UNSPEC;
+    hints.ai_socktype = socktype;
+    if (passive) hints.ai_flags = MSR_AI_PASSIVE;
+    bool any = !h[0] || !strcmp(h, "*");
+    int r = MSR_NET_CALL(getaddrinfo)(any ? NULL : h, ps, &hints, &res);
+    if (r != 0 || !res) msr_native_fail("couldn't find the host '%s'", h);
+    msr_free(h);
+    return r == 0 ? res : NULL;
+}
+
+/* "ip:port" of an address (IPv6 in brackets) */
+static void msr_net_addr_text(const void *sa, int len, char *out, size_t n, char *host_out, size_t hn, int64_t *port_out) {
+    char host[128] = "?", serv[16] = "0";
+    MSR_NET_CALL(getnameinfo)(sa, len, host, sizeof host, serv, sizeof serv, MSR_NI_NUMERIC);
+    if (out) snprintf(out, n, strchr(host, ':') ? "[%s]:%s" : "%s:%s", host, serv);
+    if (host_out) snprintf(host_out, hn, "%s", host);
+    if (port_out) *port_out = atoll(serv);
+}
+
+MSR_FN int64_t msr_net_connect(msr_txt host, int64_t port, double timeout) {
+    msr_native_failed = false;
+    struct msr_addrinfo *res = msr_net_resolve(host, port, MSR_SOCK_STREAM, false);
+    if (!res) return 0;
+    char *hn = msr_cstr(host), tb[64];
+    int64_t ms = msr_net_ms(timeout);
+    int err = 0;
+    bool timed_out = false;
+    msr_sock s = MSR_NO_SOCK;
+    for (struct msr_addrinfo *a = res; a && s == MSR_NO_SOCK; a = a->ai_next) {
+        msr_sock t = MSR_NET_CALL(socket)(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (t == MSR_NO_SOCK) {
+            err = msr_net_errno();
+            continue;
+        }
+        msr_net_blocking(t, false);
+        int r = MSR_NET_CALL(connect)(t, a->ai_addr, (int)a->ai_addrlen);
+        if (r != 0) {
+            int e = msr_net_errno();
+            if (e == MSR_E_WOULDBLOCK || e == MSR_E_INPROGRESS) {
+                int w = msr_net_wait(t, true, ms);
+                if (w == 0) {
+                    timed_out = true;
+                } else {
+                    int so = 0, sl = (int)sizeof so;
+                    MSR_NET_CALL(getsockopt)(t, MSR_SOL_SOCKET, MSR_SO_ERROR, (char *)&so, (void *)&sl);
+                    if (w > 0 && so == 0) r = 0;
+                    else err = so ? so : msr_net_errno();
+                }
+            } else {
+                err = e;
+            }
+        }
+        if (r == 0) {
+            msr_net_blocking(t, true);
+            int one = 1;
+            MSR_NET_CALL(setsockopt)(t, MSR_IPPROTO_TCP, MSR_TCP_NODELAY, (const char *)&one, sizeof one);
+#ifdef SO_NOSIGPIPE
+            setsockopt(t, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one); /* macOS: no SIGPIPE */
+#endif
+            s = t;
+        } else {
+            msr_net_close_sock(t);
+        }
+    }
+    MSR_NET_CALL(freeaddrinfo)(res);
+    int64_t h = 0;
+    if (s != MSR_NO_SOCK) h = msr_net_add(s, MSR_NK_TCP);
+    else if (timed_out && err == 0) msr_native_fail("timed out after %s connecting to %s:%" PRId64, msr_net_secs(timeout, tb, sizeof tb), hn, port);
+    else if (err == MSR_E_REFUSED) msr_native_fail("connection refused by %s:%" PRId64 " (is a server listening there?)", hn, port);
+    else msr_native_fail("couldn't connect to %s:%" PRId64 ": %s", hn, port, msr_net_strerror(err));
+    msr_free(hn);
+    return h;
+}
+
+MSR_FN int64_t msr_net_listen(msr_txt host, int64_t port, int64_t backlog) {
+    msr_native_failed = false;
+    struct msr_addrinfo *res = msr_net_resolve(host, port, MSR_SOCK_STREAM, true);
+    if (!res) return 0;
+    int err = 0;
+    msr_sock s = MSR_NO_SOCK;
+    for (struct msr_addrinfo *a = res; a && s == MSR_NO_SOCK; a = a->ai_next) {
+        msr_sock t = MSR_NET_CALL(socket)(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (t == MSR_NO_SOCK) {
+            err = msr_net_errno();
+            continue;
+        }
+#ifndef _WIN32
+        int one = 1; /* restart a server right away (Windows' version of this lets others take the port) */
+        setsockopt(t, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+#endif
+        if (MSR_NET_CALL(bind)(t, a->ai_addr, (int)a->ai_addrlen) == 0 &&
+            MSR_NET_CALL(listen)(t, backlog > 0 ? (int)backlog : 128) == 0) {
+            s = t;
+        } else {
+            err = msr_net_errno();
+            msr_net_close_sock(t);
+        }
+    }
+    MSR_NET_CALL(freeaddrinfo)(res);
+    if (s == MSR_NO_SOCK) {
+        if (err == MSR_E_ADDRINUSE) msr_native_fail("port %" PRId64 " is already in use", port);
+        else msr_native_fail("can't listen on port %" PRId64 ": %s", port, msr_net_strerror(err));
+        return 0;
+    }
+    return msr_net_add(s, MSR_NK_LISTEN);
+}
+
+MSR_FN int64_t msr_net_accept(int64_t h, double timeout) {
+    msr_native_failed = false;
+    msr_sock l = msr_net_get(h, MSR_NK_LISTEN, "server");
+    if (l == MSR_NO_SOCK) return 0;
+    char tb[64];
+    int w = msr_net_wait(l, false, msr_net_ms(timeout));
+    if (w == 0) {
+        msr_native_fail("timed out after %s waiting for a connection", msr_net_secs(timeout, tb, sizeof tb));
+        return 0;
+    }
+    msr_sock s = w < 0 ? MSR_NO_SOCK : MSR_NET_CALL(accept)(l, NULL, NULL);
+    if (s == MSR_NO_SOCK) {
+        msr_native_fail("couldn't accept a connection: %s", msr_net_strerror(msr_net_errno()));
+        return 0;
+    }
+    msr_net_blocking(s, true);
+    int one = 1;
+    MSR_NET_CALL(setsockopt)(s, MSR_IPPROTO_TCP, MSR_TCP_NODELAY, (const char *)&one, sizeof one);
+#ifdef SO_NOSIGPIPE
+    setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+    return msr_net_add(s, MSR_NK_TCP);
+}
+
+/* up to max bytes, waiting for the first; "" when the other side closed */
+MSR_FN msr_txt msr_net_read(int64_t h, int64_t max, double timeout) {
+    msr_native_failed = false;
+    msr_sock s = msr_net_get(h, MSR_NK_TCP, "connection");
+    if (s == MSR_NO_SOCK) return MSR_LIT("", 0);
+    if (max <= 0) max = 65536;
+    if (max > (1 << 24)) max = 1 << 24;
+    char tb[64];
+    int w = msr_net_wait(s, false, msr_net_ms(timeout));
+    if (w == 0) {
+        msr_native_fail("timed out after %s waiting to read", msr_net_secs(timeout, tb, sizeof tb));
+        return MSR_LIT("", 0);
+    }
+    char *buf = msr_alloc((size_t)max);
+    int n = w < 0 ? -1 : MSR_NET_CALL(recv)(s, buf, (int)max, 0);
+    msr_txt r = MSR_LIT("", 0);
+    if (n < 0) msr_native_fail("reading failed: %s", msr_net_strerror(msr_net_errno()));
+    else r = msr_txt_from(buf, n);
+    msr_free(buf);
+    return r;
+}
+
+/* all of data, waiting while the other side catches up */
+MSR_FN void msr_net_write(int64_t h, msr_txt data, double timeout) {
+    msr_native_failed = false;
+    msr_sock s = msr_net_get(h, MSR_NK_TCP, "connection");
+    if (s == MSR_NO_SOCK) return;
+    int64_t ms = msr_net_ms(timeout), done = 0;
+    char tb[64];
+    while (done < data.len) {
+        int w = msr_net_wait(s, true, ms);
+        if (w == 0) {
+            msr_native_fail("timed out after %s waiting to write", msr_net_secs(timeout, tb, sizeof tb));
+            return;
+        }
+        int64_t left = data.len - done;
+        int n = w < 0 ? -1 : MSR_NET_CALL(send)(s, data.ptr + done, (int)(left > (1 << 30) ? (1 << 30) : left), MSR_SEND_FLAGS);
+        if (n < 0) {
+            int e = msr_net_errno();
+#ifndef _WIN32
+            if (e == EINTR) continue;
+#endif
+            msr_native_fail("writing failed: %s", e == 32 /* EPIPE */ ? "the other side closed the connection" : msr_net_strerror(e));
+            return;
+        }
+        done += n;
+    }
+}
+
+MSR_FN void msr_net_close(int64_t h) {
+    int64_t i = (h & 0xffffff) - 1;
+    msr_sock s = MSR_NO_SOCK;
+    MSR_NET_LOCK();
+    if (i >= 0 && i < msr_net_cap && msr_net_tab[i].gen == (int32_t)(h >> 24) && msr_net_tab[i].kind != MSR_NK_FREE) {
+        s = msr_net_tab[i].s;
+        msr_net_tab[i].kind = MSR_NK_FREE;
+        msr_net_tab[i].s = MSR_NO_SOCK;
+    }
+    MSR_NET_UNLOCK();
+    if (s != MSR_NO_SOCK) msr_net_close_sock(s); /* closing twice is fine */
+}
+
+static msr_sock msr_net_any(int64_t h) {
+    int64_t i = (h & 0xffffff) - 1;
+    msr_sock s = MSR_NO_SOCK;
+    MSR_NET_LOCK();
+    if (i >= 0 && i < msr_net_cap && msr_net_tab[i].gen == (int32_t)(h >> 24) && msr_net_tab[i].kind != MSR_NK_FREE) s = msr_net_tab[i].s;
+    MSR_NET_UNLOCK();
+    return s;
+}
+/* the local port (a server on port 0 gets one from the system) */
+MSR_FN int64_t msr_net_local_port(int64_t h) {
+    msr_sock s = msr_net_any(h);
+    if (s == MSR_NO_SOCK) return 0;
+    char sa[128];
+    int len = (int)sizeof sa;
+    if (MSR_NET_CALL(getsockname)(s, (void *)sa, (void *)&len) != 0) return 0;
+    int64_t port = 0;
+    msr_net_addr_text(sa, len, NULL, 0, NULL, 0, &port);
+    return port;
+}
+/* "ip:port" of the other side */
+MSR_FN msr_txt msr_net_peer(int64_t h) {
+    msr_sock s = msr_net_any(h);
+    if (s == MSR_NO_SOCK) return MSR_LIT("", 0);
+    char sa[128], out[160];
+    int len = (int)sizeof sa;
+    if (MSR_NET_CALL(getpeername)(s, (void *)sa, (void *)&len) != 0) return MSR_LIT("", 0);
+    msr_net_addr_text(sa, len, out, sizeof out, NULL, 0, NULL);
+    return msr_txt_from(out, (int64_t)strlen(out));
+}
+
+/* the addresses of a host name, one per line */
+MSR_FN msr_txt msr_net_lookup(msr_txt host) {
+    msr_native_failed = false;
+    struct msr_addrinfo *res = msr_net_resolve(host, 0, MSR_SOCK_STREAM, false);
+    if (!res) return MSR_LIT("", 0);
+    msr_sb sb = msr_sb_new();
+    for (struct msr_addrinfo *a = res; a; a = a->ai_next) {
+        char ip[128];
+        msr_net_addr_text(a->ai_addr, (int)a->ai_addrlen, NULL, 0, ip, sizeof ip, NULL);
+        bool seen = false; /* each address once (one per socket type) */
+        for (int64_t at = 0; at < sb.len && !seen;) {
+            int64_t e = at;
+            while (e < sb.len && sb.b->data[e] != '\n') e++;
+            if ((size_t)(e - at) == strlen(ip) && !memcmp(sb.b->data + at, ip, (size_t)(e - at))) seen = true;
+            at = e + 1;
+        }
+        if (seen) continue;
+        if (sb.len) msr_sb_putn(&sb, "\n", 1);
+        msr_sb_putn(&sb, ip, (int64_t)strlen(ip));
+    }
+    MSR_NET_CALL(freeaddrinfo)(res);
+    return msr_sb_finish(&sb);
+}
+
+/* ---- UDP ---- */
+MSR_FN int64_t msr_net_udp(msr_txt host, int64_t port) {
+    msr_native_failed = false;
+    struct msr_addrinfo *res = msr_net_resolve(host, port, MSR_SOCK_DGRAM, true);
+    if (!res) return 0;
+    int err = 0;
+    msr_sock s = MSR_NO_SOCK;
+    for (struct msr_addrinfo *a = res; a && s == MSR_NO_SOCK; a = a->ai_next) {
+        if (a->ai_family != MSR_AF_INET && res->ai_next) continue; /* IPv4 first: it reaches 127.0.0.1 and most hosts */
+        msr_sock t = MSR_NET_CALL(socket)(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (t == MSR_NO_SOCK) {
+            err = msr_net_errno();
+            continue;
+        }
+        if (MSR_NET_CALL(bind)(t, a->ai_addr, (int)a->ai_addrlen) == 0) s = t;
+        else {
+            err = msr_net_errno();
+            msr_net_close_sock(t);
+        }
+    }
+    MSR_NET_CALL(freeaddrinfo)(res);
+    if (s == MSR_NO_SOCK) {
+        if (err == MSR_E_ADDRINUSE) msr_native_fail("UDP port %" PRId64 " is already in use", port);
+        else msr_native_fail("can't open UDP port %" PRId64 ": %s", port, msr_net_strerror(err));
+        return 0;
+    }
+    return msr_net_add(s, MSR_NK_UDP);
+}
+
+MSR_FN void msr_net_send_to(int64_t h, msr_txt data, msr_txt host, int64_t port) {
+    msr_native_failed = false;
+    msr_sock s = msr_net_get(h, MSR_NK_UDP, "UDP socket");
+    if (s == MSR_NO_SOCK) return;
+    struct msr_addrinfo *res = msr_net_resolve(host, port, MSR_SOCK_DGRAM, false);
+    if (!res) return;
+    char own[128];
+    int ol = (int)sizeof own;
+    int fam = MSR_NET_CALL(getsockname)(s, (void *)own, (void *)&ol) == 0 ? ((unsigned short *)own)[0] : MSR_AF_INET;
+#ifdef __APPLE__
+    fam = ((unsigned char *)own)[1]; /* BSD: sa_len, then sa_family */
+#endif
+    struct msr_addrinfo *a = res;
+    while (a && a->ai_family != fam) a = a->ai_next;
+    if (!a) {
+        msr_native_fail("can't send to %.*s from this socket (IPv4 and IPv6 differ)", (int)host.len, host.ptr);
+    } else if (MSR_NET_CALL(sendto)(s, data.ptr, (int)data.len, MSR_SEND_FLAGS, a->ai_addr, (int)a->ai_addrlen) < 0) {
+        msr_native_fail("sending failed: %s", msr_net_strerror(msr_net_errno()));
+    }
+    MSR_NET_CALL(freeaddrinfo)(res);
+}
+
+static MSR_TLS char msr_net_from_host_buf[128];
+static MSR_TLS int64_t msr_net_from_port_v;
+/* one packet (up to max bytes); its sender in msr_net_from_host / _port */
+MSR_FN msr_txt msr_net_recv_from(int64_t h, int64_t max, double timeout) {
+    msr_native_failed = false;
+    msr_sock s = msr_net_get(h, MSR_NK_UDP, "UDP socket");
+    if (s == MSR_NO_SOCK) return MSR_LIT("", 0);
+    if (max <= 0 || max > 65536) max = 65536;
+    char tb[64];
+    int w = msr_net_wait(s, false, msr_net_ms(timeout));
+    if (w == 0) {
+        msr_native_fail("timed out after %s waiting for a packet", msr_net_secs(timeout, tb, sizeof tb));
+        return MSR_LIT("", 0);
+    }
+    char *buf = msr_alloc((size_t)max), sa[128];
+    int len = (int)sizeof sa;
+    int n = w < 0 ? -1 : MSR_NET_CALL(recvfrom)(s, buf, (int)max, 0, (void *)sa, (void *)&len);
+    msr_txt r = MSR_LIT("", 0);
+    if (n < 0) {
+        msr_native_fail("receiving failed: %s", msr_net_strerror(msr_net_errno()));
+    } else {
+        r = msr_txt_from(buf, n);
+        msr_net_addr_text(sa, len, NULL, 0, msr_net_from_host_buf, sizeof msr_net_from_host_buf, &msr_net_from_port_v);
+    }
+    msr_free(buf);
+    return r;
+}
+MSR_FN msr_txt msr_net_from_host(void) { return msr_txt_from(msr_net_from_host_buf, (int64_t)strlen(msr_net_from_host_buf)); }
+MSR_FN int64_t msr_net_from_port(void) { return msr_net_from_port_v; }
+#endif /* MSR_NET */
 
 MSR_FN void msr_rt_init(int argc, char **argv) {
     MSR_EB_INIT();

@@ -5,6 +5,15 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Networking, step 1 of 5 ([docs/NETWORKING.md](docs/NETWORKING.md)): `url`
+  (parse, quote, query strings; refuses spaces and control characters, so a URL
+  can't carry extra HTTP headers) and `net` (TCP clients and servers, UDP, name
+  lookup, a timeout on every wait, clear errors). Sockets are handles into a
+  table, so a closed one is an error, not someone else's socket. On Windows
+  `ws2_32.dll` loads on the first network call; the C backend leaves the socket
+  code out of programs that don't use it. Next: HTTPS (mbedTLS), `http`,
+  `websocket`.
+
 - `--native` on Linux (x86-64) and Intel Macs, not just Windows: the same
   generated code, assembled as ELF or Mach-O, with the runtime taking the Windows
   x64 calling convention (`ms_abi`) and C functions called through small wrappers.

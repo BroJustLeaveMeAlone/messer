@@ -1352,6 +1352,56 @@ cost, name = heap.pop(q)      # 1, "a"
 | `env(name)` | `txt?` |
 | `exit(code)` | stop now with an exit code |
 
+### `url` (taking URLs apart, query strings)
+
+```msr
+import url
+u = try url.parse("https://example.com:8443/a/b?q=hello%20world#top")
+print(u.scheme, u.host, u.port, u.path, u.query["q"])   # https example.com 8443 /a/b hello world
+print(u.target(), u.host_port(), u.text())              # /a/b?q=hello%20world  example.com:8443  (the whole URL)
+print(url.encode({"q": "a b", "n": "1"}))               # q=a%20b&n=1
+```
+
+| Name | Result |
+|---|---|
+| `parse(s)` | `Url!`: `scheme`, `host` (lower case, IPv6 without brackets), `port` (the scheme's when not given: http 80, https 443), `path` (`"/"` when empty, still %-encoded), `raw_query`, `query` (`dict[txt, txt]`, decoded), `fragment`, `user`. Spaces and control characters are refused |
+| `u.target()` / `u.host_port()` / `u.text()` | `"/a/b?q=1"` / `"host:port"` (no port when it's the scheme's) / the whole URL |
+| `quote(s, safe="/")` / `unquote(s)` / `unquote_plus(s)` | %-encoding of every byte but letters, digits and `-_.~`; back (`+` is a space with `_plus`) |
+| `encode(d)` / `parse_query(q)` | `dict[txt, txt]` ↔ `"a=1&b=2"` |
+| `default_port(scheme)` | 80, 443, ... (0 when unknown) |
+
+### `net` (TCP and UDP)
+
+```msr
+import net
+var c = try net.connect("example.com", 80, timeout=10.0)
+defer c.close()
+try c.write("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
+page = try c.read_all()
+
+var s = try net.listen(8080)          # a server; spawn a thread per client
+var client = try s.accept()
+line = try client.read_line()         # txt?: none once the other side closed
+```
+
+| Name | Result |
+|---|---|
+| `connect(host, port, timeout=30.0)` | `Conn!` (a name or an address, IPv4 or IPv6) |
+| `c.read()` / `c.read_line()` / `c.read_exactly(n)` / `c.read_all()` | what has arrived (up to 64 KB; `""` once closed) / one line without `\r\n` (`txt?`) / exactly n bytes / everything until the other side closes. Each waits at most `c.timeout` seconds |
+| `c.write(data)` / `c.peer()` / `c.close()` | all of data / `"ip:port"` of the other side / close |
+| `listen(port, host="", backlog=128)` | `Listener!`: port 0 lets the system pick (`s.port()`); host `"127.0.0.1"` listens only to this computer |
+| `s.accept(timeout=0.0, read_timeout=30.0)` | `Conn!`: the next client (timeout 0: wait as long as it takes) |
+| `udp(port=0, host="")` | `Udp!`: `send_to(data, host, port)`, `receive(timeout=0.0)` → `Packet` (`data`, `host`, `port`), `port()`, `close()` |
+| `lookup(host)` | `list[txt]!`: its addresses |
+
+Data is `txt`, any bytes. Every failure is an error saying what happened:
+`couldn't find the host 'x'`, `connection refused by 127.0.0.1:9000 (is a
+server listening there?)`, `timed out after 10 seconds waiting to read`,
+`the connection is closed`. Close what you open (`defer c.close()`); the end
+of the program closes the rest. On Windows the first call loads the system's
+network library, so other programs never do. The plan for HTTP, HTTPS and
+WebSockets: [docs/NETWORKING.md](NETWORKING.md).
+
 ---
 
 ## 18. Panics (bugs that stop the program, exit code 101)
