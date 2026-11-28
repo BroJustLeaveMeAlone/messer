@@ -32,27 +32,47 @@ TESTS   = build/test_lexer$(EXE)
 # the native runtime is hardened like the programs that link it (see compile_c in main.c)
 RT_HARDEN = -fstack-protector-strong -D_FORTIFY_SOURCE=2
 
+# --native makes x86-64 code: its runtime is built on Windows, on x86-64
+# Linux, and on macOS (as x86-64 even on an ARM Mac, so a universal download
+# can build native programs on Intel Macs). The native tests run where the
+# processor is x86-64.
+ALL_NATIVE_RT = build/native_rt.o build/native_rt_release.o build/native_rt_mt.o build/native_rt_mt_release.o
 ifeq ($(OS),Windows_NT)
-NATIVE_RT = build/native_rt.o build/native_rt_release.o build/native_rt_mt.o build/native_rt_mt_release.o
+NATIVE_RT = $(ALL_NATIVE_RT)
+NATIVE_TESTS = yes
+RT_ARCH =
+else
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+ifeq ($(UNAME_S),Darwin)
+NATIVE_RT = $(ALL_NATIVE_RT)
+RT_ARCH = -arch x86_64 -mmacosx-version-min=11.0
+else ifeq ($(UNAME_M),x86_64)
+NATIVE_RT = $(ALL_NATIVE_RT)
+RT_ARCH = -fPIE
 else
 NATIVE_RT =
+endif
+ifeq ($(UNAME_M),x86_64)
+NATIVE_TESTS = yes
+endif
 endif
 
 all: $(MESSER) $(NATIVE_RT)
 
 # The runtime for --native programs, prebuilt (with and without overflow checks).
 build/native_rt.o: runtime/native_rt.c runtime/messer_rt.h | build
-	$(CC) -std=gnu11 -O2 -w $(RT_HARDEN) -Iruntime -c -o $@ runtime/native_rt.c
+	$(CC) -std=gnu11 -O2 -w $(RT_HARDEN) $(RT_ARCH) -Iruntime -c -o $@ runtime/native_rt.c
 
 build/native_rt_release.o: runtime/native_rt.c runtime/messer_rt.h | build
-	$(CC) -std=gnu11 -O2 -w $(RT_HARDEN) -Iruntime -DMSR_OVERFLOW_CHECKS=0 -c -o $@ runtime/native_rt.c
+	$(CC) -std=gnu11 -O2 -w $(RT_HARDEN) $(RT_ARCH) -Iruntime -DMSR_OVERFLOW_CHECKS=0 -c -o $@ runtime/native_rt.c
 
 # The same for programs that spawn threads (atomic counts, state per thread).
 build/native_rt_mt.o: runtime/native_rt.c runtime/messer_rt.h | build
-	$(CC) -std=gnu11 -O2 -w $(RT_HARDEN) -Iruntime -DMSR_THREADS -c -o $@ runtime/native_rt.c
+	$(CC) -std=gnu11 -O2 -w $(RT_HARDEN) $(RT_ARCH) -Iruntime -DMSR_THREADS -c -o $@ runtime/native_rt.c
 
 build/native_rt_mt_release.o: runtime/native_rt.c runtime/messer_rt.h | build
-	$(CC) -std=gnu11 -O2 -w $(RT_HARDEN) -Iruntime -DMSR_THREADS -DMSR_OVERFLOW_CHECKS=0 -c -o $@ runtime/native_rt.c
+	$(CC) -std=gnu11 -O2 -w $(RT_HARDEN) $(RT_ARCH) -Iruntime -DMSR_THREADS -DMSR_OVERFLOW_CHECKS=0 -c -o $@ runtime/native_rt.c
 
 $(MESSER): $(CORE) src/main.c $(HDR) $(RUNTIME) $(ICON_RES) | build
 	$(CC) $(CFLAGS) -Isrc -o $@ $(CORE) src/main.c $(RUNTIME) $(ICON_RES) $(LDFLAGS)
@@ -71,10 +91,10 @@ $(EMBED): tools/embed.c | build
 $(TESTS): src/token.c src/lexer.c tests/test_lexer.c $(HDR) | build
 	$(CC) $(CFLAGS) -Isrc -o $@ src/token.c src/lexer.c tests/test_lexer.c
 
-ifeq ($(OS),Windows_NT)
+ifeq ($(NATIVE_TESTS),yes)
 test: test-lexer test-programs test-native test-examples test-audit
 else
-# Linux and macOS: the C backend (the native one emits Windows x64 code)
+# ARM: the C backend only (the native one makes x86-64 code)
 test: test-lexer test-programs test-examples-c test-audit
 endif
 
@@ -110,10 +130,11 @@ test-examples-c: $(MESSER)
 # Linux and macOS: make install [PREFIX=/usr/local]
 #   $(PREFIX)/bin/messer and the standard library in $(PREFIX)/share/messer/lib
 PREFIX ?= /usr/local
-install: $(MESSER)
+install: $(MESSER) $(NATIVE_RT)
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/messer/lib
 	install -m 755 $(MESSER) $(DESTDIR)$(PREFIX)/bin/messer
 	install -m 644 lib/*.msr $(DESTDIR)$(PREFIX)/share/messer/lib/
+	for o in $(NATIVE_RT); do install -m 644 $$o $(DESTDIR)$(PREFIX)/share/messer/; done
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/messer

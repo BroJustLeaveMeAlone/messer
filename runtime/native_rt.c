@@ -4,7 +4,16 @@
  * when the compiler is built, plus a few plain functions the generated
  * assembly calls (Windows x64 calling convention). Built twice: with overflow
  * checks (native_rt.o) and without (native_rt_release.o).
+ *
+ * The generated code takes the Windows x64 convention on Linux and macOS too,
+ * so every function it calls here is marked MSRN: __attribute__((ms_abi)),
+ * and the compiler bridges to the system's convention inside the function.
  */
+#ifdef _WIN32
+#define MSRN
+#else
+#define MSRN __attribute__((ms_abi))
+#endif
 
 static const char *msrn_source = "<program>";
 #define MSR_SOURCE_FILE msrn_source
@@ -16,7 +25,7 @@ static void msrn_threads_start(void);
 #endif
 #include "messer_rt.h"
 
-void msrn_start(int argc, char **argv, const char *source) {
+MSRN void msrn_start(int argc, char **argv, const char *source) {
     msrn_source = source;
     msr_rt_init(argc, argv);
 #ifdef MSR_THREADS
@@ -24,34 +33,34 @@ void msrn_start(int argc, char **argv, const char *source) {
 #endif
 }
 
-int msrn_exit(int64_t code) { return msr_rt_exit((int)code); }
+MSRN int msrn_exit(int64_t code) { return msr_rt_exit((int)code); }
 
-void msrn_panic(const char *msg, int64_t line) { msr_panic(msg, (int)line); }
+MSRN void msrn_panic(const char *msg, int64_t line) { msr_panic(msg, (int)line); }
 
 /* print and text building: values are appended to one buffer, which is then
    written out (print) or becomes a txt (interpolation, txt(x)). Generated code
    computes every value first, so the buffer is never in use twice. */
 static MSR_TLS msr_sb msrn_line;
 
-void msrn_put_i64(int64_t v) { msr_sb_i64(&msrn_line, v); }
-void msrn_put_f64(double v) { msr_sb_f64(&msrn_line, v); }
-void msrn_put_fixed(double v, int64_t precision) { msr_sb_fixed(&msrn_line, v, (int)precision); }
-void msrn_put_bool(int64_t v) { msr_sb_bool(&msrn_line, v != 0); }
-void msrn_put_str(const char *s, int64_t n) { msr_sb_putn(&msrn_line, s, n); }
-int64_t msrn_mark(void) { return msrn_line.len; }
-void msrn_pad(int64_t start, int64_t width, int64_t align, int64_t zero, int64_t numeric) {
+MSRN void msrn_put_i64(int64_t v) { msr_sb_i64(&msrn_line, v); }
+MSRN void msrn_put_f64(double v) { msr_sb_f64(&msrn_line, v); }
+MSRN void msrn_put_fixed(double v, int64_t precision) { msr_sb_fixed(&msrn_line, v, (int)precision); }
+MSRN void msrn_put_bool(int64_t v) { msr_sb_bool(&msrn_line, v != 0); }
+MSRN void msrn_put_str(const char *s, int64_t n) { msr_sb_putn(&msrn_line, s, n); }
+MSRN int64_t msrn_mark(void) { return msrn_line.len; }
+MSRN void msrn_pad(int64_t start, int64_t width, int64_t align, int64_t zero, int64_t numeric) {
     msr_sb_pad(&msrn_line, start, (int)width, (char)align, zero != 0, numeric != 0);
 }
-void msrn_println(void) {
+MSRN void msrn_println(void) {
     msr_sb_println(&msrn_line);
     msrn_line = msr_sb_new();
 }
 
 /* arithmetic that's too long to write inline */
-int64_t msrn_pow_i64(int64_t base, int64_t exp, int64_t line) { return msr_pow_i64(base, exp, (int)line); }
-int64_t msrn_i64_from_f64(double v, int64_t line) { return msr_i64_from_f64(v, (int)line); }
-double msrn_floordiv_f64(double a, double b) { return msr_floordiv_f64(a, b); }
-double msrn_mod_f64(double a, double b) { return msr_mod_f64(a, b); }
+MSRN int64_t msrn_pow_i64(int64_t base, int64_t exp, int64_t line) { return msr_pow_i64(base, exp, (int)line); }
+MSRN int64_t msrn_i64_from_f64(double v, int64_t line) { return msr_i64_from_f64(v, (int)line); }
+MSRN double msrn_floordiv_f64(double a, double b) { return msr_floordiv_f64(a, b); }
+MSRN double msrn_mod_f64(double a, double b) { return msr_mod_f64(a, b); }
 
 /* ---- txt ----
    Generated code keeps each txt in memory and passes its address. Every
@@ -68,23 +77,23 @@ static inline void put_t(T *out, T v) {
     memcpy((char *)out + 8, &hi, 8);
 }
 
-void msrn_txt_retain(const T *s) { msr_txt_retain(*s); }
-void msrn_txt_release(T *s) { msr_txt_release(*s); }
-void msrn_put_txt(const T *s) { msr_sb_txt(&msrn_line, *s); }
+MSRN void msrn_txt_retain(const T *s) { msr_txt_retain(*s); }
+MSRN void msrn_txt_release(T *s) { msr_txt_release(*s); }
+MSRN void msrn_put_txt(const T *s) { msr_sb_txt(&msrn_line, *s); }
 /* s += "{...}" / s += txt(x): the buffer takes over s's memory when nobody
    else holds it, and msrn_finish(&s) hands it back: no copy */
-void msrn_take(T *s) {
+MSRN void msrn_take(T *s) {
     msr_free(msrn_line.b); /* scratch memory kept by msrn_finish_on */
     msrn_line = msr_sb_take(s);
 }
-void msrn_finish(T *out) {
+MSRN void msrn_finish(T *out) {
     put_t(out, msr_sb_finish(&msrn_line));
     msrn_line = msr_sb_new();
 }
 /* Text that's only read (own.c): copied into the function's stack area of
    cap bytes, as a txt with no counted buffer; the buffer keeps its memory
    for the next text (heap memory only: a region frees its own). Longer text finishes on the heap as usual. */
-void msrn_finish_on(T *out, char *area, int64_t cap) {
+MSRN void msrn_finish_on(T *out, char *area, int64_t cap) {
     int64_t n = msrn_line.len;
     if (n >= cap) {
         msrn_finish(out);
@@ -98,31 +107,31 @@ void msrn_finish_on(T *out, char *area, int64_t cap) {
     if (msrn_line.b && ((msr_hdr *)msrn_line.b - 1)->in_region == 1) msrn_line = msr_sb_new(); /* region memory: freed with its region, so not kept */
 }
 
-void msrn_txt_concat(T *out, const T *a, const T *b) { put_t(out, msr_txt_concat(*a, *b)); }
-void msrn_txt_append(T *s, const T *b) { msr_txt_append(s, *b); }
-int64_t msrn_txt_eq(const T *a, const T *b) { return msr_txt_eq(*a, *b); }
-int64_t msrn_txt_cmp(const T *a, const T *b) { return msr_txt_cmp(*a, *b); }
-int64_t msrn_txt_len(const T *s) { return msr_txt_len(*s); }
-int64_t msrn_txt_contains(const T *s, const T *sub) { return msr_txt_contains(*s, *sub); }
-int64_t msrn_txt_starts_with(const T *s, const T *p) { return msr_txt_starts_with(*s, *p); }
-int64_t msrn_txt_ends_with(const T *s, const T *p) { return msr_txt_ends_with(*s, *p); }
-void msrn_txt_upper(T *out, const T *s) { put_t(out, msr_txt_upper(*s)); }
-void msrn_txt_lower(T *out, const T *s) { put_t(out, msr_txt_lower(*s)); }
-void msrn_txt_trim(T *out, const T *s) { put_t(out, msr_txt_trim(*s)); }
-void msrn_txt_replace(T *out, const T *s, const T *old, const T *with) { put_t(out, msr_txt_replace(*s, *old, *with)); }
-void msrn_txt_repeat(T *out, const T *s, int64_t n, int64_t line) { put_t(out, msr_txt_repeat(*s, n, (int)line)); }
-void msrn_txt_char_at(T *out, const T *s, int64_t i, int64_t line) { /* a view: +1 for the caller */
+MSRN void msrn_txt_concat(T *out, const T *a, const T *b) { put_t(out, msr_txt_concat(*a, *b)); }
+MSRN void msrn_txt_append(T *s, const T *b) { msr_txt_append(s, *b); }
+MSRN int64_t msrn_txt_eq(const T *a, const T *b) { return msr_txt_eq(*a, *b); }
+MSRN int64_t msrn_txt_cmp(const T *a, const T *b) { return msr_txt_cmp(*a, *b); }
+MSRN int64_t msrn_txt_len(const T *s) { return msr_txt_len(*s); }
+MSRN int64_t msrn_txt_contains(const T *s, const T *sub) { return msr_txt_contains(*s, *sub); }
+MSRN int64_t msrn_txt_starts_with(const T *s, const T *p) { return msr_txt_starts_with(*s, *p); }
+MSRN int64_t msrn_txt_ends_with(const T *s, const T *p) { return msr_txt_ends_with(*s, *p); }
+MSRN void msrn_txt_upper(T *out, const T *s) { put_t(out, msr_txt_upper(*s)); }
+MSRN void msrn_txt_lower(T *out, const T *s) { put_t(out, msr_txt_lower(*s)); }
+MSRN void msrn_txt_trim(T *out, const T *s) { put_t(out, msr_txt_trim(*s)); }
+MSRN void msrn_txt_replace(T *out, const T *s, const T *old, const T *with) { put_t(out, msr_txt_replace(*s, *old, *with)); }
+MSRN void msrn_txt_repeat(T *out, const T *s, int64_t n, int64_t line) { put_t(out, msr_txt_repeat(*s, n, (int)line)); }
+MSRN void msrn_txt_char_at(T *out, const T *s, int64_t i, int64_t line) { /* a view: +1 for the caller */
     put_t(out, msr_txt_char_at(*s, i, (int)line));
     msr_txt_retain(*out);
 }
-void msrn_txt_slice(T *out, const T *s, int64_t a, int64_t b) {
+MSRN void msrn_txt_slice(T *out, const T *s, int64_t a, int64_t b) {
     put_t(out, msr_txt_slice(*s, a, b));
     msr_txt_retain(*out);
 }
-int64_t msrn_ord(const T *s, int64_t line) { return msr_ord(*s, (int)line); }
-void msrn_chr(T *out, int64_t n, int64_t line) { put_t(out, msr_chr(n, (int)line)); }
-void msrn_input(T *out, const T *prompt) { put_t(out, msr_input(*prompt)); }
-void msrn_assert_fail(const T *msg, int64_t line) {
+MSRN int64_t msrn_ord(const T *s, int64_t line) { return msr_ord(*s, (int)line); }
+MSRN void msrn_chr(T *out, int64_t n, int64_t line) { put_t(out, msr_chr(n, (int)line)); }
+MSRN void msrn_input(T *out, const T *prompt) { put_t(out, msr_input(*prompt)); }
+MSRN void msrn_assert_fail(const T *msg, int64_t line) {
     msr_panicf((int)line, "assertion failed: %.*s", (int)msg->len, msg->ptr);
 }
 
@@ -134,32 +143,61 @@ void msrn_assert_fail(const T *msg, int64_t line) {
 #ifdef MSR_THREADS
 /* Threads: every thread has its own error slot {failing, pad, err}. The
    generated code finds it through a Windows thread-local slot
-   (gs:[0x1480 + 8 * msrn_tls_slot]); the C code here through MSR_TLS. */
+   (gs:[0x1480 + 8 * msrn_tls_slot]), a macOS pthread key (gs:[8 * key]) or,
+   on Linux, as the thread-local variable msrn_eb itself (native.c,
+   err_slot_asm); the C code here through MSR_TLS. */
 typedef struct {
     unsigned char failing, pad[7];
     T err;
 } msrn_errblock;
-static MSR_TLS msrn_errblock msrn_eb;
 #define msrn_failing (msrn_eb.failing)
 #define msrn_err (msrn_eb.err)
+#if defined(_WIN32)
+static MSR_TLS msrn_errblock msrn_eb;
 uint32_t msrn_tls_slot;
 __declspec(dllimport) unsigned long __stdcall TlsAlloc(void);
 __declspec(dllimport) int __stdcall TlsSetValue(unsigned long, void *);
 static void msrn_thread_init(void) { TlsSetValue(msrn_tls_slot, &msrn_eb); }
+static void msrn_tls_new(void) {
+    msrn_tls_slot = (uint32_t)TlsAlloc();
+    if (msrn_tls_slot >= 64) msr_panic("too many thread-local slots in use", 0);
+}
+#elif defined(__APPLE__)
+static MSR_TLS msrn_errblock msrn_eb;
+uint32_t msrn_tls_slot;
+static void msrn_thread_init(void) { pthread_setspecific((pthread_key_t)msrn_tls_slot, &msrn_eb); }
+static void msrn_tls_new(void) {
+    pthread_key_t k;
+    if (pthread_key_create(&k, NULL) || k >= 512) msr_panic("can't make a thread-local slot", 0);
+    msrn_tls_slot = (uint32_t)k;
+}
+#else
+/* Linux: msrn_eb sits at the same offset from the thread pointer (fs:0) in
+   every thread; the generated code reads the offset from msrn_eb_off (NASM
+   can't name a thread-local symbol of another file) */
+static __attribute__((tls_model("initial-exec"))) MSR_TLS msrn_errblock msrn_eb;
+int64_t msrn_eb_off;
+static void msrn_thread_init(void) {}
+static void msrn_tls_new(void) {
+    uintptr_t tp;
+    __asm__("mov %%fs:0, %0" : "=r"(tp));
+    msrn_eb_off = (int64_t)((uintptr_t)&msrn_eb - tp);
+}
+#endif
 #else
 T msrn_err;
 unsigned char msrn_failing;
 #endif
 
 /* except e: the error moves into e (e's old value is released) */
-void msrn_err_take(T *dst) {
+MSRN void msrn_err_take(T *dst) {
     msr_txt_release(*dst);
     *dst = msrn_err;
     msrn_err = (T){0};
     msrn_failing = 0;
 }
 /* except without a name: the error is dropped */
-void msrn_err_clear(void) {
+MSRN void msrn_err_clear(void) {
     msr_txt_release(msrn_err);
     msrn_err = (T){0};
     msrn_failing = 0;
@@ -167,30 +205,30 @@ void msrn_err_clear(void) {
 /* an error nobody handles: "error: ..." on stderr, exit code 1 */
 /* A failure leaving a function runs its deferred blocks first; the pending
    error waits in the frame meanwhile, so calls in them start clean. */
-void msrn_err_stash(T *slot) {
+MSRN void msrn_err_stash(T *slot) {
     *slot = msrn_err;
     msrn_err = (T){0};
     msrn_failing = 0;
 }
-void msrn_err_unstash(T *slot) {
+MSRN void msrn_err_unstash(T *slot) {
     msrn_err = *slot;
     *slot = (T){0};
     msrn_failing = 1;
 }
-void msrn_fail_exit(void) { msr_fail_exit(msrn_err, 0); }
+MSRN void msrn_fail_exit(void) { msr_fail_exit(msrn_err, 0); }
 
 /* unsafe: alloc[T](n) and free(p), raw memory as in C */
-void *msrn_raw_alloc(int64_t n, int64_t size, int64_t line) { return msr_raw_alloc(n, (size_t)size, (int)line); }
-void msrn_raw_free(void *p) { msr_raw_free(p); }
+MSRN void *msrn_raw_alloc(int64_t n, int64_t size, int64_t line) { return msr_raw_alloc(n, (size_t)size, (int)line); }
+MSRN void msrn_raw_free(void *p) { msr_raw_free(p); }
 
 /* a loop iteration's region (see msr_region_begin_budget): the loop's
    allocations are pointer bumps, freed together when the iteration ends */
-void msrn_region_begin(void) { msr_region_begin_budget(262144); }
-void msrn_region_end(void) { msr_region_end(); }
+MSRN void msrn_region_begin(void) { msr_region_begin_budget(262144); }
+MSRN void msrn_region_end(void) { msr_region_end(); }
 
 /* for c in s: the next character after byte offset `off` goes to *c (the old
    one is released); returns the next offset, or -1 at the end */
-int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
+MSRN int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
     if (off >= s->len) return -1;
     int64_t n = msr_utf8_len((unsigned char)s->ptr[off]);
     if (off + n > s->len) n = s->len - off;
@@ -268,7 +306,7 @@ static int64_t ek_int(int64_t k, const void *p) {
 static bool ek_rc(int64_t k) { return k == EK_TXT || k == EK_LIST || k == EK_DICT || k == EK_FN || k == EK_BOX || k == EK_TASK || k == EK_CHAN || k == EK_RBOX || (IS_SD(k) && SD_OF(k)->managed); }
 #define NL_AT(b, i) ((b)->data + (i) * ek_size((b)->kind))
 
-void msrn_list_release(NL **l);
+MSRN void msrn_list_release(NL **l);
 typedef struct ND ND;
 
 /* ---- function values ----
@@ -287,7 +325,7 @@ typedef struct NF {
 static void ev_release(int64_t k, void *p);
 static void ev_retain(int64_t k, void *p);
 
-NF *msrn_fn_new(void *code, const SDesc *caps) {
+MSRN NF *msrn_fn_new(void *code, const SDesc *caps) {
     NF *f = msr_alloc(sizeof(NF) + (size_t)caps->size);
     f->rc = 1;
     f->caps = caps;
@@ -300,7 +338,7 @@ NF *msrn_fn_new(void *code, const SDesc *caps) {
    struct's descriptor, its vtable (the struct's methods, in the
    interface's order), then a copy of the struct. Retained and released by
    the same two functions. */
-NF *msrn_box_new(void *vt, const SDesc *d, const void *src) {
+MSRN NF *msrn_box_new(void *vt, const SDesc *d, const void *src) {
     NF *f = msr_alloc(sizeof(NF) + (size_t)d->size);
     f->rc = 1;
     f->caps = d;
@@ -310,10 +348,10 @@ NF *msrn_box_new(void *vt, const SDesc *d, const void *src) {
     MSR_LIVE(1);
     return f;
 }
-void msrn_fn_retain(NF **f) {
+MSRN void msrn_fn_retain(NF **f) {
     if (*f && (*f)->rc >= 0) MSR_RC_INC((*f)->rc);
 }
-void msrn_fn_release(NF **f) {
+MSRN void msrn_fn_release(NF **f) {
     NF *c = *f;
     if (!c || c->rc < 0 || !MSR_RC_DROP(c->rc)) return;
     if (c->caps && c->caps->managed) ev_release((int64_t)(intptr_t)c->caps, c->data);
@@ -332,7 +370,7 @@ __attribute__((optimize("no-tree-loop-distribute-patterns"))) static void rbox_c
     const uint64_t *i = src;
     for (int64_t k = 0; k < size / 8; k++) o[k] = i[k];
 }
-void msrn_rbox_new(NF **dst, void *src, const SDesc *d) {
+MSRN void msrn_rbox_new(NF **dst, void *src, const SDesc *d) {
     if (d->form == SD_OPT && !TAG(src)) { /* none: nothing to box (an empty optional holds nothing) */
         *dst = NULL;
         return;
@@ -346,7 +384,7 @@ void msrn_rbox_new(NF **dst, void *src, const SDesc *d) {
     *dst = f;
 }
 /* dst (d->size bytes) = the value in the box at *slot, retained; all zero (none) for NULL */
-void msrn_rbox_get(void *dst, NF **slot, const SDesc *d) {
+MSRN void msrn_rbox_get(void *dst, NF **slot, const SDesc *d) {
     NF *f = *slot;
     if (!f) {
         memset(dst, 0, (size_t)d->size);
@@ -358,7 +396,7 @@ void msrn_rbox_get(void *dst, NF **slot, const SDesc *d) {
 /* p.f = g(p.f) (own.c: Expr.take): dst = the value moved out of the box at
    *slot, the slot left empty; an unshared box is freed, a shared one gives
    up a reference (the value then gets one of its own) */
-void msrn_rbox_take(void *dst, NF **slot, const SDesc *d) {
+MSRN void msrn_rbox_take(void *dst, NF **slot, const SDesc *d) {
     NF *f = *slot;
     *slot = NULL;
     if (!f) {
@@ -376,23 +414,23 @@ void msrn_rbox_take(void *dst, NF **slot, const SDesc *d) {
 }
 /* the inline take found box f shared: dst (its value, already copied out)
    gets a reference of its own, then f gives one up */
-void msrn_rbox_unshare(NF *f, void *dst, const SDesc *d) {
+MSRN void msrn_rbox_unshare(NF *f, void *dst, const SDesc *d) {
     if (d->managed) ev_retain((int64_t)(intptr_t)d, dst);
     msrn_fn_release(&f);
 }
 /* a boxed field's box, its last reference gone and its value already released by the type's stub */
-void msrn_rbox_free(NF *f) {
+MSRN void msrn_rbox_free(NF *f) {
     msr_free(f);
     MSR_LIVE(-1);
 }
 /* *slot = a box of the owned value at src (as msrn_rbox_new), the old box released */
-void msrn_rbox_set(NF **slot, void *src, const SDesc *d) {
+MSRN void msrn_rbox_set(NF **slot, void *src, const SDesc *d) {
     NF *old = *slot;
     msrn_rbox_new(slot, src, d);
     msrn_fn_release(&old);
 }
 
-void msrn_dict_release(ND **d);
+MSRN void msrn_dict_release(ND **d);
 static void nd_retain(ND *d);
 static bool nd_eq(ND *x, ND *y);
 static void nd_repr(msr_sb *sb, ND *b);
@@ -447,8 +485,8 @@ static void ev_release(int64_t k, void *p) {
 }
 
 /* structs (and any kind): the generated code's retain / release */
-void msrn_val_retain(void *p, int64_t k) { ev_retain(k, p); }
-void msrn_val_release(void *p, int64_t k) { ev_release(k, p); }
+MSRN void msrn_val_retain(void *p, int64_t k) { ev_retain(k, p); }
+MSRN void msrn_val_release(void *p, int64_t k) { ev_release(k, p); }
 
 static NL *nl_alloc(int64_t kind, int64_t cap) {
     NL *b = msr_alloc(sizeof(NL) + (size_t)(cap * ek_size(kind)));
@@ -472,10 +510,10 @@ static NL *nl_copy(int64_t kind, const char *src, int64_t n, int64_t cap) {
     return r;
 }
 
-void msrn_list_retain(NL **l) {
+MSRN void msrn_list_retain(NL **l) {
     if (*l) MSR_RC_INC((*l)->rc);
 }
-void msrn_list_release(NL **l) {
+MSRN void msrn_list_release(NL **l) {
     NL *b = *l;
     if (!b || !MSR_RC_DROP(b->rc)) return;
     if (b->kind == EK_TXT) msr_txt_release_n((const T *)b->data, b->len);
@@ -534,12 +572,12 @@ static void nl_reserve(NL **l, int64_t kind, int64_t extra) {
     *l = b;
 }
 
-void msrn_list_reserve(NL **l, int64_t kind, int64_t n) { nl_reserve(l, kind, n); }
+MSRN void msrn_list_reserve(NL **l, int64_t kind, int64_t n) { nl_reserve(l, kind, n); }
 /* [a, b, c]: an empty buffer with room for exactly n (the caller fills it) */
-void msrn_list_new(NL **out, int64_t kind, int64_t n) { *out = nl_alloc(kind, n); }
+MSRN void msrn_list_new(NL **out, int64_t kind, int64_t n) { *out = nl_alloc(kind, n); }
 
 /* append: returns the new element's slot, for the caller to fill (owned) */
-void *msrn_list_push(NL **l, int64_t kind) {
+MSRN void *msrn_list_push(NL **l, int64_t kind) {
     nl_reserve(l, kind, 1);
     NL *b = *l;
     return NL_AT(b, b->len++);
@@ -547,7 +585,7 @@ void *msrn_list_push(NL **l, int64_t kind) {
 
 /* [v for _ in a..b] with v a constant number or bool: n copies of v (its
    bits, as the generated code holds it) added at once */
-void msrn_list_fill(NL **l, int64_t n, int64_t bits, int64_t kind) {
+MSRN void msrn_list_fill(NL **l, int64_t n, int64_t bits, int64_t kind) {
     if (n <= 0) return;
     nl_reserve(l, kind, n);
     NL *b = *l;
@@ -570,25 +608,25 @@ void msrn_list_fill(NL **l, int64_t n, int64_t bits, int64_t kind) {
     b->len += n;
 }
 
-void msrn_index_fail(int64_t i, int64_t len, int64_t line) {
+MSRN void msrn_index_fail(int64_t i, int64_t len, int64_t line) {
     msr_panicf((int)line, "index %" PRId64 " is out of range (length %" PRId64 ")", i, len);
 }
 
 /* the element xs[i] for reading (negative i counts from the end) */
-void *msrn_list_at(NL **l, int64_t i, int64_t line) {
+MSRN void *msrn_list_at(NL **l, int64_t i, int64_t line) {
     NL *b = *l;
     int64_t k = msr_index(i, b ? b->len : 0, (int)line);
     return NL_AT(b, k);
 }
 
 /* the element xs[i] for writing: the list is made unshared first */
-void *msrn_list_at_mut(NL **l, int64_t i, int64_t line) {
+MSRN void *msrn_list_at_mut(NL **l, int64_t i, int64_t line) {
     int64_t k = msr_index(i, *l ? (*l)->len : 0, (int)line);
     nl_unique(l);
     return NL_AT(*l, k);
 }
 
-void msrn_list_pop(NL **l, int64_t i, int64_t has_index, int64_t line, void *out) {
+MSRN void msrn_list_pop(NL **l, int64_t i, int64_t has_index, int64_t line, void *out) {
     int64_t n = *l ? (*l)->len : 0;
     if (n == 0) msr_panic("pop() from an empty list", (int)line);
     int64_t k = has_index ? msr_index(i, n, (int)line) : n - 1;
@@ -600,7 +638,7 @@ void msrn_list_pop(NL **l, int64_t i, int64_t has_index, int64_t line, void *out
     b->len--;
 }
 
-void *msrn_list_insert(NL **l, int64_t i, int64_t kind) {
+MSRN void *msrn_list_insert(NL **l, int64_t i, int64_t kind) {
     int64_t n = *l ? (*l)->len : 0;
     if (i < 0) i += n;
     if (i < 0) i = 0;
@@ -613,12 +651,12 @@ void *msrn_list_insert(NL **l, int64_t i, int64_t kind) {
     return NL_AT(b, i);
 }
 
-void msrn_list_clear(NL **l) {
+MSRN void msrn_list_clear(NL **l) {
     msrn_list_release(l);
     *l = NULL;
 }
 
-void msrn_list_reverse(NL **l) {
+MSRN void msrn_list_reverse(NL **l) {
     nl_unique(l);
     NL *b = *l;
     if (!b) return;
@@ -658,7 +696,7 @@ NL_CMP(u32, uint32_t)
 NL_CMP(u64, uint64_t)
 NL_CMP(f32, float)
 
-void msrn_list_sort(NL **l) {
+MSRN void msrn_list_sort(NL **l) {
     nl_unique(l);
     NL *b = *l;
     if (!b || b->len < 2) return;
@@ -678,7 +716,7 @@ void msrn_list_sort(NL **l) {
 }
 
 /* xs.sort(key=f, reverse=desc): keys = xs.map(f), same length */
-void msrn_list_sort_keyed(NL **l, NL **keys, int desc) {
+MSRN void msrn_list_sort_keyed(NL **l, NL **keys, int desc) {
     nl_unique(l);
     NL *b = *l, *k = *keys;
     if (!b || b->len < 2 || !k) return;
@@ -697,13 +735,13 @@ void msrn_list_sort_keyed(NL **l, NL **keys, int desc) {
     msr_sort_keyed(b->data, b->len, (size_t)ek_size(b->kind), k->data, kk, desc != 0);
 }
 
-void msrn_list_slice(NL **out, NL **l, int64_t a, int64_t b) {
+MSRN void msrn_list_slice(NL **out, NL **l, int64_t a, int64_t b) {
     NL *s = *l;
     msr_slice_bounds(&a, &b, s ? s->len : 0);
     *out = a >= b ? NULL : nl_copy(s->kind, NL_AT(s, a), b - a, 0);
 }
 
-void msrn_list_concat(NL **out, NL **x, NL **y) {
+MSRN void msrn_list_concat(NL **out, NL **x, NL **y) {
     NL *a = *x, *b = *y;
     int64_t nx = a ? a->len : 0, ny = b ? b->len : 0;
     if (nx + ny == 0) {
@@ -721,7 +759,7 @@ void msrn_list_concat(NL **out, NL **x, NL **y) {
     *out = r;
 }
 
-int64_t msrn_list_eq(NL **x, NL **y);
+MSRN int64_t msrn_list_eq(NL **x, NL **y);
 
 static bool ev_eq(int64_t k, const void *a, const void *b) {
     if (IS_SD(k)) {
@@ -754,7 +792,7 @@ static bool ev_eq(int64_t k, const void *a, const void *b) {
     }
 }
 
-int64_t msrn_list_eq(NL **x, NL **y) {
+MSRN int64_t msrn_list_eq(NL **x, NL **y) {
     NL *a = *x, *b = *y;
     int64_t n = a ? a->len : 0;
     if (n != (b ? b->len : 0)) return 0;
@@ -763,9 +801,9 @@ int64_t msrn_list_eq(NL **x, NL **y) {
     return 1;
 }
 
-int64_t msrn_val_eq(const void *a, const void *b, int64_t k) { return ev_eq(k, a, b); }
+MSRN int64_t msrn_val_eq(const void *a, const void *b, int64_t k) { return ev_eq(k, a, b); }
 
-int64_t msrn_list_contains(NL **l, const void *v) {
+MSRN int64_t msrn_list_contains(NL **l, const void *v) {
     NL *b = *l;
     for (int64_t i = 0; b && i < b->len; i++)
         if (ev_eq(b->kind, NL_AT(b, i), v)) return 1;
@@ -837,10 +875,10 @@ static void nl_repr(msr_sb *sb, NL *b) {
     }
     msr_sb_putc(sb, ']');
 }
-void msrn_put_list(NL **l) { nl_repr(&msrn_line, *l); }
+MSRN void msrn_put_list(NL **l) { nl_repr(&msrn_line, *l); }
 /* print(x): like inside a list, except that text (also an optional's) is
    written as it is, not quoted */
-void msrn_put_val(const void *p, int64_t k) {
+MSRN void msrn_put_val(const void *p, int64_t k) {
     while (IS_SD(k) && SD_OF(k)->form == SD_OPT && TAG(p)) {
         k = SD_OF(k)->f[0].kind;
         p = (const char *)p + 8;
@@ -849,14 +887,14 @@ void msrn_put_val(const void *p, int64_t k) {
     else ev_repr(&msrn_line, k, p);
 }
 
-int64_t msrn_list_sum_i64(NL **l, int64_t line) {
+MSRN int64_t msrn_list_sum_i64(NL **l, int64_t line) {
     NL *b = *l;
     int64_t s = 0;
     for (int64_t i = 0; b && i < b->len; i++) s = msr_add_i64(s, ((int64_t *)b->data)[i], (int)line);
     (void)line;
     return s;
 }
-double msrn_list_sum_f64(NL **l) {
+MSRN double msrn_list_sum_f64(NL **l) {
     NL *b = *l;
     double s = 0;
     for (int64_t i = 0; b && i < b->len; i++) s += ((double *)b->data)[i];
@@ -926,8 +964,8 @@ static ND *nd_alloc(int64_t kk, int64_t vk, int64_t cap) {
 static void nd_retain(ND *d) {
     if (d) MSR_RC_INC(d->rc);
 }
-void msrn_dict_retain(ND **d) { nd_retain(*d); }
-void msrn_dict_release(ND **d) {
+MSRN void msrn_dict_retain(ND **d) { nd_retain(*d); }
+MSRN void msrn_dict_release(ND **d) {
     ND *b = *d;
     if (!b || !MSR_RC_DROP(b->rc)) return;
     for (int64_t i = 0; i < b->n; i++) {
@@ -1165,7 +1203,7 @@ static inline __attribute__((always_inline)) int64_t nd_find_txt_h(ND *b, const 
     }
 }
 
-void *msrn_dict_put(ND **d, const void *k, int64_t kk, int64_t vk) {
+MSRN void *msrn_dict_put(ND **d, const void *k, int64_t kk, int64_t vk) {
     ND *b = *d;
     if (b && b->rc == 1 && kk == EK_INT && !b->strong) { /* an int key: hash and compare inline */
         int64_t key = *(const int64_t *)k;
@@ -1194,12 +1232,12 @@ void *msrn_dict_put(ND **d, const void *k, int64_t kk, int64_t vk) {
 }
 /* d[k] = f(d.get(k) ?? x) with a number or bool value: the value's slot
    (a new key's is zero), and whether the key was there. One lookup. */
-void *msrn_dict_upsert(ND **d, const void *k, int64_t kk, int64_t vk, int64_t *found) { return nd_put(d, k, kk, vk, found); }
+MSRN void *msrn_dict_upsert(ND **d, const void *k, int64_t kk, int64_t vk, int64_t *found) { return nd_put(d, k, kk, vk, found); }
 
 /* The same for a text key (every number or bool value is 8 bytes, so an
    entry is 32): only the common path here, with few registers to save. An
    empty or shared dict goes to nd_put. */
-void *msrn_dict_upsert_t8(ND **d, const T *k, int64_t vk, int64_t *found) {
+MSRN void *msrn_dict_upsert_t8(ND **d, const T *k, int64_t vk, int64_t *found) {
     ND *b = *d;
     if (__builtin_expect(!b || b->rc != 1, 0)) return nd_put(d, k, EK_TXT, vk, found);
     uint64_t h = (__builtin_expect(b->strong, 0) ? msr_hash_txt_strong(*k) : msr_hash_txt(*k)) | ND_LIVE_BIT;
@@ -1224,7 +1262,7 @@ void *msrn_dict_upsert_t8(ND **d, const T *k, int64_t vk, int64_t *found) {
 /* var l = d.get(k) ?? ... about to be put back (own.c's take): the value's
    slot in the (now unshared) dict, for the caller to take out, or NULL when
    k is missing. */
-void *msrn_dict_take_at(ND **d, const void *k) {
+MSRN void *msrn_dict_take_at(ND **d, const void *k) {
     if (!*d) return NULL;
     if ((*d)->rc != 1) nd_unique(d);
     int64_t x = nd_find(*d, k);
@@ -1239,7 +1277,7 @@ static void nd_missing(int64_t kk, const void *k, int64_t line) {
 }
 
 /* d[k] for reading */
-void *msrn_dict_at(ND **d, const void *k, int64_t kk, int64_t line) {
+MSRN void *msrn_dict_at(ND **d, const void *k, int64_t kk, int64_t line) {
     ND *b = *d;
     int64_t x = nd_lean(b) ? nd_find_lean(b, k) : nd_find_any(b, k);
     if (x < 0) nd_missing(kk, k, line);
@@ -1247,7 +1285,7 @@ void *msrn_dict_at(ND **d, const void *k, int64_t kk, int64_t line) {
 }
 
 /* d[k] for changing (the key must be there): the dict is made unshared first */
-void *msrn_dict_at_mut(ND **d, const void *k, int64_t kk, int64_t line) {
+MSRN void *msrn_dict_at_mut(ND **d, const void *k, int64_t kk, int64_t line) {
     ND *b = *d;
     if (nd_lean(b) && b->rc == 1) { /* unshared already: one lookup */
         int64_t x = nd_find_lean(b, k);
@@ -1258,21 +1296,21 @@ void *msrn_dict_at_mut(ND **d, const void *k, int64_t kk, int64_t line) {
     return ND_VAL(*d, nd_find(*d, k));
 }
 
-int64_t msrn_dict_contains(ND **d, const void *k) {
+MSRN int64_t msrn_dict_contains(ND **d, const void *k) {
     ND *b = *d;
     if (!nd_lean(b)) return nd_val_any(b, k) != NULL;
     return nd_find_lean(b, k) >= 0;
 }
 
 /* d.get(k) ?? x: the value's address, or NULL */
-void *msrn_dict_find(ND **d, const void *k) {
+MSRN void *msrn_dict_find(ND **d, const void *k) {
     ND *b = *d;
     if (!nd_lean(b)) return nd_val_any(b, k);
     int64_t x = nd_find_lean(b, k);
     return x < 0 ? NULL : ND_VAL(b, x);
 }
 
-int64_t msrn_dict_remove(ND **d, const void *k) {
+MSRN int64_t msrn_dict_remove(ND **d, const void *k) {
     ND *b = *d;
     if (!b || !b->len) return 0;
     int64_t x = -1;
@@ -1312,13 +1350,13 @@ int64_t msrn_dict_remove(ND **d, const void *k) {
     return 1;
 }
 
-void msrn_dict_clear(ND **d) {
+MSRN void msrn_dict_clear(ND **d) {
     msrn_dict_release(d);
     *d = NULL;
 }
 
 /* d.keys() / d.values(): new lists, insertion order */
-void msrn_dict_list(NL **out, ND **d, int64_t values) {
+MSRN void msrn_dict_list(NL **out, ND **d, int64_t values) {
     ND *b = *d;
     *out = NULL;
     if (!b || !b->len) return;
@@ -1335,7 +1373,7 @@ void msrn_dict_list(NL **out, ND **d, int64_t values) {
 
 /* enumerate(xs) (which 0), zip(xs, ys) (1), d.items() (2): a new list of
    2-tuples laid out as the descriptor t says, each element retained */
-void msrn_tuple_list(NL **out, int64_t which, void *x, void *y, const SDesc *t) {
+MSRN void msrn_tuple_list(NL **out, int64_t which, void *x, void *y, const SDesc *t) {
     int64_t tk = (int64_t)(intptr_t)t, sz = t->size;
     const SField *a = &t->f[0], *b = &t->f[1];
     *out = NULL;
@@ -1377,7 +1415,7 @@ void msrn_tuple_list(NL **out, int64_t which, void *x, void *y, const SDesc *t) 
 }
 
 /* for k in d: the next live entry at or after pos (-1: done); *key = its key */
-int64_t msrn_dict_next(ND **d, int64_t pos, void **key) {
+MSRN int64_t msrn_dict_next(ND **d, int64_t pos, void **key) {
     ND *b = *d;
     if (b && pos < b->first) pos = b->first;
     for (; b && pos < b->n; pos++)
@@ -1397,7 +1435,7 @@ static bool nd_eq(ND *x, ND *y) {
     }
     return true;
 }
-int64_t msrn_dict_eq(ND **x, ND **y) { return nd_eq(*x, *y); }
+MSRN int64_t msrn_dict_eq(ND **x, ND **y) { return nd_eq(*x, *y); }
 
 static void nd_repr(msr_sb *sb, ND *b) {
     msr_sb_putc(sb, '{');
@@ -1412,46 +1450,47 @@ static void nd_repr(msr_sb *sb, ND *b) {
     }
     msr_sb_putc(sb, '}');
 }
-void msrn_put_dict(ND **d) { nd_repr(&msrn_line, *d); }
+MSRN void msrn_put_dict(ND **d) { nd_repr(&msrn_line, *d); }
 /* ---- sized numbers ----
    The generated code keeps every integer sign- or zero-extended to 64 bits
    and an f32 as the double with the same value; the rare operations go
    through the C runtime's own functions, so results and panic messages
    are the same. */
-void msrn_put_u64(uint64_t v) { msr_sb_u64(&msrn_line, v); }
-void msrn_put_f32(double v) { msr_sb_f32(&msrn_line, (float)v); }
+MSRN void msrn_put_u64(uint64_t v) { msr_sb_u64(&msrn_line, v); }
+MSRN void msrn_put_f32(double v) { msr_sb_f32(&msrn_line, (float)v); }
 #define MSRN_EACH_INT(X) X(EK_I8, i8) X(EK_I16, i16) X(EK_I32, i32) X(EK_INT, i64) X(EK_U8, u8) X(EK_U16, u16) X(EK_U32, u32) X(EK_U64, u64)
-int64_t msrn_int_from_i64(int64_t v, int64_t line, int64_t k) {
+MSRN int64_t msrn_int_from_i64(int64_t v, int64_t line, int64_t k) {
 #define X(K, T) if (k == K) return (int64_t)msr_##T##_from_i64(v, (int)line);
     MSRN_EACH_INT(X)
 #undef X
     return v;
 }
-int64_t msrn_int_from_u64(uint64_t v, int64_t line, int64_t k) {
+MSRN int64_t msrn_int_from_u64(uint64_t v, int64_t line, int64_t k) {
 #define X(K, T) if (k == K) return (int64_t)msr_##T##_from_u64(v, (int)line);
     MSRN_EACH_INT(X)
 #undef X
     return (int64_t)v;
 }
-int64_t msrn_int_from_f64(double v, int64_t line, int64_t k) {
+MSRN int64_t msrn_int_from_f64(double v, int64_t line, int64_t k) {
 #define X(K, T) if (k == K) return (int64_t)msr_##T##_from_f64(v, (int)line);
     MSRN_EACH_INT(X)
 #undef X
     return (int64_t)v;
 }
-int64_t msrn_pow_int(int64_t a, int64_t b, int64_t line, int64_t k) {
+MSRN int64_t msrn_pow_int(int64_t a, int64_t b, int64_t line, int64_t k) {
 #define X(K, T) if (k == K) return (int64_t)msr_pow_##T(a, b, (int)line);
     MSRN_EACH_INT(X)
 #undef X
     return 0;
 }
-double msrn_div_u64(uint64_t a, uint64_t b, int64_t line) { return msr_div_u64(a, b, (int)line); }
-double msrn_u64_to_f64(uint64_t v) { return (double)v; }
-double msrn_u64_to_f32(uint64_t v) { return (double)(float)v; }
-double msrn_floordiv_f32(double a, double b) { return (double)msr_floordiv_f32((float)a, (float)b); }
-double msrn_mod_f32(double a, double b) { return (double)msr_mod_f32((float)a, (float)b); }
-double msrn_pow_f32(double a, double b) { return (double)powf((float)a, (float)b); }
-int64_t msrn_list_sum_int(NL **l, int64_t line, int64_t k) {
+MSRN double msrn_div_u64(uint64_t a, uint64_t b, int64_t line) { return msr_div_u64(a, b, (int)line); }
+MSRN double msrn_u64_to_f64(uint64_t v) { return (double)v; }
+MSRN double msrn_u64_to_f32(uint64_t v) { return (double)(float)v; }
+MSRN double msrn_floordiv_f32(double a, double b) { return (double)msr_floordiv_f32((float)a, (float)b); }
+MSRN double msrn_mod_f32(double a, double b) { return (double)msr_mod_f32((float)a, (float)b); }
+MSRN double msrn_pow_f32(double a, double b) { return (double)powf((float)a, (float)b); }
+MSRN double msrn_pow_f64(double a, double b) { return pow(a, b); } /* Linux / macOS (Windows calls pow itself) */
+MSRN int64_t msrn_list_sum_int(NL **l, int64_t line, int64_t k) {
     NL *b = *l;
     int64_t s = 0;
     for (int64_t i = 0; b && i < b->len; i++) {
@@ -1462,7 +1501,7 @@ int64_t msrn_list_sum_int(NL **l, int64_t line, int64_t k) {
     }
     return s;
 }
-double msrn_list_sum_f32(NL **l) {
+MSRN double msrn_list_sum_f32(NL **l) {
     NL *b = *l;
     float s = 0;
     for (int64_t i = 0; b && i < b->len; i++) s += *(const float *)NL_AT(b, i);
@@ -1472,59 +1511,59 @@ double msrn_list_sum_f32(NL **l) {
    msrn_lib_X wraps msr_X in the native calling convention, txt arguments by
    address (borrowed) and a txt result written to the address in the first
    argument, like a Messer function's. */
-#define TXT_OUT(name, call) void msrn_lib_##name call
+#define TXT_OUT(name, call) MSRN void msrn_lib_##name call
 TXT_OUT(fs_read, (T *out, const T *path)) { put_t(out, msr_fs_read(*path)); }
-void msrn_lib_fs_write(const T *path, const T *data, bool append) { msr_fs_write(*path, *data, append); }
-void msrn_lib_fs_remove(const T *path) { msr_fs_remove(*path); }
-bool msrn_lib_fs_exists(const T *path) { return msr_fs_exists(*path); }
-bool msrn_lib_native_ok(void) { return msr_native_ok(); }
+MSRN void msrn_lib_fs_write(const T *path, const T *data, bool append) { msr_fs_write(*path, *data, append); }
+MSRN void msrn_lib_fs_remove(const T *path) { msr_fs_remove(*path); }
+MSRN bool msrn_lib_fs_exists(const T *path) { return msr_fs_exists(*path); }
+MSRN bool msrn_lib_native_ok(void) { return msr_native_ok(); }
 TXT_OUT(native_error, (T *out)) { put_t(out, msr_native_error()); }
-void msrn_lib_random_seed(int64_t seed) { msr_random_seed(seed); }
-double msrn_lib_random_float(void) { return msr_random_float(); }
-int64_t msrn_lib_random_between(int64_t lo, int64_t hi) { return msr_random_between(lo, hi); }
-int64_t msrn_lib_arg_count(void) { return msr_arg_count(); }
+MSRN void msrn_lib_random_seed(int64_t seed) { msr_random_seed(seed); }
+MSRN double msrn_lib_random_float(void) { return msr_random_float(); }
+MSRN int64_t msrn_lib_random_between(int64_t lo, int64_t hi) { return msr_random_between(lo, hi); }
+MSRN int64_t msrn_lib_arg_count(void) { return msr_arg_count(); }
 TXT_OUT(arg, (T *out, int64_t i)) { put_t(out, msr_arg(i)); }
 TXT_OUT(getenv, (T *out, const T *name)) { put_t(out, msr_getenv(*name)); }
-void msrn_lib_exit(int64_t code) { msr_exit(code); }
-int64_t msrn_lib_txt_find(const T *s, const T *sub, int64_t from) { return msr_txt_find(*s, *sub, from); }
-int64_t msrn_lib_txt_find_byte(const T *s, const T *sub, int64_t from) { return msr_txt_find_byte(*s, *sub, from); }
-int64_t msrn_lib_txt_byte_len(const T *s) { return msr_txt_byte_len(*s); }
+MSRN void msrn_lib_exit(int64_t code) { msr_exit(code); }
+MSRN int64_t msrn_lib_txt_find(const T *s, const T *sub, int64_t from) { return msr_txt_find(*s, *sub, from); }
+MSRN int64_t msrn_lib_txt_find_byte(const T *s, const T *sub, int64_t from) { return msr_txt_find_byte(*s, *sub, from); }
+MSRN int64_t msrn_lib_txt_byte_len(const T *s) { return msr_txt_byte_len(*s); }
 TXT_OUT(txt_bytes, (T *out, const T *s, int64_t a, int64_t b)) { put_t(out, msr_txt_bytes(*s, a, b)); }
 TXT_OUT(txt_view, (T *out, const T *s, int64_t a, int64_t b)) { put_t(out, msr_txt_view(*s, a, b)); }
-void msrn_lib_eprint(const T *s) { msr_eprint(*s); }
-int64_t msrn_lib_txt_byte_at(const T *s, int64_t i) { return msr_txt_byte_at(*s, i); }
-int64_t msrn_lib_json_ws(const T *s, int64_t i) { return msr_json_ws(*s, i); }
-int64_t msrn_lib_json_str_end(const T *s, int64_t i) { return msr_json_str_end(*s, i); }
-int64_t msrn_lib_json_num_end(const T *s, int64_t i) { return msr_json_num_end(*s, i); }
+MSRN void msrn_lib_eprint(const T *s) { msr_eprint(*s); }
+MSRN int64_t msrn_lib_txt_byte_at(const T *s, int64_t i) { return msr_txt_byte_at(*s, i); }
+MSRN int64_t msrn_lib_json_ws(const T *s, int64_t i) { return msr_json_ws(*s, i); }
+MSRN int64_t msrn_lib_json_str_end(const T *s, int64_t i) { return msr_json_str_end(*s, i); }
+MSRN int64_t msrn_lib_json_num_end(const T *s, int64_t i) { return msr_json_num_end(*s, i); }
 TXT_OUT(re_check, (T *out, const T *pat)) { put_t(out, msr_re_check(*pat)); }
-int64_t msrn_lib_re_find(const T *pat, const T *s, int64_t start, int64_t mode) { return msr_re_find(*pat, *s, start, mode); }
-int64_t msrn_lib_re_ncaps(void) { return msr_re_ncaps(); }
-int64_t msrn_lib_re_cap(int64_t i) { return msr_re_cap(i); }
-int64_t msrn_lib_re_group_index(const T *pat, const T *name) { return msr_re_group_index(*pat, *name); }
+MSRN int64_t msrn_lib_re_find(const T *pat, const T *s, int64_t start, int64_t mode) { return msr_re_find(*pat, *s, start, mode); }
+MSRN int64_t msrn_lib_re_ncaps(void) { return msr_re_ncaps(); }
+MSRN int64_t msrn_lib_re_cap(int64_t i) { return msr_re_cap(i); }
+MSRN int64_t msrn_lib_re_group_index(const T *pat, const T *name) { return msr_re_group_index(*pat, *name); }
 TXT_OUT(re_escape, (T *out, const T *s)) { put_t(out, msr_re_escape(*s)); }
 TXT_OUT(json_quote, (T *out, const T *s)) { put_t(out, msr_json_quote(*s)); }
 TXT_OUT(json_unescape, (T *out, const T *s, int64_t a, int64_t b)) { put_t(out, msr_json_unescape(*s, a, b)); }
-int64_t msrn_lib_time_offset(double t) { return msr_time_offset(t); }
+MSRN int64_t msrn_lib_time_offset(double t) { return msr_time_offset(t); }
 TXT_OUT(os_list, (T *out, const T *path)) { put_t(out, msr_os_list(*path)); }
-bool msrn_lib_os_is_dir(const T *path) { return msr_os_is_dir(*path); }
-bool msrn_lib_os_is_file(const T *path) { return msr_os_is_file(*path); }
-int64_t msrn_lib_os_size(const T *path) { return msr_os_size(*path); }
-double msrn_lib_os_mtime(const T *path) { return msr_os_mtime(*path); }
-void msrn_lib_os_mkdir(const T *path) { msr_os_mkdir(*path); }
-void msrn_lib_os_rmdir(const T *path) { msr_os_rmdir(*path); }
-void msrn_lib_os_rename(const T *from, const T *to) { msr_os_rename(*from, *to); }
+MSRN bool msrn_lib_os_is_dir(const T *path) { return msr_os_is_dir(*path); }
+MSRN bool msrn_lib_os_is_file(const T *path) { return msr_os_is_file(*path); }
+MSRN int64_t msrn_lib_os_size(const T *path) { return msr_os_size(*path); }
+MSRN double msrn_lib_os_mtime(const T *path) { return msr_os_mtime(*path); }
+MSRN void msrn_lib_os_mkdir(const T *path) { msr_os_mkdir(*path); }
+MSRN void msrn_lib_os_rmdir(const T *path) { msr_os_rmdir(*path); }
+MSRN void msrn_lib_os_rename(const T *from, const T *to) { msr_os_rename(*from, *to); }
 TXT_OUT(os_cwd, (T *out)) { put_t(out, msr_os_cwd()); }
-void msrn_lib_os_chdir(const T *path) { msr_os_chdir(*path); }
-int64_t msrn_lib_os_run(const T *cmd) { return msr_os_run(*cmd); }
+MSRN void msrn_lib_os_chdir(const T *path) { msr_os_chdir(*path); }
+MSRN int64_t msrn_lib_os_run(const T *cmd) { return msr_os_run(*cmd); }
 TXT_OUT(os_output, (T *out, const T *cmd)) { put_t(out, msr_os_output(*cmd)); }
 TXT_OUT(os_name, (T *out)) { put_t(out, msr_os_name()); }
-int64_t msrn_lib_os_run_args(const T *j) { return msr_os_run_args(*j); }
+MSRN int64_t msrn_lib_os_run_args(const T *j) { return msr_os_run_args(*j); }
 TXT_OUT(os_output_args, (T *out, const T *j)) { put_t(out, msr_os_output_args(*j)); }
-void msrn_lib_txt_share(const T *s, int64_t n) { msr_txt_share(*s, n); }
-int64_t msrn_lib_parse_int(const T *s) { return msr_parse_int(*s); }
-double msrn_lib_parse_float(const T *s) { return msr_parse_float(*s); }
-double msrn_lib_time_now(void) { return msr_time_now(); }
-void msrn_lib_time_sleep(double seconds) { msr_time_sleep(seconds); }
+MSRN void msrn_lib_txt_share(const T *s, int64_t n) { msr_txt_share(*s, n); }
+MSRN int64_t msrn_lib_parse_int(const T *s) { return msr_parse_int(*s); }
+MSRN double msrn_lib_parse_float(const T *s) { return msr_parse_float(*s); }
+MSRN double msrn_lib_time_now(void) { return msr_time_now(); }
+MSRN void msrn_lib_time_sleep(double seconds) { msr_time_sleep(seconds); }
 
 /* ---- threads (programs that spawn: built with MSR_THREADS) ----
    A task block: the runtime's task header, the result's kind, whether the
@@ -1532,29 +1571,49 @@ void msrn_lib_time_sleep(double seconds) { msr_time_sleep(seconds); }
    out by the generated code). The thread runs the generated SP<n> code with
    the block in rcx: it calls the function and then msrn_task_done. */
 #ifdef MSR_THREADS
+typedef void (MSRN *msrn_run_fn)(msr_task *); /* the generated SP<n> */
 typedef struct {
     msr_task h;
     int64_t rk; /* the result's kind, -1 for none */
     int64_t failed;
     T err;
+#ifndef _WIN32
+    msrn_run_fn run; /* h.run is ntask_run, which calls this the Windows x64 way */
+#endif
 } NTask;
 #define NT_RES(k) ((char *)(k) + sizeof(NTask))
+/* where the generated code puts the result (native.c, TASK_HEAD) */
+#if defined(_WIN32)
+_Static_assert(sizeof(NTask) == 64, "native.c's TASK_HEAD");
+#elif defined(__APPLE__)
+_Static_assert(sizeof(NTask) == 144, "native.c's TASK_HEAD");
+#else
+_Static_assert(sizeof(NTask) == 120, "native.c's TASK_HEAD");
+#endif
+#ifndef _WIN32
+static void ntask_run(msr_task *t) { ((NTask *)t)->run(t); }
+#endif
 
 static void ntask_drop(msr_task *t) {
     NTask *k = (NTask *)t;
     if (k->failed) msr_txt_release(k->err);
     else if (k->rk >= 0 && ek_rc(k->rk)) ev_release(k->rk, NT_RES(k));
 }
-void *msrn_task_new(int64_t size, void (*run)(msr_task *), int64_t rk) {
+MSRN void *msrn_task_new(int64_t size, msrn_run_fn run, int64_t rk) {
     NTask *k = (NTask *)msr_task_new((size_t)size);
+#ifdef _WIN32
     k->h.run = run;
+#else
+    k->run = run;
+    k->h.run = ntask_run;
+#endif
     k->h.drop = ntask_drop;
     k->rk = rk;
     return k;
 }
-void msrn_task_start(NTask *k) { msr_task_start(&k->h); }
+MSRN void msrn_task_start(NTask *k) { msr_task_start(&k->h); }
 /* on the task's thread, after the call: a failure moves into the block */
-void msrn_task_done(NTask *k) {
+MSRN void msrn_task_done(NTask *k) {
     if (!msrn_failing) return;
     k->err = msrn_err;
     msrn_err = (T){0};
@@ -1563,7 +1622,7 @@ void msrn_task_done(NTask *k) {
 }
 /* t.wait(): the result copied to out (+1), or the task's error made this
    thread's (the generated code then checks for it like after a call) */
-void msrn_task_wait(NTask **t, void *out) {
+MSRN void msrn_task_wait(NTask **t, void *out) {
     NTask *k = *t;
     msr_task_join(&k->h);
     if (k->failed) {
@@ -1577,12 +1636,11 @@ void msrn_task_wait(NTask **t, void *out) {
         if (ek_rc(k->rk)) ev_retain(k->rk, out);
     }
 }
-void msrn_task_retain(NTask **t) { msr_task_retain((msr_task **)t); }
-void msrn_task_release(NTask **t) { msr_task_release((msr_task **)t); }
+MSRN void msrn_task_retain(NTask **t) { msr_task_retain((msr_task **)t); }
+MSRN void msrn_task_release(NTask **t) { msr_task_release((msr_task **)t); }
 
 static void msrn_threads_start(void) {
-    msrn_tls_slot = (uint32_t)TlsAlloc();
-    if (msrn_tls_slot >= 64) msr_panic("too many thread-local slots in use", 0);
+    msrn_tls_new();
     msrn_thread_init();
 }
 #endif
@@ -1596,13 +1654,13 @@ static int64_t nchan_esz(int64_t kind) {
     return s < 8 ? 8 : s;
 }
 static void nchan_drop(msr_chan *c, void *p) { ev_release(c->kind, p); }
-msr_chan *msrn_chan_new(int64_t kind) {
+MSRN msr_chan *msrn_chan_new(int64_t kind) {
     msr_chan *c = msr_chan_new(nchan_esz(kind), ek_rc(kind) ? nchan_drop : NULL);
     c->kind = kind;
     return c;
 }
-void msrn_chan_send(msr_chan **c, const void *v, int64_t line) { msr_chan_send(*c, v, (int)line); }
-int64_t msrn_chan_recv(msr_chan **c, void *out, int64_t line) { return msr_chan_recv(*c, out, (int)line) ? 1 : 0; }
-void msrn_chan_close(msr_chan **c) { msr_chan_close(*c); }
-void msrn_chan_retain(msr_chan **c) { msr_chan_retain(c); }
-void msrn_chan_release(msr_chan **c) { msr_chan_release(c); }
+MSRN void msrn_chan_send(msr_chan **c, const void *v, int64_t line) { msr_chan_send(*c, v, (int)line); }
+MSRN int64_t msrn_chan_recv(msr_chan **c, void *out, int64_t line) { return msr_chan_recv(*c, out, (int)line) ? 1 : 0; }
+MSRN void msrn_chan_close(msr_chan **c) { msr_chan_close(*c); }
+MSRN void msrn_chan_retain(msr_chan **c) { msr_chan_retain(c); }
+MSRN void msrn_chan_release(msr_chan **c) { msr_chan_release(c); }

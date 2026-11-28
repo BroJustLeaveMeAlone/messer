@@ -37,15 +37,22 @@ jobs:
         shell: pwsh
         run: python tools/fuzz/fuzz_runtime.py 2000 ${{ github.run_number }}
 
-  # Linux and macOS: the C backend (--native emits Windows x64 code)
+  # Linux and macOS. Both backends where the processor is x86-64 (Linux, an
+  # Intel Mac); the C backend only on ARM (Apple silicon, ARM Linux), since
+  # --native makes x86-64 code.
   unix:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
+      - name: Install NASM
+        run: |
+          if [ "$(uname -m)" = x86_64 ]; then
+            if [ "$(uname -s)" = Darwin ]; then brew install nasm; else sudo apt-get install -y nasm; fi
+          fi
       - name: Build
         run: make
       - name: Test

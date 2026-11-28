@@ -5,7 +5,8 @@
 #   sh tools/package.sh linux-x64
 #
 # Inside (unpacked to ~/.local/share/messer by install.sh):
-#   bin/messer, lib/ (the standard library), examples/, docs/, editors/*.vsix,
+#   bin/messer (and the native runtime, native_rt*.o, on x86-64 Linux and
+#   macOS), lib/ (the standard library), examples/, docs/, editors/*.vsix,
 #   install.sh, README.md, LICENSE, CHANGELOG.md
 set -eu
 PLATFORM="$1"
@@ -17,6 +18,10 @@ OUT="dist/$NAME"
 rm -rf "$OUT" "dist/$NAME.tar.gz" "dist/$NAME.tar.gz.sha256"
 mkdir -p "$OUT/bin" "$OUT/lib" "$OUT/editors"
 cp build/messer "$OUT/bin/messer"
+# the runtime for --native programs (x86-64 Linux, and macOS for Intel Macs)
+for o in build/native_rt*.o; do
+    [ -f "$o" ] && cp "$o" "$OUT/bin/"
+done
 cp lib/*.msr "$OUT/lib/"
 # only files the repository holds (no local experiments)
 git ls-files examples docs | while IFS= read -r f; do

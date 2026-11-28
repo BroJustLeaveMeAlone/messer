@@ -1613,10 +1613,12 @@ messer build fib.msr --native --release  # no overflow checks
 messer build fib.msr --native --emit-asm # keep fib.asm to read
 ```
 
-Messer turns the program into x86-64 assembly itself (Windows x64 for now),
-assembles it with NASM and links it with the prebuilt runtime. Programs behave
-exactly as with the C backend: same output, same panic messages and lines,
-same overflow checks.
+Messer turns the program into x86-64 assembly itself, assembles it with NASM
+and links it with the prebuilt runtime. Programs behave exactly as with the C
+backend: same output, same panic messages and lines, same overflow checks.
+It runs on x86-64 processors: Windows (the download brings NASM), Linux and
+Intel Macs (`sudo apt install nasm`, `brew install nasm`). On ARM (Apple
+silicon, ARM Linux) `--native` says so, and the usual build makes ARM code.
 
 **What it compiles:** the whole language: every test program, example and library module builds with `--native` and prints the same output as the C backend. In detail: `int`, `float`, `bool`, the sized numbers `i8`-`u64` and `f32` (checked the same way, wrapping in `--release` and `unsafe:`), and `txt` (concatenation,
 `+=`, comparisons, `in`, `len`, `s[i]`, `s[a..b]`, the text methods, f-strings,
@@ -1737,7 +1739,7 @@ var while with`
 | Feature | When |
 |---|---|
 | Struct-of-arrays lists in the native backend (the C backend has them) | phase 6 |
-| Native backend on Linux/macOS (it targets Windows x64 today) | phase 6 |
+| Native backend for ARM (Apple silicon, ARM Linux): it writes x86-64 code | later |
 | The compiler written in Messer | phase 7 |
 | `match` that gives a value inside brackets (`print(match x: ...)`); write `v = match x:` first | later |
 | Lambdas changing the variables they capture (by design: they copy them) | not planned |

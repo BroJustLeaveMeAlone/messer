@@ -61,6 +61,9 @@ jobs:
         with:
           name: vsix
           path: editors/vscode
+      - name: Install NASM (for the native tests)
+        if: matrix.platform == 'linux-x64'
+        run: sudo apt-get install -y nasm
       - name: Build
         run: ${{ matrix.make }}
       - name: Test
@@ -74,6 +77,7 @@ jobs:
           cd /tmp/elsewhere
           printf 'from math import sqrt as root\nprint("ok", root(16.0), "héllo".upper())\n' > hello.msr
           /tmp/unpacked/messer-*/bin/messer run hello.msr
+          if [ "${{ matrix.platform }}" = linux-x64 ]; then /tmp/unpacked/messer-*/bin/messer run hello.msr --native; fi
           file /tmp/unpacked/messer-*/bin/messer
       - name: Attach to the release
         env:

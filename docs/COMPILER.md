@@ -897,6 +897,13 @@ txt as a static literal (no allocation), and lists as a literal built before
 checker ──► native.c ──► file.asm ──► nasm -f win64 ──► .obj ──► link with build/native_rt.o ──► executable
 ```
 
+On Linux and Intel Macs it's the same code with `nasm -f elf64` or
+`-f macho64`: the runtime's functions take the Windows x64 calling
+convention there too (`__attribute__((ms_abi))`), and C functions a program
+calls get small wrappers in C that the driver compiles alongside
+(decision 185). `MESSER_NATIVE_TARGET=windows|linux|macos` with
+`--emit-asm` writes another system's assembly, to check it there with NASM.
+
 The runtime isn't rewritten: `runtime/native_rt.c` includes `messer_rt.h`
 and adds small exported functions (`msrn_panic`, `msrn_put_i64`,
 `msrn_println`, `msrn_pow_i64`, ...). `make` compiles it twice, with and

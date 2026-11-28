@@ -91,6 +91,13 @@ else
     cc_hint
 fi
 
+# --native (Messer's own code generator) needs NASM, on x86-64 processors
+if [ "$(uname -m)" = x86_64 ] && ! command -v nasm >/dev/null 2>&1; then
+    echo
+    if [ "$(uname -s)" = Darwin ]; then echo "For --native builds, also install NASM:  brew install nasm"
+    else echo "For --native builds, also install NASM:  sudo apt install nasm  (or your system's package)"; fi
+fi
+
 case ":$PATH:" in
     *":$PREFIX/bin:"*) ;;
     *)

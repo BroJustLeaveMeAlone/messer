@@ -172,6 +172,8 @@ typedef struct {
     char *why; /* the first thing that can't be compiled */
     Vec(FnDecl *) fns;
     Vec(const char *) externs;
+    Vec(const char *) shimmed; /* Linux / macOS: C functions with a wrapper in shim */
+    StrBuf shim;               /* their wrappers, in C (NATIVE_C_SHIM lines) */
     Vec(uint64_t) floats;
     Vec(uint64_t) vcs; /* packed constants: both halves the same */
     Vec(uint64_t) vps; /* packed constants with two halves, low then high, two words each */
@@ -584,6 +586,39 @@ static void need_extern(N *g, const char *name) {
     vec_push(&g->externs, name);
 }
 
+/* A C type for a scalar Messer type, as a wrapper declares it. */
+static const char *shim_ctype(N *g, const Type *t) {
+    if (!t || t->kind == TY_VOID) return "void";
+    if (t->kind == TY_BOOL) return "_Bool";
+    if (t->kind == TY_PTR) return "void *";
+    if (t->kind == TY_FLOAT) return t->bits == 32 ? "float" : "double";
+    return F(g, "%sint%d_t", t->is_signed ? "" : "u", t->bits ? t->bits : 64);
+}
+
+/* Linux / macOS: the symbol to call for the C function c (an extern fn of
+   these parameter types): msrx_<c>, a wrapper that takes the Windows x64
+   convention, like all of the generated code, and calls c the system's way
+   (written once per C function, as C, for main.c to compile). */
+static const char *c_shim(N *g, const char *c, Type **types, int n, const Type *ret) {
+    const char *w = F(g, "msrx_%s", c);
+    for (int i = 0; i < g->shimmed.len; i++)
+        if (!strcmp(g->shimmed.items[i], c)) return w;
+    vec_push(&g->shimmed, c);
+    StrBuf ps = {0}, as = {0};
+    for (int i = 0; i < n; i++) {
+        sb_printf(&ps, "%s%s a%d", i ? ", " : "", shim_ctype(g, types[i]), i);
+        sb_printf(&as, "%sa%d", i ? ", " : "", i);
+    }
+    const char *rt = shim_ctype(g, ret);
+    const char *params = n ? sb_cstr(&ps) : "void";
+    sb_printf(&g->shim, NATIVE_C_SHIM "%s %s(%s);\n", rt, c, params);
+    sb_printf(&g->shim, NATIVE_C_SHIM "__attribute__((ms_abi)) %s %s(%s) { %s%s(%s); }\n", rt, w, params,
+              strcmp(rt, "void") ? "return " : "", c, n ? sb_cstr(&as) : "");
+    sb_free(&ps);
+    sb_free(&as);
+    return w;
+}
+
 /* A name that stands for a constant computed at compile time -> its value. */
 static Expr *folded(Expr *e) {
     while (e->kind == EX_NAME && e->as.name.ref == REF_CONST && e->as.name.cnst->folded) e = e->as.name.cnst->folded;
@@ -981,11 +1016,23 @@ static void dec_or_last(N *g, int last) {
     put_label(g, back);
     sb_printf(&g->cold, "L%d:\n    lock dec qword [rax]\n    jnz L%d\n    mov qword [rax], 1\n    jmp L%d\n", c, back, last);
 }
-/* reg = the address of this thread's error slot {failing, pad, err} (threads only) */
-static void err_slot(N *g, const char *reg32, const char *reg64) {
-    emit(g, "mov %s, dword [rel msrn_tls_slot]", reg32);
-    emit(g, "mov %s, qword [gs:%s*8+0x1480]", reg64, reg64);
+/* The instructions that put the address of this thread's error slot
+   {failing, pad, err} in reg64 (threads only), touching nothing else:
+   Windows: the thread-local slot msrn_tls_slot, in the thread's TEB at
+   gs:[0x1480 + 8 * slot]. Linux: the thread-local variable msrn_eb, at the
+   same offset (msrn_eb_off) from the thread pointer at fs:0 in every
+   thread. macOS: the pthread key msrn_tls_slot, whose values sit at
+   gs:[8 * key]. */
+static const char *err_slot_asm(NativeTarget t, const char *reg32, const char *reg64) {
+    static char buf[160];
+    if (t == NT_LINUX)
+        snprintf(buf, sizeof buf, "mov %s, qword [rel msrn_eb_off]\n    add %s, qword [abs fs:0]", reg64, reg64);
+    else
+        snprintf(buf, sizeof buf, "mov %s, dword [rel msrn_tls_slot]\n    mov %s, qword [gs:%s*8%s]", reg32, reg64, reg64,
+                 t == NT_MACOS ? "" : "+0x1480");
+    return buf;
 }
+static void err_slot(N *g, const char *reg32, const char *reg64) { emit(g, "%s", err_slot_asm(g->o->target, reg32, reg64)); }
 /* flags = msrn_failing compared with 0 (clobbers r11 when threaded) */
 static void cmp_failing(N *g) {
     if (!g->threads) {
@@ -2716,6 +2763,11 @@ static void gen_flt(N *g, Expr *e) {
                 emit(g, "call msrn_pow_f32");
                 return;
             }
+            if (g->o->target != NT_WINDOWS) { /* the C library's pow takes the other convention: the runtime's wrapper */
+                need_extern(g, "msrn_pow_f64");
+                emit(g, "call msrn_pow_f64");
+                return;
+            }
             need_extern(g, "pow");
             emit(g, "call $pow");
             return;
@@ -3283,8 +3335,14 @@ static TV gen_fn_call(N *g, Expr *e) {
             }
         }
         pass_args(g, args, types, var, n, NULL, NULL);
-        need_extern(g, c);
-        emit(g, "call $%s", c);
+        if (g->o->target != NT_WINDOWS) {
+            const char *w = c_shim(g, c, types, n, fn->ret);
+            need_extern(g, w);
+            emit(g, "call %s", w);
+        } else {
+            need_extern(g, c);
+            emit(g, "call $%s", c);
+        }
         if (is_bool(fn->ret)) emit(g, "movzx eax, al");
         if (is_narrow(fn->ret)) fit(g, fn->ret, false, NULL, e->line);
         if (is_f32(fn->ret)) emit(g, "cvtss2sd xmm0, xmm0");
@@ -4383,7 +4441,11 @@ static TV gen_box(N *g, Expr *e);
    block in rcx: it passes the arguments the way gen_fn_call does (managed
    ones by address), stores the result, hands a failure to the block
    (msrn_task_done) and releases the arguments that aren't kept parameters. */
-#define TASK_HEAD 64 /* runtime NTask: the task header (32), result kind, failed, error (16) */
+/* runtime NTask: the task header, result kind, failed, error (16). The
+   header is 32 bytes on Windows; with pthreads it holds a thread id and a
+   mutex (80 bytes on Linux, 104 on macOS) and NTask adds the code to run
+   (native_rt.c checks these sizes). */
+#define TASK_HEAD (g->o->target == NT_WINDOWS ? 64 : g->o->target == NT_LINUX ? 120 : 144)
 static int task_rsize(Type *rt) {
     if (rt->kind == TY_VOID) return 0;
     int mk = mkind(rt);
@@ -8174,7 +8236,7 @@ static void gen_stmt_inner(N *g, Stmt *s) {
     case ST_RAISE: { /* the message moves into msrn_err, then out as with try */
         TV r = gen_as_mk(g, s->as.raise.value, MK_TXT);
         if (g->threads) { /* this thread's error slot: {failing, pad, err} */
-            give(g, r, "mov r11d, dword [rel msrn_tls_slot]\n    mov r11, qword [gs:r11*8+0x1480]\n    add r11, 8");
+            give(g, r, F(g, "%s\n    add r11, 8", err_slot_asm(g->o->target, "r11d", "r11")));
             err_slot(g, "r10d", "r10");
             emit(g, "mov byte [r10], 1");
         } else {
@@ -9956,6 +10018,8 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
 
     if (g->why) {
         *why = g->why;
+        sb_free(&g->shim);
+        vec_free(&g->shimmed);
         sb_free(&g->out);
         sb_free(&g->body);
         sb_free(&g->cold);
@@ -9978,8 +10042,12 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
 
     int src = str_index(g, opts->source_name, (int)strlen(opts->source_name));
     StrBuf a = {0};
-    sb_puts(&a, "; generated by messer (native backend, Windows x64)\ndefault rel\nbits 64\n%use smartalign\nalignmode p6\n\n");
-    if (g->threads) sb_puts(&a, "; messer: threads (link the threaded runtime)\nextern msrn_tls_slot\nextern msr_mt\nextern msrn_task_retain\nextern msrn_task_release\n");
+    NativeTarget tg = opts->target;
+    sb_printf(&a, "; generated by messer (native backend, %s)\ndefault rel\nbits 64\n%%use smartalign\nalignmode p6\n\n",
+              tg == NT_WINDOWS ? "Windows x64" : tg == NT_LINUX ? "Linux x86-64" : "macOS x86-64");
+    if (g->threads)
+        sb_printf(&a, "; messer: threads (link the threaded runtime)\nextern %s\nextern msr_mt\nextern msrn_task_retain\nextern msrn_task_release\n",
+                  tg == NT_LINUX ? "msrn_eb_off" : "msrn_tls_slot");
     for (size_t i = 0; i < sizeof RUNTIME_FNS / sizeof *RUNTIME_FNS; i++) {
         if (g->threads && (!strcmp(RUNTIME_FNS[i], "msrn_err") || !strcmp(RUNTIME_FNS[i], "msrn_failing"))) continue; /* per thread: no symbols */
         sb_printf(&a, "extern %s\n", RUNTIME_FNS[i]);
@@ -9987,12 +10055,12 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     for (int i = 0; i < g->externs.len; i++) sb_printf(&a, "extern %s\n", g->externs.items[i]);
     sb_puts(&a, "global main\n\nsection .text\n\n");
     sb_puts(&a, "main:\n    push rbp\n    mov rbp, rsp\n    sub rsp, 32\n");
+    if (tg != NT_WINDOWS) sb_puts(&a, "    mov ecx, edi\n    mov rdx, rsi\n"); /* argc and argv arrive the System V way */
     sb_printf(&a, "    lea r8, [rel S%d]\n    call msrn_start\n", src);
     if (main_sym) sb_printf(&a, "    call %s\n", main_sym);
     if (main_sym && can_fail(m->main)) { /* main() -> !: an error that got out ends the program */
         if (g->threads)
-            sb_puts(&a, "    mov r11d, dword [rel msrn_tls_slot]\n    mov r11, qword [gs:r11*8+0x1480]\n    cmp byte [r11], 0\n"
-                        "    je .ok\n    call msrn_fail_exit\n.ok:\n");
+            sb_printf(&a, "    %s\n    cmp byte [r11], 0\n    je .ok\n    call msrn_fail_exit\n.ok:\n", err_slot_asm(tg, "r11d", "r11"));
         else
             sb_puts(&a, "    cmp byte [rel msrn_failing], 0\n    je .ok\n    call msrn_fail_exit\n.ok:\n");
     }
@@ -10140,7 +10208,13 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         for (int f = 0; f < d->fields.len; f++) sd_field(g, &sd, si->off[f], field_ek(&d->fields.items[f]), d->fields.items[f].name);
     }
 
-    sb_puts(&a, "\nsection .rdata rdata align=16\n");
+    /* constants, and tables of addresses (txt literals, descriptors, vtables,
+       closures): read-only once loaded. Linux: .data.rel.ro, which the loader
+       fixes up for the program's address and then makes read-only; macOS
+       keeps addresses out of its read-only segment, so .data. */
+    sb_puts(&a, tg == NT_WINDOWS ? "\nsection .rdata rdata align=16\n"
+                : tg == NT_LINUX ? "\nsection .data.rel.ro progbits alloc noexec write align=16\n"
+                                 : "\nsection .data align=16\n");
     sb_puts(&a, "NEGMASK: dq 0x8000000000000000, 0\nABSMASK: dq 0x7fffffffffffffff, 0\n");
     sb_puts(&a, "NEG2: dq 0x8000000000000000, 0x8000000000000000\n");
     for (int i = 0; i < g->vcs.len; i++) sb_printf(&a, "VC%d: dq 0x%016llx, 0x%016llx\n", i, (unsigned long long)g->vcs.items[i], (unsigned long long)g->vcs.items[i]);
@@ -10166,10 +10240,16 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     }
     sb_free(&sd);
     if (g->kls.len) { /* written to: their counts change */
-        sb_puts(&a, "\nsection .data data align=8\n");
+        sb_puts(&a, tg == NT_WINDOWS ? "\nsection .data data align=8\n" : "\nsection .data\nalign 8\n");
         sb_puts(&a, sb_cstr(&g->kls));
     }
     sb_free(&g->kls);
+    if (g->shim.len) { /* the C wrappers (comments to NASM) */
+        sb_puts(&a, "\n" NATIVE_C_SHIM "#include <stdint.h>\n");
+        sb_puts(&a, sb_cstr(&g->shim));
+    }
+    sb_free(&g->shim);
+    vec_free(&g->shimmed);
 
     sb_free(&g->out);
     sb_free(&g->body);

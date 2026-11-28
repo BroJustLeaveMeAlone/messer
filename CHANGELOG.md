@@ -5,6 +5,15 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- `--native` on Linux (x86-64) and Intel Macs, not just Windows: the same
+  generated code, assembled as ELF or Mach-O, with the runtime taking the Windows
+  x64 calling convention (`ms_abi`) and C functions called through small wrappers.
+  Threads, `extern fn`, every test program and the examples work, with the same
+  output as the C backend. It needs NASM (`sudo apt install nasm`, `brew install
+  nasm`); on ARM (Apple silicon, ARM Linux) `--native` says it makes x86-64 code.
+  The Linux and macOS downloads carry the native runtime, `make install` puts it
+  in `<prefix>/share/messer`, and CI runs both backends on Linux and an Intel Mac.
+
 - Release 0.1.0 packaging: the Windows download carries its own gcc and NASM
   (`toolchain\`, found next to `bin\` before PATH), so nothing else needs installing;
   one-line installers (`install.ps1` for Windows with a Settings > Apps uninstaller,

@@ -29,6 +29,20 @@
 
 #define MESSER_VERSION "0.1.0"
 
+/* --native writes x86-64 code for the system the compiler runs on */
+#if defined(_WIN32)
+#define NATIVE_HOST NT_WINDOWS
+#elif defined(__APPLE__)
+#define NATIVE_HOST NT_MACOS
+#else
+#define NATIVE_HOST NT_LINUX
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+#define NATIVE_CPU_OK 1
+#else
+#define NATIVE_CPU_OK 0 /* ARM: the native backend's code wouldn't run here */
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
@@ -159,8 +173,16 @@ static char *compile_to_c(const char *path, const CompileOpts *o) {
         fprintf(o->diag_out, "messer: cannot read '%s'\n", path);
     } else if (loaded && check_module(&m, &arena, &diags)) {
         if (diags.warnings) diags_print(&diags, o->diag_out);
-        if (o->native) {
-            NativeOptions no = {!o->release, base_name(path)};
+        if (o->native && !NATIVE_CPU_OK) {
+            fprintf(o->diag_out, "messer: --native makes x86-64 code, and this computer has an ARM processor; build without "
+                                 "--native (the usual build already makes ARM code, through C)\n");
+            if (o->not_yet) *o->not_yet = true;
+        } else if (o->native) {
+            NativeOptions no = {!o->release, base_name(path), NATIVE_HOST};
+            const char *tgt = getenv("MESSER_NATIVE_TARGET"); /* for checking another system's assembly (--emit-asm) */
+            if (tgt && !strcmp(tgt, "windows")) no.target = NT_WINDOWS;
+            else if (tgt && !strcmp(tgt, "linux")) no.target = NT_LINUX;
+            else if (tgt && !strcmp(tgt, "macos")) no.target = NT_MACOS;
             char *why = NULL;
             c = codegen_native(&m, &arena, &no, &why);
             if (!c) {
@@ -206,31 +228,102 @@ static int extra_cflags(const char **out, int max) {
     return n;
 }
 
+/* NASM's name for the object format, and how to install NASM, per system */
+#ifdef _WIN32
+static const char *const nasm_format[] = {"-f", "win64", NULL};
+#define NASM_HINT "Install NASM or set MESSER_NASM."
+#elif defined(__APPLE__)
+static const char *const nasm_format[] = {"-f", "macho64", "--gprefix", "_", NULL}; /* C names start with _ */
+#define NASM_HINT "Install NASM (brew install nasm) or set MESSER_NASM."
+#else
+static const char *const nasm_format[] = {"-f", "elf64", NULL};
+#define NASM_HINT "Install NASM (sudo apt install nasm, or your system's package) or set MESSER_NASM."
+#endif
+
+/* The C wrappers in an assembly file (NATIVE_C_SHIM lines, Linux / macOS)
+   -> an object file next to it; NULL when there are none (or on failure,
+   with *ok false). */
+static char *compile_shim(const char *text, bool release, const char *log_path, bool *ok) {
+    StrBuf c = {0};
+    size_t pn = strlen(NATIVE_C_SHIM);
+    for (const char *p = text; p && *p;) {
+        const char *e = strchr(p, '\n');
+        size_t n = e ? (size_t)(e - p) : strlen(p);
+        if (n >= pn && !memcmp(p, NATIVE_C_SHIM, pn)) {
+            sb_printf(&c, "%.*s\n", (int)(n - pn), p + pn);
+        }
+        p = e ? e + 1 : p + n;
+    }
+    if (!c.len) return NULL;
+    char *src = temp_path(".c");
+    char *obj = temp_path(".o");
+    FILE *f = fopen(src, "wb");
+    if (f) {
+        fputs(sb_cstr(&c), f);
+        fclose(f);
+    }
+    sb_free(&c);
+    const char *argv[] = {c_compiler(), "-std=gnu11", release ? "-O2" : "-O1", "-w", "-fPIE", "-c", "-o", obj, src, NULL};
+    int code = f ? run_process(argv, log_path, log_path) : -1;
+    remove(src);
+    free(src);
+    if (code != 0) {
+        if (code == -1) fprintf(stderr, "messer: couldn't run the C compiler '%s'\n", c_compiler());
+        *ok = false;
+        remove(obj);
+        free(obj);
+        return NULL;
+    }
+    return obj;
+}
+
 /* Assembly -> executable: NASM, then link with the prebuilt native runtime
-   (the C compiler is only the linker here). */
+   (the C compiler is only the linker here, and compiles the C wrappers). */
 static bool assemble(const char *asm_path, const char *exe_path, bool release, const char *log_path) {
     const char *nasm = getenv("MESSER_NASM");
     static char nasm_buf[4300];
     if (!nasm || !*nasm) nasm = bundled_tool("nasm", nasm_buf, sizeof nasm_buf);
     char *obj = temp_path(".obj");
-    const char *nargv[] = {nasm, "-f", "win64", "-o", obj, asm_path, NULL};
+    const char *nargv[12];
+    int nn = 0;
+    nargv[nn++] = nasm;
+    for (int i = 0; nasm_format[i]; i++) nargv[nn++] = nasm_format[i];
+    nargv[nn++] = "-o";
+    nargv[nn++] = obj;
+    nargv[nn++] = asm_path;
+    nargv[nn] = NULL;
     int code = run_process(nargv, log_path, log_path);
     if (code == -1) {
-        fprintf(stderr, "messer: couldn't run the assembler '%s'. Install NASM or set MESSER_NASM.\n", nasm);
+        fprintf(stderr, "messer: couldn't run the assembler '%s'. " NASM_HINT "\n", nasm);
         free(obj);
         return false;
     }
     bool ok = code == 0;
+    char *shim = NULL;
     if (ok) {
         char rt[4200];
         size_t asz;
         char *text = read_file(asm_path, &asz);
         bool threads = text && strstr(text, "; messer: threads") != NULL; /* the program spawns: the threaded runtime */
+        shim = compile_shim(text, release, log_path, &ok);
         free(text);
-        snprintf(rt, sizeof rt, "%s/%s", exe_dir,
-                 threads ? (release ? "native_rt_mt_release.o" : "native_rt_mt.o") : (release ? "native_rt_release.o" : "native_rt.o"));
-        FILE *f = fopen(rt, "rb");
-        if (!f) {
+        const char *rt_name =
+            threads ? (release ? "native_rt_mt_release.o" : "native_rt_mt.o") : (release ? "native_rt_release.o" : "native_rt.o");
+        /* next to the compiler (the build folder, a download), or where make
+           install puts it: <prefix>/share/messer, by the standard library */
+        snprintf(rt, sizeof rt, "%s/%s", exe_dir, rt_name);
+        FILE *f = ok ? fopen(rt, "rb") : NULL;
+#ifndef _WIN32
+        if (ok && !f) {
+            char alt[4200];
+            snprintf(alt, sizeof alt, "%s/../share/messer/%s", exe_dir, rt_name);
+            f = fopen(alt, "rb");
+            if (f) snprintf(rt, sizeof rt, "%s", alt);
+        }
+#endif
+        if (!ok) {
+            /* the wrappers didn't compile (the log says why) */
+        } else if (!f) {
             fprintf(stderr, "messer: the native runtime '%s' is missing (run make)\n", rt);
             ok = false;
         } else {
@@ -242,14 +335,23 @@ static bool assemble(const char *asm_path, const char *exe_path, bool release, c
             largv[ln++] = exe_path;
             largv[ln++] = obj;
             largv[ln++] = rt;
+            if (shim) largv[ln++] = shim;
             largv[ln++] = "-lm";
+#ifdef _WIN32
             largv[ln++] = "-Wl,--stack,8388608";
+#elif !defined(__APPLE__)
+            if (threads) largv[ln++] = "-pthread";
+#endif
             for (int i = 0; harden_link[i]; i++) largv[ln++] = harden_link[i];
             largv[ln] = NULL;
             code = run_process(largv, log_path, log_path);
             if (code == -1) fprintf(stderr, "messer: couldn't run the linker '%s'\n", c_compiler());
             ok = code == 0;
         }
+    }
+    if (shim) {
+        remove(shim);
+        free(shim);
     }
     remove(obj);
     free(obj);
@@ -765,8 +867,8 @@ static void usage(FILE *out) {
           "      -o <path>      output file (default: next to the source)\n"
           "      --release      optimize; integer overflow is not checked\n"
           "      --emit-c       keep the generated C code (<output>.c)\n"
-          "      --native       generate x86-64 assembly instead of C (NASM; Windows,\n"
-          "                     ints/floats/bools/functions/loops for now)\n"
+          "      --native       generate x86-64 assembly instead of C (needs NASM;\n"
+          "                     Windows, Linux and Intel Macs)\n"
           "      --emit-asm     with --native: keep the assembly (<output>.asm)\n"
           "      --explain      report memory and performance decisions\n"
           "  messer explain <file.msr>          only the --explain report\n"

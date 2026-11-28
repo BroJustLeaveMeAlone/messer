@@ -252,11 +252,11 @@ standard library. The details are in [How the compiler works](docs/COMPILER.md).
 Messer is young: this is version 0.1.0. The whole language described in the
 [cheat sheet](docs/CHEATSHEET.md) works on both backends. Every push runs the
 test suite (197 programs) on Windows, Linux and macOS, with both backends on
-Windows, plus a compiler fuzzer and a check of the runtime's regex, JSON and CSV
-against Python's. What's not there yet:
+Windows, x86-64 Linux and Intel Macs, plus a compiler fuzzer and a check of the
+runtime's regex, JSON and CSV against Python's. What's not there yet:
 
 - networking and HTTP in the standard library;
-- the native backend on Linux and macOS (they use the C backend);
+- the native backend on ARM processors (Apple silicon, ARM Linux), which use the C backend;
 - a package manager: `import name` loads `name.msr` from your program's folder;
 - the compiler written in Messer itself (planned).
 
@@ -272,7 +272,7 @@ Found a bug or something confusing? [Open an issue](https://github.com/BroJustLe
 | `messer explain app.msr` | what the compiler decided about memory, line by line |
 | `messer audit app.msr` | security report: shell commands built from data, `unsafe:`, secrets |
 | `messer test folder` | run test programs (`# expect:` comments) |
-| `--native` (with run/build) | Messer's own x86-64 code generator instead of C (Windows) |
+| `--native` (with run/build) | Messer's own x86-64 code generator instead of C (Windows, Linux, Intel Macs) |
 
 ## Documentation
 
@@ -285,8 +285,8 @@ Found a bug or something confusing? [Open an issue](https://github.com/BroJustLe
 
 ## Building from source
 
-You need gcc (or clang) and GNU make. On Windows also NASM for `--native`; the
-easy way to get all three is [MSYS2](https://www.msys2.org):
+You need gcc (or clang) and GNU make, and NASM for `--native` (`sudo apt install
+nasm`, `brew install nasm`). On Windows the easy way to get all three is [MSYS2](https://www.msys2.org):
 `pacman -S mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-make mingw-w64-ucrt-x86_64-nasm`.
 
 ```sh
@@ -311,12 +311,14 @@ sudo make install # Linux/macOS: /usr/local (or PREFIX=~/.local)
 |---|---|---|---|
 | Download | one zip, nothing else to install | ready-made, plus a C compiler | ready-made, plus Apple's Command Line Tools |
 | C backend (default) | ✓ | ✓ | ✓ |
-| `--native` backend | ✓ | — | — |
+| `--native` backend | ✓ | ✓ x64, with NASM | ✓ Intel, with NASM |
 | VS Code extension | ✓ | ✓ | ✓ |
-| Tested on every push | ✓ | ✓ (x64) | ✓ |
+| Tested on every push | ✓ | ✓ | ✓ |
 
-`--native` writes Windows x64 machine code, so it runs only on Windows. Everywhere
-else programs use the C backend, the one measured in the speed table above.
+`--native` writes x86-64 machine code, so on ARM processors (Apple silicon, ARM
+Linux) programs use the C backend, the one measured in the speed table above.
+On Linux and macOS it needs NASM (`sudo apt install nasm`, `brew install nasm`);
+the Windows download brings its own.
 
 ## License
 
