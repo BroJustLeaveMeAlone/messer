@@ -13,7 +13,7 @@ else
     ICON_RES =
 endif
 
-CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/loader.c src/check.c src/consteval.c src/own.c src/hoist.c src/codegen.c src/native.c src/ide.c src/process.c
+CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/loader.c src/check.c src/consteval.c src/own.c src/hoist.c src/codegen.c src/native.c src/ide.c src/audit.c src/process.c
 HDR  = $(wildcard src/*.h)
 
 MESSER  = build/messer$(EXE)
@@ -26,7 +26,10 @@ EMBED   = build/embed$(EXE)
 RUNTIME = build/runtime_embed.c
 TESTS   = build/test_lexer$(EXE)
 
-.PHONY: all test test-lexer test-programs test-native test-examples clean
+.PHONY: all test test-lexer test-programs test-native test-examples test-audit clean
+
+# the native runtime is hardened like the programs that link it (see compile_c in main.c)
+RT_HARDEN = -fstack-protector-strong -D_FORTIFY_SOURCE=2
 
 NATIVE_RT = build/native_rt.o build/native_rt_release.o build/native_rt_mt.o build/native_rt_mt_release.o
 
@@ -34,17 +37,17 @@ all: $(MESSER) $(NATIVE_RT)
 
 # The runtime for --native programs, prebuilt (with and without overflow checks).
 build/native_rt.o: runtime/native_rt.c runtime/messer_rt.h | build
-	$(CC) -std=gnu11 -O2 -w -Iruntime -c -o $@ runtime/native_rt.c
+	$(CC) -std=gnu11 -O2 -w $(RT_HARDEN) -Iruntime -c -o $@ runtime/native_rt.c
 
 build/native_rt_release.o: runtime/native_rt.c runtime/messer_rt.h | build
-	$(CC) -std=gnu11 -O2 -w -Iruntime -DMSR_OVERFLOW_CHECKS=0 -c -o $@ runtime/native_rt.c
+	$(CC) -std=gnu11 -O2 -w $(RT_HARDEN) -Iruntime -DMSR_OVERFLOW_CHECKS=0 -c -o $@ runtime/native_rt.c
 
 # The same for programs that spawn threads (atomic counts, state per thread).
 build/native_rt_mt.o: runtime/native_rt.c runtime/messer_rt.h | build
-	$(CC) -std=gnu11 -O2 -w -Iruntime -DMSR_THREADS -c -o $@ runtime/native_rt.c
+	$(CC) -std=gnu11 -O2 -w $(RT_HARDEN) -Iruntime -DMSR_THREADS -c -o $@ runtime/native_rt.c
 
 build/native_rt_mt_release.o: runtime/native_rt.c runtime/messer_rt.h | build
-	$(CC) -std=gnu11 -O2 -w -Iruntime -DMSR_THREADS -DMSR_OVERFLOW_CHECKS=0 -c -o $@ runtime/native_rt.c
+	$(CC) -std=gnu11 -O2 -w $(RT_HARDEN) -Iruntime -DMSR_THREADS -DMSR_OVERFLOW_CHECKS=0 -c -o $@ runtime/native_rt.c
 
 $(MESSER): $(CORE) src/main.c $(HDR) $(RUNTIME) $(ICON_RES) | build
 	$(CC) $(CFLAGS) -Isrc -o $@ $(CORE) src/main.c $(RUNTIME) $(ICON_RES) $(LDFLAGS)
@@ -63,7 +66,7 @@ $(EMBED): tools/embed.c | build
 $(TESTS): src/token.c src/lexer.c tests/test_lexer.c $(HDR) | build
 	$(CC) $(CFLAGS) -Isrc -o $@ src/token.c src/lexer.c tests/test_lexer.c
 
-test: test-lexer test-programs test-native test-examples
+test: test-lexer test-programs test-native test-examples test-audit
 
 test-lexer: $(TESTS)
 	$(TESTS)
@@ -73,6 +76,11 @@ test-programs: $(MESSER)
 
 test-native: $(MESSER) $(NATIVE_RT)
 	$(MESSER) test tests/programs --native
+
+# messer audit on a program with one of everything it reports (exit code 1 is expected).
+test-audit: $(MESSER)
+	-$(SHELL_MESSER) audit tests/audit/sample.msr --all > build/audit.out
+	$(SHELL_MESSER) run tools/same.msr -- tests/audit/sample.expected build/audit.out
 
 # A real program (examples/tiny: an interpreter for a small language), with both backends.
 test-examples: $(MESSER) $(NATIVE_RT)

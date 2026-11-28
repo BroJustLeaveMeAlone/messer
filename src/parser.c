@@ -558,29 +558,30 @@ static Expr *parse_primary(Parser *p) {
         advance(p);
         e = new_expr(p, EX_DICT, t->line, t->col);
         if (!check(p, TOK_RBRACE)) {
-            int save = p->pos;
+            /* the first entry is read once: {k: v for ...} or a dict literal
+               (reading it again for the literal would double the work at
+               every level of nesting: {{{{...}}}} would never finish) */
             Expr *k = parse_expr(p);
-            if (accept(p, TOK_COLON)) {
-                Expr *v = parse_expr(p);
-                if (check(p, TOK_FOR)) { /* {k: v for x in xs} */
-                    e->kind = EX_COMP;
-                    memset(&e->as, 0, sizeof e->as);
-                    e->as.comp.is_dict = true;
-                    e->as.comp.key = k;
-                    e->as.comp.elem = v;
-                    parse_comp_clauses(p, e);
-                    expect(p, TOK_RBRACE, "'}' to close the dict comprehension");
-                    return e;
-                }
+            expect(p, TOK_COLON, "':' between key and value");
+            Expr *v = parse_expr(p);
+            if (check(p, TOK_FOR)) { /* {k: v for x in xs} */
+                e->kind = EX_COMP;
+                memset(&e->as, 0, sizeof e->as);
+                e->as.comp.is_dict = true;
+                e->as.comp.key = k;
+                e->as.comp.elem = v;
+                parse_comp_clauses(p, e);
+                expect(p, TOK_RBRACE, "'}' to close the dict comprehension");
+                return e;
             }
-            p->pos = save; /* a plain dict literal: parse it again from the start */
-            p->panicking = false;
-            do {
+            vec_push(&e->as.dict.keys, k);
+            vec_push(&e->as.dict.values, v);
+            while (accept(p, TOK_COMMA)) {
                 if (check(p, TOK_RBRACE)) break;
                 vec_push(&e->as.dict.keys, parse_expr(p));
                 expect(p, TOK_COLON, "':' between key and value");
                 vec_push(&e->as.dict.values, parse_expr(p));
-            } while (accept(p, TOK_COMMA));
+            }
         }
         expect(p, TOK_RBRACE, "'}' to close the dict");
         return e;

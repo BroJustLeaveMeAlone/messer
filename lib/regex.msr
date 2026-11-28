@@ -99,14 +99,16 @@ fn matches(p: txt, s: txt) -> list[Match]:
     var out: list[Match] = []
     n = _blen(s)
     var pos = 0
+    var after_empty = false        # the last match was empty and ended at pos
     while pos <= n:
-        st = _find(p, s, pos, 0)
+        st = _find(p, s, pos, 8 if after_empty else 0)   # 8: not another empty match at pos (as Python does)
         if st < 0:
             break
         m = _match(p, s)
         e = m.spans[1]
         out.append(m)
-        pos = e if e > st else e + _char_len(s, e)
+        after_empty = e == st
+        pos = e
     return out
 
 # the text of every match

@@ -1,0 +1,23 @@
+# A program with one of everything messer audit looks for.
+import fs
+import os
+import regex
+import sys
+
+const API_TOKEN = "s3cr3t-value"
+const KEY = "AKIAABCDEFGHIJKLMNOP"
+
+extern "abs" fn c_abs(x: i32) -> i32
+
+fn main():
+    name = sys.args()[0] if len(sys.args()) > 0 else "x.png"
+    os.run("convert {name} out.png")                  # high: shell command from data
+    os.run("git status")                              # info: a fixed command
+    code = os.run_args(["convert", name, "out.png"]) # fine: no shell
+    fs.write(name + ".bak", "data") except: pass      # info: path from data
+    print(regex.test(name, "abc"), code, c_abs(-3))   # info: pattern from data
+    var password = "hunter2"                          # medium: secret in a name
+    unsafe:                                           # medium: unsafe block
+        p = alloc[u8](4)
+        free(p)
+    print(password)

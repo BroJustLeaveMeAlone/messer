@@ -4,40 +4,142 @@
   "scopeName": "source.messer",
   "patterns": [
     { "include": "#comment" },
+    { "include": "#fn-signature" },
+    { "include": "#lambda" },
     { "include": "#declaration" },
+    { "include": "#field-declaration" },
     { "include": "#string" },
     { "include": "#number" },
     { "include": "#keyword" },
-    { "include": "#type" },
-    { "include": "#builtin" },
-    { "include": "#call" },
-    { "include": "#operator" }
+    { "include": "#annotation" },
+    { "include": "#expression" }
   ],
   "repository": {
     "comment": {
-      "match": "#.*$",
+      "match": "(#).*$",
       "name": "comment.line.number-sign.messer",
-      "captures": {}
+      "captures": { "1": { "name": "punctuation.definition.comment.messer" } }
     },
+
+    "fn-signature": {
+      "comment": "fn name[T](a: int, var b: list[T] = []) -> R:  name, type parameters, parameters and their types",
+      "begin": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?:(\\[)([^\\]]*)(\\]))?\\s*(\\()",
+      "beginCaptures": {
+        "1": { "name": "storage.type.function.messer" },
+        "2": { "name": "entity.name.function.messer" },
+        "3": { "name": "punctuation.definition.typeparameters.begin.messer" },
+        "4": { "name": "entity.name.type.parameter.messer" },
+        "5": { "name": "punctuation.definition.typeparameters.end.messer" },
+        "6": { "name": "punctuation.definition.parameters.begin.messer" }
+      },
+      "end": "\\)",
+      "endCaptures": { "0": { "name": "punctuation.definition.parameters.end.messer" } },
+      "patterns": [
+        { "include": "#comment" },
+        { "match": "\\b(var)\\b", "name": "storage.modifier.messer" },
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=[:,)=])",
+          "captures": { "1": { "name": "variable.parameter.messer" } }
+        },
+        { "include": "#type-after-colon" },
+        { "match": "=", "name": "keyword.operator.assignment.messer" },
+        { "include": "#string" },
+        { "include": "#number" },
+        { "include": "#expression" }
+      ]
+    },
+
+    "lambda": {
+      "comment": "fn(x: int, y) => ...: the parameters",
+      "begin": "\\b(fn)\\s*(\\()",
+      "beginCaptures": { "1": { "name": "storage.type.function.messer" }, "2": { "name": "punctuation.definition.parameters.begin.messer" } },
+      "end": "\\)",
+      "patterns": [
+        {
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=[:,)])",
+          "captures": { "1": { "name": "variable.parameter.messer" } }
+        },
+        { "include": "#type-after-colon" },
+        { "include": "#types" }
+      ]
+    },
+
     "declaration": {
       "patterns": [
         {
-          "match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
-          "captures": { "1": { "name": "storage.type.function.messer" }, "2": { "name": "entity.name.function.messer" } }
-        },
-        {
-          "match": "\\b(struct|enum|interface)\\s+([A-Za-z_][A-Za-z0-9_]*)",
-          "captures": { "1": { "name": "storage.type.messer" }, "2": { "name": "entity.name.type.messer" } }
+          "match": "\\b(struct|enum|interface)\\s+([A-Za-z_][A-Za-z0-9_]*)(?:\\[([^\\]]*)\\])?",
+          "captures": {
+            "1": { "name": "storage.type.messer" },
+            "2": { "name": "entity.name.type.messer" },
+            "3": { "name": "entity.name.type.parameter.messer" }
+          }
         },
         {
           "match": "\\b(const)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": { "1": { "name": "storage.modifier.messer" }, "2": { "name": "variable.other.constant.messer" } }
+        },
+        {
+          "match": "\\b(var)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": { "1": { "name": "storage.modifier.messer" }, "2": { "name": "variable.other.readwrite.messer" } }
+        },
+        {
+          "match": "\\b(import)\\s+([A-Za-z_][A-Za-z0-9_]*)(?:\\s+(as)\\s+([A-Za-z_][A-Za-z0-9_]*))?",
+          "captures": {
+            "1": { "name": "keyword.control.import.messer" },
+            "2": { "name": "entity.name.namespace.messer" },
+            "3": { "name": "keyword.control.import.messer" },
+            "4": { "name": "entity.name.namespace.messer" }
+          }
+        },
+        {
+          "match": "\\b(from)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s+(import)\\b",
+          "captures": {
+            "1": { "name": "keyword.control.import.messer" },
+            "2": { "name": "entity.name.namespace.messer" },
+            "3": { "name": "keyword.control.import.messer" }
+          }
         }
       ]
     },
+
+    "field-declaration": {
+      "comment": "a struct field on its own line: name: type (= default)",
+      "match": "^\\s+(?!(?:if|elif|else|for|while|match|try|except|with|unsafe|defer|return|raise|pass|break|continue|fn|var|const)\\b)([a-z_][A-Za-z0-9_]*)\\s*(:)\\s*(?=[A-Za-z_(\\[])",
+      "captures": {
+        "1": { "name": "variable.other.property.messer" },
+        "2": { "name": "punctuation.separator.annotation.messer" }
+      }
+    },
+
+    "annotation": {
+      "comment": "-> Type, and name: Type in var x: T = ...",
+      "patterns": [
+        { "match": "->", "name": "keyword.operator.arrow.messer" },
+        { "begin": "(?<=->)\\s*", "end": "(?=:\\s*(#.*)?$|$)", "patterns": [{ "include": "#types" }] }
+      ]
+    },
+
+    "type-after-colon": {
+      "begin": ":",
+      "beginCaptures": { "0": { "name": "punctuation.separator.annotation.messer" } },
+      "end": "(?=[,)=]|$)",
+      "patterns": [{ "include": "#types" }]
+    },
+
+    "types": {
+      "patterns": [
+        { "match": "\\b(int|float|bool|txt|i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|list|dict|ptr|channel|task|Error|none)\\b", "name": "support.type.primitive.messer" },
+        { "match": "\\bfn\\b", "name": "storage.type.function.messer" },
+        { "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(\\.)(?=[A-Za-z_])", "captures": { "1": { "name": "entity.name.namespace.messer" } } },
+        { "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b", "name": "entity.name.type.messer" },
+        { "match": "[?!]", "name": "keyword.operator.type.messer" },
+        { "match": "->", "name": "keyword.operator.arrow.messer" }
+      ]
+    },
+
     "keyword": {
       "patterns": [
-        { "match": "\\b(if|elif|else|for|while|match|return|break|continue|pass|raise|try|except|defer|with|spawn|unsafe)\\b", "name": "keyword.control.messer" },
+        { "match": "\\b(if|elif|else|for|while|match|return|break|continue|pass|raise|try|except|defer|with|spawn|unsafe|arena)\\b", "name": "keyword.control.messer" },
         { "match": "\\b(import|from|as|extern)\\b", "name": "keyword.control.import.messer" },
         { "match": "\\b(and|or|not|in)\\b", "name": "keyword.operator.logical.messer" },
         { "match": "\\b(var)\\b", "name": "storage.modifier.messer" },
@@ -46,20 +148,45 @@
         { "match": "\\b(self)\\b", "name": "variable.language.self.messer" }
       ]
     },
-    "type": {
+
+    "expression": {
       "patterns": [
-        { "match": "\\b(int|float|bool|txt|i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|list|dict|ptr|channel|Error)\\b", "name": "support.type.messer" },
-        { "match": "\\b[A-Z][A-Za-z0-9_]*\\b", "name": "entity.name.type.messer" }
+        { "include": "#string" },
+        { "include": "#number" },
+        { "include": "#keyword" },
+        { "include": "#operator" },
+        { "match": "\\b(int|float|bool|txt|i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|list|dict|ptr|channel|task|Error)\\b", "name": "support.type.primitive.messer" },
+        { "match": "\\b(print|input|len|abs|min|max|sum|assert|enumerate|zip|range|sorted|ord|chr|alloc|free)\\b(?=\\s*[(\\[])", "name": "support.function.builtin.messer" },
+        {
+          "match": "(\\.)\\s*([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": { "1": { "name": "punctuation.accessor.messer" }, "2": { "name": "entity.name.function.member.messer" } }
+        },
+        {
+          "match": "(\\?\\.|\\.)\\s*([A-Z][A-Z0-9_]+)\\b",
+          "captures": { "1": { "name": "punctuation.accessor.messer" }, "2": { "name": "variable.other.constant.messer" } }
+        },
+        {
+          "match": "(\\?\\.|\\.)\\s*([A-Z][A-Za-z0-9_]*)\\b",
+          "captures": { "1": { "name": "punctuation.accessor.messer" }, "2": { "name": "entity.name.type.messer" } }
+        },
+        {
+          "match": "(\\?\\.|\\.)\\s*([a-z_][A-Za-z0-9_]*)\\b",
+          "captures": { "1": { "name": "punctuation.accessor.messer" }, "2": { "name": "variable.other.property.messer" } }
+        },
+        {
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\[[^\\]]*\\]\\s*\\()",
+          "captures": { "1": { "name": "entity.name.function.call.messer" } }
+        },
+        {
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": { "1": { "name": "entity.name.function.call.messer" } }
+        },
+        { "match": "\\b[A-Z][A-Z0-9_]+\\b", "name": "variable.other.constant.messer" },
+        { "match": "\\b[A-Z][A-Za-z0-9_]*\\b", "name": "entity.name.type.messer" },
+        { "match": "\\b(?<![0-9])[a-z_][A-Za-z0-9_]*\\b", "name": "variable.other.readwrite.messer" }
       ]
     },
-    "builtin": {
-      "match": "\\b(print|input|len|abs|min|max|sum|assert|enumerate|zip|range|sorted|ord|chr|alloc|free|arena)\\b(?=\\s*\\()",
-      "name": "support.function.builtin.messer"
-    },
-    "call": {
-      "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()",
-      "captures": { "1": { "name": "entity.name.function.call.messer" } }
-    },
+
     "number": {
       "patterns": [
         { "match": "\\b0[xX][0-9a-fA-F_]+\\b", "name": "constant.numeric.hex.messer" },
@@ -67,30 +194,25 @@
         { "match": "\\b\\d[\\d_]*(\\.\\d[\\d_]*)?([eE][+-]?\\d+)?\\b", "name": "constant.numeric.messer" }
       ]
     },
+
     "operator": {
       "patterns": [
-        { "match": "->|=>|\\?\\?|\\?\\.|\\.\\.=?", "name": "keyword.operator.messer" },
-        { "match": "\\+%|-%|\\*%|\\*\\*|//|<<|>>|[-+*/%&|^~]=?|==|!=|<=|>=|<|>|=", "name": "keyword.operator.messer" }
+        { "match": "->|=>|\\?\\?|\\.\\.=?", "name": "keyword.operator.messer" },
+        { "match": "\\+%|-%|\\*%|\\*\\*|//|<<|>>|[-+*/%&|^~]=?|==|!=|<=|>=|<|>", "name": "keyword.operator.messer" },
+        { "match": "=", "name": "keyword.operator.assignment.messer" }
       ]
     },
+
     "string": {
       "patterns": [
         {
           "name": "string.quoted.docstring.multi.messer",
-          "begin": "^\\s*(\"\"\")",
+          "begin": "^\\s*(r?\"\"\")",
           "end": "\"\"\"",
           "beginCaptures": { "1": { "name": "punctuation.definition.string.begin.messer" } }
         },
-        {
-          "name": "string.quoted.raw.triple.messer",
-          "begin": "\\br\"\"\"",
-          "end": "\"\"\""
-        },
-        {
-          "name": "string.quoted.raw.messer",
-          "begin": "\\br\"",
-          "end": "\"|$"
-        },
+        { "name": "string.quoted.raw.triple.messer", "begin": "\\br\"\"\"", "end": "\"\"\"" },
+        { "name": "string.quoted.raw.messer", "begin": "\\br\"", "end": "\"|$" },
         {
           "name": "string.quoted.triple.messer",
           "begin": "\"\"\"",
@@ -105,26 +227,24 @@
         }
       ]
     },
+
     "escape": {
       "patterns": [
         { "match": "\\\\(u\\{[0-9a-fA-F]+\\}|.)", "name": "constant.character.escape.messer" },
         { "match": "\\{\\{|\\}\\}", "name": "constant.character.escape.messer" }
       ]
     },
+
     "interpolation": {
       "name": "meta.interpolation.messer",
+      "contentName": "meta.embedded.expression.messer",
       "begin": "\\{(?![\"}])",
       "end": "\\}",
       "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.messer" } },
       "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.messer" } },
       "patterns": [
         { "match": ":[<>^]?0?\\d*(\\.\\d+)?[a-z]?(?=\\})", "name": "constant.other.format-spec.messer" },
-        { "include": "#string" },
-        { "include": "#number" },
-        { "include": "#keyword" },
-        { "include": "#builtin" },
-        { "include": "#call" },
-        { "include": "#operator" }
+        { "include": "#expression" }
       ]
     }
   }

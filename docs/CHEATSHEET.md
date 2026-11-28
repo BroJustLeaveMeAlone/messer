@@ -21,6 +21,7 @@ compiler: when a feature lands, it lands here too.
 | `messer build file.msr --native --emit-asm` | Also keep the generated assembly (`file.asm`). |
 | `messer build file.msr --explain` | Build, and print what the compiler decided about memory and speed (see §20b). |
 | `messer explain file.msr` | Only the `--explain` report (no C compiler needed). |
+| `messer audit file.msr [--all]` | Security report: shell commands built from data, `unsafe:`, `extern`, secrets in the source (exit code 1 if any; see SECURITY.md). |
 | `messer ide file.msr [--stdin]` | Every name in the file with its kind, type, definition and docs, as JSON (what the VS Code extension uses; `--stdin` reads unsaved text). |
 | `messer check file.msr` | Report errors only; don't compile. Fast. |
 | `messer test dir [filter]` | Run every `.msr` in `dir` against its `# expect` comments (see §19). |
@@ -1265,8 +1266,10 @@ about the same memory; writing is about 2× faster than `json.dumps`.
 | `remove_dir(p)`, `remove_tree(p)` | `!`: an empty folder / a folder and everything in it |
 | `rename(src, dst)` | `!`: move or rename (replaces a file at `dst`) |
 | `cwd()`, `change_dir(p)` | the current folder / `!` change it |
-| `run(command)` | run in the shell; its exit code |
-| `output(command)` | `txt!`: run in the shell, what it printed |
+| `run_args(argv)` | run a program without a shell: `["git", "commit", "-m", msg]`; each argument passed as it is, so text from users can't add commands; its exit code (-1: couldn't start) |
+| `output_args(argv)` | `txt!`: the same, what it printed |
+| `run(command)` | run in the shell; its exit code. **Never with text from users** (use `run_args`) |
+| `output(command)` | `txt!`: run in the shell, what it printed (same warning) |
 | `name()` | `"windows"`, `"linux"`, `"macos"` or `"unix"` |
 
 ### `path` (paths as text, no disk access)

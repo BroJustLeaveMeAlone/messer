@@ -48,13 +48,16 @@ build/messer build examples/fib.msr --release    # -> examples/fib.exe
 | `messer run` / `build file.msr --native [--emit-asm]` | the native backend: Messer writes x86-64 assembly itself (NASM assembles it) instead of going through C |
 | `messer check file.msr` | report errors only |
 | `messer explain file.msr` | what the compiler decided about memory, line by line |
+| `messer audit file.msr [--all]` | security report: shell commands built from data, `unsafe:`, `extern`, secrets |
 | `messer ide file.msr [--stdin]` | every name with its kind, type, definition and docs, as JSON (for editors) |
 | `messer version` | the compiler's version |
 | `messer test dir` | run test programs (see [Testing](#testing)) |
 | `messer lex` / `messer parse` | show tokens / the syntax tree |
 
-`--release` turns off integer-overflow checks. Set `MESSER_CC` to use a
-different C compiler (e.g. `clang`).
+`--release` turns off integer-overflow checks. Every executable is hardened (stack
+canaries, checked C calls, address randomization, non-executable data); `messer audit`
+reports a program's risky spots, and [SECURITY.md](SECURITY.md) says what is guaranteed.
+Set `MESSER_CC` to use a different C compiler (e.g. `clang`), `MESSER_CFLAGS` to add flags.
 
 ## Editor support
 
@@ -215,6 +218,8 @@ examples/             programs to try (examples/tiny: an interpreter in Messer)
 DESIGN.md             the language design, every decision and why, and the roadmap
 docs/CHEATSHEET.md    every command, type, operator, built-in, method and library
 docs/COMPILER.md      how the compiler works inside
+SECURITY.md           what is guaranteed, what messer audit checks, how the compiler is tested
+tools/fuzz/           fuzzers for the compiler and the runtime's parsers
 CHANGELOG.md          what each phase added
 ```
 ## Testing

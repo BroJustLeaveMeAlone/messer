@@ -12,6 +12,7 @@
 #endif
 
 #include "check.h"
+#include "audit.h"
 #include "codegen.h"
 #include "ide.h"
 #include "lexer.h"
@@ -140,6 +141,28 @@ static char *compile_to_c(const char *path, const CompileOpts *o) {
     return c;
 }
 
+/* Hardening for every program built: stack canaries and checked libc calls
+   catch memory bugs in C code (the runtime, extern functions, unsafe: blocks)
+   before they can be exploited; address randomization and non-executable
+   data make what slips through much harder to use. */
+static const char *const harden_compile[] = {"-fstack-protector-strong", "-D_FORTIFY_SOURCE=2", NULL};
+#ifdef _WIN32
+static const char *const harden_link[] = {"-Wl,--dynamicbase", "-Wl,--nxcompat", "-Wl,--high-entropy-va", NULL};
+#else
+static const char *const harden_link[] = {"-fPIE", "-pie", "-Wl,-z,relro,-z,now", "-Wl,-z,noexecstack", NULL};
+#endif
+
+/* MESSER_CFLAGS: extra flags for the C compiler, separated by spaces */
+static int extra_cflags(const char **out, int max) {
+    static char buf[4096];
+    const char *e = getenv("MESSER_CFLAGS");
+    if (!e || !*e) return 0;
+    snprintf(buf, sizeof buf, "%s", e);
+    int n = 0;
+    for (char *t = strtok(buf, " \t"); t && n < max; t = strtok(NULL, " \t")) out[n++] = t;
+    return n;
+}
+
 /* Assembly -> executable: NASM, then link with the prebuilt native runtime
    (the C compiler is only the linker here). */
 static bool assemble(const char *asm_path, const char *exe_path, bool release, const char *log_path) {
@@ -168,7 +191,17 @@ static bool assemble(const char *asm_path, const char *exe_path, bool release, c
             ok = false;
         } else {
             fclose(f);
-            const char *largv[] = {c_compiler(), "-o", exe_path, obj, rt, "-lm", "-Wl,--stack,8388608", NULL};
+            const char *largv[24];
+            int ln = 0;
+            largv[ln++] = c_compiler();
+            largv[ln++] = "-o";
+            largv[ln++] = exe_path;
+            largv[ln++] = obj;
+            largv[ln++] = rt;
+            largv[ln++] = "-lm";
+            largv[ln++] = "-Wl,--stack,8388608";
+            for (int i = 0; harden_link[i]; i++) largv[ln++] = harden_link[i];
+            largv[ln] = NULL;
             code = run_process(largv, log_path, log_path);
             if (code == -1) fprintf(stderr, "messer: couldn't run the linker '%s'\n", c_compiler());
             ok = code == 0;
@@ -186,7 +219,21 @@ static bool compile_c(const char *c_path, const char *exe_path, bool release, co
 #else
     const char *stack = "-lm";
 #endif
-    const char *argv[] = {c_compiler(), "-std=gnu11", release ? "-O3" : "-O1", "-w", "-o", exe_path, c_path, "-lm", stack, NULL};
+    const char *argv[64];
+    int n = 0;
+    argv[n++] = c_compiler();
+    argv[n++] = "-std=gnu11";
+    argv[n++] = release ? "-O3" : "-O1";
+    argv[n++] = "-w";
+    for (int i = 0; harden_compile[i]; i++) argv[n++] = harden_compile[i];
+    n += extra_cflags(argv + n, 24);
+    argv[n++] = "-o";
+    argv[n++] = exe_path;
+    argv[n++] = c_path;
+    argv[n++] = "-lm";
+    argv[n++] = stack;
+    for (int i = 0; harden_link[i]; i++) argv[n++] = harden_link[i];
+    argv[n] = NULL;
     int code = run_process(argv, log_path, log_path);
     if (code == -1) {
         fprintf(stderr, "messer: couldn't run the C compiler '%s'. Install gcc or set MESSER_CC.\n", c_compiler());
@@ -259,6 +306,30 @@ static int cmd_parse(const char *path, bool check_only) {
     diags_free(&diags);
     arena_free(&arena);
     return ok ? 0 : 1;
+}
+
+/* messer audit: the program's security-relevant spots (audit.c). */
+static int cmd_audit(const char *path, bool all, bool release) {
+    Diags diags = {0};
+    Arena arena = {0};
+    Module m;
+    bool ok = load_program(path, &arena, &diags, &m);
+    if (m.modules.len == 0) {
+        fprintf(stderr, "messer: cannot read '%s'\n", path);
+        return 1;
+    }
+    if (ok) ok = check_module(&m, &arena, &diags);
+    if (!ok) {
+        diags_print(&diags, stderr);
+        fprintf(stderr, "messer: fix the errors first; audit looks at programs that compile\n");
+        diags_free(&diags);
+        arena_free(&arena);
+        return 2;
+    }
+    int rc = audit_report(&m, all, release, stdout);
+    diags_free(&diags);
+    arena_free(&arena);
+    return rc;
 }
 
 /* messer ide: the checked program's names as JSON on stdout, errors on stderr. */
@@ -657,6 +728,7 @@ static void usage(FILE *out) {
           "  messer explain <file.msr>          only the --explain report\n"
           "  messer check <file.msr>            report errors without compiling\n"
           "  messer ide <file.msr> [--stdin]    names, types and docs as JSON (for editors; --stdin: unsaved text)\n"
+          "  messer audit <file.msr> [--all]    security report: shell commands built from data, unsafe, extern, secrets\n"
           "  messer test <dir> [filter] [--native]  run test programs (# expect: ...)\n"
           "  messer lex <file.msr>              show tokens\n"
           "  messer parse <file.msr>            show the syntax tree\n"
@@ -692,6 +764,14 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "parse")) return cmd_parse(argv[2], false);
     if (!strcmp(cmd, "check")) return cmd_parse(argv[2], true);
     if (!strcmp(cmd, "ide")) return cmd_ide(argv[2], argc > 3 && !strcmp(argv[3], "--stdin"));
+    if (!strcmp(cmd, "audit")) {
+        bool all = false, release = false;
+        for (int i = 3; i < argc; i++) {
+            if (!strcmp(argv[i], "--all")) all = true;
+            else if (!strcmp(argv[i], "--release")) release = true;
+        }
+        return cmd_audit(argv[2], all, release);
+    }
     if (!strcmp(cmd, "test")) {
         bool native = false;
         const char *filter = NULL;

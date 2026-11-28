@@ -1,0 +1,38 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-nasm
+      - name: Put gcc, make and nasm on PATH
+        shell: pwsh
+        run: echo "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: Build
+        shell: pwsh
+        run: mingw32-make
+      - name: Test (both backends, examples, audit)
+        shell: pwsh
+        run: mingw32-make test
+      - name: Fuzz the compiler (short run)
+        shell: pwsh
+        run: python tools/fuzz/fuzz_compiler.py 200 ${{ github.run_number }}
+      - name: Check the runtime against Python (regex, json, csv)
+        shell: pwsh
+        run: python tools/fuzz/fuzz_runtime.py 2000 ${{ github.run_number }}

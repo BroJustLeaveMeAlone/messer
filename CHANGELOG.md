@@ -5,6 +5,14 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Security (see SECURITY.md): `messer audit` (shell commands built from data, `unsafe:`,
+  `extern`, secrets in the source, paths and patterns from data); `os.run_args` /
+  `os.output_args` run programs without a shell; every executable hardened (stack
+  canaries, fortify, ASLR, DEP/NX); the compiler finds tools on PATH only (no binary
+  planting), keeps temp files private on POSIX, caps compile-time memory; the parser's
+  exponential `{{{...}}}` case fixed; fuzzers in `tools/fuzz` (compiler; regex checked
+  against Python, json, csv, numbers); fixes they found: `json` with huge numbers,
+  regex empty matches next to empty matches and `\B` on empty text (now as Python).
 - VS Code 0.4.0: completion (fields, methods, enum variants and module members after a
   dot; your names, built-ins and keywords elsewhere); `messer ide` also reports types
   and modules.

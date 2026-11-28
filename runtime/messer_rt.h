@@ -2721,6 +2721,7 @@ static void msr_rx_add(msr_rx_run_t *R, msr_rx_list_t *l, int pc, int64_t *caps,
         return;
     case RX_WORDB:
     case RX_NWORDB: {
+        if (in->op == RX_NWORDB && len == 0) return; /* as Python: \B never matches empty text */
         bool b = msr_rx_is_word_at(s, len, pos, true) != msr_rx_is_word_at(s, len, pos, false);
         if (b == (in->op == RX_WORDB)) msr_rx_add(R, l, pc + 1, caps, pos);
         return;
@@ -2738,9 +2739,12 @@ static MSR_TLS int64_t msr_rx_last[2 * (MSR_RX_MAX_GROUPS + 1)];
 static MSR_TLS int msr_rx_last_n;
 
 /* Run from byte `start`: mode 0 finds the leftmost match, 1 one that starts
-   at `start`, 2 one that covers the whole rest of the text. The match's
-   start, or -1; its groups go to msr_rx_last. */
+   at `start`, 2 one that covers the whole rest of the text; + 8: not an empty
+   match at `start` (after an empty match there, as Python's finditer). The
+   match's start, or -1; its groups go to msr_rx_last. */
 static int64_t msr_rx_run(msr_rx *rx, const char *s, int64_t len, int64_t start, int mode) {
+    bool no_empty = (mode & 8) != 0;
+    mode &= 3;
     int nsave = 2 * (rx->ngroups + 1), nc = rx->ncode;
     msr_rx_run_t R = {rx, s, len, nsave};
     if (!rx->work_pcs[0])
@@ -2784,6 +2788,7 @@ static int64_t msr_rx_run(msr_rx *rx, const char *s, int64_t len, int64_t start,
             switch (in->op) {
             case RX_MATCH:
                 if (mode == 2 && pos != len) continue;
+                if (no_empty && pos == start && caps[0] == start) continue; /* empty, where an empty match just was */
                 matched = true;
                 memcpy(msr_rx_last, caps, sizeof(int64_t) * (size_t)nsave);
                 msr_rx_last_n = nsave;
@@ -3032,6 +3037,205 @@ MSR_FN msr_txt msr_os_output(msr_txt cmd) {
     pclose(f);
 #endif
     msr_free(c);
+    return msr_sb_finish(&sb);
+}
+
+/* ---- running a program without a shell (os.run_args / os.output_args) ----
+   The arguments arrive joined by NUL bytes. Each one reaches the program as
+   it is: no shell sees them, so text from users can't add commands. A
+   program named without a folder is looked up on PATH (never the current
+   folder). Returns the exit code (-1: couldn't start); with `out`, what the
+   program printed is collected there. */
+#ifdef _WIN32
+#include <io.h>
+#include <process.h>
+
+/* one argument quoted the way the C runtime splits a command line */
+static void msr_quote_warg(msr_sb *sb, const char *a, int64_t n) {
+    bool plain = n > 0;
+    for (int64_t i = 0; i < n; i++)
+        if (a[i] == ' ' || a[i] == '\t' || a[i] == '\n' || a[i] == '\v' || a[i] == '"') plain = false;
+    if (plain) {
+        msr_sb_putn(sb, a, n);
+        return;
+    }
+    msr_sb_putn(sb, "\"", 1);
+    for (int64_t i = 0;; i++) {
+        int64_t bs = 0;
+        while (i < n && a[i] == '\\') bs++, i++;
+        if (i >= n) {
+            for (int64_t k = 0; k < bs * 2; k++) msr_sb_putn(sb, "\\", 1);
+            break;
+        }
+        int64_t times = a[i] == '"' ? bs * 2 + 1 : bs;
+        for (int64_t k = 0; k < times; k++) msr_sb_putn(sb, "\\", 1);
+        msr_sb_putn(sb, a + i, 1);
+    }
+    msr_sb_putn(sb, "\"", 1);
+}
+
+/* UTF-8 -> UTF-16 (wchar_t), NUL-terminated */
+static wchar_t *msr_widen(const char *s, int64_t n) {
+    wchar_t *out = malloc(sizeof(wchar_t) * ((size_t)n * 2 + 1));
+    int64_t k = 0;
+    for (int64_t i = 0; i < n;) {
+        int len;
+        int32_t cp = msr_rx_decode(s, n, i, &len);
+        i += len;
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            out[k++] = (wchar_t)(0xD800 + (cp >> 10));
+            out[k++] = (wchar_t)(0xDC00 + (cp & 0x3FF));
+        } else {
+            out[k++] = (wchar_t)cp;
+        }
+    }
+    out[k] = 0;
+    return out;
+}
+
+/* the program's full path, found on PATH, or NULL (only when named without a folder) */
+static wchar_t *msr_find_program(const wchar_t *name) {
+    if (wcspbrk(name, L"\\/:")) return NULL;
+    const wchar_t *p = _wgetenv(L"PATH");
+    if (!p) return NULL;
+    size_t plen = wcslen(p);
+    wchar_t *path = malloc(sizeof(wchar_t) * (plen + 1));
+    memcpy(path, p, sizeof(wchar_t) * (plen + 1));
+    bool has_ext = wcschr(name, L'.') != NULL;
+    const wchar_t *exts[] = {L"", L".exe", L".com", L".bat", L".cmd"};
+    wchar_t *found = NULL;
+    wchar_t *dir = path;
+    while (dir && !found) {
+        wchar_t *semi = wcschr(dir, L';');
+        if (semi) *semi = 0;
+        if (*dir)
+            for (int k = has_ext ? 0 : 1; k < 5 && !found; k++) {
+                size_t len = wcslen(dir) + wcslen(name) + 8;
+                wchar_t *cand = malloc(sizeof(wchar_t) * len);
+                _snwprintf(cand, len, L"%ls%ls%ls%ls", dir, dir[wcslen(dir) - 1] == L'\\' ? L"" : L"\\", name, exts[k]);
+                cand[len - 1] = 0;
+                if (_waccess(cand, 0) == 0) found = cand;
+                else free(cand);
+                if (has_ext) break;
+            }
+        dir = semi ? semi + 1 : NULL;
+    }
+    free(path);
+    return found;
+}
+#else
+#include <sys/wait.h>
+#endif
+
+static int64_t msr_run_argv(msr_txt joined, msr_sb *out) {
+    fflush(stdout);
+    fflush(stderr);
+    if (joined.len == 0) return -1;
+#ifdef _WIN32
+    int argc = 1;
+    for (int64_t i = 0; i < joined.len; i++) argc += joined.ptr[i] == '\0';
+    wchar_t **wargv = malloc(sizeof(wchar_t *) * ((size_t)argc + 1));
+    int k = 0;
+    for (int64_t i = 0, start = 0; i <= joined.len; i++) {
+        if (i < joined.len && joined.ptr[i] != '\0') continue;
+        msr_sb q = msr_sb_new();
+        msr_quote_warg(&q, joined.ptr + start, i - start);
+        msr_txt qt = msr_sb_finish(&q);
+        wargv[k++] = msr_widen(qt.ptr, qt.len);
+        msr_txt_release(qt);
+        start = i + 1;
+    }
+    wargv[k] = NULL;
+    int64_t n0 = 0;
+    while (n0 < joined.len && joined.ptr[n0]) n0++;
+    wchar_t *wname = msr_widen(joined.ptr, n0);
+    wchar_t *exe = msr_find_program(wname);
+    bool has_dir = wcspbrk(wname, L"\\/:") != NULL;
+    int64_t code = -1;
+    if (exe || has_dir) { /* never from the current folder */
+        int fds[2] = {-1, -1}, saved = -1;
+        if (out && _pipe(fds, 65536, 0x8000 /* _O_BINARY */ | 0x0080 /* _O_NOINHERIT */) == 0) {
+            saved = _dup(1);
+            _dup2(fds[1], 1);
+        }
+        intptr_t h = _wspawnv(_P_NOWAIT, exe ? exe : wname, (const wchar_t *const *)wargv);
+        if (saved >= 0) {
+            _dup2(saved, 1);
+            _close(saved);
+            _close(fds[1]);
+            char buf[4096];
+            int got;
+            while (h != -1 && (got = _read(fds[0], buf, sizeof buf)) > 0) msr_sb_putn(out, buf, got);
+            _close(fds[0]);
+        }
+        if (h != -1) {
+            int status = 0;
+            if (_cwait(&status, h, 0) != -1) code = status;
+        }
+    }
+    free(wname);
+    free(exe);
+    for (int i = 0; i < k; i++) free(wargv[i]);
+    free(wargv);
+    return code;
+#else    int argc = 1;
+    for (int64_t i = 0; i < joined.len; i++) argc += joined.ptr[i] == '\0';
+    char *copy = malloc((size_t)joined.len + 1);
+    memcpy(copy, joined.ptr, (size_t)joined.len);
+    copy[joined.len] = '\0';
+    char **argv = malloc(sizeof(char *) * ((size_t)argc + 1));
+    int k = 0;
+    argv[k++] = copy;
+    for (int64_t i = 0; i < joined.len; i++)
+        if (copy[i] == '\0') argv[k++] = copy + i + 1;
+    argv[k] = NULL;
+    int fds[2] = {-1, -1};
+    if (out && pipe(fds) != 0) {
+        free(copy);
+        free(argv);
+        return -1;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (out) {
+            dup2(fds[1], 1);
+            close(fds[0]);
+            close(fds[1]);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    free(copy);
+    free(argv);
+    if (out) {
+        close(fds[1]);
+        char buf[4096];
+        ssize_t got;
+        while (pid > 0 && (got = read(fds[0], buf, sizeof buf)) > 0) msr_sb_putn(out, buf, got);
+        close(fds[0]);
+    }
+    if (pid < 0) return -1;
+    int status;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status) == 127 ? -1 : WEXITSTATUS(status);
+    return -1;
+#endif
+}
+
+MSR_FN int64_t msr_os_run_args(msr_txt joined) { return msr_run_argv(joined, NULL); }
+
+MSR_FN msr_txt msr_os_output_args(msr_txt joined) {
+    msr_native_failed = false;
+    msr_sb sb = msr_sb_new();
+    int64_t code = msr_run_argv(joined, &sb);
+    if (code == -1) {
+        msr_txt_release(msr_sb_finish(&sb));
+        int64_t n = 0;
+        while (n < joined.len && joined.ptr[n]) n++;
+        msr_native_fail("can't run '%.*s'", (int)n, joined.ptr);
+        return MSR_LIT("", 0);
+    }
     return msr_sb_finish(&sb);
 }
 

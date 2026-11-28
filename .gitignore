@@ -5,3 +5,6 @@ bench/out/
 bench/*.exe
 
 editors/vscode/*.vsix
+tools/fuzz/crashes/
+ubsan-build/
+dist/

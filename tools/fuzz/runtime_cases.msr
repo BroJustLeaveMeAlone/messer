@@ -1,0 +1,47 @@
+# Reads the cases fuzz_runtime.py wrote and prints what Messer makes of each,
+# one JSON line per case.
+import args
+import csv
+import fs
+import json
+import regex
+import sys
+import text
+
+fn main():
+    var p = args.Parser("runtime_cases")
+    p.positional("file", "the cases, one JSON value per line")
+    a = p.parse(sys.args()) except e:
+        print(e)
+        return
+    lines = fs.read_lines(a.get("file")) except e:
+        print(e)
+        return
+    for line in lines:
+        c = json.parse(line) except e:
+            print(json.quote("bad case: {e}"))
+            continue
+        kind = c.get("kind").txt_or("")
+        if kind == "regex":
+            pat = c.get("p").txt_or("")
+            s = c.get("s").txt_or("")
+            err = regex.check(pat)
+            if err:
+                print(json.to_text(["error"]))
+            else:
+                print(json.to_text(regex.find_all(pat, s)))
+        elif kind == "json":
+            v = json.parse(c.get("s").txt_or("")) except e:
+                print(json.quote("error"))
+                continue
+            print(json.quote(json.dump(v)))
+        elif kind == "csv":
+            rows = csv.parse(c.get("s").txt_or("")) except e:
+                print(json.quote("error"))
+                continue
+            print(json.to_text(len(rows)))
+        elif kind == "number":
+            s = c.get("s").txt_or("")
+            n = text.parse_int(s) except: -1
+            f = text.parse_float(s) except: -1.0
+            print(json.to_text([n, 0]) if f == f else json.to_text([n, 1]))

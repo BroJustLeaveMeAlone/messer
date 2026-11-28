@@ -1,0 +1,21 @@
+# os.run_args / os.output_args: each argument reaches the program as it is,
+# so text from users can't add commands; os.output goes through the shell.
+import os
+import text
+
+fn lines(s: txt) -> int:
+    return len(text.lines(s.trim()))
+
+fn main():
+    evil = "hello & echo INJECTED"
+    win = os.name() == "windows"
+    argv = ["cmd", "/c", "echo", evil] if win else ["echo", evil]
+    safe = os.output_args(argv) except: "failed"
+    shell = os.output("echo " + evil) except: ""
+    print(lines(safe), lines(shell))      # one line: one command ran; two: the & started a second one
+    print(os.run_args(["no_such_program_xyz"]), os.output_args(["no_such_program_xyz"]) except e: "{e}")
+    print(os.run_args(["cmd", "/c", "exit 3"]) if win else os.run_args(["sh", "-c", "exit 3"]))
+
+# expect: 1 2
+# expect: -1 can't run 'no_such_program_xyz'
+# expect: 3

@@ -20,8 +20,10 @@ extern "msr_os_rmdir" fn _rmdir(p: txt)
 extern "msr_os_rename" fn _rename(a: txt, b: txt)
 extern "msr_os_cwd" fn cwd() -> txt                      # the current folder
 extern "msr_os_chdir" fn _chdir(p: txt)
-extern "msr_os_run" fn run(command: txt) -> int          # run in the shell; its exit code
+extern "msr_os_run" fn run(command: txt) -> int          # run in the shell; its exit code (never with text from users: use run_args)
 extern "msr_os_output" fn _output(command: txt) -> txt
+extern "msr_os_run_args" fn _run_args(joined: txt) -> int
+extern "msr_os_output_args" fn _output_args(joined: txt) -> txt
 extern "msr_os_name" fn name() -> txt                    # "windows", "linux", "macos" or "unix"
 
 # a file or a folder there?
@@ -115,7 +117,29 @@ fn change_dir(p: txt) -> !:
     if not _ok():
         raise _error()
 
-# run in the shell and give back what it printed
+# run a program without a shell: argv[0] is the program (found on PATH, never
+# in the current folder), the rest its arguments, each passed exactly as it is,
+# so text from users can't add commands. Its exit code, -1 if it couldn't start.
+#   os.run_args(["git", "commit", "-m", message])
+fn run_args(argv: list[txt]) -> int:
+    return _run_args(_join0(argv))
+
+# the same, giving back what the program printed
+fn output_args(argv: list[txt]) -> txt!:
+    s = _output_args(_join0(argv))
+    if not _ok():
+        raise _error()
+    return s
+
+fn _join0(xs: list[txt]) -> txt:
+    var out = ""
+    for i, x in enumerate(xs):
+        if i > 0:
+            out += chr(0)
+        out += x
+    return out
+
+# run in the shell and give back what it printed (never with text from users: use output_args)
 fn output(command: txt) -> txt!:
     s = _output(command)
     if not _ok():
