@@ -1,0 +1,88 @@
+# http.serve_on: a server on a thread (4 worker threads), and the main
+# thread as its client: http.get / post, then raw requests for keep-alive,
+# HEAD, a handler that raises (500), a path with "..", a body that's too
+# big, a broken request line and chunked uploads.
+import http
+import net
+import text
+
+fn handle(req: http.Request) -> http.Response!:
+    match req.path:
+        "/hello":
+            return http.text("hi {req.query.get("name") ?? "you"}")
+        "/echo":
+            return http.json_response({"method": req.method, "body": req.body, "type": req.header("content-type") ?? ""})
+        "/form":
+            f = req.form()
+            return http.text("{f.get("a") ?? "-"} {f.get("b") ?? "-"}")
+        "/fail":
+            raise "the handler failed"
+        "/go":
+            return http.redirect("/hello?name=redirected")
+        "/files/a b.txt":
+            return http.html("<p>spaces decoded</p>")
+        _:
+            return http.not_found()
+
+fn serve(s: net.Listener, n: int) -> !:
+    try http.serve_on(s, handle, threads=4, requests=n, max_body=1000)
+
+fn raw(port: int, data: txt) -> txt!:
+    var c = try net.connect("127.0.0.1", port, timeout=5.0)
+    defer c.close()
+    try c.write(data)
+    return try c.read_all()
+
+fn first_line(s: txt) -> txt:
+    for line in text.lines(s):
+        return line
+    return ""
+
+fn main() -> !:
+    s = try net.listen(0, host="127.0.0.1")
+    port = s.port()
+    base = "http://127.0.0.1:{port}"
+    t = spawn serve(s, 16)
+
+    r = try http.get(base + "/hello?name=Ada")
+    print(r.status, r.body, r.header("content-type") ?? "")
+    print((try http.get(base + "/nothing")).status)
+    e = try http.post_json(base + "/echo", {"x": 1})
+    print(e.status, e.body)
+    f = try http.post_form(base + "/form", {"a": "1", "b": "two words"})
+    print(f.body)
+    print((try http.get(base + "/fail")).status)
+    g = try http.get(base + "/go")
+    print(g.body, g.url == base + "/hello?name=redirected")
+    print((try http.get(base + "/files/a%20b.txt")).body)
+
+    # two requests on one connection, then the server closes it
+    both = try raw(port, "GET /hello HTTP/1.1\r\nHost: x\r\n\r\nGET /hello?name=again HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    print(text.count(both, "HTTP/1.1 200 OK"), both.contains("hi you"), both.contains("hi again"))
+    h = try raw(port, "HEAD /hello HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    print(first_line(h), h.contains("Content-Length: 6"), h.ends_with("\r\n\r\n"))
+    print(first_line(try raw(port, "GET /../secret HTTP/1.1\r\nHost: x\r\n\r\n")))
+    print(first_line(try raw(port, "GET /a/%2e%2e/b HTTP/1.1\r\nHost: x\r\n\r\n")))
+    big = "x" * 2000
+    print(first_line(try raw(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2000\r\n\r\n" + big)))
+    print(first_line(try raw(port, "NOT A REQUEST\r\n\r\n")))
+    up = try raw(port, "POST /form HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\na=1\r\n0\r\n\r\n")
+    print(first_line(up), up.ends_with("1 -"))
+    try t.wait()
+    print("stopped")
+
+# expect: 200 hi Ada text/plain; charset=utf-8
+# expect: 404
+# expect: 200 {"method":"POST","body":"{\"x\":1}","type":"application/json"}
+# expect: 1 two words
+# expect: 500
+# expect: hi redirected true
+# expect: <p>spaces decoded</p>
+# expect: 2 true true
+# expect: HTTP/1.1 200 OK true true
+# expect: HTTP/1.1 400 Bad Request
+# expect: HTTP/1.1 400 Bad Request
+# expect: HTTP/1.1 413 Content Too Large
+# expect: HTTP/1.1 400 Bad Request
+# expect: HTTP/1.1 200 OK true
+# expect: stopped

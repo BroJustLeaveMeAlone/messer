@@ -1,5 +1,6 @@
 # A program with one of everything messer audit looks for.
 import fs
+import net
 import os
 import regex
 import sys
@@ -21,3 +22,7 @@ fn main():
         p = alloc[u8](4)
         free(p)
     print(password)
+    c = net.connect("example.com", 443, tls=true, verify=false) except e: return  # high: no certificate check
+    c.close()
+    s = net.listen(8080) except e: return            # info: a server
+    s.close()

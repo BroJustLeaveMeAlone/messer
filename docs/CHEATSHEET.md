@@ -1374,7 +1374,7 @@ print(url.encode({"q": "a b", "n": "1"}))               # q=a%20b&n=1
 
 ```msr
 import net
-var c = try net.connect("example.com", 80, timeout=10.0)
+var c = try net.connect("example.com", 80, timeout=10.0)      # tls=true and port 443: HTTPS
 defer c.close()
 try c.write("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
 page = try c.read_all()
@@ -1386,21 +1386,117 @@ line = try client.read_line()         # txt?: none once the other side closed
 
 | Name | Result |
 |---|---|
-| `connect(host, port, timeout=30.0)` | `Conn!` (a name or an address, IPv4 or IPv6) |
+| `connect(host, port, timeout=30.0, tls=false, verify=true, ca_file="")` | `Conn!` (a name or an address, IPv4 or IPv6). `tls=true` encrypts it: the certificate must be valid for host and signed by a root the system trusts, or by one in `ca_file` (PEM). `verify=false` skips the check (`messer audit` reports it) |
 | `c.read()` / `c.read_line()` / `c.read_exactly(n)` / `c.read_all()` | what has arrived (up to 64 KB; `""` once closed) / one line without `\r\n` (`txt?`) / exactly n bytes / everything until the other side closes. Each waits at most `c.timeout` seconds |
 | `c.write(data)` / `c.peer()` / `c.close()` | all of data / `"ip:port"` of the other side / close |
-| `listen(port, host="", backlog=128)` | `Listener!`: port 0 lets the system pick (`s.port()`); host `"127.0.0.1"` listens only to this computer |
-| `s.accept(timeout=0.0, read_timeout=30.0)` | `Conn!`: the next client (timeout 0: wait as long as it takes) |
+| `listen(port, host="", backlog=128, cert_file="", key_file="")` | `Listener!`: port 0 lets the system pick (`s.port()`); host `"127.0.0.1"` listens only to this computer. With a certificate and its key (PEM files) it's a TLS server |
+| `s.accept(timeout=0.0, read_timeout=30.0)` | `Conn!`: the next client (timeout 0: wait as long as it takes); a TLS server's handshake gets `read_timeout` |
 | `udp(port=0, host="")` | `Udp!`: `send_to(data, host, port)`, `receive(timeout=0.0)` → `Packet` (`data`, `host`, `port`), `port()`, `close()` |
 | `lookup(host)` | `list[txt]!`: its addresses |
 
 Data is `txt`, any bytes. Every failure is an error saying what happened:
 `couldn't find the host 'x'`, `connection refused by 127.0.0.1:9000 (is a
 server listening there?)`, `timed out after 10 seconds waiting to read`,
-`the connection is closed`. Close what you open (`defer c.close()`); the end
+`the connection is closed`, `the certificate for x.com isn't trusted: it has
+expired`. TLS is [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) 3.6 (TLS 1.2
+and 1.3), linked only into programs that use `net`; the trusted roots come from
+the Windows certificate store, the system's CA bundle on Linux, or
+`/etc/ssl/cert.pem` on macOS (`SSL_CERT_FILE` names another file). Close what you open (`defer c.close()`); the end
 of the program closes the rest. On Windows the first call loads the system's
-network library, so other programs never do. The plan for HTTP, HTTPS and
-WebSockets: [docs/NETWORKING.md](NETWORKING.md).
+network library, so other programs never do. The design:
+[docs/NETWORKING.md](NETWORKING.md).
+
+### `http` (requests, and a small server)
+
+```msr
+import http
+r = try http.get("https://api.github.com/repos/BroJustLeaveMeAlone/messer")
+print(r.status, r.header("content-type") ?? "")
+info = try r.json()                                  # a json.Json (or json.decode_text[T](r.body))
+p = try http.post_json("https://httpbin.org/post", {"name": "Messer"})
+q = try http.request("PUT", address, body=data, headers={"Authorization": "Bearer ..."}, timeout=10.0)
+
+fn handle(req: http.Request) -> http.Response!:
+    if req.path == "/hello":
+        return http.text("hi {req.query.get("name") ?? "you"}")
+    return http.not_found()
+
+try http.serve(8080, handle)                         # until the program is stopped
+```
+
+| Client | Result |
+|---|---|
+| `get(url, headers={}, timeout=30.0, verify=true, ca_file="")` / `head` / `delete` | `Response!` |
+| `post(url, body, content_type=...)` / `put` / `post_json(url, value)` / `post_form(url, fields)` | `Response!` |
+| `request(method, url, body="", headers={}, timeout=30.0, follow=true, verify=true, ca_file="", max_body=100 MB)` | `Response!`: any method |
+| `r.status` / `r.reason` / `r.headers` / `r.body` / `r.url` | 200, "OK", names in lower case (repeats joined by `, `), the body, where it ended up |
+| `r.ok()` / `r.header(name)` / `r.json()` | 200-299 / `txt?` (any case) / `json.Json!` |
+
+A 404 or a 500 is a response, not an error; errors are for not reaching the
+server (the host, the connection, a timeout, a certificate, an answer that
+isn't HTTP). Redirects are followed (up to 10; 303, and POST after 301/302,
+turn into GET; credentials aren't sent to another host). Bodies may come with
+`Content-Length`, chunked or until the connection closes; compressed bodies
+aren't asked for. Header names and values with a line break are refused, so
+data can't add headers.
+
+| Server | Result |
+|---|---|
+| `serve(port, handler, host="", threads=64, read_timeout=30.0, max_body=10 MB, cert_file="", key_file="", requests=0, log=false)` | serves until stopped (`requests > 0`: that many, for tests); with a certificate, HTTPS |
+| `serve_on(listener, handler, ...)` | the same on a `net.listen(...)` of yours (its port known first) |
+| `req.method` / `.path` / `.query` / `.raw_query` / `.headers` / `.body` / `.peer` | the request (`path` %-decoded) |
+| `req.header(name)` / `req.json()` / `req.form()` | `txt?` / `json.Json!` / `dict[txt, txt]` |
+| `text(body, status=200)` / `html(body)` / `json_response(value)` / `respond(status, body, content_type)` | a `Response` |
+| `not_found()` / `redirect(to, status=302)` | a `Response` |
+
+The handler runs on one of `threads` threads (each serves one connection at
+a time; connections are kept open between requests). A handler that raises
+answers 500 and the server goes on; a panic still stops the program. Before a
+handler sees a request: paths with a `..` segment, a backslash or a NUL get
+400, bodies over `max_body` get 413, headers over 64 KB get 431, and a client
+that sends nothing for `read_timeout` seconds is let go.
+
+### `websocket` (messages both ways, `ws://` and `wss://`)
+
+```msr
+import websocket
+var ws = try websocket.connect("wss://echo.websocket.org/")
+defer ws.close()
+try ws.send("hello")                       # text; send_binary(data) for bytes
+m = try ws.receive()                       # Message?: none once the other side closed
+if m:
+    print(m.data, m.is_binary)
+
+fn chat(socket: websocket.WebSocket, req: http.Request) -> !:
+    var ws = socket                        # receive and send change it: a var
+    while true:
+        m = try ws.receive()
+        if m == none:
+            return
+        try ws.send("you said: " + (m ?? websocket.Message("")).data)
+
+try websocket.serve(8080, chat)            # each client on a thread of its own
+```
+
+| Name | Result |
+|---|---|
+| `connect(url, headers={}, timeout=30.0, verify=true, ca_file="", max_message=16 MB)` | `WebSocket!` |
+| `ws.send(text)` / `ws.send_binary(data)` / `ws.ping(data="")` | `!` |
+| `ws.receive()` | `Message?!`: `data`, `is_binary`; none once closed. Pings are answered meanwhile |
+| `ws.set_timeout(seconds)` / `ws.close(code=1000, reason="")` | how long `receive` waits (0: no limit, the default) / say goodbye and close |
+| `serve(port, on_socket, host="", threads=64, handshake_timeout=30.0, max_message=16 MB, cert_file="", key_file="", connections=0)` | `on_socket(ws, req)` for each client (with the request that opened it); other requests get 426 |
+| `serve_on(listener, on_socket, ...)` / `accept_key(key)` | on a `net.listen(...)` of yours / the handshake's answer |
+
+Frames that break the protocol (unmasked from a client, masked from a server,
+reserved bits, a control frame over 125 bytes, a message over `max_message`)
+close the connection with the matching code and raise.
+
+### `base64`
+
+| Name | Result |
+|---|---|
+| `encode(data)` / `encode_url(data)` | `"aGVsbG8="` / the URL-safe alphabet (`-` `_`), no padding |
+| `decode(s)` | `txt!`: either alphabet, padding optional, line breaks and spaces ignored |
 
 ---
 
@@ -1790,7 +1886,8 @@ var while with`
 |---|---|
 | Struct-of-arrays lists in the native backend (the C backend has them) | phase 6 |
 | Native backend for ARM (Apple silicon, ARM Linux): it writes x86-64 code | later |
+| Connections that close themselves when the last reference goes away (today: `close()`, `defer`) | later |
+| A WebSocket upgrade inside `http.serve`'s handler (today: `websocket.serve`); compressed HTTP bodies | later |
 | The compiler written in Messer | phase 7 |
 | `match` that gives a value inside brackets (`print(match x: ...)`); write `v = match x:` first | later |
 | Lambdas changing the variables they capture (by design: they copy them) | not planned |
-| More libraries: HTTP and networking | next |

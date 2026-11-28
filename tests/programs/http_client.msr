@@ -1,0 +1,112 @@
+# http client against a hand-written server on loopback (a thread): bodies
+# with Content-Length, chunked and until-close; redirects (relative and
+# absolute, 303 turning POST into GET); 100 Continue; HEAD; headers;
+# errors for an answer that isn't HTTP and for header injection.
+import http
+import net
+import text
+import time
+
+fn answer(path: txt, method: txt, body: txt, port: int) -> txt:
+    match path:
+        "/plain":
+            return "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nX-Twice: a\r\nX-Twice: b\r\n\r\nhello"
+        "/chunked":
+            return "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nWiki\r\n6;ext=1\r\npedia \r\n9\r\nin chunks\r\n0\r\nX-Trailer: t\r\n\r\n"
+        "/close":
+            return "HTTP/1.0 200 OK\r\n\r\nuntil the end"
+        "/missing":
+            return "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\nnope"
+        "/moved":
+            return "HTTP/1.1 301 Moved Permanently\r\nLocation: /plain\r\nContent-Length: 0\r\n\r\n"
+        "/away":
+            return "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/dir/start\r\nContent-Length: 0\r\n\r\n"
+        "/dir/start":
+            return "HTTP/1.1 307 Temporary Redirect\r\nLocation: next\r\nContent-Length: 0\r\n\r\n"
+        "/dir/next":
+            return "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\narrived!"
+        "/form":
+            return "HTTP/1.1 303 See Other\r\nLocation: /echo\r\nContent-Length: 0\r\n\r\n"
+        "/echo":
+            reply = "{method}:{body}"
+            return "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: {len(reply)}\r\n\r\n{reply}"
+        "/loop":
+            return "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\n\r\n"
+        "/junk":
+            return "SSH-2.0-OpenSSH_9.0\r\n"
+        _:
+            return "HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n"
+
+fn serve(port: int, n: int) -> int!:
+    var s = try net.listen(port, host="127.0.0.1")
+    defer s.close()
+    var served = 0
+    while served < n:
+        var c = try s.accept(timeout=10.0)
+        head = (try c.read_line()) ?? ""
+        var length = 0
+        while true:
+            line = (try c.read_line()) ?? ""
+            if line == "":
+                break
+            if line.lower().starts_with("content-length:"):
+                length = try text.parse_int(line[15..].trim())
+        body = try c.read_exactly(length)
+        parts = text.split(head, " ")
+        try c.write(answer(parts[1], parts[0], body, port))
+        c.close()
+        served += 1
+    return served
+
+fn main() -> !:
+    var probe = try net.listen(0, host="127.0.0.1")
+    port = probe.port()
+    probe.close()
+    base = "http://127.0.0.1:{port}"
+    t = spawn serve(port, 28)
+    time.sleep(0.2)
+
+    r = try http.get(base + "/plain")
+    print(r.status, r.reason, r.ok(), r.body, r.headers["content-type"], r.header("X-TWICE") ?? "-")
+    c = try http.get(base + "/chunked")
+    print(c.body)
+    e = try http.get(base + "/close")
+    print(e.body)
+    m = try http.get(base + "/missing")
+    print(m.status, m.ok(), m.body)
+    v = try http.get(base + "/moved")
+    print(v.status, v.body, v.url == base + "/plain")
+    w = try http.get(base + "/away")
+    print(w.body, w.url == base + "/dir/next")
+    f = try http.post_form(base + "/form", {"a": "1"})
+    print(f.body)
+    p = try http.post(base + "/echo", "raw data", content_type="text/plain")
+    print(p.body)
+    j = try http.post_json(base + "/echo", {"x": 1})
+    print(j.body)
+    h = try http.head(base + "/plain")
+    print(h.status, len(h.body))
+    n = try http.get(base + "/moved", headers={"Accept": "text/plain"})
+    print(n.body)
+    http.get(base + "/loop") except err: print(txt(err).replace(base, "BASE"))
+    http.get(base + "/junk") except err: print(txt(err).replace(base, "BASE"))
+    http.get(base + "/plain", headers={"X-Evil": "a\r\nInjected: 1"}) except err: print(err)
+    http.get("ftp://example.com/") except err: print(err)
+    print("served", try t.wait())
+
+# expect: 200 OK true hello text/plain a, b
+# expect: Wikipedia in chunks
+# expect: until the end
+# expect: 404 false nope
+# expect: 200 hello true
+# expect: arrived! true
+# expect: GET:
+# expect: POST:raw data
+# expect: POST:{"x":1}
+# expect: 200 0
+# expect: hello
+# expect: too many redirects (more than 10) starting at BASE/loop
+# expect: BASE/junk didn't answer with HTTP (it said 'SSH-2.0-OpenSSH_9.0')
+# expect: the value of header 'X-Evil' contains a line break
+# expect: http can't fetch 'ftp://' addresses (only http:// and https://)
+# expect: served 28

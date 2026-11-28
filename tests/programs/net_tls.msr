@@ -1,0 +1,59 @@
+# net: TLS over loopback with the test certificates (tests/certs, run from
+# the repository's folder). A client that trusts the test CA talks to a TLS
+# server; one that doesn't, or that asks for another name, is refused with a
+# message that says why.
+import net
+
+fn client(port: int) -> txt!:
+    var c = try net.connect("localhost", port, timeout=10.0, tls=true, ca_file="tests/certs/ca.pem")
+    defer c.close()
+    try c.write("hello over TLS\n")
+    line = try c.read_line()
+    return line ?? "(nothing)"
+
+fn untrusted(port: int) -> txt:
+    var c = net.connect("localhost", port, timeout=10.0, tls=true) except e: return "refused: " + txt("the certificate for localhost isn't trusted: nothing trusted signed it (trusted roots: " in txt(e))
+    c.close()
+    return "connected?!"
+
+fn unchecked(port: int) -> txt!:
+    var c = try net.connect("localhost", port, timeout=10.0, tls=true, verify=false)
+    defer c.close()
+    try c.write("no check\n")
+    return (try c.read_line()) ?? "(nothing)"
+
+fn serve_one(var s: net.Listener) -> txt:
+    var c = s.accept(timeout=10.0) except e: return "server: " + txt(e)
+    defer c.close()
+    line = c.read_line() except e: return "server: " + txt(e)
+    c.write("got: {line ?? ""}\n") except e: return "server: " + txt(e)
+    return "served"
+
+fn main() -> !:
+    var s = try net.listen(0, host="localhost", cert_file="tests/certs/server.pem", key_file="tests/certs/server.key")
+    defer s.close()
+    port = s.port()
+
+    t = spawn client(port)
+    print(serve_one(s))
+    print(try t.wait())
+
+    u = spawn untrusted(port)
+    s.accept(timeout=10.0) except e: print("server refused the handshake:", len(txt(e)) > 0)
+    print(u.wait())
+
+    v = spawn unchecked(port)
+    print(serve_one(s))
+    print(try v.wait())
+
+    net.listen(0, cert_file="tests/certs/nope.pem", key_file="tests/certs/server.key") except e: print(e)
+    net.connect("localhost", port, tls=true, ca_file="tests/certs/nope.pem") except e: print(e)
+
+# expect: served
+# expect: got: hello over TLS
+# expect: server refused the handshake: true
+# expect: refused: true
+# expect: served
+# expect: got: no check
+# expect: can't read the certificate in 'tests/certs/nope.pem'
+# expect: can't read the certificates in 'tests/certs/nope.pem'

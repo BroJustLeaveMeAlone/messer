@@ -1,8 +1,7 @@
 # Networking in Messer: the design
 
-The plan for `url`, `net`, `http` and `websocket`, and why it's shaped this
-way. The modules are built in the order below; each step ships with its tests
-and docs.
+How `url`, `net`, `http` and `websocket` are built, and why. All five steps
+below are done; each shipped with its tests and docs.
 
 ## Shape
 
@@ -20,8 +19,12 @@ url.msr ◄──────┘        └───► mbedTLS (only in program
   becomes an error, never memory corruption, and both backends get the code
   for free (the native backend through one `msrn_lib_` wrapper per C function).
 - **Binary data is `txt`**, which already holds any bytes (as `fs.read` does).
-- **Servers run one thread per connection** (`spawn`), with plain blocking
-  code and timeouts. No event loop or async/await in the language.
+- **Servers run a pool of threads** (`spawn`, 64 by default), each accepting
+  and serving one connection at a time with plain blocking code and
+  timeouts. A thread per connection was the first plan, but a task is waited
+  for when its variable goes away, so an accept loop would wait for each
+  connection before the next; a pool also caps how many run at once. No
+  event loop or async/await in the language.
 
 Rejected: everything in C (thousands of lines parsing untrusted input in an
 unsafe language); calling `curl` (no server or WebSockets, depends on what's
@@ -63,8 +66,12 @@ be shipped on Windows).
 
 **`websocket`:** `websocket.connect(url) -> WebSocket!` (`ws://` and
 `wss://`); `send(text)`, `send_binary(data)`, `receive() -> Message!`
-(`text`, `is_binary`), `close()`. Pings are answered automatically. Server
-side: `websocket.accept(req, on_socket)` in an HTTP handler.
+(`data`, `is_binary`), `close()`. Pings are answered automatically. Server
+side: `websocket.serve(port, on_socket)`, where `on_socket(ws, req)` runs for each
+client on a thread of its own (an `http` handler doesn't get the connection, so
+upgrading from `http.serve` waits for a way to hand it over).
+
+Also `base64` (both alphabets), which the WebSocket handshake needs.
 
 ## Errors and limits
 
@@ -79,7 +86,8 @@ side: `websocket.accept(req, on_socket)` in an HTTP handler.
   CA bundle files on Linux, `/etc/ssl/cert.pem` on macOS. `SSL_CERT_FILE`
   overrides them, and `ca_file=` names a file for one connection.
 - HTTP server limits: headers up to 64 KB, bodies up to 10 MB (changeable), a
-  timeout for slow clients, at most 1,000 connections at once. Paths with
+  timeout for slow clients, as many connections at once as it has threads
+  (64 by default). Paths with
   `..` are refused before a handler sees them.
 - `messer audit` lists where a program listens on the network.
 

@@ -1,10 +1,12 @@
-tests/audit/sample.msr:7:7: medium [secret]: 'API_TOKEN' holds text written into the source; read secrets from the environment (sys.env) or a file kept out of version control
-tests/audit/sample.msr:8:13: medium [secret]: this text looks like an AWS access key; secrets in source code end up in version control and in the program
-tests/audit/sample.msr:10:17: medium [extern]: extern function 'c_abs' calls C (abs): its memory safety is up to the C code
-tests/audit/sample.msr:14:11: high [shell]: a shell command built from data: text with ; & | ` $( in it runs more commands. Pass the program and its arguments separately with os.run_args([...]) / os.output_args([...])
-tests/audit/sample.msr:15:11: info [shell]: runs a fixed shell command
-tests/audit/sample.msr:17:13: info [path]: a file changed at a path built from data: make sure it can't point outside where it should ("..", absolute paths)
-tests/audit/sample.msr:18:21: info [regex]: a pattern built from data: an invalid one stops the program; check it first with regex.check (searches are never slow)
-tests/audit/sample.msr:19:5: medium [secret]: 'password' holds text written into the source; read secrets from the environment (sys.env) or a file kept out of version control
-tests/audit/sample.msr:20:5: medium [unsafe]: an unsafe: block: raw memory with no bounds or overflow checks; a mistake here can corrupt memory like in C
-audit: 1 high, 5 medium, 3 info
+tests/audit/sample.msr:8:7: medium [secret]: 'API_TOKEN' holds text written into the source; read secrets from the environment (sys.env) or a file kept out of version control
+tests/audit/sample.msr:9:13: medium [secret]: this text looks like an AWS access key; secrets in source code end up in version control and in the program
+tests/audit/sample.msr:11:17: medium [extern]: extern function 'c_abs' calls C (abs): its memory safety is up to the C code
+tests/audit/sample.msr:15:11: high [shell]: a shell command built from data: text with ; & | ` $( in it runs more commands. Pass the program and its arguments separately with os.run_args([...]) / os.output_args([...])
+tests/audit/sample.msr:16:11: info [shell]: runs a fixed shell command
+tests/audit/sample.msr:18:13: info [path]: a file changed at a path built from data: make sure it can't point outside where it should ("..", absolute paths)
+tests/audit/sample.msr:19:21: info [regex]: a pattern built from data: an invalid one stops the program; check it first with regex.check (searches are never slow)
+tests/audit/sample.msr:20:5: medium [secret]: 'password' holds text written into the source; read secrets from the environment (sys.env) or a file kept out of version control
+tests/audit/sample.msr:21:5: medium [unsafe]: an unsafe: block: raw memory with no bounds or overflow checks; a mistake here can corrupt memory like in C
+tests/audit/sample.msr:25:20: high [tls]: verify=false: the server's certificate isn't checked, so anyone between the two computers can read and change everything. Trust a specific certificate with ca_file= instead
+tests/audit/sample.msr:27:19: info [listen]: listens on the network: anyone who can reach this port can connect (host="127.0.0.1" keeps it to this computer)
+audit: 2 high, 5 medium, 4 info

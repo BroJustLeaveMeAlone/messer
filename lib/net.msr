@@ -11,9 +11,9 @@
 
 extern "msr_native_ok" fn _ok() -> bool
 extern "msr_native_error" fn _error() -> txt
-extern "msr_net_connect" fn _connect(host: txt, port: int, timeout: float) -> int
-extern "msr_net_listen" fn _listen(host: txt, port: int, backlog: int) -> int
-extern "msr_net_accept" fn _accept(h: int, timeout: float) -> int
+extern "msr_net_connect" fn _connect(host: txt, port: int, timeout: float, tls: bool, verify: bool, ca_file: txt) -> int
+extern "msr_net_listen" fn _listen(host: txt, port: int, backlog: int, cert_file: txt, key_file: txt) -> int
+extern "msr_net_accept" fn _accept(h: int, timeout: float, handshake_timeout: float) -> int
 extern "msr_net_read" fn _read(h: int, max: int, timeout: float) -> txt
 extern "msr_net_write" fn _write(h: int, data: txt, timeout: float)
 extern "msr_net_close" fn _close(h: int)
@@ -119,7 +119,7 @@ struct Listener:
 
     # waits for the next client (timeout 0: as long as it takes)
     fn accept(timeout: float = 0.0, read_timeout: float = 30.0) -> Conn!:
-        h = _accept(_h, timeout)
+        h = _accept(_h, timeout, read_timeout)
         if not _ok():
             raise _error()
         return Conn(h, read_timeout)
@@ -159,17 +159,22 @@ struct Udp:
     fn close():
         _close(_h)
 
-# a TCP connection to host:port (a name or an address, IPv4 or IPv6)
-fn connect(host: txt, port: int, timeout: float = 30.0) -> Conn!:
-    h = _connect(host, port, timeout)
+# a TCP connection to host:port (a name or an address, IPv4 or IPv6).
+# tls=true encrypts it (HTTPS, wss://): the server's certificate must be
+# valid for host and signed by a root this system trusts (or one in
+# ca_file, a PEM file); verify=false skips that check, which lets anyone in
+# between read and change everything (messer audit reports it).
+fn connect(host: txt, port: int, timeout: float = 30.0, tls: bool = false, verify: bool = true, ca_file: txt = "") -> Conn!:
+    h = _connect(host, port, timeout, tls, verify, ca_file)
     if not _ok():
         raise _error()
     return Conn(h, timeout)
 
 # a TCP server on port (0: any free port, see .port()); host "" listens on
-# every address, "127.0.0.1" only to this computer
-fn listen(port: int, host: txt = "", backlog: int = 128) -> Listener!:
-    h = _listen(host, port, backlog)
+# every address, "127.0.0.1" only to this computer. With cert_file and
+# key_file (PEM files) it's a TLS server: accept() does each handshake.
+fn listen(port: int, host: txt = "", backlog: int = 128, cert_file: txt = "", key_file: txt = "") -> Listener!:
+    h = _listen(host, port, backlog, cert_file, key_file)
     if not _ok():
         raise _error()
     return Listener(h)

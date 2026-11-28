@@ -1567,9 +1567,13 @@ MSRN double msrn_lib_time_now(void) { return msr_time_now(); }
 MSRN void msrn_lib_time_sleep(double seconds) { msr_time_sleep(seconds); }
 TXT_OUT(txt_of_byte, (T *out, int64_t b)) { put_t(out, msr_txt_of_byte(b)); }
 /* net (sockets are handles: plain ints) */
-MSRN int64_t msrn_lib_net_connect(const T *host, int64_t port, double timeout) { return msr_net_connect(*host, port, timeout); }
-MSRN int64_t msrn_lib_net_listen(const T *host, int64_t port, int64_t backlog) { return msr_net_listen(*host, port, backlog); }
-MSRN int64_t msrn_lib_net_accept(int64_t h, double timeout) { return msr_net_accept(h, timeout); }
+MSRN int64_t msrn_lib_net_connect(const T *host, int64_t port, double timeout, bool tls, bool verify, const T *ca_file) {
+    return msr_net_connect(*host, port, timeout, tls, verify, *ca_file);
+}
+MSRN int64_t msrn_lib_net_listen(const T *host, int64_t port, int64_t backlog, const T *cert, const T *key) {
+    return msr_net_listen(*host, port, backlog, *cert, *key);
+}
+MSRN int64_t msrn_lib_net_accept(int64_t h, double timeout, double handshake_timeout) { return msr_net_accept(h, timeout, handshake_timeout); }
 TXT_OUT(net_read, (T *out, int64_t h, int64_t max, double timeout)) { put_t(out, msr_net_read(h, max, timeout)); }
 MSRN void msrn_lib_net_write(int64_t h, const T *data, double timeout) { msr_net_write(h, *data, timeout); }
 MSRN void msrn_lib_net_close(int64_t h) { msr_net_close(h); }
@@ -1581,6 +1585,9 @@ MSRN void msrn_lib_net_send_to(int64_t h, const T *data, const T *host, int64_t 
 TXT_OUT(net_recv_from, (T *out, int64_t h, int64_t max, double timeout)) { put_t(out, msr_net_recv_from(h, max, timeout)); }
 TXT_OUT(net_from_host, (T *out)) { put_t(out, msr_net_from_host()); }
 MSRN int64_t msrn_lib_net_from_port(void) { return msr_net_from_port(); }
+TXT_OUT(net_random, (T *out, int64_t n)) { put_t(out, msr_net_random(n)); }
+TXT_OUT(net_mask, (T *out, const T *data, const T *key)) { put_t(out, msr_net_mask(*data, *key)); }
+TXT_OUT(net_sha1, (T *out, const T *data)) { put_t(out, msr_net_sha1(*data)); }
 
 /* ---- threads (programs that spawn: built with MSR_THREADS) ----
    A task block: the runtime's task header, the result's kind, whether the

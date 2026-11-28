@@ -5,6 +5,35 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Networking, steps 3 to 5: `http` and `websocket`, both written in Messer.
+  `http` client: `get` / `head` / `delete` / `post` / `put` / `post_json` /
+  `post_form` / `request`, HTTPS, redirects (POST after 301/302/303 becomes GET,
+  credentials stay with their host), `Content-Length`, chunked and
+  until-close bodies, `100 Continue`, header injection refused, `r.json()`.
+  `http` server: `serve` / `serve_on` on a pool of threads with keep-alive,
+  `Request` (path %-decoded, query, headers, body, `json()`, `form()`) and
+  helpers (`text`, `html`, `json_response`, `redirect`, `not_found`); a
+  handler that raises answers 500; `..` paths, oversized bodies and headers,
+  bad request lines and silent clients are turned away first. `websocket`:
+  `connect` (ws:// and wss://), `send`, `send_binary`, `ping`, `receive`
+  (fragments joined, pings answered, protocol errors closed with the right
+  code), `close`, and `serve` / `serve_on`. Also `base64` (both alphabets).
+  Tested against loopback servers on both backends, and against GitHub's API
+  and a public WebSocket echo server.
+- Fixed: a generic function returning `T!` was refused ("only for return
+  types"), and a keyword argument inside a generic function's body crashed the
+  compiler (the argument list was grown in arena memory).
+- Networking, step 2 of 5: TLS. `net.connect(..., tls=true)` encrypts a
+  connection with Mbed TLS 3.6.8 (vendored in `runtime/vendor/mbedtls`, TLS 1.2
+  and 1.3), checking the certificate and the host name against the system's
+  trusted roots (the Windows certificate store, the Linux CA bundle, macOS's
+  `/etc/ssl/cert.pem`; `SSL_CERT_FILE`, or `ca_file=` per connection).
+  `net.listen(..., cert_file=, key_file=)` is a TLS server. Errors say why a
+  certificate isn't trusted (expired, another name, unknown signer). mbedTLS is
+  built once (`build/libmesser_mbedtls.a` and the glue `messer_tls.o`, in the
+  downloads) and linked only into programs that use the network.
+  `messer audit` reports `verify=false` (high) and servers (info). Tests use
+  certificates in `tests/certs`, whose CA key was destroyed.
 - Networking, step 1 of 5 ([docs/NETWORKING.md](docs/NETWORKING.md)): `url`
   (parse, quote, query strings; refuses spaces and control characters, so a URL
   can't carry extra HTTP headers) and `net` (TCP clients and servers, UDP, name

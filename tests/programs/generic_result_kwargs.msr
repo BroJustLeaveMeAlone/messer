@@ -1,0 +1,28 @@
+# A generic function (an untyped parameter) may return T!, and inside its
+# body a call may use keyword arguments and defaults: each instance gets its
+# own argument list to put in order.
+struct Box:
+    n: int
+    label: txt = "box"
+
+fn make(x: int, label: txt = "made", scale: int = 1) -> Box!:
+    if x < 0:
+        raise "negative: {x}"
+    return Box(x * scale, label)
+
+fn wrap(value) -> Box!:
+    return try make(len(txt(value)), scale=10)
+
+fn named(value, prefix: txt) -> Box!:
+    return try make(len(txt(value)), label=prefix + "!")
+
+fn main() -> !:
+    a = try wrap(12345)
+    b = try wrap("ab")
+    c = try named([1, 2, 3], "list")
+    d = try named(3.5, "float")
+    print(a.n, a.label, b.n, c.n, c.label, d.n, d.label)
+    make(-1) except e: print(e)
+
+# expect: 50 made 20 9 list! 3 float!
+# expect: negative: -1

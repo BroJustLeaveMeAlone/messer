@@ -3844,7 +3844,27 @@ typedef struct {
     msr_sock s;
     int32_t gen;
     int32_t kind;
+    void *tls; /* a TLS connection, or a TLS server's settings (runtime/messer_tls.c) */
 } msr_net_slot;
+
+/* TLS: runtime/messer_tls.c (mbedTLS), linked into programs that use the
+   network, fills this in as it loads; without it tls=true is an error. The
+   same struct is in messer_tls.c. */
+typedef struct msr_tls_api {
+    void *(*client)(intptr_t sock, const char *host, const char *ca_file, int verify, int64_t timeout_ms, char *err, size_t errn);
+    void *(*server_conf)(const char *cert_file, const char *key_file, char *err, size_t errn);
+    void *(*server)(void *conf, intptr_t sock, int64_t timeout_ms, char *err, size_t errn);
+    int (*read)(void *c, char *buf, int n, int64_t timeout_ms, char *err, size_t errn);
+    int (*write)(void *c, const char *buf, int n, int64_t timeout_ms, char *err, size_t errn);
+    void (*close)(void *c);
+    void (*free_conf)(void *conf);
+} msr_tls_api;
+msr_tls_api *msr_tls_hook;
+static bool msr_tls_ready(void) {
+    if (msr_tls_hook) return true;
+    msr_native_fail("TLS isn't available: this program was linked without Messer's TLS library");
+    return false;
+}
 static msr_net_slot *msr_net_tab;
 static int64_t msr_net_cap;
 #ifdef MSR_THREADS
@@ -3861,7 +3881,7 @@ static msr_lock_t msr_net_mu = PTHREAD_MUTEX_INITIALIZER;
 #endif
 
 /* a new handle for socket s */
-static int64_t msr_net_add(msr_sock s, int kind) {
+static int64_t msr_net_add(msr_sock s, int kind, void *tls) {
     MSR_NET_LOCK();
     int64_t i = 0;
     while (i < msr_net_cap && msr_net_tab[i].kind != MSR_NK_FREE) i++;
@@ -3869,7 +3889,7 @@ static int64_t msr_net_add(msr_sock s, int kind) {
         int64_t cap = msr_net_cap ? msr_net_cap * 2 : 16;
         msr_net_slot *t = realloc(msr_net_tab, sizeof *t * (size_t)cap);
         if (!t) msr_panic("out of memory", 0);
-        for (int64_t k = msr_net_cap; k < cap; k++) t[k] = (msr_net_slot){MSR_NO_SOCK, 0, MSR_NK_FREE};
+        for (int64_t k = msr_net_cap; k < cap; k++) t[k] = (msr_net_slot){MSR_NO_SOCK, 0, MSR_NK_FREE, NULL};
         msr_net_tab = t;
         msr_net_cap = cap;
     }
@@ -3881,18 +3901,22 @@ static int64_t msr_net_add(msr_sock s, int kind) {
     }
     msr_net_tab[i].s = s;
     msr_net_tab[i].kind = kind;
+    msr_net_tab[i].tls = tls;
     msr_net_tab[i].gen = (msr_net_tab[i].gen + 1) & 0x7fffff;
     int64_t h = ((int64_t)msr_net_tab[i].gen << 24) | (i + 1);
     MSR_NET_UNLOCK();
     return h;
 }
-/* the socket behind handle h, or MSR_NO_SOCK after failing with "what is closed" */
-static msr_sock msr_net_get(int64_t h, int kind, const char *what) {
+/* the socket behind handle h (and its TLS state in *tls), or MSR_NO_SOCK
+   after failing with "what is closed" */
+static msr_sock msr_net_get(int64_t h, int kind, const char *what, void **tls) {
     int64_t i = (h & 0xffffff) - 1;
     msr_sock s = MSR_NO_SOCK;
     MSR_NET_LOCK();
-    if (i >= 0 && i < msr_net_cap && msr_net_tab[i].gen == (int32_t)(h >> 24) && msr_net_tab[i].kind == kind)
+    if (i >= 0 && i < msr_net_cap && msr_net_tab[i].gen == (int32_t)(h >> 24) && msr_net_tab[i].kind == kind) {
         s = msr_net_tab[i].s;
+        if (tls) *tls = msr_net_tab[i].tls;
+    }
     MSR_NET_UNLOCK();
     if (s == MSR_NO_SOCK) msr_native_fail("the %s is closed", what);
     return s;
@@ -3950,8 +3974,11 @@ static void msr_net_addr_text(const void *sa, int len, char *out, size_t n, char
     if (port_out) *port_out = atoll(serv);
 }
 
-MSR_FN int64_t msr_net_connect(msr_txt host, int64_t port, double timeout) {
+/* tls: a TLS connection to host, its certificate checked (verify) against
+   the system's roots or the certificates in ca_file */
+MSR_FN int64_t msr_net_connect(msr_txt host, int64_t port, double timeout, bool tls, bool verify, msr_txt ca_file) {
     msr_native_failed = false;
+    if (tls && !msr_tls_ready()) return 0;
     struct msr_addrinfo *res = msr_net_resolve(host, port, MSR_SOCK_STREAM, false);
     if (!res) return 0;
     char *hn = msr_cstr(host), tb[64];
@@ -3997,7 +4024,17 @@ MSR_FN int64_t msr_net_connect(msr_txt host, int64_t port, double timeout) {
     }
     MSR_NET_CALL(freeaddrinfo)(res);
     int64_t h = 0;
-    if (s != MSR_NO_SOCK) h = msr_net_add(s, MSR_NK_TCP);
+    if (s != MSR_NO_SOCK && tls) {
+        char *ca = msr_cstr(ca_file), terr[700];
+        void *c = msr_tls_hook->client((intptr_t)s, hn, ca, verify, ms, terr, sizeof terr);
+        msr_free(ca);
+        if (c) {
+            h = msr_net_add(s, MSR_NK_TCP, c);
+        } else {
+            msr_net_close_sock(s);
+            msr_native_fail("%s", terr);
+        }
+    } else if (s != MSR_NO_SOCK) h = msr_net_add(s, MSR_NK_TCP, NULL);
     else if (timed_out && err == 0) msr_native_fail("timed out after %s connecting to %s:%" PRId64, msr_net_secs(timeout, tb, sizeof tb), hn, port);
     else if (err == MSR_E_REFUSED) msr_native_fail("connection refused by %s:%" PRId64 " (is a server listening there?)", hn, port);
     else msr_native_fail("couldn't connect to %s:%" PRId64 ": %s", hn, port, msr_net_strerror(err));
@@ -4005,8 +4042,21 @@ MSR_FN int64_t msr_net_connect(msr_txt host, int64_t port, double timeout) {
     return h;
 }
 
-MSR_FN int64_t msr_net_listen(msr_txt host, int64_t port, int64_t backlog) {
+/* cert_file and key_file (PEM): a TLS server */
+MSR_FN int64_t msr_net_listen(msr_txt host, int64_t port, int64_t backlog, msr_txt cert_file, msr_txt key_file) {
     msr_native_failed = false;
+    void *conf = NULL;
+    if (cert_file.len) {
+        if (!msr_tls_ready()) return 0;
+        char *cf = msr_cstr(cert_file), *kf = msr_cstr(key_file), terr[700];
+        conf = msr_tls_hook->server_conf(cf, kf, terr, sizeof terr);
+        msr_free(cf);
+        msr_free(kf);
+        if (!conf) {
+            msr_native_fail("%s", terr);
+            return 0;
+        }
+    }
     struct msr_addrinfo *res = msr_net_resolve(host, port, MSR_SOCK_STREAM, true);
     if (!res) return 0;
     int err = 0;
@@ -4033,14 +4083,17 @@ MSR_FN int64_t msr_net_listen(msr_txt host, int64_t port, int64_t backlog) {
     if (s == MSR_NO_SOCK) {
         if (err == MSR_E_ADDRINUSE) msr_native_fail("port %" PRId64 " is already in use", port);
         else msr_native_fail("can't listen on port %" PRId64 ": %s", port, msr_net_strerror(err));
+        if (conf) msr_tls_hook->free_conf(conf);
         return 0;
     }
-    return msr_net_add(s, MSR_NK_LISTEN);
+    return msr_net_add(s, MSR_NK_LISTEN, conf);
 }
 
-MSR_FN int64_t msr_net_accept(int64_t h, double timeout) {
+/* the next client; on a TLS server, its handshake gets handshake_timeout */
+MSR_FN int64_t msr_net_accept(int64_t h, double timeout, double handshake_timeout) {
     msr_native_failed = false;
-    msr_sock l = msr_net_get(h, MSR_NK_LISTEN, "server");
+    void *conf = NULL;
+    msr_sock l = msr_net_get(h, MSR_NK_LISTEN, "server", &conf);
     if (l == MSR_NO_SOCK) return 0;
     char tb[64];
     int w = msr_net_wait(l, false, msr_net_ms(timeout));
@@ -4048,6 +4101,9 @@ MSR_FN int64_t msr_net_accept(int64_t h, double timeout) {
         msr_native_fail("timed out after %s waiting for a connection", msr_net_secs(timeout, tb, sizeof tb));
         return 0;
     }
+    /* closed by another thread meanwhile? Its socket number may belong to a
+       new socket by now: look the handle up again */
+    if (msr_net_get(h, MSR_NK_LISTEN, "server", &conf) == MSR_NO_SOCK) return 0;
     msr_sock s = w < 0 ? MSR_NO_SOCK : MSR_NET_CALL(accept)(l, NULL, NULL);
     if (s == MSR_NO_SOCK) {
         msr_native_fail("couldn't accept a connection: %s", msr_net_strerror(msr_net_errno()));
@@ -4059,17 +4115,38 @@ MSR_FN int64_t msr_net_accept(int64_t h, double timeout) {
 #ifdef SO_NOSIGPIPE
     setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
-    return msr_net_add(s, MSR_NK_TCP);
+    if (conf) {
+        char terr[700];
+        void *c = msr_tls_hook->server(conf, (intptr_t)s, msr_net_ms(handshake_timeout), terr, sizeof terr);
+        if (!c) {
+            msr_net_close_sock(s);
+            msr_native_fail("%s", terr);
+            return 0;
+        }
+        return msr_net_add(s, MSR_NK_TCP, c);
+    }
+    return msr_net_add(s, MSR_NK_TCP, NULL);
 }
 
 /* up to max bytes, waiting for the first; "" when the other side closed */
 MSR_FN msr_txt msr_net_read(int64_t h, int64_t max, double timeout) {
     msr_native_failed = false;
-    msr_sock s = msr_net_get(h, MSR_NK_TCP, "connection");
+    void *tls = NULL;
+    msr_sock s = msr_net_get(h, MSR_NK_TCP, "connection", &tls);
     if (s == MSR_NO_SOCK) return MSR_LIT("", 0);
     if (max <= 0) max = 65536;
     if (max > (1 << 24)) max = 1 << 24;
     char tb[64];
+    if (tls) { /* mbedTLS may hold decrypted bytes already: no wait on the socket first */
+        char *buf = msr_alloc((size_t)max), terr[300];
+        int n = msr_tls_hook->read(tls, buf, (int)max, msr_net_ms(timeout), terr, sizeof terr);
+        msr_txt r = MSR_LIT("", 0);
+        if (n >= 0) r = msr_txt_from(buf, n);
+        else if (!strcmp(terr, "timed out")) msr_native_fail("timed out after %s waiting to read", msr_net_secs(timeout, tb, sizeof tb));
+        else msr_native_fail("%s", terr);
+        msr_free(buf);
+        return r;
+    }
     int w = msr_net_wait(s, false, msr_net_ms(timeout));
     if (w == 0) {
         msr_native_fail("timed out after %s waiting to read", msr_net_secs(timeout, tb, sizeof tb));
@@ -4087,10 +4164,25 @@ MSR_FN msr_txt msr_net_read(int64_t h, int64_t max, double timeout) {
 /* all of data, waiting while the other side catches up */
 MSR_FN void msr_net_write(int64_t h, msr_txt data, double timeout) {
     msr_native_failed = false;
-    msr_sock s = msr_net_get(h, MSR_NK_TCP, "connection");
+    void *tls = NULL;
+    msr_sock s = msr_net_get(h, MSR_NK_TCP, "connection", &tls);
     if (s == MSR_NO_SOCK) return;
     int64_t ms = msr_net_ms(timeout), done = 0;
     char tb[64];
+    if (tls) {
+        char terr[300];
+        for (int64_t at = 0; at < data.len;) {
+            int64_t left = data.len - at;
+            int n = msr_tls_hook->write(tls, data.ptr + at, (int)(left > (1 << 30) ? (1 << 30) : left), ms, terr, sizeof terr);
+            if (n < 0) {
+                if (!strcmp(terr, "timed out")) msr_native_fail("timed out after %s waiting to write", msr_net_secs(timeout, tb, sizeof tb));
+                else msr_native_fail("%s", terr);
+                return;
+            }
+            at += n;
+        }
+        return;
+    }
     while (done < data.len) {
         int w = msr_net_wait(s, true, ms);
         if (w == 0) {
@@ -4114,13 +4206,23 @@ MSR_FN void msr_net_write(int64_t h, msr_txt data, double timeout) {
 MSR_FN void msr_net_close(int64_t h) {
     int64_t i = (h & 0xffffff) - 1;
     msr_sock s = MSR_NO_SOCK;
+    void *tls = NULL;
+    int kind = MSR_NK_FREE;
     MSR_NET_LOCK();
     if (i >= 0 && i < msr_net_cap && msr_net_tab[i].gen == (int32_t)(h >> 24) && msr_net_tab[i].kind != MSR_NK_FREE) {
         s = msr_net_tab[i].s;
+        tls = msr_net_tab[i].tls;
+        kind = msr_net_tab[i].kind;
         msr_net_tab[i].kind = MSR_NK_FREE;
         msr_net_tab[i].s = MSR_NO_SOCK;
+        msr_net_tab[i].tls = NULL;
     }
     MSR_NET_UNLOCK();
+#ifndef _WIN32
+    if (kind == MSR_NK_LISTEN && s != MSR_NO_SOCK) shutdown(s, SHUT_RDWR); /* Linux: wakes threads waiting in accept (Windows' close does) */
+#endif
+    if (tls && kind == MSR_NK_LISTEN) msr_tls_hook->free_conf(tls);
+    else if (tls) msr_tls_hook->close(tls); /* a goodbye over the socket: before closing it */
     if (s != MSR_NO_SOCK) msr_net_close_sock(s); /* closing twice is fine */
 }
 
@@ -4204,12 +4306,12 @@ MSR_FN int64_t msr_net_udp(msr_txt host, int64_t port) {
         else msr_native_fail("can't open UDP port %" PRId64 ": %s", port, msr_net_strerror(err));
         return 0;
     }
-    return msr_net_add(s, MSR_NK_UDP);
+    return msr_net_add(s, MSR_NK_UDP, NULL);
 }
 
 MSR_FN void msr_net_send_to(int64_t h, msr_txt data, msr_txt host, int64_t port) {
     msr_native_failed = false;
-    msr_sock s = msr_net_get(h, MSR_NK_UDP, "UDP socket");
+    msr_sock s = msr_net_get(h, MSR_NK_UDP, "UDP socket", NULL);
     if (s == MSR_NO_SOCK) return;
     struct msr_addrinfo *res = msr_net_resolve(host, port, MSR_SOCK_DGRAM, false);
     if (!res) return;
@@ -4234,7 +4336,7 @@ static MSR_TLS int64_t msr_net_from_port_v;
 /* one packet (up to max bytes); its sender in msr_net_from_host / _port */
 MSR_FN msr_txt msr_net_recv_from(int64_t h, int64_t max, double timeout) {
     msr_native_failed = false;
-    msr_sock s = msr_net_get(h, MSR_NK_UDP, "UDP socket");
+    msr_sock s = msr_net_get(h, MSR_NK_UDP, "UDP socket", NULL);
     if (s == MSR_NO_SOCK) return MSR_LIT("", 0);
     if (max <= 0 || max > 65536) max = 65536;
     char tb[64];
@@ -4258,6 +4360,77 @@ MSR_FN msr_txt msr_net_recv_from(int64_t h, int64_t max, double timeout) {
 }
 MSR_FN msr_txt msr_net_from_host(void) { return msr_txt_from(msr_net_from_host_buf, (int64_t)strlen(msr_net_from_host_buf)); }
 MSR_FN int64_t msr_net_from_port(void) { return msr_net_from_port_v; }
+
+/* ---- for WebSockets (lib/websocket.msr) ---- */
+
+/* n bytes from the operating system's random number generator */
+#ifdef _WIN32
+__declspec(dllimport) unsigned char __stdcall SystemFunction036(void *, unsigned long); /* RtlGenRandom (advapi32) */
+#endif
+MSR_FN msr_txt msr_net_random(int64_t n) {
+    if (n <= 0) return MSR_LIT("", 0);
+    if (n > 4096) n = 4096;
+    char *p;
+    msr_txt t = msr_txt_new(n, &p);
+#ifdef _WIN32
+    if (!SystemFunction036(p, (unsigned long)n)) msr_panic("the system gave no random numbers", 0);
+#else
+    FILE *f = fopen("/dev/urandom", "rb");
+    if (!f || fread(p, 1, (size_t)n, f) != (size_t)n) msr_panic("the system gave no random numbers", 0);
+    fclose(f);
+#endif
+    return t;
+}
+
+/* data XOR the 4-byte key, repeated (a WebSocket frame's masking) */
+MSR_FN msr_txt msr_net_mask(msr_txt data, msr_txt key) {
+    if (data.len == 0 || key.len < 4) return msr_txt_from(data.ptr, data.len);
+    char *p;
+    msr_txt t = msr_txt_new(data.len, &p);
+    for (int64_t i = 0; i < data.len; i++) p[i] = (char)(data.ptr[i] ^ key.ptr[i & 3]);
+    return t;
+}
+
+/* the 20-byte SHA-1 of data (the WebSocket handshake's accept key; SHA-1 is
+   broken for signatures, so it's here for that protocol only) */
+MSR_FN msr_txt msr_net_sha1(msr_txt data) {
+    uint32_t h[5] = {0x67452301u, 0xEFCDAB89u, 0x98BADCFEu, 0x10325476u, 0xC3D2E1F0u};
+    uint64_t bits = (uint64_t)data.len * 8;
+    int64_t total = ((data.len + 8) / 64 + 1) * 64;
+    unsigned char *m = msr_alloc((size_t)total);
+    memset(m, 0, (size_t)total);
+    memcpy(m, data.ptr, (size_t)data.len);
+    m[data.len] = 0x80;
+    for (int i = 0; i < 8; i++) m[total - 1 - i] = (unsigned char)(bits >> (8 * i));
+    for (int64_t off = 0; off < total; off += 64) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; i++)
+            w[i] = (uint32_t)m[off + 4 * i] << 24 | (uint32_t)m[off + 4 * i + 1] << 16 | (uint32_t)m[off + 4 * i + 2] << 8 | m[off + 4 * i + 3];
+        for (int i = 16; i < 80; i++) {
+            uint32_t x = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
+            w[i] = x << 1 | x >> 31;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4];
+        for (int i = 0; i < 80; i++) {
+            uint32_t f, k;
+            if (i < 20) f = (b & c) | (~b & d), k = 0x5A827999u;
+            else if (i < 40) f = b ^ c ^ d, k = 0x6ED9EBA1u;
+            else if (i < 60) f = (b & c) | (b & d) | (c & d), k = 0x8F1BBCDCu;
+            else f = b ^ c ^ d, k = 0xCA62C1D6u;
+            uint32_t t = (a << 5 | a >> 27) + f + e + k + w[i];
+            e = d;
+            d = c;
+            c = b << 30 | b >> 2;
+            b = a;
+            a = t;
+        }
+        h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e;
+    }
+    msr_free(m);
+    char out[20];
+    for (int i = 0; i < 20; i++) out[i] = (char)(h[i / 4] >> (24 - 8 * (i % 4)));
+    return msr_txt_from(out, 20);
+}
 #endif /* MSR_NET */
 
 MSR_FN void msr_rt_init(int argc, char **argv) {

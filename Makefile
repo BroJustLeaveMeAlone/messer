@@ -58,7 +58,36 @@ NATIVE_TESTS = yes
 endif
 endif
 
-all: $(MESSER) $(NATIVE_RT)
+# TLS (net's tls=true, https://, wss://): mbedTLS (runtime/vendor/mbedtls) and
+# Messer's glue, linked only into programs that use the network. One build
+# serves both backends; on macOS it holds both processors (a universal
+# download links it with programs for either).
+TLS_DIR = runtime/vendor/mbedtls
+TLS_OBJ = $(patsubst $(TLS_DIR)/library/%.c,build/tls_%.o,$(wildcard $(TLS_DIR)/library/*.c))
+TLS_CFLAGS = -std=gnu11 -O2 -w $(RT_HARDEN) $(TLS_ARCH) -include runtime/messer_tls_pre.h -Iruntime -I$(TLS_DIR)/include -I$(TLS_DIR)/library
+TLS_LIB = build/libmesser_mbedtls.a build/messer_tls.o
+ifeq ($(OS),Windows_NT)
+TLS_ARCH =
+else ifeq ($(UNAME_S),Darwin)
+TLS_ARCH = -arch arm64 -arch x86_64 -mmacosx-version-min=11.0
+else
+TLS_ARCH = -fPIE
+endif
+
+all: $(MESSER) $(NATIVE_RT) $(TLS_LIB)
+
+build/tls_%.o: $(TLS_DIR)/library/%.c runtime/messer_tls_config.h runtime/messer_tls_pre.h | build
+	$(CC) $(TLS_CFLAGS) -c -o $@ $<
+
+build/libmesser_mbedtls.a: $(TLS_OBJ)
+ifeq ($(UNAME_S),Darwin)
+	libtool -static -o $@ $(TLS_OBJ)
+else
+	ar rcs $@ $(TLS_OBJ)
+endif
+
+build/messer_tls.o: runtime/messer_tls.c runtime/messer_tls_config.h runtime/messer_tls_pre.h | build
+	$(CC) $(TLS_CFLAGS) -c -o $@ runtime/messer_tls.c
 
 # The runtime for --native programs, prebuilt (with and without overflow checks).
 build/native_rt.o: runtime/native_rt.c runtime/messer_rt.h | build
@@ -101,10 +130,10 @@ endif
 test-lexer: $(TESTS)
 	$(TESTS)
 
-test-programs: $(MESSER)
+test-programs: $(MESSER) $(TLS_LIB)
 	$(MESSER) test tests/programs
 
-test-native: $(MESSER) $(NATIVE_RT)
+test-native: $(MESSER) $(NATIVE_RT) $(TLS_LIB)
 	$(MESSER) test tests/programs --native
 
 # messer audit on a program with one of everything it reports (exit code 1 is expected).
@@ -130,11 +159,11 @@ test-examples-c: $(MESSER)
 # Linux and macOS: make install [PREFIX=/usr/local]
 #   $(PREFIX)/bin/messer and the standard library in $(PREFIX)/share/messer/lib
 PREFIX ?= /usr/local
-install: $(MESSER) $(NATIVE_RT)
+install: $(MESSER) $(NATIVE_RT) $(TLS_LIB)
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/messer/lib
 	install -m 755 $(MESSER) $(DESTDIR)$(PREFIX)/bin/messer
 	install -m 644 lib/*.msr $(DESTDIR)$(PREFIX)/share/messer/lib/
-	for o in $(NATIVE_RT); do install -m 644 $$o $(DESTDIR)$(PREFIX)/share/messer/; done
+	for o in $(NATIVE_RT) $(TLS_LIB); do install -m 644 $$o $(DESTDIR)$(PREFIX)/share/messer/; done
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/messer

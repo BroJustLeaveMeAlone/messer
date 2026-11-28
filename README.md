@@ -97,8 +97,8 @@ New to Messer? Start with **[Getting started](docs/GETTING_STARTED.md)**.
   `channel[T]` passes values between them.
 - **Batteries included.** `json` (straight into your structs), `csv`, `regex`
   (linear time, no catastrophic patterns), `fs`, `os`, `path`, `args`, `datetime`,
-  `random`, `math`, `collections`, `heap`, `log`, `text`, `scan`, `net` (TCP and
-  UDP) and `url`.
+  `random`, `math`, `collections`, `heap`, `log`, `text`, `scan`, `net` (TCP, UDP,
+  TLS), `http` (client and server, HTTPS), `websocket`, `url` and `base64`.
 - **A real editor experience.** The VS Code extension shows types on hover, errors as
   you type, completion, go to definition, an outline and colors by meaning, all
   from the compiler itself.
@@ -156,6 +156,23 @@ var total = 0
 for t in parts:
     total += t.wait()          # waits for that thread and gives its result
 print(total)                   # 9592
+```
+
+A web server that also calls another one over HTTPS:
+
+```msr
+import http
+
+fn handle(req: http.Request) -> http.Response!:
+    if req.path == "/hello":
+        return http.text("hello, {req.query.get("name") ?? "world"}\n")
+    if req.path == "/github":
+        r = try http.get("https://api.github.com/repos/BroJustLeaveMeAlone/messer")
+        return http.text("GitHub answered {r.status}\n")
+    return http.not_found()
+
+fn main() -> !:
+    try http.serve(8080, handle)       # open http://localhost:8080/hello?name=Ada
 ```
 
 More in [examples/](examples), and every feature is on one page in the
@@ -252,12 +269,10 @@ standard library. The details are in [How the compiler works](docs/COMPILER.md).
 
 Messer is young: this is version 0.1.0. The whole language described in the
 [cheat sheet](docs/CHEATSHEET.md) works on both backends. Every push runs the
-test suite (200 programs) on Windows, Linux and macOS, with both backends on
+test suite (206 programs) on Windows, Linux and macOS, with both backends on
 Windows, x86-64 Linux and Intel Macs, plus a compiler fuzzer and a check of the
 runtime's regex, JSON and CSV against Python's. What's not there yet:
 
-- HTTP, HTTPS and WebSockets in the standard library (TCP, UDP and URLs are in;
-  the rest is underway: [docs/NETWORKING.md](docs/NETWORKING.md));
 - the native backend on ARM processors (Apple silicon, ARM Linux), which use the C backend;
 - a package manager: `import name` loads `name.msr` from your program's folder;
 - the compiler written in Messer itself (planned).
@@ -325,3 +340,7 @@ the Windows download brings its own.
 ## License
 
 [MIT](LICENSE). Programs you write in Messer are yours, under any license you like.
+
+Programs that use the network include [Mbed TLS](https://github.com/Mbed-TLS/mbedtls)
+for encryption (Apache-2.0: [runtime/vendor/mbedtls/LICENSE](runtime/vendor/mbedtls/LICENSE),
+shipped in the downloads as `licenses/mbedtls.txt`).

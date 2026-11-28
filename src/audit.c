@@ -11,8 +11,10 @@
  *   medium  unsafe: blocks (raw memory, no checks); extern C functions;
  *           secrets written into the source (API keys, private keys,
  *           passwords assigned to names like password / token / api_key)
+ *   high    verify=false on a network connection (no certificate check)
  *   info    (--all) files written or removed at paths built from data;
- *           regex patterns built from data without regex.check
+ *           regex patterns built from data without regex.check; servers
+ *           listening on the network
  *
  * The exit code is 1 when there is something high or medium, so it can stop
  * a build pipeline.
@@ -113,6 +115,21 @@ static void check_call(Audit *A, Expr *e) {
         report(A, e->line, e->col, "info", "path", "a file changed at a path built from data: make sure it can't point outside where it should (\"..\", absolute paths)");
     if (!strcmp(mod, "regex") && strcmp(fn, "check") && strcmp(fn, "escape") && a0 && !fixed_text(a0))
         report(A, e->line, e->col, "info", "regex", "a pattern built from data: an invalid one stops the program; check it first with regex.check (searches are never slow)");
+    /* the network: certificate checks turned off, and servers */
+    bool netmod = !strcmp(mod, "net") || !strcmp(mod, "http") || !strcmp(mod, "websocket");
+    int vi = -1; /* verify's position (the checker puts keyword arguments in their places) */
+    for (int k = 0; netmod && k < f->params.len; k++)
+        if (f->params.items[k].name && !strcmp(f->params.items[k].name, "verify")) vi = k;
+    for (int i = 0; netmod && i < e->as.call.args.len; i++) {
+        Arg *a = &e->as.call.args.items[i];
+        bool is_verify = a->name ? !strcmp(a->name, "verify") : i == vi;
+        if (is_verify && !(a->value->kind == EX_BOOL && a->value->as.bool_lit))
+            report(A, e->line, e->col, "high", "tls",
+                   "verify=false: the server's certificate isn't checked, so anyone between the two computers can read and change everything. Trust a specific certificate with ca_file= instead");
+    }
+    if ((!strcmp(mod, "net") && (!strcmp(fn, "listen") || !strcmp(fn, "udp"))) || (!strcmp(mod, "http") && !strcmp(fn, "serve")))
+        report(A, e->line, e->col, "info", "listen",
+               "listens on the network: anyone who can reach this port can connect (host=\"127.0.0.1\" keeps it to this computer)");
 }
 
 static void walk_expr(Audit *A, Expr *e) {

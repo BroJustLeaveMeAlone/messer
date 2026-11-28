@@ -80,7 +80,7 @@ static Expr *clone_expr(Arena *a, const Expr *e) {
         break;
     case EX_CALL:
         c->as.call.callee = clone_expr(a, e->as.call.callee);
-        CLONE_VEC(a, c->as.call.args);
+        HEAP_VEC(c->as.call.args); /* the checker grows it (keyword arguments, defaults) */
         for (int i = 0; i < c->as.call.args.len; i++)
             c->as.call.args.items[i].value = clone_expr(a, c->as.call.args.items[i].value);
         break;

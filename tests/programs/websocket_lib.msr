@@ -1,0 +1,55 @@
+# websocket: an echo server on loopback (2 threads) and a client: text,
+# binary, a 70000-byte message (the 8-byte length), a ping, closing; a plain
+# HTTP request gets 426; the handshake's accept key matches RFC 6455's example.
+import http
+import net
+import websocket
+
+fn echo(socket: websocket.WebSocket, req: http.Request) -> !:
+    var ws = socket
+    try ws.send("hello {req.path} room {req.query.get("room") ?? "?"}")
+    while true:
+        m = try ws.receive()
+        if m == none:
+            return
+        msg = m ?? websocket.Message("")
+        if msg.is_binary:
+            try ws.send_binary(msg.data + "!")
+        else:
+            try ws.send("echo: {len(msg.data)} {msg.data[..min(len(msg.data), 10)]}")
+
+fn serve(s: net.Listener) -> !:
+    try websocket.serve_on(s, echo, threads=2, connections=2)
+
+fn main() -> !:
+    print(websocket.accept_key("dGhlIHNhbXBsZSBub25jZQ=="))
+    s = try net.listen(0, host="127.0.0.1")
+    port = s.port()
+    t = spawn serve(s)
+
+    var ws = try websocket.connect("ws://127.0.0.1:{port}/chat?room=7")
+    print(((try ws.receive()) ?? websocket.Message("none")).data)
+    try ws.send("hi there")
+    print(((try ws.receive()) ?? websocket.Message("none")).data)
+    try ws.send_binary("ab")
+    b = (try ws.receive()) ?? websocket.Message("none")
+    print(b.is_binary, len(b.data))
+    try ws.ping("are you there")
+    try ws.send("x" * 70000)
+    print(((try ws.receive()) ?? websocket.Message("none")).data)
+    ws.close()
+    ws.send("after close") except e: print(e)
+
+    r = try http.get("http://127.0.0.1:{port}/")
+    print(r.status, r.header("upgrade") ?? "")
+    try t.wait()
+    print("done")
+
+# expect: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+# expect: hello /chat room 7
+# expect: echo: 8 hi there
+# expect: true 3
+# expect: echo: 70000 xxxxxxxxxx
+# expect: the WebSocket is closed
+# expect: 426 websocket
+# expect: done

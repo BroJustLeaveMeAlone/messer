@@ -2390,8 +2390,8 @@ static FnDecl *instantiate(Checker *c, FnDecl *g, Type **types, Expr *site) {
     if (g->ret_expr) {
         ModuleInfo *mod = c->cur_mod;
         enter_module(c, g->mod);
-        inst->ret = resolve_value_type(c, g->ret_expr);
-        if (g->ret_expr->kind == TE_RESULT) inst->ret = resolve_type(c, g->ret_expr);
+        /* T! is a return type: only the other forms are checked as stored values */
+        inst->ret = g->ret_expr->kind == TE_RESULT ? resolve_type(c, g->ret_expr) : resolve_value_type(c, g->ret_expr);
         enter_module(c, mod);
     }
     vec_push(&g->instances, inst);

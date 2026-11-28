@@ -240,6 +240,45 @@ static const char *const nasm_format[] = {"-f", "elf64", NULL};
 #define NASM_HINT "Install NASM (sudo apt install nasm, or your system's package) or set MESSER_NASM."
 #endif
 
+/* A prebuilt runtime file (native_rt.o, the TLS library) -> its path in out:
+   next to the compiler (the build folder, a download), or where make install
+   puts it, <prefix>/share/messer. False when it's in neither. */
+static bool runtime_file(const char *name, char *out, size_t n) {
+    snprintf(out, n, "%s/%s", exe_dir, name);
+    FILE *f = fopen(out, "rb");
+#ifndef _WIN32
+    if (!f) {
+        snprintf(out, n, "%s/../share/messer/%s", exe_dir, name);
+        f = fopen(out, "rb");
+    }
+#endif
+    if (f) fclose(f);
+    else snprintf(out, n, "%s/%s", exe_dir, name);
+    return f != NULL;
+}
+
+/* A program that uses the network links the TLS library (mbedTLS and its
+   glue, runtime/messer_tls.c) and the system's libraries it needs. Adds
+   them to argv at *n; false (after saying so) when the library is missing. */
+static bool add_tls_libs(const char **argv, int *n) {
+    static char glue[4200], lib[4200];
+    if (!runtime_file("messer_tls.o", glue, sizeof glue) || !runtime_file("libmesser_mbedtls.a", lib, sizeof lib)) {
+        fprintf(stderr, "messer: the TLS library '%s' is missing (run make)\n", glue);
+        return false;
+    }
+    argv[(*n)++] = glue;
+    argv[(*n)++] = lib;
+#ifdef _WIN32
+    argv[(*n)++] = "-lws2_32";
+    argv[(*n)++] = "-lcrypt32"; /* the system's trusted certificates */
+    argv[(*n)++] = "-lbcrypt";  /* the system's random numbers */
+    argv[(*n)++] = "-pthread";
+#elif !defined(__APPLE__)
+    argv[(*n)++] = "-pthread";
+#endif
+    return true;
+}
+
 /* The C wrappers in an assembly file (NATIVE_C_SHIM lines, Linux / macOS)
    -> an object file next to it; NULL when there are none (or on failure,
    with *ok false). */
@@ -305,6 +344,7 @@ static bool assemble(const char *asm_path, const char *exe_path, bool release, c
         size_t asz;
         char *text = read_file(asm_path, &asz);
         bool threads = text && strstr(text, "; messer: threads") != NULL; /* the program spawns: the threaded runtime */
+        bool net = text && strstr(text, "msrn_lib_net_") != NULL;
         shim = compile_shim(text, release, log_path, &ok);
         free(text);
         const char *rt_name =
@@ -336,6 +376,15 @@ static bool assemble(const char *asm_path, const char *exe_path, bool release, c
             largv[ln++] = obj;
             largv[ln++] = rt;
             if (shim) largv[ln++] = shim;
+            if (net && !add_tls_libs(largv, &ln)) {
+                remove(obj);
+                free(obj);
+                if (shim) {
+                    remove(shim);
+                    free(shim);
+                }
+                return false;
+            }
             largv[ln++] = "-lm";
 #ifdef _WIN32
             largv[ln++] = "-Wl,--stack,8388608";
@@ -376,6 +425,11 @@ static bool compile_c(const char *c_path, const char *exe_path, bool release, co
     argv[n++] = "-o";
     argv[n++] = exe_path;
     argv[n++] = c_path;
+    size_t csz;
+    char *ctext = read_file(c_path, &csz);
+    bool net = ctext && strstr(ctext, "\n#define MSR_NET 1\n") != NULL;
+    free(ctext);
+    if (net && !add_tls_libs(argv, &n)) return false;
     argv[n++] = "-lm";
     argv[n++] = stack;
     for (int i = 0; harden_link[i]; i++) argv[n++] = harden_link[i];

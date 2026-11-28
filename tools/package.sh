@@ -19,7 +19,8 @@ rm -rf "$OUT" "dist/$NAME.tar.gz" "dist/$NAME.tar.gz.sha256"
 mkdir -p "$OUT/bin" "$OUT/lib" "$OUT/editors"
 cp build/messer "$OUT/bin/messer"
 # the runtime for --native programs (x86-64 Linux, and macOS for Intel Macs)
-for o in build/native_rt*.o; do
+# and the TLS library (programs that use the network)
+for o in build/native_rt*.o build/messer_tls.o build/libmesser_mbedtls.a; do
     [ -f "$o" ] && cp "$o" "$OUT/bin/"
 done
 cp lib/*.msr "$OUT/lib/"
@@ -29,6 +30,8 @@ git ls-files examples docs | while IFS= read -r f; do
     cp "$f" "$OUT/$f"
 done
 cp README.md LICENSE CHANGELOG.md "$OUT/"
+mkdir -p "$OUT/licenses"
+cp runtime/vendor/mbedtls/LICENSE "$OUT/licenses/mbedtls.txt" # inside every program that uses the network
 cp tools/install/install.sh "$OUT/install.sh"
 for v in editors/vscode/*.vsix; do
     [ -f "$v" ] && cp "$v" "$OUT/editors/"

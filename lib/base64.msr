@@ -1,0 +1,85 @@
+# base64: bytes as text of letters, digits, + and / (RFC 4648), and back.
+#   import base64
+#   print(base64.encode("hello"))                # aGVsbG8=
+#   print(try base64.decode("aGVsbG8="))         # hello
+#   print(base64.encode_url("\xff\xfe"))         # the URL-safe alphabet: - and _ instead of + and /
+# decode ignores line breaks and spaces, and accepts both alphabets, with
+# or without the = padding.
+
+extern "msr_txt_byte_at" fn _byte(s: txt, i: int) -> int
+extern "msr_txt_byte_len" fn _blen(s: txt) -> int
+extern "msr_txt_bytes" fn _bytes(s: txt, a: int, b: int) -> txt
+extern "msr_txt_of_byte" fn _of_byte(b: int) -> txt
+
+const STD = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+const URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+
+fn encode(data: txt) -> txt:
+    return _encode(data, STD, true)
+
+# the URL-safe alphabet, without padding (JWTs, file names)
+fn encode_url(data: txt) -> txt:
+    return _encode(data, URL, false)
+
+fn _encode(data: txt, alphabet: txt, pad: bool) -> txt:
+    n = _blen(data)
+    var out = ""
+    var i = 0
+    while i + 2 < n:
+        v = _byte(data, i) * 65536 + _byte(data, i + 1) * 256 + _byte(data, i + 2)
+        out += _ch(alphabet, v // 262144) + _ch(alphabet, (v // 4096) % 64) + _ch(alphabet, (v // 64) % 64) + _ch(alphabet, v % 64)
+        i += 3
+    left = n - i
+    if left == 1:
+        v = _byte(data, i) * 65536
+        out += _ch(alphabet, v // 262144) + _ch(alphabet, (v // 4096) % 64)
+        if pad:
+            out += "=="
+    elif left == 2:
+        v = _byte(data, i) * 65536 + _byte(data, i + 1) * 256
+        out += _ch(alphabet, v // 262144) + _ch(alphabet, (v // 4096) % 64) + _ch(alphabet, (v // 64) % 64)
+        if pad:
+            out += "="
+    return out
+
+fn _ch(alphabet: txt, d: int) -> txt:
+    return _bytes(alphabet, d, d + 1)
+
+fn decode(s: txt) -> txt!:
+    var out = ""
+    var acc = 0
+    var bits = 0
+    var ended = false
+    for i in 0.._blen(s):
+        b = _byte(s, i)
+        if b == 10 or b == 13 or b == 32 or b == 9:
+            continue
+        if b == 61:   # = padding: the end
+            ended = true
+            continue
+        d = _value(b)
+        if d < 0 or ended:
+            raise "not base64: '{_bytes(s, i, i + 1)}' at position {i}"
+        acc = acc * 64 + d
+        bits += 6
+        if bits >= 8:
+            bits -= 8
+            out += _of_byte(acc // _pow2(bits))
+            acc = acc % _pow2(bits)
+    return out
+
+fn _pow2(n: int) -> int:
+    return 1 << n
+
+fn _value(b: int) -> int:
+    if b >= 65 and b <= 90:
+        return b - 65
+    if b >= 97 and b <= 122:
+        return b - 71
+    if b >= 48 and b <= 57:
+        return b + 4
+    if b == 43 or b == 45:   # + or -
+        return 62
+    if b == 47 or b == 95:   # / or _
+        return 63
+    return -1

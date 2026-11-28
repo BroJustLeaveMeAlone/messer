@@ -1,4 +1,4 @@
-# Builds the Windows download: dist/messer-<version>-windows-x64.zip, its SHA-256,
+﻿# Builds the Windows download: dist/messer-<version>-windows-x64.zip, its SHA-256,
 # and the installers that go next to it in a release.
 #   powershell -File tools\package.ps1            (run tools\toolchain.ps1 once first)
 # Inside: bin\ (messer.exe and the native runtime), toolchain\ (gcc and NASM, so
@@ -24,6 +24,7 @@ if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force "$out\bin", "$out\lib", "$out\docs", "$out\examples", "$out\editors" | Out-Null
 Copy-Item build\messer.exe "$out\bin\"
 Copy-Item build\native_rt*.o "$out\bin\"
+Copy-Item build\messer_tls.o, build\libmesser_mbedtls.a "$out\bin\"  # TLS, for programs that use the network
 Copy-Item $toolchain "$out\toolchain" -Recurse
 # only what the repository holds (not local scratch files next to the examples)
 foreach ($f in git ls-files examples lib docs) {
@@ -35,6 +36,8 @@ Copy-Item $vsix.FullName "$out\editors\"
 Copy-Item assets\logo\messer.svg, assets\logo\messer-256.png, assets\logo\messer.ico "$out\"
 Copy-Item tools\install\install.ps1, tools\install\uninstall.ps1 "$out\"
 foreach ($f in "README.md", "CHANGELOG.md", "SECURITY.md", "LICENSE") { Copy-Item $f "$out\" }
+New-Item -ItemType Directory -Force "$out\licenses" | Out-Null
+Copy-Item runtime\vendor\mbedtls\LICENSE "$out\licenses\mbedtls.txt"  # inside every program that uses the network
 
 @"
 Messer $version for Windows (x64)

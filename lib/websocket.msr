@@ -1,0 +1,272 @@
+# websocket: messages both ways over one connection (RFC 6455), ws:// and wss://.
+#   import websocket
+#   var ws = try websocket.connect("wss://echo.example.com/chat")
+#   defer ws.close()
+#   try ws.send("hello")                    # text; send_binary(data) for bytes
+#   msg = try ws.receive()                  # Message? : none once the other side closed
+#   if msg: print(msg.data)
+# A server: on_socket runs for each client, on a thread of its own.
+#   fn chat(socket: websocket.WebSocket, req: http.Request) -> !:
+#       var ws = socket                     # receive and send change it: a var
+#       while true:
+#           m = try ws.receive()
+#           if m == none: return
+#           try ws.send("you said: " + (m ?? websocket.Message("")).data)
+#   try websocket.serve(8080, chat)
+# Pings are answered for you; a message may be up to max_message bytes.
+import base64
+import http
+import net
+import url
+
+extern "msr_txt_byte_at" fn _byte(s: txt, i: int) -> int
+extern "msr_txt_byte_len" fn _blen(s: txt) -> int
+extern "msr_txt_bytes" fn _bytes(s: txt, a: int, b: int) -> txt
+extern "msr_txt_of_byte" fn _of_byte(b: int) -> txt
+extern "msr_txt_find_byte" fn _find(s: txt, sub: txt, start: int) -> int
+extern "msr_net_random" fn _random(n: int) -> txt
+extern "msr_net_mask" fn _mask(data: txt, key: txt) -> txt
+extern "msr_net_sha1" fn _sha1(data: txt) -> txt
+
+const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const MAX_MESSAGE = 16777216
+
+# One message: text (is_binary false: data is UTF-8 text) or bytes.
+struct Message:
+    data: txt
+    is_binary: bool = false
+
+struct WebSocket:
+    _c: net.Conn
+    _client: bool                 # a client masks what it sends; a server doesn't
+    closed: bool = false          # a close frame was sent or received
+    max_message: int = 16777216
+
+    fn send(data: txt) -> !:
+        try _send_frame(1, data)
+
+    fn send_binary(data: txt) -> !:
+        try _send_frame(2, data)
+
+    fn ping(data: txt = "") -> !:
+        try _send_frame(9, data)
+
+    # the next message; none once the other side closed (pings are
+    # answered meanwhile). Waits as long as the connection's timeout allows
+    # (set_timeout; 0: no limit).
+    fn receive() -> Message?!:
+        if closed:
+            return none
+        var parts = ""
+        var kind = -1
+        while true:
+            head = try _c.read_exactly(2)
+            b0 = _byte(head, 0)
+            b1 = _byte(head, 1)
+            fin = b0 >= 128
+            op = b0 % 16
+            if (b0 // 16) % 8 != 0:
+                try _fail(1002, "a frame with reserved bits set (an extension this side didn't agree to)")
+            masked = b1 >= 128
+            if masked == _client:
+                try _fail(1002, "a frame masked the wrong way (clients mask, servers don't)")
+            var n = b1 % 128
+            if n == 126:
+                e = try _c.read_exactly(2)
+                n = _byte(e, 0) * 256 + _byte(e, 1)
+            elif n == 127:
+                e = try _c.read_exactly(8)
+                n = 0
+                for i in 0..8:
+                    if n > max_message:
+                        break
+                    n = n * 256 + _byte(e, i)
+            if n > max_message or _blen(parts) + n > max_message:
+                try _fail(1009, "a message larger than {max_message} bytes")
+            if op >= 8 and (n > 125 or not fin):
+                try _fail(1002, "a control frame that's too long or split")
+            var key = ""
+            if masked:
+                key = try _c.read_exactly(4)
+            var payload = try _c.read_exactly(n)
+            if masked:
+                payload = _mask(payload, key)
+            match op:
+                9:   # ping: answer with the same data
+                    try _send_frame(10, payload)
+                    continue
+                10:  # pong
+                    continue
+                8:   # close: answer it (once), and the connection is done
+                    if not closed:
+                        closed = true
+                        var code = 1000
+                        if n >= 2:
+                            code = _byte(payload, 0) * 256 + _byte(payload, 1)
+                        _send_raw(8, _code_bytes(code)) except e: pass
+                    _c.close()
+                    return none
+                0:
+                    if kind < 0:
+                        try _fail(1002, "a continuation frame with no message to continue")
+                    parts += payload
+                1:
+                    if kind >= 0:
+                        try _fail(1002, "a new message before the last one ended")
+                    kind = 1
+                    parts = payload
+                2:
+                    if kind >= 0:
+                        try _fail(1002, "a new message before the last one ended")
+                    kind = 2
+                    parts = payload
+                _:
+                    try _fail(1002, "a frame with an unknown kind ({op})")
+            if fin:
+                return Message(parts, kind == 2)
+
+    # the seconds receive waits (0: no limit)
+    fn set_timeout(seconds: float):
+        _c.timeout = seconds
+
+    # says goodbye (a close frame with code and reason) and closes
+    fn close(code: int = 1000, reason: txt = ""):
+        if not closed:
+            closed = true
+            _send_raw(8, _code_bytes(code) + _bytes(reason, 0, min(_blen(reason), 120))) except e: pass
+        _c.close()
+
+    fn _send_frame(op: int, data: txt) -> !:
+        if closed:
+            raise "the WebSocket is closed"
+        try _send_raw(op, data)
+
+    fn _send_raw(op: int, data: txt) -> !:
+        n = _blen(data)
+        var head = _of_byte(128 + op)   # FIN: every message in one frame
+        mask_bit = 128 if _client else 0
+        if n < 126:
+            head += _of_byte(mask_bit + n)
+        elif n < 65536:
+            head += _of_byte(mask_bit + 126) + _of_byte(n // 256) + _of_byte(n % 256)
+        else:
+            head += _of_byte(mask_bit + 127)
+            var shift = 56
+            while shift >= 0:
+                head += _of_byte((n >> shift) % 256)
+                shift -= 8
+        if _client:
+            key = _random(4)
+            try _c.write(head + key + _mask(data, key))
+        else:
+            try _c.write(head + data)
+
+    # closes with code (1002 protocol error, 1009 too big) and raises why
+    fn _fail(code: int, why: txt) -> !:
+        close(code)
+        raise "WebSocket: {why}"
+
+fn _code_bytes(code: int) -> txt:
+    return _of_byte((code // 256) % 256) + _of_byte(code % 256)
+
+# what a server answers to a client's Sec-WebSocket-Key
+fn accept_key(key: txt) -> txt:
+    return base64.encode(_sha1(key + GUID))
+
+# a WebSocket to a ws:// or wss:// address
+fn connect(address: txt, headers: dict[txt, txt] = {}, timeout: float = 30.0, verify: bool = true, ca_file: txt = "", max_message: int = 16777216) -> WebSocket!:
+    u = try url.parse(address)
+    if u.scheme != "ws" and u.scheme != "wss":
+        raise "websocket.connect needs a ws:// or wss:// address, not '{address}'"
+    for k in headers:
+        try http.check_header(k, headers[k])
+    var c = try net.connect(u.host, u.port, timeout=timeout, tls=u.scheme == "wss", verify=verify, ca_file=ca_file)
+    key = base64.encode(_random(16))
+    var req = "GET {u.target()} HTTP/1.1\r\nHost: {u.host_port()}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+    for k in headers:
+        req += "{k}: {headers[k]}\r\n"
+    c.write(req + "\r\n") except e:
+        c.close()
+        raise e
+    r = http.read_head(c, address) except e:
+        c.close()
+        raise e
+    if r.status != 101:
+        c.close()
+        raise "{address} didn't open a WebSocket (it answered {r.status} {r.reason})"
+    if (r.headers.get("upgrade") ?? "").lower() != "websocket" or r.headers.get("sec-websocket-accept") != accept_key(key):
+        c.close()
+        raise "{address} answered the WebSocket handshake wrongly"
+    c.timeout = 0.0   # messages may be far apart: receive waits as long as it takes
+    return WebSocket(c, true, false, max_message)
+
+# A WebSocket server: on_socket runs for each client that opens one (on one
+# of `threads` threads), with the request that opened it. Other requests get
+# 426. A client that doesn't finish the handshake within handshake_timeout
+# seconds is let go. With cert_file and key_file it serves wss://.
+# connections > 0: stop after that many (for tests).
+fn serve(port: int, on_socket: fn(WebSocket, http.Request) -> !, host: txt = "", threads: int = 64, handshake_timeout: float = 30.0, max_message: int = 16777216, cert_file: txt = "", key_file: txt = "", connections: int = 0) -> !:
+    s = try net.listen(port, host=host, cert_file=cert_file, key_file=key_file)
+    try serve_on(s, on_socket, threads=threads, handshake_timeout=handshake_timeout, max_message=max_message, connections=connections)
+
+# serve, on a listener of yours (net.listen): its port is known first
+fn serve_on(s: net.Listener, on_socket: fn(WebSocket, http.Request) -> !, threads: int = 64, handshake_timeout: float = 30.0, max_message: int = 16777216, connections: int = 0) -> !:
+    done = channel[int]()
+    var workers: list[task[int]] = []
+    for _ in 0..(threads if threads > 0 else 1):
+        workers.append(spawn _worker(s, on_socket, handshake_timeout, max_message, done))
+    if connections > 0:
+        var n = 0
+        while n < connections:
+            if done.recv() == none:
+                break
+            n += 1
+        s.close()
+    for w in workers:
+        w.wait()
+    done.close()
+
+fn _worker(s: net.Listener, on_socket: fn(WebSocket, http.Request) -> !, handshake_timeout: float, max_message: int, done: channel[int]) -> int:
+    var served = 0
+    while true:
+        var c = s.accept(timeout=1.0, read_timeout=handshake_timeout) except e:   # a second at a time: see http
+            if _find_closed(txt(e)):
+                return served
+            continue
+        _client(c, on_socket, max_message)
+        c.close()
+        served += 1
+        done.send(1)
+
+fn _find_closed(e: txt) -> bool:
+    return e.contains("closed")
+
+# one client: the handshake, then on_socket
+fn _client(var c: net.Conn, on_socket: fn(WebSocket, http.Request) -> !, max_message: int):
+    peer = c.peer()
+    line = (c.read_line(max=8192) except e: none) ?? ""
+    hs = http.read_headers(c, peer) except e:
+        c.write("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") except e2: pass
+        return
+    sp1 = _find(line, " ", 0)
+    sp2 = _find(line, " ", sp1 + 1) if sp1 > 0 else -1
+    method = _bytes(line, 0, sp1) if sp1 > 0 else ""
+    target = _bytes(line, sp1 + 1, sp2) if sp2 > sp1 else "/"
+    key = hs.get("sec-websocket-key") ?? ""
+    upgrade = (hs.get("upgrade") ?? "").lower() == "websocket"
+    if method != "GET" or not upgrade or hs.get("sec-websocket-version") != "13" or _blen(key) != 24:
+        body = "this address speaks WebSocket only\n"
+        c.write("HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nContent-Type: text/plain\r\nContent-Length: {_blen(body)}\r\nConnection: close\r\n\r\n{body}") except e: pass
+        return
+    c.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key(key)}\r\n\r\n") except e: return
+    c.timeout = 0.0
+    var path = target
+    var raw_query = ""
+    q = _find(target, "?", 0)
+    if q >= 0:
+        path = _bytes(target, 0, q)
+        raw_query = _bytes(target, q + 1, _blen(target))
+    req = http.Request(method, url.unquote(path), url.parse_query(raw_query), raw_query, hs, "", peer)
+    var ws = WebSocket(c, false, false, max_message)
+    on_socket(ws, req) except e: pass
+    ws.close()
