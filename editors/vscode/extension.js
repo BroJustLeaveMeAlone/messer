@@ -86,13 +86,15 @@ function analyze(doc) {
         if (doc.version !== version) return; // edited meanwhile: a newer run follows
         diagnostics.delete(doc.uri);
         for (const [f, list] of parseDiagnostics(err, cwd)) diagnostics.set(vscode.Uri.file(f), list);
-        let symbols = [];
-        try { symbols = JSON.parse(out); } catch (e) { return; } // keep the last good names while the file doesn't parse
+        let report;
+        try { report = JSON.parse(out); } catch (e) { return; } // keep the last good names while the file doesn't parse
+        if (Array.isArray(report)) report = { symbols: report, types: {}, modules: {} };
+        let symbols = report.symbols || [];
         if (symbols.length === 0 && infos.has(doc.uri.toString())) return;
         const seen = new Set();
         symbols = symbols.filter(s => { const k = s.l + ":" + s.c; if (seen.has(k)) return false; seen.add(k); return true; });
         for (const s of symbols) if (s.df) s.df = path.resolve(cwd, s.df);
-        infos.set(doc.uri.toString(), { symbols });
+        infos.set(doc.uri.toString(), { symbols, types: report.types || {}, modules: report.modules || {} });
         semanticChanged.fire();
     });
     child.stdin.end(doc.getText());
@@ -276,6 +278,101 @@ const semantic = {
     },
 };
 
+// ---- completion ----
+
+const BUILTIN_MEMBERS = {
+    txt: ["upper()", "lower()", "trim()", "contains(sub)", "starts_with(prefix)", "ends_with(suffix)", "replace(old, new)", "repeat(n)"],
+    list: ["append(x)", "pop()", "insert(i, x)", "clear()", "reverse()", "sort(key=..., reverse=...)", "contains(x)",
+        "map(fn(x) => ...)", "filter(fn(x) => ...)", "any(fn(x) => ...)", "all(fn(x) => ...)"],
+    dict: ["get(key)", "keys()", "values()", "items()", "remove(key)", "clear()", "contains(key)"],
+    channel: ["send(value)", "recv()", "close()"],
+    task: ["wait()"],
+};
+const KEYWORDS = ["and", "as", "break", "const", "continue", "defer", "elif", "else", "enum", "except", "extern", "false", "fn",
+    "for", "from", "if", "import", "in", "interface", "match", "none", "not", "or", "pass", "raise", "return", "spawn",
+    "struct", "true", "try", "unsafe", "var", "while", "with"];
+const BUILTINS = ["print", "input", "len", "abs", "min", "max", "sum", "enumerate", "zip", "range", "sorted", "ord", "chr",
+    "assert", "txt", "int", "float", "bool"];
+const ITEM_KIND = {
+    function: vscode.CompletionItemKind.Function, method: vscode.CompletionItemKind.Method,
+    field: vscode.CompletionItemKind.Field, struct: vscode.CompletionItemKind.Struct,
+    enum: vscode.CompletionItemKind.Enum, variant: vscode.CompletionItemKind.EnumMember,
+    constant: vscode.CompletionItemKind.Constant, variable: vscode.CompletionItemKind.Variable,
+    var: vscode.CompletionItemKind.Variable, parameter: vscode.CompletionItemKind.Variable,
+    module: vscode.CompletionItemKind.Module, interface: vscode.CompletionItemKind.Interface,
+};
+
+function item(label, kind, detail, doc, insert) {
+    const it = new vscode.CompletionItem(label, kind);
+    if (detail) it.detail = detail;
+    if (doc) it.documentation = new vscode.MarkdownString(doc);
+    if (insert) it.insertText = insert;
+    return it;
+}
+
+// the type of the name written at this line (its nearest declaration above, else any use)
+function typeOfName(info, name, line) {
+    let best = null;
+    for (const s of info.symbols) {
+        if (s.name !== name || !s.t) continue;
+        if (s.l - 1 <= line && (!best || s.l >= best.l)) best = s;
+    }
+    if (!best) best = info.symbols.find(s => s.name === name && s.t);
+    return best ? best.t : null;
+}
+
+function membersOf(info, t) {
+    if (!t) return [];
+    t = t.replace(/\?$/, "");
+    const out = [];
+    const ty = info.types[t];
+    if (ty && ty.fields) {
+        for (const f of ty.fields) out.push(item(f.name, vscode.CompletionItemKind.Field, f.t, f.doc));
+        for (const m of ty.methods) out.push(item(m.name, vscode.CompletionItemKind.Method, m.sig, m.doc, m.name + "($0)"));
+    }
+    if (ty && ty.variants) for (const v of ty.variants) out.push(item(v, vscode.CompletionItemKind.EnumMember, t));
+    const kind = t === "txt" ? "txt" : t.startsWith("list[") ? "list" : t.startsWith("dict[") ? "dict" :
+        t.startsWith("channel[") ? "channel" : t.startsWith("task[") ? "task" : null;
+    if (kind) for (const m of BUILTIN_MEMBERS[kind]) {
+        const name = m.slice(0, m.indexOf("("));
+        out.push(item(name, vscode.CompletionItemKind.Method, m, BUILTIN_DOCS[name], new vscode.SnippetString(name + (m.endsWith("()") ? "()" : "($0)"))));
+    }
+    return out;
+}
+
+function complete(doc, pos) {
+    const info = infos.get(doc.uri.toString());
+    if (!info) return [];
+    const before = doc.lineAt(pos.line).text.slice(0, pos.character);
+    const dotted = /([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.(\w*)$/.exec(before);
+    if (dotted) {
+        const parts = dotted[1].split(".");
+        if (parts.length === 1 && info.modules[parts[0]]) {
+            return info.modules[parts[0]].map(m => item(m.name, ITEM_KIND[m.k] || vscode.CompletionItemKind.Value, m.sig || m.t, m.doc,
+                m.k === "function" ? new vscode.SnippetString(m.name + "($0)") : undefined));
+        }
+        if (parts.length === 1 && info.types[parts[0]] && info.types[parts[0]].variants) return membersOf(info, parts[0]);
+        let t = typeOfName(info, parts[0], pos.line);
+        for (let i = 1; i < parts.length && t; i++) {
+            const ty = info.types[t.replace(/\?$/, "")];
+            const f = ty && ty.fields ? ty.fields.find(x => x.name === parts[i]) : null;
+            t = f ? f.t : null;
+        }
+        return membersOf(info, t);
+    }
+    const out = [];
+    const seen = new Set();
+    for (const s of info.symbols) {
+        if (!s.decl || seen.has(s.name) || s.k === "field" || s.k === "method") continue;
+        seen.add(s.name);
+        out.push(item(s.name, ITEM_KIND[s.k] || vscode.CompletionItemKind.Variable, s.sig || s.t, s.doc));
+    }
+    for (const m of Object.keys(info.modules)) if (!seen.has(m)) out.push(item(m, vscode.CompletionItemKind.Module, "module"));
+    for (const b of BUILTINS) out.push(item(b, vscode.CompletionItemKind.Function, "built-in", BUILTIN_DOCS[b]));
+    for (const k of KEYWORDS) out.push(item(k, vscode.CompletionItemKind.Keyword));
+    return out;
+}
+
 // ---- commands ----
 
 function askTrust() {
@@ -318,6 +415,7 @@ function activate(context) {
         vscode.languages.registerReferenceProvider(sel, { provideReferences: references }),
         vscode.languages.registerDocumentSymbolProvider(sel, { provideDocumentSymbols: outline }),
         vscode.languages.registerDocumentSemanticTokensProvider(sel, semantic, legend),
+        vscode.languages.registerCompletionItemProvider(sel, { provideCompletionItems: complete }, "."),
         vscode.commands.registerCommand("messer.run", () => runTask("run", f => ["run", f])),
         vscode.commands.registerCommand("messer.runNative", () => runTask("run --native", f => ["run", f, "--native"])),
         vscode.commands.registerCommand("messer.check", () => {

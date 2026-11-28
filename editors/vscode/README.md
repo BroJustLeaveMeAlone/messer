@@ -11,6 +11,9 @@ Everything comes from the compiler itself (`messer ide`), checked as you type:
   `(function) fn greet(p: Player) -> txt`, `(method) ...`, `(constant)`,
   `(struct)`, `(module)`, built-ins, with the documentation below it.
 - **Errors and warnings** underlined while you type, with the compiler's notes.
+- **Completion**: after a dot, a struct's fields and methods, an enum's variants,
+  a module's functions (`json.`), and the methods of text, lists and dicts; anywhere
+  else, your names, modules, built-ins and keywords.
 - **Go to definition** (F12, Ctrl+click), also into library modules;
   **highlight every use** of the name under the cursor; **find references**.
 - **Outline** (and breadcrumbs): constants, structs with their fields and

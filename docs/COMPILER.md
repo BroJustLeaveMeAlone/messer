@@ -1692,7 +1692,10 @@ both backends, in debug and release.
 
 `messer ide file.msr [--stdin]` loads and checks the program like `check`
 (errors go to stderr in the usual format), then `ide_report` walks the checked
-tree of the main file and prints a JSON array with one entry per name:
+tree of the main file and prints a JSON object: `symbols` (one entry per name,
+below), `types` (each struct's fields and methods and each enum's variants, for
+completion after a dot) and `modules` (each imported module's public names). A
+symbol entry:
 
 ```
 {"l":12,"c":4,"n":5,"k":"function","name":"greet","sig":"fn greet(p: Player) -> txt",

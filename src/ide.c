@@ -490,7 +490,7 @@ static void walk_struct(Ide *I, StructDecl *s) {
 void ide_report(Module *m, Arena *arena, FILE *out) {
     ide_arena = arena;
     Ide I = {{0}, true, NULL, NULL};
-    sb_puts(&I.out, "[");
+    sb_puts(&I.out, "{\"symbols\": [");
     for (int i = 0; i < m->consts.len; i++) {
         ConstDecl *k = m->consts.items[i];
         I.cur = k->mod;
@@ -520,7 +520,112 @@ void ide_report(Module *m, Arena *arena, FILE *out) {
     for (int i = 0; i < m->fns.len; i++) walk_fn(&I, m->fns.items[i], true);
     for (int i = 0; i < m->instances.len; i++) walk_fn(&I, m->instances.items[i], true);
     if (m->main && m->main->is_script) walk_fn(&I, m->main, true);
-    sb_puts(&I.out, "\n]\n");
+    sb_puts(&I.out, "\n],\n\"types\": {");
+    /* each struct's fields and methods, and each enum's variants, for completion after a dot */
+    bool first = true;
+    for (int i = 0; i < m->structs.len; i++) {
+        StructDecl *s = m->structs.items[i];
+        if (s->type_params.len || !s->type || !tname(s->type)) continue;
+        StructDecl *g = s->generic_of ? s->generic_of : s;
+        StrBuf *b = &I.out;
+        sb_puts(b, first ? "\n" : ",\n");
+        first = false;
+        js(b, tname(s->type));
+        sb_puts(b, ": {\"fields\": [");
+        for (int k = 0; k < s->fields.len; k++) {
+            Field *fd = &s->fields.items[k];
+            sb_puts(b, k ? ", {\"name\": " : "{\"name\": ");
+            js(b, fd->name);
+            if (tname(fd->type)) {
+                sb_puts(b, ", \"t\": ");
+                js(b, tname(fd->type));
+            }
+            const char *d = k < g->fields.len ? doc_at(g->mod ? g->mod->src : NULL, g->fields.items[k].line, arena) : NULL;
+            if (d) {
+                sb_puts(b, ", \"doc\": ");
+                js(b, d);
+            }
+            sb_puts(b, "}");
+        }
+        sb_puts(b, "], \"methods\": [");
+        for (int k = 0; k < s->methods.len; k++) {
+            FnDecl *mf = s->methods.items[k];
+            sb_puts(b, k ? ", {\"name\": " : "{\"name\": ");
+            js(b, mf->name);
+            sb_puts(b, ", \"sig\": ");
+            js(b, signature(mf, arena));
+            const char *d = fn_doc(mf->generic_of ? mf->generic_of : mf);
+            if (d) {
+                sb_puts(b, ", \"doc\": ");
+                js(b, d);
+            }
+            sb_puts(b, "}");
+        }
+        sb_puts(b, "]}");
+    }
+    for (int i = 0; i < m->enums.len; i++) {
+        EnumDecl *d = m->enums.items[i];
+        StrBuf *b = &I.out;
+        sb_puts(b, first ? "\n" : ",\n");
+        first = false;
+        js(b, d->name);
+        sb_puts(b, ": {\"variants\": [");
+        for (int v = 0; v < d->variants.len; v++) {
+            if (v) sb_puts(b, ", ");
+            js(b, d->variants.items[v].name);
+        }
+        sb_puts(b, "]}");
+    }
+    sb_puts(&I.out, "\n},\n\"modules\": {");
+    /* each imported module's public names, for completion after "json." */
+    first = true;
+    ModuleInfo *root = m->modules.len ? m->modules.items[0] : NULL;
+    for (int i = 0; root && i < root->imports.len; i++) {
+        ImportDecl *im = &root->imports.items[i];
+        if (im->is_from || !im->target) continue;
+        ModuleInfo *t = im->target;
+        StrBuf *b = &I.out;
+        sb_puts(b, first ? "\n" : ",\n");
+        first = false;
+        js(b, im->alias);
+        sb_puts(b, ": [");
+        bool any = false;
+#define MEMBER(kind, nm, sig, ty, doc)                       \
+        do {                                                 \
+            sb_puts(b, any ? ", {\"k\": " : "{\"k\": ");     \
+            any = true;                                      \
+            js(b, kind);                                     \
+            sb_puts(b, ", \"name\": ");                      \
+            js(b, nm);                                       \
+            if (sig) { sb_puts(b, ", \"sig\": "); js(b, sig); } \
+            if (ty) { sb_puts(b, ", \"t\": "); js(b, ty); }  \
+            if (doc) { sb_puts(b, ", \"doc\": "); js(b, doc); } \
+            sb_puts(b, "}");                                 \
+        } while (0)
+        for (int k = 0; k < m->fns.len; k++) {
+            FnDecl *f = m->fns.items[k];
+            if (f->mod != t || f->owner || f->is_lambda || f->name[0] == '_') continue;
+            MEMBER("function", f->name, signature(f, arena), (const char *)NULL, fn_doc(f));
+        }
+        for (int k = 0; k < m->consts.len; k++) {
+            ConstDecl *cd = m->consts.items[k];
+            if (cd->mod != t || cd->name[0] == '_') continue;
+            MEMBER("constant", cd->name, (const char *)NULL, tname(cd->type), doc_at(t->src, cd->line, arena));
+        }
+        for (int k = 0; k < m->structs.len; k++) {
+            StructDecl *s = m->structs.items[k];
+            if (s->mod != t || s->generic_of || s->name[0] == '_') continue;
+            MEMBER("struct", s->name, (const char *)NULL, (const char *)NULL, struct_doc(s));
+        }
+        for (int k = 0; k < m->enums.len; k++) {
+            EnumDecl *d = m->enums.items[k];
+            if (d->mod != t || d->name[0] == '_') continue;
+            MEMBER("enum", d->name, (const char *)NULL, (const char *)NULL, doc_at(t->src, d->line, arena));
+        }
+#undef MEMBER
+        sb_puts(b, "]");
+    }
+    sb_puts(&I.out, "\n}}\n");
     fputs(sb_cstr(&I.out), out);
     sb_free(&I.out);
 }

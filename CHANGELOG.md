@@ -5,6 +5,9 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- VS Code 0.4.0: completion (fields, methods, enum variants and module members after a
+  dot; your names, built-ins and keywords elsewhere); `messer ide` also reports types
+  and modules.
 - Standard library: `args` (flags, options with defaults, required options,
   positionals, `rest`, `--`, `--help`, clear errors).
 - `enumerate("text")` gives its characters with their positions, as in Python.

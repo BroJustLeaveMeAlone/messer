@@ -288,7 +288,7 @@ static int cmd_ide(const char *path, bool from_stdin) {
         ok = check_module(&m, &arena, &diags);
         ide_report(&m, &arena, stdout);
     } else {
-        puts("[]");
+        puts("{\"symbols\": [], \"types\": {}, \"modules\": {}}");
     }
     if (!ok || diags.warnings) diags_print(&diags, stderr);
     diags_free(&diags);
