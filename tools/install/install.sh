@@ -29,6 +29,10 @@ sha256_of() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
     else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
+# Everything runs inside main, called on the last line: with "curl ... | sh" the
+# script arrives on stdin, so sh must have read all of it before anything runs
+# (and the programs it starts get no stdin, so they can't eat the script).
+main() {
 need curl
 need tar
 
@@ -68,19 +72,19 @@ else
     have_cc || { echo "messer: please install a C compiler first" >&2; cc_hint; exit 1; }
     CC_BIN=$(command -v gcc || command -v cc || command -v clang)
     curl -fsSL "https://github.com/$REPO/archive/refs/tags/$TAG.tar.gz" | tar -xz -C "$TMP"
-    (cd "$TMP"/messer-*/ && make CC="$CC_BIN" >/dev/null && make install PREFIX="$PREFIX" >/dev/null)
+    (cd "$TMP"/messer-*/ && make CC="$CC_BIN" </dev/null >/dev/null && make install PREFIX="$PREFIX" </dev/null >/dev/null)
 fi
 echo "Installed Messer $VERSION to $PREFIX"
 
 # The VS Code extension, when VS Code is there.
 VSIX=$(ls "$HOME_DIR"/editors/*.vsix 2>/dev/null | head -n 1 || true)
 if [ -n "$VSIX" ] && command -v code >/dev/null 2>&1; then
-    if code --install-extension "$VSIX" --force >/dev/null 2>&1; then echo "  installed the VS Code extension"; fi
+    if code --install-extension "$VSIX" --force </dev/null >/dev/null 2>&1; then echo "  installed the VS Code extension"; fi
 fi
 
 if have_cc; then
     printf 'print("Messer works!")\n' > "$TMP/hello.msr"
-    "$PREFIX/bin/messer" run "$TMP/hello.msr"
+    "$PREFIX/bin/messer" run "$TMP/hello.msr" </dev/null
 else
     echo
     echo "One more step: Messer needs a C compiler to build your programs."
@@ -99,3 +103,6 @@ case ":$PATH:" in
         ;;
 esac
 echo "Try: messer run hello.msr"
+}
+
+main "$@"
