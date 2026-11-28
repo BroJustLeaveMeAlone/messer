@@ -30,7 +30,9 @@ if ($here -and (Test-Path (Join-Path $here "bin\messer.exe"))) {
     $zip = Join-Path $tmp $zipAsset.name
     Invoke-WebRequest $zipAsset.browser_download_url -OutFile $zip -UseBasicParsing
     if ($sumAsset) {
-        $want = ((Invoke-WebRequest $sumAsset.browser_download_url -UseBasicParsing).Content -split "\s+")[0].Trim().ToLower()
+        $sumFile = Join-Path $tmp "sum.txt"   # (served as bytes: read it as a file, as text)
+        Invoke-WebRequest $sumAsset.browser_download_url -OutFile $sumFile -UseBasicParsing
+        $want = ((Get-Content $sumFile -Raw).Trim() -split "\s+")[0].ToLower()
         $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
         if ($want -ne $got) { throw "the download is damaged (its SHA-256 doesn't match); nothing was installed" }
         Say "checksum ok"
