@@ -23,7 +23,8 @@ command -v cc >/dev/null 2>&1 || command -v gcc >/dev/null 2>&1 || command -v cl
 }
 CC_BIN=$(command -v gcc || command -v cc || command -v clang)
 
-TAG=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
+# releases/latest redirects to .../tag/<tag> (no GitHub API, so no API rate limit)
+TAG=$(curl -fsS -o /dev/null -w '%{redirect_url}' "https://github.com/$REPO/releases/latest" | sed -n 's#.*/tag/##p')
 [ -n "$TAG" ] || { echo "messer: couldn't find the latest release" >&2; exit 1; }
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT

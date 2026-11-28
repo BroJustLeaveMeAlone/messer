@@ -1410,6 +1410,16 @@ MSR_FN msr_txt msr_input(msr_txt prompt) {
     int c;
     while ((c = getchar()) != EOF && c != '\n') msr_sb_putc(&sb, (char)c);
     if (sb.len > 0 && sb.b->data[sb.len - 1] == '\r') sb.len--;
+    /* Windows PowerShell starts piped input with a byte order mark (EF BB BF):
+       it isn't part of the text, so the first line drops it */
+    static bool started = false;
+    if (!started) {
+        started = true;
+        if (sb.len >= 3 && memcmp(sb.b->data, "\xEF\xBB\xBF", 3) == 0) {
+            memmove(sb.b->data, sb.b->data + 3, (size_t)(sb.len - 3));
+            sb.len -= 3;
+        }
+    }
     return msr_sb_finish(&sb);
 }
 

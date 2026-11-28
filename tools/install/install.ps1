@@ -21,22 +21,28 @@ if ($here -and (Test-Path (Join-Path $here "bin\messer.exe"))) {
     $src = $here
 } else {
     Write-Host "Downloading Messer..."
-    $rel = Invoke-RestMethod "https://api.github.com/repos/$repo/releases/latest" -Headers @{ "User-Agent" = "messer-installer" }
-    $zipAsset = $rel.assets | Where-Object { $_.name -like "messer-*-windows-x64.zip" } | Select-Object -First 1
-    $sumAsset = $rel.assets | Where-Object { $_.name -eq "$($zipAsset.name).sha256" } | Select-Object -First 1
-    if (-not $zipAsset) { throw "the latest release has no Windows download" }
+    # The latest version: github.com/<repo>/releases/latest redirects to .../tag/v<version>
+    # (no GitHub API, so no API rate limit).
+    $req = [Net.HttpWebRequest]::Create("https://github.com/$repo/releases/latest")
+    $req.AllowAutoRedirect = $false
+    $req.UserAgent = "messer-installer"
+    $res = $req.GetResponse()
+    $location = $res.Headers["Location"]
+    $res.Close()
+    if ($location -notmatch "/tag/v([0-9][0-9A-Za-z.\-]*)$") { throw "couldn't find the latest Messer release" }
+    $version = $Matches[1]
+    $name = "messer-$version-windows-x64.zip"
+    $base = "https://github.com/$repo/releases/download/v$version"
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("messer-install-" + [guid]::NewGuid())
     New-Item -ItemType Directory $tmp | Out-Null
-    $zip = Join-Path $tmp $zipAsset.name
-    Invoke-WebRequest $zipAsset.browser_download_url -OutFile $zip -UseBasicParsing
-    if ($sumAsset) {
-        $sumFile = Join-Path $tmp "sum.txt"   # (served as bytes: read it as a file, as text)
-        Invoke-WebRequest $sumAsset.browser_download_url -OutFile $sumFile -UseBasicParsing
-        $want = ((Get-Content $sumFile -Raw).Trim() -split "\s+")[0].ToLower()
-        $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-        if ($want -ne $got) { throw "the download is damaged (its SHA-256 doesn't match); nothing was installed" }
-        Say "checksum ok"
-    }
+    $zip = Join-Path $tmp $name
+    Invoke-WebRequest "$base/$name" -OutFile $zip -UseBasicParsing
+    $sumFile = Join-Path $tmp "sum.txt"   # (served as bytes: read it as a file, as text)
+    Invoke-WebRequest "$base/$name.sha256" -OutFile $sumFile -UseBasicParsing
+    $want = ((Get-Content $sumFile -Raw).Trim() -split "\s+")[0].ToLower()
+    $got = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+    if ($want -ne $got) { throw "the download is damaged (its SHA-256 doesn't match); nothing was installed" }
+    Say "checksum ok"
     Expand-Archive $zip $tmp
     $src = (Get-ChildItem $tmp -Directory | Select-Object -First 1).FullName
 }
@@ -76,9 +82,12 @@ Set-ItemProperty $key NoRepair 1 -Type DWord
 # 5. The VS Code extension.
 $code = Get-Command code -ErrorAction SilentlyContinue
 $vsix = Get-ChildItem (Join-Path $dest "editors\*.vsix") -ErrorAction SilentlyContinue | Select-Object -First 1
+# (Windows PowerShell turns a program's warnings on stderr into errors under "Stop")
+$ErrorActionPreference = "Continue"
 if ($code -and $vsix) {
     & $code.Source --install-extension $vsix.FullName --force *> $null
-    Say "installed the VS Code extension"
+    if ($LASTEXITCODE -eq 0) { Say "installed the VS Code extension" }
+    else { Say "couldn't install the VS Code extension (install $($vsix.FullName) from VS Code)" }
 }
 
 # 6. Check it works.
