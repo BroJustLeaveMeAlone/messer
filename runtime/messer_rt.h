@@ -1855,6 +1855,171 @@ MSR_FN void msr_exit(int64_t code) {
     exit((int)code);
 }
 
+/* ---- JSON scanning (lib/json.msr): the byte loops, so the parser reads the
+   text in place. Positions are byte offsets; errors come back as
+   -(position + 2). ---- */
+
+/* the byte at i (0..255), or -1 past the end */
+MSR_FN int64_t msr_txt_byte_at(msr_txt s, int64_t i) {
+    return i >= 0 && i < s.len ? (unsigned char)s.ptr[i] : -1;
+}
+
+/* the first position at or after i that isn't JSON whitespace */
+MSR_FN int64_t msr_json_ws(msr_txt s, int64_t i) {
+    while (i < s.len) {
+        char c = s.ptr[i];
+        if (c != ' ' && c != '\n' && c != '\r' && c != '\t') break;
+        i++;
+    }
+    return i;
+}
+
+/* i is at a string's opening quote: the closing quote's position * 2, plus 1
+   when the string has escapes; -1 if it never closes; -(pos + 2) for a raw
+   control character at pos */
+MSR_FN int64_t msr_json_str_end(msr_txt s, int64_t i) {
+    int64_t esc = 0;
+    const unsigned char *p = (const unsigned char *)s.ptr;
+    for (int64_t j = i + 1; j < s.len; j++) {
+        unsigned char c = p[j];
+        if (c == '"') return j * 2 + esc;
+        if (c == '\\') {
+            esc = 1;
+            j++;
+            continue;
+        }
+        if (c < 0x20) return -(j + 2);
+    }
+    return -1;
+}
+
+/* i is at a number's first character: where it ends, or -(pos + 2) where it
+   goes wrong (a leading zero followed by digits is wrong at the digits' end) */
+MSR_FN int64_t msr_json_num_end(msr_txt s, int64_t i) {
+    const char *p = s.ptr;
+    int64_t n = s.len, j = i;
+    if (j < n && p[j] == '-') j++;
+    int64_t d = j;
+    while (j < n && p[j] >= '0' && p[j] <= '9') j++;
+    if (j == d || (j - d > 1 && p[d] == '0')) return -(j + 2);
+    if (j < n && p[j] == '.') {
+        j++;
+        int64_t f = j;
+        while (j < n && p[j] >= '0' && p[j] <= '9') j++;
+        if (j == f) return -(j + 2);
+    }
+    if (j < n && (p[j] == 'e' || p[j] == 'E')) {
+        j++;
+        if (j < n && (p[j] == '+' || p[j] == '-')) j++;
+        int64_t e = j;
+        while (j < n && p[j] >= '0' && p[j] <= '9') j++;
+        if (j == e) return -(j + 2);
+    }
+    return j;
+}
+
+static int msr_json_hex4(const char *p, int64_t n, int64_t at) {
+    if (at + 4 > n) return -1;
+    int v = 0;
+    for (int k = 0; k < 4; k++) {
+        char c = p[at + k];
+        int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (d < 0) return -1;
+        v = v * 16 + d;
+    }
+    return v;
+}
+
+/* The text between a and b (a string's inside) with its escapes undone. A
+   bad escape fails (msr_native_fail) with its position as the message. */
+MSR_FN msr_txt msr_json_unescape(msr_txt s, int64_t a, int64_t b) {
+    msr_native_failed = false;
+    const char *p = s.ptr;
+    msr_sb sb = msr_sb_new();
+    int64_t i = a;
+    while (i < b) {
+        int64_t run = i;
+        while (i < b && p[i] != '\\') i++;
+        if (i > run) msr_sb_putn(&sb, p + run, i - run);
+        if (i >= b) break;
+        char e = i + 1 < b ? p[i + 1] : 0;
+        const char *one = NULL;
+        switch (e) {
+        case 'n': one = "\n"; break;
+        case 't': one = "\t"; break;
+        case 'r': one = "\r"; break;
+        case 'b': one = "\b"; break;
+        case 'f': one = "\f"; break;
+        case '"': one = "\""; break;
+        case '\\': one = "\\"; break;
+        case '/': one = "/"; break;
+        default: break;
+        }
+        if (one) {
+            msr_sb_putn(&sb, one, 1);
+            i += 2;
+            continue;
+        }
+        if (e != 'u') {
+            msr_native_fail("%" PRId64 " bad escape \\%c", i, e ? e : '?');
+            msr_txt_release(msr_sb_finish(&sb));
+            return MSR_LIT("", 0);
+        }
+        int c = msr_json_hex4(p, b, i + 2);
+        if (c < 0) {
+            msr_native_fail("%" PRId64 " bad \\u escape", i);
+            msr_txt_release(msr_sb_finish(&sb));
+            return MSR_LIT("", 0);
+        }
+        i += 6;
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < b && p[i] == '\\' && p[i + 1] == 'u') {
+            int lo = msr_json_hex4(p, b, i + 2);
+            if (lo < 0xDC00 || lo > 0xDFFF) {
+                msr_native_fail("%" PRId64 " bad surrogate pair", i);
+                msr_txt_release(msr_sb_finish(&sb));
+                return MSR_LIT("", 0);
+            }
+            c = 0x10000 + (c - 0xD800) * 1024 + (lo - 0xDC00);
+            i += 6;
+        }
+        if (c >= 0xD800 && c <= 0xDFFF) c = 0xFFFD; /* a lone surrogate: the replacement character */
+        char u[4];
+        int k;
+        if (c < 0x80) { u[0] = (char)c; k = 1; }
+        else if (c < 0x800) { u[0] = (char)(0xC0 | c >> 6); u[1] = (char)(0x80 | (c & 0x3F)); k = 2; }
+        else if (c < 0x10000) { u[0] = (char)(0xE0 | c >> 12); u[1] = (char)(0x80 | (c >> 6 & 0x3F)); u[2] = (char)(0x80 | (c & 0x3F)); k = 3; }
+        else { u[0] = (char)(0xF0 | c >> 18); u[1] = (char)(0x80 | (c >> 12 & 0x3F)); u[2] = (char)(0x80 | (c >> 6 & 0x3F)); u[3] = (char)(0x80 | (c & 0x3F)); k = 4; }
+        msr_sb_putn(&sb, u, k);
+    }
+    return msr_sb_finish(&sb);
+}
+
+/* s as a JSON string: quotes around it, and \" \\ \n \r \t \u00XX inside */
+MSR_FN msr_txt msr_json_quote(msr_txt s) {
+    msr_sb sb = msr_sb_new();
+    msr_sb_putn(&sb, "\"", 1);
+    const unsigned char *p = (const unsigned char *)s.ptr;
+    int64_t run = 0;
+    for (int64_t i = 0; i < s.len; i++) {
+        unsigned char c = p[i];
+        if (c >= 0x20 && c != '"' && c != '\\') continue;
+        if (i > run) msr_sb_putn(&sb, s.ptr + run, i - run);
+        run = i + 1;
+        char esc[8];
+        int n = 2;
+        esc[0] = '\\';
+        if (c == '"' || c == '\\') esc[1] = (char)c;
+        else if (c == '\n') esc[1] = 'n';
+        else if (c == '\r') esc[1] = 'r';
+        else if (c == '\t') esc[1] = 't';
+        else n = snprintf(esc, sizeof esc, "\\u%04x", c);
+        msr_sb_putn(&sb, esc, n);
+    }
+    if (s.len > run) msr_sb_putn(&sb, s.ptr + run, s.len - run);
+    msr_sb_putn(&sb, "\"", 1);
+    return msr_sb_finish(&sb);
+}
+
 /* ---- stderr and local time (lib/log.msr, lib/datetime.msr) ---- */
 
 MSR_FN void msr_eprint(msr_txt s) { /* after what was printed so far, so the two streams read in order */

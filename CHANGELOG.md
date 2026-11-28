@@ -5,6 +5,10 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- `json` upgraded: parsing reads the text in place (305 → 125 ms on 1.4 MB, half the
+  memory; now 1.8× faster than Python's C `json`), writing escapes in the runtime (2×
+  faster than `json.dumps`); new `read`/`write` for files, `v.path("a.b.0")`,
+  `is_txt()`/`is_array()`/..., `pretty_with(v, indent)`, `object_of(dict)`.
 - The Messer logo: the Hebrew mem (מ, for מסר, *message*) with a code prompt,
   teal and amber (`assets/logo`). It is `messer.exe`'s icon, the VS Code extension's
   icon and the icon of `.msr` files in VS Code.

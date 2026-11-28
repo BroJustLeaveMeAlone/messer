@@ -59,16 +59,19 @@ the merge sort's scratch buffer; C sorts in place).
 
 ### Library benchmarks (`bench\libs\run.ps1`)
 
-Messer's `json` and `csv` are written in Messer; Python's are written in C.
+Messer's `json` and `csv` are written in Messer (with a few byte-loop helpers
+in the runtime); Python's are written in C. Best of 3 for both.
 
 | Benchmark | Messer | Native | Python | Messer vs Python | MB Messer | MB Python |
 |---|---:|---:|---:|---:|---:|---:|
-| json_parse (1.4 MB, parsed 5×) | 305 | 443 | 222 | 1.37× slower | 69.6 | 34.2 |
-| csv_parse (2.5 MB, parsed 5×) | 150 | 215 | 332 | **0.45×** (2.2× faster) | 28.1 | 57.0 |
+| json_parse (1.4 MB, parsed 5×) | 125 | 173 | 222 | **0.56×** (1.8× faster) | 33.2 | 34.2 |
+| json_dump (20 000 records, written 5×) | 118 | 174 | 239 | **0.49×** (2× faster) | 38.5 | 28.0 |
+| csv_parse (2.5 MB, parsed 5×) | 151 | 210 | 331 | **0.46×** (2.2× faster) | 28.1 | 57.1 |
 
-`json.parse` turns the text into a list of characters first (16 bytes each)
-and builds one `Json` struct per value, so it is slower and twice as big as
-Python's C parser; reading the text in place is the next step there.
+`json.parse` used to turn the text into a list of characters first (305 ms,
+69.6 MB on the same data); it now reads the text in place: small runtime
+helpers skip spaces, find a string's end, check a number's shape and undo
+escapes, and strings without escapes are views that share the text.
 **particles:** Messer stores `list[P]` as struct-of-arrays (one array per
 field) because its loop goes through the list one index at a time; the C
 version is the usual array of structs. Struct-of-arrays written by hand in C

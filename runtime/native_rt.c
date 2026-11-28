@@ -1492,6 +1492,12 @@ int64_t msrn_lib_txt_byte_len(const T *s) { return msr_txt_byte_len(*s); }
 TXT_OUT(txt_bytes, (T *out, const T *s, int64_t a, int64_t b)) { put_t(out, msr_txt_bytes(*s, a, b)); }
 TXT_OUT(txt_view, (T *out, const T *s, int64_t a, int64_t b)) { put_t(out, msr_txt_view(*s, a, b)); }
 void msrn_lib_eprint(const T *s) { msr_eprint(*s); }
+int64_t msrn_lib_txt_byte_at(const T *s, int64_t i) { return msr_txt_byte_at(*s, i); }
+int64_t msrn_lib_json_ws(const T *s, int64_t i) { return msr_json_ws(*s, i); }
+int64_t msrn_lib_json_str_end(const T *s, int64_t i) { return msr_json_str_end(*s, i); }
+int64_t msrn_lib_json_num_end(const T *s, int64_t i) { return msr_json_num_end(*s, i); }
+TXT_OUT(json_quote, (T *out, const T *s)) { put_t(out, msr_json_quote(*s)); }
+TXT_OUT(json_unescape, (T *out, const T *s, int64_t a, int64_t b)) { put_t(out, msr_json_unescape(*s, a, b)); }
 int64_t msrn_lib_time_offset(double t) { return msr_time_offset(t); }
 TXT_OUT(os_list, (T *out, const T *path)) { put_t(out, msr_os_list(*path)); }
 bool msrn_lib_os_is_dir(const T *path) { return msr_os_is_dir(*path); }

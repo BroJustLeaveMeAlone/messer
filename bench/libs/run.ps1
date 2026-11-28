@@ -19,7 +19,7 @@ function Best([string[]]$cmd, [int]$runs = 3) {
     return @([math]::Round($best), [math]::Round($mem, 1), $result)
 }
 $rows = @()
-foreach ($n in "json_parse", "csv_parse") {
+foreach ($n in "json_parse", "json_dump", "csv_parse") {
     & $messer build "$here\$n.msr" --release -o "$out\$n.msr.exe" | Out-Null
     & $messer build "$here\$n.msr" --release --native -o "$out\$n.nat.exe" | Out-Null
     $m = Best @("$out\$n.msr.exe")

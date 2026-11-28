@@ -59,6 +59,37 @@ struct Json:
     fn is_null() -> bool:
         return kind == NULL
 
+    fn is_bool() -> bool:
+        return kind == BOOL
+
+    fn is_num() -> bool:
+        return kind == NUM
+
+    fn is_txt() -> bool:
+        return kind == STR
+
+    fn is_array() -> bool:
+        return kind == ARR
+
+    fn is_object() -> bool:
+        return kind == OBJ
+
+    # a value deeper inside: path("server.ports.0") is get("server").get("ports").at(0)
+    # (a part made of digits indexes an array); null when anything is missing
+    fn path(p: txt) -> Json:
+        var cur = self
+        var part = ""
+        for ch in p + ".":
+            if ch != ".":
+                part += ch
+                continue
+            if cur.kind == ARR and _is_index(part):
+                cur = cur.at(_index(part))
+            else:
+                cur = cur.get(part)
+            part = ""
+        return cur
+
     fn txt_or(default: txt) -> txt:
         return s if kind == STR else default
 
@@ -120,6 +151,10 @@ fn of_txts(xs: list[txt]) -> Json:
 fn of_nums(xs: list[float]) -> Json:
     return Json(kind=ARR, items=[of_num(x) for x in xs])
 
+# an object with these keys and values (in the dict's order)
+fn object_of(fields: dict[txt, Json]) -> Json:
+    return Json(kind=OBJ, fields=fields)
+
 fn of_ints(xs: list[int]) -> Json:
     return Json(kind=ARR, items=[of_int(x) for x in xs])
 
@@ -131,11 +166,51 @@ fn dump(v: Json) -> txt:
     _write(out, v, -1, 0)
     return out
 
-# indented by `indent` spaces per level, one element or key per line
+# indented two spaces per level, one element or key per line
 fn pretty(v: Json) -> txt:
+    return pretty_with(v, 2)
+
+# indented `indent` spaces per level
+fn pretty_with(v: Json, indent: int) -> txt:
     var out = ""
-    _write(out, v, 2, 0)
+    _write(out, v, max(indent, 0), 0)
     return out
+
+# a file's JSON
+fn read(path: txt) -> Json!:
+    return try parse(try _read_file(path))
+
+# write v to a file, indented (pretty)
+fn write(path: txt, v: Json) -> !:
+    try _write_file(path, pretty(v) + "\n")
+
+extern "msr_fs_read" fn _fs_read(path: txt) -> txt
+extern "msr_fs_write" fn _fs_write(path: txt, data: txt, append: bool)
+
+fn _read_file(path: txt) -> txt!:
+    s = _fs_read(path)
+    if not _ok():
+        raise _error()
+    return s
+
+fn _write_file(path: txt, data: txt) -> !:
+    _fs_write(path, data, false)
+    if not _ok():
+        raise _error()
+
+fn _is_index(part: txt) -> bool:
+    if part == "":
+        return false
+    for ch in part:
+        if ch < "0" or ch > "9":
+            return false
+    return true
+
+fn _index(part: txt) -> int:
+    var n = 0
+    for ch in part:
+        n = n * 10 + ord(ch) - 48
+    return n
 
 fn _num_txt(n: float) -> txt:
     if n != n or n > 1.7e308 or n < -1.7e308:
@@ -144,24 +219,11 @@ fn _num_txt(n: float) -> txt:
         return txt(int(n))
     return txt(n)
 
+extern "msr_json_quote" fn _quote(s: txt) -> txt
+
+# s as a JSON string, quotes and escapes included
 fn quote(s: txt) -> txt:
-    var out = "\""
-    for ch in s:
-        if ch == "\"":
-            out += "\\\""
-        elif ch == "\\":
-            out += "\\\\"
-        elif ch == "\n":
-            out += "\\n"
-        elif ch == "\r":
-            out += "\\r"
-        elif ch == "\t":
-            out += "\\t"
-        elif ord(ch) < 32:
-            out += "\\u00" + "0123456789abcdef"[ord(ch) // 16] + "0123456789abcdef"[ord(ch) % 16]
-        else:
-            out += ch
-    return out + "\""
+    return _quote(s)
 
 fn _newline(var out: txt, indent: int, depth: int):
     if indent >= 0:
@@ -206,223 +268,156 @@ fn _write(var out: txt, v: Json, indent: int, depth: int):
         out += "}"
 
 # ---- reading ----
+# The text is read in place: small runtime helpers do the byte loops
+# (spaces, a string's end, a number's shape, escapes), and strings without
+# escapes are views that share the text instead of copies.
+
+extern "msr_txt_byte_at" fn _byte(s: txt, i: int) -> int        # -1 past the end
+extern "msr_txt_byte_len" fn _blen(s: txt) -> int
+extern "msr_txt_bytes" fn _slice(s: txt, a: int, b: int) -> txt   # bytes a..b, sharing s
+extern "msr_txt_find_byte" fn _find_byte(s: txt, sub: txt, start: int) -> int
+extern "msr_json_ws" fn _ws(s: txt, i: int) -> int
+extern "msr_json_str_end" fn _str_end(s: txt, i: int) -> int
+extern "msr_json_num_end" fn _num_end(s: txt, i: int) -> int
+extern "msr_json_unescape" fn _unescape(s: txt, a: int, b: int) -> txt
+extern "msr_parse_float" fn _parse_float(s: txt) -> float
+extern "msr_native_ok" fn _ok() -> bool
+extern "msr_native_error" fn _error() -> txt
 
 struct _Reader:
-    cs: list[txt]
-    pos: int = 0
+    s: txt
+    pos: int = 0          # a byte offset
 
 fn parse(s: txt) -> Json!:
-    var r = _Reader([ch for ch in s])
+    var r = _Reader(s)
     v = try _value(r, 0)
-    _skip_space(r)
-    if r.pos < len(r.cs):
-        raise _err(r, "unexpected '{r.cs[r.pos]}' after the value")
+    r.pos = _ws(s, r.pos)
+    if r.pos < _blen(s):
+        raise _err(s, r.pos, "unexpected '{_char(s, r.pos)}' after the value")
     return v
 
-fn _err(r: _Reader, msg: txt) -> txt:
-    var line = 1
-    var col = 1
-    for i in 0..r.pos:
-        if i >= len(r.cs):
-            break
-        if r.cs[i] == "\n":
-            line += 1
-            col = 1
-        else:
-            col += 1
-    return "json: {msg} (line {line}, column {col})"
+# the whole character starting at byte i
+fn _char(s: txt, i: int) -> txt:
+    b = _byte(s, i)
+    n = 4 if b >= 240 else (3 if b >= 224 else (2 if b >= 192 else 1))
+    return _slice(s, i, i + n)
 
-fn _skip_space(var r: _Reader):
-    while r.pos < len(r.cs):
-        ch = r.cs[r.pos]
-        if ch != " " and ch != "\n" and ch != "\t" and ch != "\r":
-            return
-        r.pos += 1
+# "json: msg (line L, column C)" for byte position pos
+fn _err(s: txt, pos: int, msg: txt) -> txt:
+    var line = 1
+    var start = 0
+    var i = _find_byte(s, "\n", 0)
+    while i >= 0 and i < pos:
+        line += 1
+        start = i + 1
+        i = _find_byte(s, "\n", i + 1)
+    col = len(_slice(s, start, pos)) + 1
+    return "json: {msg} (line {line}, column {col})"
 
 fn _value(var r: _Reader, depth: int) -> Json!:
     if depth > 500:
-        raise _err(r, "nested too deeply")
-    _skip_space(r)
-    if r.pos >= len(r.cs):
-        raise _err(r, "unexpected end of the text")
-    ch = r.cs[r.pos]
-    if ch == "{":
+        raise _err(r.s, r.pos, "nested too deeply")
+    r.pos = _ws(r.s, r.pos)
+    c = _byte(r.s, r.pos)
+    if c < 0:
+        raise _err(r.s, r.pos, "unexpected end of the text")
+    if c == 123:                              # {
         return try _object(r, depth)
-    if ch == "[":
+    if c == 91:                               # [
         return try _array(r, depth)
-    if ch == "\"":
+    if c == 34:                               # "
         return of_txt(try _string(r))
-    if ch == "t":
+    if c == 116:                              # t
         try _word(r, "true")
         return of_bool(true)
-    if ch == "f":
+    if c == 102:                              # f
         try _word(r, "false")
         return of_bool(false)
-    if ch == "n":
+    if c == 110:                              # n
         try _word(r, "null")
         return null()
-    if ch == "-" or (ch >= "0" and ch <= "9"):
-        return of_num(try _number(r))
-    raise _err(r, "unexpected '{ch}'")
+    if c == 45 or (c >= 48 and c <= 57):      # - or a digit
+        e = _num_end(r.s, r.pos)
+        if e < 0:
+            raise _err(r.s, -e - 2, "bad number")
+        v = _parse_float(_slice(r.s, r.pos, e))
+        r.pos = e
+        return of_num(v)
+    raise _err(r.s, r.pos, "unexpected '{_char(r.s, r.pos)}'")
 
 fn _word(var r: _Reader, w: txt) -> !:
-    for ch in w:
-        if r.pos >= len(r.cs) or r.cs[r.pos] != ch:
-            raise _err(r, "expected {w}")
-        r.pos += 1
-
-fn _digits(var r: _Reader) -> txt:
-    var out = ""
-    while r.pos < len(r.cs) and r.cs[r.pos] >= "0" and r.cs[r.pos] <= "9":
-        out += r.cs[r.pos]
-        r.pos += 1
-    return out
-
-fn _number(var r: _Reader) -> float!:
-    var t = ""
-    if r.cs[r.pos] == "-":
-        t += "-"
-        r.pos += 1
-    whole = _digits(r)
-    if whole == "" or (len(whole) > 1 and whole[0] == "0"):
-        raise _err(r, "bad number")
-    t += whole
-    if r.pos < len(r.cs) and r.cs[r.pos] == ".":
-        r.pos += 1
-        frac = _digits(r)
-        if frac == "":
-            raise _err(r, "bad number")
-        t += "." + frac
-    if r.pos < len(r.cs) and (r.cs[r.pos] == "e" or r.cs[r.pos] == "E"):
-        t += "e"
-        r.pos += 1
-        if r.pos < len(r.cs) and (r.cs[r.pos] == "+" or r.cs[r.pos] == "-"):
-            t += r.cs[r.pos]
-            r.pos += 1
-        ex = _digits(r)
-        if ex == "":
-            raise _err(r, "bad number")
-        t += ex
-    v = _to_float(t) except:
-        raise _err(r, "bad number")
-    return v
-
-extern "msr_parse_float" fn _parse_float(s: txt) -> float
-extern "msr_native_ok" fn _ok() -> bool
-
-fn _to_float(t: txt) -> float!:
-    v = _parse_float(t)
-    if not _ok():
-        raise "bad number"
-    return v
-
-fn _hex(var r: _Reader) -> int!:
-    var v = 0
-    for _ in 0..4:
-        if r.pos >= len(r.cs):
-            raise _err(r, "bad \\u escape")
-        ch = r.cs[r.pos]
-        var d = -1
-        if ch >= "0" and ch <= "9":
-            d = ord(ch) - 48
-        elif ch >= "a" and ch <= "f":
-            d = ord(ch) - 87
-        elif ch >= "A" and ch <= "F":
-            d = ord(ch) - 55
-        if d < 0:
-            raise _err(r, "bad \\u escape")
-        v = v * 16 + d
-        r.pos += 1
-    return v
+    n = _blen(w)
+    if _slice(r.s, r.pos, r.pos + n) == w:
+        r.pos += n
+        return
+    var k = 0
+    while k < n and _byte(r.s, r.pos + k) == _byte(w, k):
+        k += 1
+    raise _err(r.s, r.pos + k, "expected {w}")
 
 fn _string(var r: _Reader) -> txt!:
-    r.pos += 1                                  # the opening quote
-    var out = ""
-    while true:
-        if r.pos >= len(r.cs):
-            raise _err(r, "unterminated string")
-        ch = r.cs[r.pos]
-        r.pos += 1
-        if ch == "\"":
-            return out
-        if ch != "\\":
-            if ord(ch) < 32:
-                raise _err(r, "control character in a string (write it as an escape)")
-            out += ch
-            continue
-        if r.pos >= len(r.cs):
-            raise _err(r, "unterminated string")
-        e = r.cs[r.pos]
-        r.pos += 1
-        if e == "n":
-            out += "\n"
-        elif e == "t":
-            out += "\t"
-        elif e == "r":
-            out += "\r"
-        elif e == "b":
-            out += chr(8)
-        elif e == "f":
-            out += chr(12)
-        elif e == "\"" or e == "\\" or e == "/":
-            out += e
-        elif e == "u":
-            var c = try _hex(r)
-            if c >= 0xD800 and c <= 0xDBFF and r.pos + 1 < len(r.cs) and r.cs[r.pos] == "\\" and r.cs[r.pos + 1] == "u":
-                r.pos += 2
-                lo = try _hex(r)
-                if lo >= 0xDC00 and lo <= 0xDFFF:
-                    c = 0x10000 + (c - 0xD800) * 1024 + (lo - 0xDC00)
-                else:
-                    raise _err(r, "bad surrogate pair")
-            if c >= 0xD800 and c <= 0xDFFF:
-                c = 0xFFFD                       # a lone surrogate: the replacement character
-            out += chr(c)
-        else:
-            raise _err(r, "bad escape \\{e}")
+    start = r.pos
+    e = _str_end(r.s, start)
+    if e == -1:
+        raise _err(r.s, _blen(r.s), "unterminated string")
+    if e < 0:
+        raise _err(r.s, -e - 2, "control character in a string (write it as an escape)")
+    close = e // 2
+    r.pos = close + 1
+    if e % 2 == 0:
+        return _slice(r.s, start + 1, close)      # no escapes: a view of the text
+    t = _unescape(r.s, start + 1, close)
+    if not _ok():
+        m = _error()                              # "<position> <what>"
+        sp = _find_byte(m, " ", 0)
+        var p = 0
+        for i in 0..sp:
+            p = p * 10 + _byte(m, i) - 48
+        raise _err(r.s, p, _slice(m, sp + 1, _blen(m)))
+    return t
 
 fn _array(var r: _Reader, depth: int) -> Json!:
     r.pos += 1
     var v = array([])
-    _skip_space(r)
-    if r.pos < len(r.cs) and r.cs[r.pos] == "]":
+    r.pos = _ws(r.s, r.pos)
+    if _byte(r.s, r.pos) == 93:               # ]
         r.pos += 1
         return v
     while true:
         v.items.append(try _value(r, depth + 1))
-        _skip_space(r)
-        if r.pos >= len(r.cs):
-            raise _err(r, "unterminated array")
-        ch = r.cs[r.pos]
+        r.pos = _ws(r.s, r.pos)
+        c = _byte(r.s, r.pos)
+        if c < 0:
+            raise _err(r.s, r.pos, "unterminated array")
         r.pos += 1
-        if ch == "]":
+        if c == 93:
             return v
-        if ch != ",":
-            raise _err(r, "expected ',' or ']'")
+        if c != 44:                           # ,
+            raise _err(r.s, r.pos - 1, "expected ',' or ']'")
 
 fn _object(var r: _Reader, depth: int) -> Json!:
     r.pos += 1
     var v = object()
-    _skip_space(r)
-    if r.pos < len(r.cs) and r.cs[r.pos] == "}":
+    r.pos = _ws(r.s, r.pos)
+    if _byte(r.s, r.pos) == 125:              # }
         r.pos += 1
         return v
     while true:
-        _skip_space(r)
-        if r.pos >= len(r.cs) or r.cs[r.pos] != "\"":
-            raise _err(r, "expected a key in quotes")
+        r.pos = _ws(r.s, r.pos)
+        if _byte(r.s, r.pos) != 34:
+            raise _err(r.s, r.pos, "expected a key in quotes")
         k = try _string(r)
-        _skip_space(r)
-        if r.pos >= len(r.cs) or r.cs[r.pos] != ":":
-            raise _err(r, "expected ':' after the key")
+        r.pos = _ws(r.s, r.pos)
+        if _byte(r.s, r.pos) != 58:           # :
+            raise _err(r.s, r.pos, "expected ':' after the key")
         r.pos += 1
         v.fields[k] = try _value(r, depth + 1)
-        _skip_space(r)
-        if r.pos >= len(r.cs):
-            raise _err(r, "unterminated object")
-        ch = r.cs[r.pos]
+        r.pos = _ws(r.s, r.pos)
+        c = _byte(r.s, r.pos)
+        if c < 0:
+            raise _err(r.s, r.pos, "unterminated object")
         r.pos += 1
-        if ch == "}":
+        if c == 125:
             return v
-        if ch != ",":
-            raise _err(r, "expected ',' or '}'")
+        if c != 44:
+            raise _err(r.s, r.pos - 1, "expected ',' or '}'")

@@ -1,4 +1,5 @@
 # import json: parse, read with forgiving accessors, build, write back.
+import fs
 import json
 
 fn main():
@@ -32,6 +33,25 @@ fn main():
             continue
         print("parsed?", json.dump(r))
 
+    cfg = json.parse(r"""{"server": {"ports": [80, 443], "name": "edge"}, "debug": true}""") except: json.null()
+    print(cfg.path("server.ports.1").int_or(0), cfg.path("server.name").txt_or("?"), cfg.path("server.ports.9").is_null(), cfg.path("nope.deeper").is_null())
+    print(cfg.is_object(), cfg.get("debug").is_bool(), cfg.path("server.ports").is_array(), cfg.path("server.name").is_txt(), cfg.path("server.ports.0").is_num())
+    print(json.pretty_with(json.of_ints([1, 2]), 4))
+    print(json.dump(json.object_of({"a": json.of_int(1), "b": json.null()})))
+    file = "json_lib_tmp.json"
+    json.write(file, cfg) except e: print(e)
+    again = json.read(file) except e: json.of_txt("{e}")
+    print(json.dump(again) == json.dump(cfg))
+    fs.remove(file) except: pass
+    print((json.read("no_such_file.json") except: json.of_txt("failed")).txt_or(""))
+
+    for bad in [r""""a\q" """, "\"tab\there\"", r"""["\ud800x"]""", r"""{"é": "ü", "x": tru}""", "[" * 600]:
+        r = json.parse(bad) except e:
+            print(e)
+            continue
+        print("parsed:", json.dump(r))
+    print(json.dump(json.parse("[1e3, -0.5, 12345678901234, 1.5E-3]") except: json.null()))
+
 # expect: Dana 30 2 b
 # expect: true 3.25 true -1
 # expect: 8080 -250.0 ["name", "age", "tags", "ok", "pi", "none", "nested", "esc"]
@@ -58,3 +78,18 @@ fn main():
 # expect: json: bad number (line 1, column 3)
 # expect: json: unexpected ']' (line 1, column 4)
 # expect: json: unexpected '2' after the value (line 1, column 3)
+# expect: 443 edge true true
+# expect: true true true true true
+# expect: [
+# expect:     1,
+# expect:     2
+# expect: ]
+# expect: {"a":1,"b":null}
+# expect: true
+# expect: failed
+# expect: json: bad escape \q (line 1, column 3)
+# expect: json: control character in a string (write it as an escape) (line 1, column 5)
+# expect: parsed: ["�x"]
+# expect: json: expected true (line 1, column 20)
+# expect: json: nested too deeply (line 1, column 502)
+# expect: [1000,-0.5,12345678901234,0.0015]
