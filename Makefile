@@ -18,7 +18,8 @@ HDR  = $(wildcard src/*.h)
 
 MESSER  = build/messer$(EXE)
 ifeq ($(OS),Windows_NT)
-    SHELL_MESSER = build\messer$(EXE)
+    # quoted: works whether make runs recipes in cmd or in sh (where \ escapes)
+    SHELL_MESSER = "build\messer$(EXE)"
 else
     SHELL_MESSER = $(MESSER)
 endif

@@ -1,6 +1,7 @@
 /* messer: the Messer compiler driver. */
 
-#define _DEFAULT_SOURCE /* readlink */
+#define _DEFAULT_SOURCE  /* readlink (Linux) */
+#define _DARWIN_C_SOURCE /* the same on macOS */
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>

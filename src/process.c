@@ -1,5 +1,6 @@
 #if !defined(_WIN32)
-#define _DEFAULT_SOURCE 1 /* mkdtemp, setenv under -std=c11 */
+#define _DEFAULT_SOURCE 1  /* mkdtemp, setenv under -std=c11 (Linux) */
+#define _DARWIN_C_SOURCE 1 /* the same on macOS */
 #define _XOPEN_SOURCE 700
 #endif
 #include "process.h"
