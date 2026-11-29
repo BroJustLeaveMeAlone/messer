@@ -5,6 +5,10 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- A program that can't be found says why: the folder it looked in, a file
+  saved as `name.msr.txt` (Notepad adds `.txt` and Windows hides it, with the
+  command to rename it), a name given without `.msr`, or a folder given
+  instead of a file.
 - Servers: a thread per connection (`http.serve` / `serve_on` and
   `websocket.serve`, up to `max_clients=1000` at once; `threads=` is gone). A
   server that stops lets idle keep-alive clients go within a second, instead

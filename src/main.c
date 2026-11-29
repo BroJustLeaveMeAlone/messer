@@ -162,6 +162,62 @@ typedef struct {
     bool *not_yet;   /* native: set when the program uses something the native backend lacks */
 } CompileOpts;
 
+/* A program that couldn't be read: say why, and what probably went wrong
+   (a file saved as name.msr.txt by Notepad, another folder, a missing .msr). */
+static bool file_exists(const char *p) {
+    FILE *f = fopen(p, "rb");
+    if (f) fclose(f);
+    return f != NULL;
+}
+static void cannot_read(FILE *out, const char *path) {
+    DIR *d = opendir(path);
+    if (d) {
+        closedir(d);
+        fprintf(out, "messer: '%s' is a folder; give the .msr file in it, e.g. messer run %s/main.msr\n", path, path);
+        return;
+    }
+    if (file_exists(path)) {
+        fprintf(out, "messer: cannot read '%s' (is another program holding it, or is it not allowed to be read?)\n", path);
+        return;
+    }
+    char cwd[1024] = "";
+#ifdef _WIN32
+    if (!GetCurrentDirectoryA(sizeof cwd, cwd)) cwd[0] = 0;
+#else
+    if (!getcwd(cwd, sizeof cwd)) cwd[0] = 0;
+#endif
+    bool absolute = path[0] == '/' || path[0] == '\\' || (path[0] && path[1] == ':');
+    if (absolute || !cwd[0]) fprintf(out, "messer: there's no file '%s'\n", path);
+    else fprintf(out, "messer: there's no file '%s' in %s\n", path, cwd);
+    size_t n = strlen(path);
+    char *alt = malloc(n + 8);
+    snprintf(alt, n + 8, "%s.txt", path);
+    if (file_exists(alt)) {
+        fprintf(out, "  but there is '%s': it was saved with .txt added (Notepad does that, and Windows hides it).\n"
+                     "  Rename it:  %s \"%s\" \"%s\"\n"
+                     "  (in Notepad, save with 'Save as type' set to 'All files')\n",
+                alt,
+#ifdef _WIN32
+                "ren",
+#else
+                "mv",
+#endif
+                alt, path);
+    } else if (n < 4 || strcmp(path + n - 4, ".msr") != 0) {
+        snprintf(alt, n + 8, "%s.msr", path);
+        if (file_exists(alt)) fprintf(out, "  but there is '%s': messer run %s\n", alt, alt);
+        else fprintf(out, "  Messer programs end in .msr: messer run hello.msr\n");
+    } else {
+        fprintf(out, "  Go to the folder that holds it first (cd), or give its whole path, e.g.\n"
+#ifdef _WIN32
+                     "  messer run C:\\Users\\you\\Documents\\%s\n", path);
+#else
+                     "  messer run ~/code/%s\n", path);
+#endif
+    }
+    free(alt);
+}
+
 /* Source -> C. Returns malloc'd C code, or NULL after printing errors. */
 static char *compile_to_c(const char *path, const CompileOpts *o) {
     Diags diags = {0};
@@ -170,7 +226,7 @@ static char *compile_to_c(const char *path, const CompileOpts *o) {
     char *c = NULL;
     bool loaded = load_program(path, &arena, &diags, &m);
     if (m.modules.len == 0) {
-        fprintf(o->diag_out, "messer: cannot read '%s'\n", path);
+        cannot_read(o->diag_out, path);
     } else if (loaded && check_module(&m, &arena, &diags)) {
         if (diags.warnings) diags_print(&diags, o->diag_out);
         if (o->native && !NATIVE_CPU_OK) {
@@ -450,7 +506,7 @@ static int cmd_lex(const char *path) {
     size_t len;
     char *src = read_file(path, &len);
     if (!src) {
-        fprintf(stderr, "messer: cannot read '%s'\n", path);
+        cannot_read(stderr, path);
         return 1;
     }
     static Lexer L;
@@ -493,7 +549,7 @@ static int cmd_parse(const char *path, bool check_only) {
     Module m;
     bool ok = load_program(path, &arena, &diags, &m);
     if (m.modules.len == 0) {
-        fprintf(stderr, "messer: cannot read '%s'\n", path);
+        cannot_read(stderr, path);
         return 1;
     }
     if (check_only) {
@@ -515,7 +571,7 @@ static int cmd_audit(const char *path, bool all, bool release) {
     Module m;
     bool ok = load_program(path, &arena, &diags, &m);
     if (m.modules.len == 0) {
-        fprintf(stderr, "messer: cannot read '%s'\n", path);
+        cannot_read(stderr, path);
         return 1;
     }
     if (ok) ok = check_module(&m, &arena, &diags);
@@ -552,7 +608,7 @@ static int cmd_ide(const char *path, bool from_stdin) {
     Module m;
     bool ok = load_program(path, &arena, &diags, &m);
     if (m.modules.len == 0) {
-        fprintf(stderr, "messer: cannot read '%s'\n", path);
+        cannot_read(stderr, path);
         return 1;
     }
     if (ok) {
