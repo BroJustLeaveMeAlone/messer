@@ -16,9 +16,11 @@
 #           return http.text("hi {req.query.get("name") ?? "you"}")
 #       return http.not_found()
 #   try http.serve(8080, handle)        # until the program is stopped
-# A handler that raises answers 500 for that request; the server goes on.
+# Each connection gets a thread of its own. A handler that raises answers
+# 500 for that request; the server goes on.
 import json
 import net
+import time
 import url
 
 extern "msr_txt_byte_at" fn _byte(s: txt, i: int) -> int
@@ -296,6 +298,7 @@ struct Request:
     headers: dict[txt, txt]      # names in lower case
     body: txt
     peer: txt                    # "ip:port" of the client
+    conn: net.Conn               # the connection it came on (websocket.upgrade takes it over)
 
     fn header(name: txt) -> txt?:
         return headers.get(name.lower())
@@ -365,70 +368,107 @@ fn reason_of(status: int) -> txt:
         505: return "HTTP Version Not Supported"
         _: return "Status"
 
-# Serves HTTP on port with handler, on `threads` threads (each takes one
-# connection at a time, so that many clients are served at once; more wait
-# their turn). A client that sends nothing for read_timeout seconds is let
-# go. Bodies over max_body bytes get 413. With cert_file and key_file it
-# serves HTTPS. requests > 0: stop after that many (for tests); otherwise
-# until the program is stopped. log: a line per request on stdout.
-fn serve(port: int, handler: fn(Request) -> Response!, host: txt = "", threads: int = 64, read_timeout: float = 30.0, max_body: int = 10485760, cert_file: txt = "", key_file: txt = "", requests: int = 0, log: bool = false) -> !:
-    var s = try net.listen(port, host=host, cert_file=cert_file, key_file=key_file)
-    try serve_on(s, handler, threads=threads, read_timeout=read_timeout, max_body=max_body, requests=requests, log=log)
+# Serves HTTP on port with handler. Each connection gets a thread of its
+# own, up to max_clients at once (more wait their turn to be accepted). A
+# client that sends nothing for read_timeout seconds is let go. Bodies over
+# max_body bytes get 413. With cert_file and key_file it serves HTTPS.
+# requests > 0: stop after that many (for tests); otherwise until the
+# program is stopped. log: a line per request on stdout.
+fn serve(port: int, handler: fn(Request) -> Response!, host: txt = "", max_clients: int = 1000, read_timeout: float = 30.0, max_body: int = 10485760, cert_file: txt = "", key_file: txt = "", requests: int = 0, log: bool = false) -> !:
+    s = try net.listen(port, host=host, cert_file=cert_file, key_file=key_file)
+    try serve_on(s, handler, max_clients=max_clients, read_timeout=read_timeout, max_body=max_body, requests=requests, log=log)
 
-# serve, on a listener you made (net.listen): its port is known before serving
-fn serve_on(s: net.Listener, handler: fn(Request) -> Response!, threads: int = 64, read_timeout: float = 30.0, max_body: int = 10485760, requests: int = 0, log: bool = false) -> !:
-    done = channel[int]()
-    var workers: list[task[int]] = []
-    for _ in 0..(threads if threads > 0 else 1):
-        workers.append(spawn _worker(s, handler, read_timeout, max_body, done, log))
+# serve, on a listener you made (net.listen): its port is known before
+# serving. Closing the listener (on another thread) stops the server: it
+# finishes the requests under way and returns.
+fn serve_on(s: net.Listener, handler: fn(Request) -> Response!, max_clients: int = 1000, read_timeout: float = 30.0, max_body: int = 10485760, requests: int = 0, log: bool = false) -> !:
+    done = channel[int]()            # a 1 per request answered
+    var counter: list[task[int]] = []
     if requests > 0:
-        var n = 0
-        while n < requests:
-            got = done.recv()
-            if got == none:
-                break
-            n += 1
-        s.close()   # the workers' accept fails: they stop
-    for w in workers:
-        w.wait()
-    done.close()
-
-fn _worker(s: net.Listener, handler: fn(Request) -> Response!, read_timeout: float, max_body: int, done: channel[int], log: bool) -> int:
-    var served = 0
-    while true:
+        counter.append(spawn _count(s, done, requests))
+    var live: list[task[int]] = []   # a thread per open connection
+    while s.is_open():
+        live = _running(live)
+        if len(live) >= max(1, max_clients):
+            time.sleep(0.005)        # full: until a connection ends
+            continue
         # a second at a time: a closed server is noticed even where closing
         # doesn't wake a waiting accept
-        var c = s.accept(timeout=1.0, read_timeout=read_timeout) except e:
-            if _find(txt(e), "closed", 0) >= 0:
-                return served   # the server was closed
-            continue            # no client yet, or one that failed its TLS handshake
-        served += _connection(c, handler, max_body, done, log)
-        c.close()
+        c = s.accept(timeout=1.0, read_timeout=read_timeout) except e:
+            continue                 # no client yet, one that failed its TLS handshake, or closed
+        live.append(spawn _connection(c, s, handler, read_timeout, max_body, done, log))
+    for t in live:
+        t.wait()
+    done.close()
+    for t in counter:
+        t.wait()
+
+# the tasks still running (the finished ones are let go)
+fn _running(tasks: list[task[int]]) -> list[task[int]]:
+    var out: list[task[int]] = []
+    for t in tasks:
+        if not t.done():
+            out.append(t)
+    return out
+
+# counts answered requests; at `requests`, closes the server
+fn _count(s: net.Listener, done: channel[int], requests: int) -> int:
+    var n = 0
+    for _ in done:
+        n += 1
+        if n == requests:
+            s.close()
+    return n
 
 # requests on one connection (keep-alive) until the client is done; how many
-fn _connection(var c: net.Conn, handler: fn(Request) -> Response!, max_body: int, done: channel[int], log: bool) -> int:
+fn _connection(conn: net.Conn, s: net.Listener, handler: fn(Request) -> Response!, read_timeout: float, max_body: int, done: channel[int], log: bool) -> int:
+    var c = conn
     peer = c.peer()
     var n = 0
     while n < 1000:
-        line = c.read_line(max=8192) except e: return n   # silent client, closed, or a line too long
+        line = _next_line(c, s, read_timeout) except e: break   # silent client, closed, or a line too long
         if line == none:
-            return n
+            break
         request_line = line ?? ""
         if _blen(request_line) == 0:
             continue   # a stray empty line between requests is allowed
         var keep = true
         var resp = _handle(c, request_line, peer, handler, max_body, keep) except e: respond(400, "bad request: {e}\n")
+        n += 1
+        if resp.status == 101:
+            # the handler took the connection over (websocket.upgrade) and is done with it
+            done.send(1)
+            if log:
+                print("{peer} {request_line} -> 101")
+            return n
         if resp.status == 400 or resp.status == 413 or resp.status == 431:
             keep = false
         method = _bytes(request_line, 0, max(0, _find(request_line, " ", 0)))
         ok = _send(c, resp, method == "HEAD", keep)
-        n += 1
         done.send(1)
         if log:
             print("{peer} {request_line} -> {resp.status}")
         if not ok or not keep:
-            return n
+            break
+    c.close()
     return n
+
+# the next request line. Between requests it waits a second at a time, so
+# a server that stops doesn't wait for clients that keep their connection
+# open; idle seconds (0: no limit) in all.
+fn _next_line(var c: net.Conn, s: net.Listener, idle: float) -> txt?!:
+    var waited = 0.0
+    step = 1.0 if idle <= 0.0 or idle > 1.0 else idle
+    c.timeout = step
+    while true:
+        line = c.read_line(max=8192) except e:
+            waited += step
+            if not txt(e).contains("timed out") or not s.is_open() or (idle > 0.0 and waited >= idle):
+                c.timeout = idle
+                raise e
+            continue
+        c.timeout = idle
+        return line
 
 # one request: its parts, then the handler's answer. keep: whether the
 # client wants the connection kept (HTTP/1.1 unless "Connection: close")
@@ -479,7 +519,7 @@ fn _handle(var c: net.Conn, line: txt, peer: txt, handler: fn(Request) -> Respon
     path = url.unquote(raw_path)
     if not _safe_path(path):
         return respond(400, "the path isn't allowed\n")
-    req = Request(method, path, url.parse_query(raw_query), raw_query, hs, body, peer)
+    req = Request(method, path, url.parse_query(raw_query), raw_query, hs, body, peer, c)
     resp = handler(req) except e: respond(500, "internal server error\n")
     return resp
 

@@ -1,0 +1,42 @@
+# Lambdas that can fail: fn(x) => try f(x) is fn(...) -> R!, and a lambda
+# given where an R! function is wanted becomes one (its body gives the R).
+fn half(n: int) -> int!:
+    if n % 2 == 1:
+        raise "{n} is odd"
+    return n // 2
+
+fn check(n: int) -> !:
+    if n < 0:
+        raise "negative"
+
+fn apply(f: fn(int) -> int!, n: int) -> int!:
+    return try f(n)
+
+fn run(f: fn(int) -> !, n: int) -> !:
+    try f(n)
+
+fn main() -> !:
+    k = 10
+    g = fn(x: int) => try half(x + k)
+    print(try apply(g, 4))
+    print(apply(g, 3) except e: -1)
+    apply(g, 1) except e: print(e)
+    print(try apply(fn(x) => x * 3, 5))
+    print(try apply(fn(x) => try half(x), 8))
+    v = fn(x: int) => try check(x)
+    try run(v, 1)
+    run(v, -1) except e: print(e)
+    run(fn(x) => print("ran {x}"), 2) except e: print(e)
+    var fs: list[fn(int) -> int!] = [g, fn(x) => try half(x * 2)]
+    for f in fs:
+        print(f(6) except e: 0)
+
+# expect: 7
+# expect: -1
+# expect: 11 is odd
+# expect: 15
+# expect: 4
+# expect: negative
+# expect: ran 2
+# expect: 8
+# expect: 6

@@ -1,4 +1,4 @@
-# http.serve_on: a server on a thread (4 worker threads), and the main
+# http.serve_on: a server on a thread (a thread per connection), and the main
 # thread as its client: http.get / post, then raw requests for keep-alive,
 # HEAD, a handler that raises (500), a path with "..", a body that's too
 # big, a broken request line and chunked uploads.
@@ -25,7 +25,7 @@ fn handle(req: http.Request) -> http.Response!:
             return http.not_found()
 
 fn serve(s: net.Listener, n: int) -> !:
-    try http.serve_on(s, handle, threads=4, requests=n, max_body=1000)
+    try http.serve_on(s, handle, requests=n, max_body=1000)
 
 fn raw(port: int, data: txt) -> txt!:
     var c = try net.connect("127.0.0.1", port, timeout=5.0)

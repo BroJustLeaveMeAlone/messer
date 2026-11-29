@@ -1577,7 +1577,9 @@ MSRN int64_t msrn_lib_net_accept(int64_t h, double timeout, double handshake_tim
 TXT_OUT(net_read, (T *out, int64_t h, int64_t max, double timeout)) { put_t(out, msr_net_read(h, max, timeout)); }
 MSRN void msrn_lib_net_write(int64_t h, const T *data, double timeout) { msr_net_write(h, *data, timeout); }
 MSRN void msrn_lib_net_close(int64_t h) { msr_net_close(h); }
+MSRN void msrn_lib_net_keeper(msr_chan **out, int64_t h) { *out = msr_net_keeper(h); }
 MSRN int64_t msrn_lib_net_local_port(int64_t h) { return msr_net_local_port(h); }
+MSRN bool msrn_lib_net_is_open(int64_t h) { return msr_net_is_open(h); }
 TXT_OUT(net_peer, (T *out, int64_t h)) { put_t(out, msr_net_peer(h)); }
 TXT_OUT(net_lookup, (T *out, const T *host)) { put_t(out, msr_net_lookup(*host)); }
 MSRN int64_t msrn_lib_net_udp(const T *host, int64_t port) { return msr_net_udp(*host, port); }
@@ -1660,6 +1662,7 @@ MSRN void msrn_task_wait(NTask **t, void *out) {
         if (ek_rc(k->rk)) ev_retain(k->rk, out);
     }
 }
+MSRN int64_t msrn_task_finished(NTask **t) { return msr_task_finished(&(*t)->h) ? 1 : 0; }
 MSRN void msrn_task_retain(NTask **t) { msr_task_retain((msr_task **)t); }
 MSRN void msrn_task_release(NTask **t) { msr_task_release((msr_task **)t); }
 

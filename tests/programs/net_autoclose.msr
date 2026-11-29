@@ -1,0 +1,72 @@
+# Sockets close themselves when the last copy goes away; close() closes at
+# once, and closing twice is fine. Also t.done(), and copying structs whose
+# one counted field is a channel or a task (the native backend once
+# retained those as text).
+import net
+import time
+
+fn slow(n: int) -> int:
+    time.sleep(0.3)
+    return n * 2
+
+fn send_and_forget(port: int, data: txt) -> txt!:
+    var c = try net.connect("127.0.0.1", port, timeout=5.0)
+    try c.write(data)
+    return "sent"            # c goes away here, and with it the connection
+
+fn keep_two(port: int) -> list[net.Conn]!:
+    first = try net.connect("127.0.0.1", port, timeout=5.0)
+    second = first           # a copy: the same connection
+    return [first, second]
+
+struct Box:
+    ch: channel[int]
+
+struct Job:
+    t: task[int]
+
+fn main() -> !:
+    t = spawn slow(21)
+    print(t.done())
+    while not t.done():
+        time.sleep(0.01)
+    print(t.done(), t.wait())
+
+    s = try net.listen(0, host="127.0.0.1")
+    print(try send_and_forget(s.port(), "hello"))
+    var got = try s.accept(timeout=5.0, read_timeout=5.0)
+    print(try got.read_all())     # all of it, then the end: the client closed itself
+
+    var both = try keep_two(s.port())
+    var other = try s.accept(timeout=5.0, read_timeout=2.0)
+    try both[1].write("still open")
+    print(try other.read_exactly(10))
+    both = []                     # the last copies go: closed
+    print(try other.read_all() == "")
+
+    copy = s
+    print(copy.is_open())
+    s.close()
+    print(copy.is_open())
+    copy.close()                  # twice: nothing happens
+    got.close()
+    got.close()
+
+    b = Box(channel[int]())
+    b2 = b
+    b2.ch.send(5)
+    print(b.ch.recv() ?? 0)
+    j = Job(spawn slow(1))
+    j2 = j
+    print(j2.t.wait() + j.t.wait())
+
+# expect: false
+# expect: true 42
+# expect: sent
+# expect: hello
+# expect: still open
+# expect: true
+# expect: true
+# expect: false
+# expect: 5
+# expect: 4

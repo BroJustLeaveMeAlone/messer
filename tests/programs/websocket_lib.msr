@@ -1,4 +1,4 @@
-# websocket: an echo server on loopback (2 threads) and a client: text,
+# websocket: an echo server on loopback and a client: text,
 # binary, a 70000-byte message (the 8-byte length), a ping, closing; a plain
 # HTTP request gets 426; the handshake's accept key matches RFC 6455's example.
 import http
@@ -19,7 +19,7 @@ fn echo(socket: websocket.WebSocket, req: http.Request) -> !:
             try ws.send("echo: {len(msg.data)} {msg.data[..min(len(msg.data), 10)]}")
 
 fn serve(s: net.Listener) -> !:
-    try websocket.serve_on(s, echo, threads=2, connections=2)
+    try websocket.serve_on(s, echo, connections=2)
 
 fn main() -> !:
     print(websocket.accept_key("dGhlIHNhbXBsZSBub25jZQ=="))

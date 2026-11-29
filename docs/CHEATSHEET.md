@@ -394,6 +394,9 @@ nums.any(fn(x) => x > 5)    nums.all(fn(x) => x > 0)
 
 - A lambda's body is one expression. Its parameter types come from where it's
   used, or write them: `fn(x: int) => ...`. The result type comes from the body.
+- A lambda can fail: `fn(x: int) => try parse(x)` is a `fn(int) -> R!` when
+  `parse` returns `R!`. A lambda passed where an `R!` function is wanted is
+  one, `try` or not: `http.serve(8080, fn(req) => http.text("hi"))`.
 - A lambda **copies** the outside variables it uses when it's made (later changes
   don't affect it) and can't change them.
 - Function values can be stored in variables, fields, lists and dicts, passed and
@@ -833,6 +836,8 @@ for t in parts:
   gives the result; waiting again gives the same result.
 - If `f` can fail (`-> R!`), the error arrives with `wait()`: handle it
   with `try t.wait()` or `t.wait() except e: ...`.
+- `t.done()` says whether the thread has finished, without waiting (a
+  server keeps its threads in a list and lets the finished ones go).
 - **No data races, nothing to lock:** values are copies, so a thread can't
   change anything another thread sees. Passing a big list to several
   threads doesn't copy it; they all read the same one, and a thread that
@@ -1375,7 +1380,6 @@ print(url.encode({"q": "a b", "n": "1"}))               # q=a%20b&n=1
 ```msr
 import net
 var c = try net.connect("example.com", 80, timeout=10.0)      # tls=true and port 443: HTTPS
-defer c.close()
 try c.write("GET / HTTP/1.0\r\nHost: example.com\r\n\r\n")
 page = try c.read_all()
 
@@ -1388,9 +1392,10 @@ line = try client.read_line()         # txt?: none once the other side closed
 |---|---|
 | `connect(host, port, timeout=30.0, tls=false, verify=true, ca_file="")` | `Conn!` (a name or an address, IPv4 or IPv6). `tls=true` encrypts it: the certificate must be valid for host and signed by a root the system trusts, or by one in `ca_file` (PEM). `verify=false` skips the check (`messer audit` reports it) |
 | `c.read()` / `c.read_line()` / `c.read_exactly(n)` / `c.read_all()` | what has arrived (up to 64 KB; `""` once closed) / one line without `\r\n` (`txt?`) / exactly n bytes / everything until the other side closes. Each waits at most `c.timeout` seconds |
-| `c.write(data)` / `c.peer()` / `c.close()` | all of data / `"ip:port"` of the other side / close |
+| `c.write(data)` / `c.peer()` / `c.close()` | all of data / `"ip:port"` of the other side / close now |
 | `listen(port, host="", backlog=128, cert_file="", key_file="")` | `Listener!`: port 0 lets the system pick (`s.port()`); host `"127.0.0.1"` listens only to this computer. With a certificate and its key (PEM files) it's a TLS server |
 | `s.accept(timeout=0.0, read_timeout=30.0)` | `Conn!`: the next client (timeout 0: wait as long as it takes); a TLS server's handshake gets `read_timeout` |
+| `s.port()` / `s.is_open()` / `s.close()` | the port it listens on / false once closed (here or by another thread) / stop listening |
 | `udp(port=0, host="")` | `Udp!`: `send_to(data, host, port)`, `receive(timeout=0.0)` → `Packet` (`data`, `host`, `port`), `port()`, `close()` |
 | `lookup(host)` | `list[txt]!`: its addresses |
 
@@ -1401,8 +1406,10 @@ server listening there?)`, `timed out after 10 seconds waiting to read`,
 expired`. TLS is [Mbed TLS](https://github.com/Mbed-TLS/mbedtls) 3.6 (TLS 1.2
 and 1.3), linked only into programs that use `net`; the trusted roots come from
 the Windows certificate store, the system's CA bundle on Linux, or
-`/etc/ssl/cert.pem` on macOS (`SSL_CERT_FILE` names another file). Close what you open (`defer c.close()`); the end
-of the program closes the rest. On Windows the first call loads the system's
+`/etc/ssl/cert.pem` on macOS (`SSL_CERT_FILE` names another file). A
+connection, server or UDP socket closes itself when the last copy of it goes
+away (copies share it); `close()` closes it at once, and closing twice is
+fine. On Windows the first call loads the system's
 network library, so other programs never do. The design:
 [docs/NETWORKING.md](NETWORKING.md).
 
@@ -1442,19 +1449,20 @@ data can't add headers.
 
 | Server | Result |
 |---|---|
-| `serve(port, handler, host="", threads=64, read_timeout=30.0, max_body=10 MB, cert_file="", key_file="", requests=0, log=false)` | serves until stopped (`requests > 0`: that many, for tests); with a certificate, HTTPS |
-| `serve_on(listener, handler, ...)` | the same on a `net.listen(...)` of yours (its port known first) |
-| `req.method` / `.path` / `.query` / `.raw_query` / `.headers` / `.body` / `.peer` | the request (`path` %-decoded) |
+| `serve(port, handler, host="", max_clients=1000, read_timeout=30.0, max_body=10 MB, cert_file="", key_file="", requests=0, log=false)` | serves until stopped (`requests > 0`: that many, for tests); with a certificate, HTTPS |
+| `serve_on(listener, handler, ...)` | the same on a `net.listen(...)` of yours (its port known first); closing the listener stops it |
+| `req.method` / `.path` / `.query` / `.raw_query` / `.headers` / `.body` / `.peer` / `.conn` | the request (`path` %-decoded) and the connection it came on |
 | `req.header(name)` / `req.json()` / `req.form()` | `txt?` / `json.Json!` / `dict[txt, txt]` |
 | `text(body, status=200)` / `html(body)` / `json_response(value)` / `respond(status, body, content_type)` | a `Response` |
 | `not_found()` / `redirect(to, status=302)` | a `Response` |
 
-The handler runs on one of `threads` threads (each serves one connection at
-a time; connections are kept open between requests). A handler that raises
+Each connection gets a thread of its own, up to `max_clients` at once (more
+wait to be accepted), and stays open between requests. A handler that raises
 answers 500 and the server goes on; a panic still stops the program. Before a
 handler sees a request: paths with a `..` segment, a backslash or a NUL get
 400, bodies over `max_body` get 413, headers over 64 KB get 431, and a client
-that sends nothing for `read_timeout` seconds is let go.
+that sends nothing for `read_timeout` seconds is let go. A server that
+stops doesn't wait for idle clients: they're let go within a second.
 
 ### `websocket` (messages both ways, `ws://` and `wss://`)
 
@@ -1476,6 +1484,11 @@ fn chat(socket: websocket.WebSocket, req: http.Request) -> !:
         try ws.send("you said: " + (m ?? websocket.Message("")).data)
 
 try websocket.serve(8080, chat)            # each client on a thread of its own
+
+fn handle(req: http.Request) -> http.Response!:   # or next to pages, on one http server
+    if req.path == "/chat":
+        return websocket.upgrade(req, chat)
+    return http.html("<p>hello</p>")
 ```
 
 | Name | Result |
@@ -1484,7 +1497,8 @@ try websocket.serve(8080, chat)            # each client on a thread of its own
 | `ws.send(text)` / `ws.send_binary(data)` / `ws.ping(data="")` | `!` |
 | `ws.receive()` | `Message?!`: `data`, `is_binary`; none once closed. Pings are answered meanwhile |
 | `ws.set_timeout(seconds)` / `ws.close(code=1000, reason="")` | how long `receive` waits (0: no limit, the default) / say goodbye and close |
-| `serve(port, on_socket, host="", threads=64, handshake_timeout=30.0, max_message=16 MB, cert_file="", key_file="", connections=0)` | `on_socket(ws, req)` for each client (with the request that opened it); other requests get 426 |
+| `upgrade(req, on_socket, max_message=16 MB)` | in an `http.serve` handler: answers the handshake, runs `on_socket(ws, req)` on that connection's thread, closes the socket; return what it gives. A request that isn't a handshake gets 426 |
+| `serve(port, on_socket, host="", max_clients=1000, handshake_timeout=30.0, max_message=16 MB, cert_file="", key_file="", connections=0)` | a server of WebSockets only: `upgrade` for every request |
 | `serve_on(listener, on_socket, ...)` / `accept_key(key)` | on a `net.listen(...)` of yours / the handshake's answer |
 
 Frames that break the protocol (unmasked from a client, masked from a server,
@@ -1886,8 +1900,7 @@ var while with`
 |---|---|
 | Struct-of-arrays lists in the native backend (the C backend has them) | phase 6 |
 | Native backend for ARM (Apple silicon, ARM Linux): it writes x86-64 code | later |
-| Connections that close themselves when the last reference goes away (today: `close()`, `defer`) | later |
-| A WebSocket upgrade inside `http.serve`'s handler (today: `websocket.serve`); compressed HTTP bodies | later |
+| Compressed HTTP bodies (gzip) | later |
 | The compiler written in Messer | phase 7 |
 | `match` that gives a value inside brackets (`print(match x: ...)`); write `v = match x:` first | later |
 | Lambdas changing the variables they capture (by design: they copy them) | not planned |

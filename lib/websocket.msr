@@ -13,6 +13,11 @@
 #           if m == none: return
 #           try ws.send("you said: " + (m ?? websocket.Message("")).data)
 #   try websocket.serve(8080, chat)
+# or next to ordinary pages, in an http.serve handler:
+#   fn handle(req: http.Request) -> http.Response!:
+#       if req.path == "/chat":
+#           return websocket.upgrade(req, chat)
+#       return http.html("<p>hello</p>")
 # Pings are answered for you; a message may be up to max_message bytes.
 import base64
 import http
@@ -200,73 +205,36 @@ fn connect(address: txt, headers: dict[txt, txt] = {}, timeout: float = 30.0, ve
     c.timeout = 0.0   # messages may be far apart: receive waits as long as it takes
     return WebSocket(c, true, false, max_message)
 
-# A WebSocket server: on_socket runs for each client that opens one (on one
-# of `threads` threads), with the request that opened it. Other requests get
-# 426. A client that doesn't finish the handshake within handshake_timeout
-# seconds is let go. With cert_file and key_file it serves wss://.
-# connections > 0: stop after that many (for tests).
-fn serve(port: int, on_socket: fn(WebSocket, http.Request) -> !, host: txt = "", threads: int = 64, handshake_timeout: float = 30.0, max_message: int = 16777216, cert_file: txt = "", key_file: txt = "", connections: int = 0) -> !:
-    s = try net.listen(port, host=host, cert_file=cert_file, key_file=key_file)
-    try serve_on(s, on_socket, threads=threads, handshake_timeout=handshake_timeout, max_message=max_message, connections=connections)
-
-# serve, on a listener of yours (net.listen): its port is known first
-fn serve_on(s: net.Listener, on_socket: fn(WebSocket, http.Request) -> !, threads: int = 64, handshake_timeout: float = 30.0, max_message: int = 16777216, connections: int = 0) -> !:
-    done = channel[int]()
-    var workers: list[task[int]] = []
-    for _ in 0..(threads if threads > 0 else 1):
-        workers.append(spawn _worker(s, on_socket, handshake_timeout, max_message, done))
-    if connections > 0:
-        var n = 0
-        while n < connections:
-            if done.recv() == none:
-                break
-            n += 1
-        s.close()
-    for w in workers:
-        w.wait()
-    done.close()
-
-fn _worker(s: net.Listener, on_socket: fn(WebSocket, http.Request) -> !, handshake_timeout: float, max_message: int, done: channel[int]) -> int:
-    var served = 0
-    while true:
-        var c = s.accept(timeout=1.0, read_timeout=handshake_timeout) except e:   # a second at a time: see http
-            if _find_closed(txt(e)):
-                return served
-            continue
-        _client(c, on_socket, max_message)
-        c.close()
-        served += 1
-        done.send(1)
-
-fn _find_closed(e: txt) -> bool:
-    return e.contains("closed")
-
-# one client: the handshake, then on_socket
-fn _client(var c: net.Conn, on_socket: fn(WebSocket, http.Request) -> !, max_message: int):
-    peer = c.peer()
-    line = (c.read_line(max=8192) except e: none) ?? ""
-    hs = http.read_headers(c, peer) except e:
-        c.write("HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") except e2: pass
-        return
-    sp1 = _find(line, " ", 0)
-    sp2 = _find(line, " ", sp1 + 1) if sp1 > 0 else -1
-    method = _bytes(line, 0, sp1) if sp1 > 0 else ""
-    target = _bytes(line, sp1 + 1, sp2) if sp2 > sp1 else "/"
-    key = hs.get("sec-websocket-key") ?? ""
-    upgrade = (hs.get("upgrade") ?? "").lower() == "websocket"
-    if method != "GET" or not upgrade or hs.get("sec-websocket-version") != "13" or _blen(key) != 24:
-        body = "this address speaks WebSocket only\n"
-        c.write("HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nContent-Type: text/plain\r\nContent-Length: {_blen(body)}\r\nConnection: close\r\n\r\n{body}") except e: pass
-        return
-    c.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key(key)}\r\n\r\n") except e: return
-    c.timeout = 0.0
-    var path = target
-    var raw_query = ""
-    q = _find(target, "?", 0)
-    if q >= 0:
-        path = _bytes(target, 0, q)
-        raw_query = _bytes(target, q + 1, _blen(target))
-    req = http.Request(method, url.unquote(path), url.parse_query(raw_query), raw_query, hs, "", peer)
+# In an http.serve handler: answers the request's WebSocket handshake,
+# runs on_socket on this connection's thread and closes the socket when it
+# returns; the handler then returns what this gives. A request that isn't a
+# handshake gets 426 Upgrade Required.
+fn upgrade(req: http.Request, on_socket: fn(WebSocket, http.Request) -> !, max_message: int = 16777216) -> http.Response:
+    key = req.header("sec-websocket-key") ?? ""
+    is_ws = (req.header("upgrade") ?? "").lower() == "websocket"
+    if req.method != "GET" or not is_ws or req.header("sec-websocket-version") != "13" or _blen(key) != 24:
+        var r = http.respond(426, "this address speaks WebSocket only\n")
+        r.headers["Upgrade"] = "websocket"
+        r.headers["Sec-WebSocket-Version"] = "13"
+        return r
+    var c = req.conn
+    c.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key(key)}\r\n\r\n") except e:
+        return http.respond(101)   # the client left
+    c.timeout = 0.0                # messages may be far apart (set_timeout changes it)
     var ws = WebSocket(c, false, false, max_message)
     on_socket(ws, req) except e: pass
     ws.close()
+    return http.respond(101)       # tells http.serve the connection was taken over
+
+# A WebSocket server: on_socket runs for each client that opens one (on a
+# thread of its own, up to max_clients at once), with the request that
+# opened it. Other requests get 426. A client that doesn't finish the
+# handshake within handshake_timeout seconds is let go. With cert_file and
+# key_file it serves wss://. connections > 0: stop after that many (for tests).
+fn serve(port: int, on_socket: fn(WebSocket, http.Request) -> !, host: txt = "", max_clients: int = 1000, handshake_timeout: float = 30.0, max_message: int = 16777216, cert_file: txt = "", key_file: txt = "", connections: int = 0) -> !:
+    s = try net.listen(port, host=host, cert_file=cert_file, key_file=key_file)
+    try serve_on(s, on_socket, max_clients=max_clients, handshake_timeout=handshake_timeout, max_message=max_message, connections=connections)
+
+# serve, on a listener of yours (net.listen): its port is known first
+fn serve_on(s: net.Listener, on_socket: fn(WebSocket, http.Request) -> !, max_clients: int = 1000, handshake_timeout: float = 30.0, max_message: int = 16777216, connections: int = 0) -> !:
+    try http.serve_on(s, fn(req) => upgrade(req, on_socket, max_message), max_clients=max_clients, read_timeout=handshake_timeout, requests=connections)

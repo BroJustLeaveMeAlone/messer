@@ -7,7 +7,8 @@
 # A server: s = try net.listen(8080), then c = try s.accept() for each client
 # (spawn a thread per client). Timeouts are in seconds (0: no limit); every
 # failure is an error that says what happened. Data is txt: any bytes.
-# Close what you open (defer x.close()); ending the program closes the rest.
+# A connection, server or UDP socket closes itself when the last copy of it
+# goes away; close() closes it at once (closing twice is fine).
 
 extern "msr_native_ok" fn _ok() -> bool
 extern "msr_native_error" fn _error() -> txt
@@ -17,7 +18,9 @@ extern "msr_net_accept" fn _accept(h: int, timeout: float, handshake_timeout: fl
 extern "msr_net_read" fn _read(h: int, max: int, timeout: float) -> txt
 extern "msr_net_write" fn _write(h: int, data: txt, timeout: float)
 extern "msr_net_close" fn _close(h: int)
+extern "msr_net_keeper" fn _keeper(h: int) -> channel[int]
 extern "msr_net_local_port" fn _local_port(h: int) -> int
+extern "msr_net_is_open" fn _is_open(h: int) -> bool
 extern "msr_net_peer" fn _peer(h: int) -> txt
 extern "msr_net_lookup" fn _lookup(host: txt) -> txt
 extern "msr_net_udp" fn _udp(host: txt, port: int) -> int
@@ -33,6 +36,7 @@ extern "msr_txt_find_byte" fn _find(s: txt, sub: txt, start: int) -> int
 # the end in the connection, so use one var Conn for a connection's reads.
 struct Conn:
     _h: int
+    _keep: channel[int]          # closes _h when the last copy goes away
     timeout: float = 30.0
     _buf: txt = ""
 
@@ -116,17 +120,22 @@ struct Conn:
 # A TCP server.
 struct Listener:
     _h: int
+    _keep: channel[int]
 
     # waits for the next client (timeout 0: as long as it takes)
     fn accept(timeout: float = 0.0, read_timeout: float = 30.0) -> Conn!:
         h = _accept(_h, timeout, read_timeout)
         if not _ok():
             raise _error()
-        return Conn(h, read_timeout)
+        return Conn(h, _keeper(h), read_timeout)
 
     # the port it listens on (useful after listen(0): the system picks one)
     fn port() -> int:
         return _local_port(_h)
+
+    # false once closed (by close(), here or on another thread)
+    fn is_open() -> bool:
+        return _is_open(_h)
 
     fn close():
         _close(_h)
@@ -140,6 +149,7 @@ struct Packet:
 # A UDP socket.
 struct Udp:
     _h: int
+    _keep: channel[int]
 
     fn send_to(data: txt, host: txt, port: int) -> !:
         _send_to(_h, data, host, port)
@@ -168,7 +178,7 @@ fn connect(host: txt, port: int, timeout: float = 30.0, tls: bool = false, verif
     h = _connect(host, port, timeout, tls, verify, ca_file)
     if not _ok():
         raise _error()
-    return Conn(h, timeout)
+    return Conn(h, _keeper(h), timeout)
 
 # a TCP server on port (0: any free port, see .port()); host "" listens on
 # every address, "127.0.0.1" only to this computer. With cert_file and
@@ -177,14 +187,14 @@ fn listen(port: int, host: txt = "", backlog: int = 128, cert_file: txt = "", ke
     h = _listen(host, port, backlog, cert_file, key_file)
     if not _ok():
         raise _error()
-    return Listener(h)
+    return Listener(h, _keeper(h))
 
 # a UDP socket on port (0: any free port)
 fn udp(port: int = 0, host: txt = "") -> Udp!:
     h = _udp(host, port)
     if not _ok():
         raise _error()
-    return Udp(h)
+    return Udp(h, _keeper(h))
 
 # the addresses of a host name ("localhost" -> ["127.0.0.1", "::1"])
 fn lookup(host: txt) -> list[txt]!:

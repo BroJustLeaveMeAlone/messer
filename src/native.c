@@ -3947,6 +3947,13 @@ static void gen_builtin(N *g, Expr *e) {
         return;
     }
     case BI_PRINT: gen_print(g, e); return;
+    case BI_DONE: { /* t.done(): rax = whether the thread has finished */
+        need_extern(g, "msrn_task_finished");
+        TV t = gen_managed(g, recv);
+        tv_addr(g, t, "rcx");
+        emit(g, "call msrn_task_finished");
+        return;
+    }
     case BI_CLOSE: {
         TV ch = gen_managed(g, recv);
         tv_addr(g, ch, "rcx");
@@ -10152,7 +10159,8 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
             sb_printf(&a, ".n:\n    ret\n.last:\n    add rcx, %d\n    jmp msrn_list_release\n", off);
         } else if (nrc == 1 && ek < EK_STRUCT && ek != EK_FN && ek != EK_BOX && ek != EK_RBOX) {
             int mk = ek_mk(ek);
-            const char *rn = mk == MK_DICT ? "msrn_dict_retain" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_retain" : "msrn_txt_retain";
+            const char *rn = mk == MK_DICT ? "msrn_dict_retain" : (mk == MK_FN || mk == MK_BOX) ? "msrn_fn_retain" : mk == MK_TASK ? "msrn_task_retain"
+                             : mk == MK_CHAN ? "msrn_chan_retain" : "msrn_txt_retain";
             sb_printf(&a, "\nSR%d:\n    add rcx, %d\n    jmp %s\n", i, off, rn);
             sb_printf(&a, "SX%d:\n    add rcx, %d\n    jmp %s\n", i, off, release_name(g, mk));
         } else {

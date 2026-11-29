@@ -5,6 +5,21 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Servers: a thread per connection (`http.serve` / `serve_on` and
+  `websocket.serve`, up to `max_clients=1000` at once; `threads=` is gone). A
+  server that stops lets idle keep-alive clients go within a second, instead
+  of waiting out their `read_timeout`.
+- `websocket.upgrade(req, on_socket)` inside an `http.serve` handler, so pages
+  and WebSockets share one server; `Request.conn` is the connection a request
+  came on.
+- Sockets close themselves: a `net.Conn`, `Listener` or `Udp` closes when the
+  last copy of it goes away (`close()` still closes at once). New:
+  `Listener.is_open()`.
+- `t.done()`: whether a spawned thread has finished, without waiting.
+- Lambdas can fail: `fn(x) => try f(x)` is a `fn(...) -> R!`, and a lambda
+  passed where an `R!` function is wanted is one.
+- Fixed (native backend): copying a struct whose one counted field is a
+  channel or a task retained it as text (heap corruption).
 - Networking, steps 3 to 5: `http` and `websocket`, both written in Messer.
   `http` client: `get` / `head` / `delete` / `post` / `put` / `post_json` /
   `post_form` / `request`, HTTPS, redirects (POST after 301/302/303 becomes GET,

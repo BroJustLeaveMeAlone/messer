@@ -2262,8 +2262,14 @@ static Type *check_lambda(Checker *c, Expr *e, Type **want_params, int want_n, T
     push_scope(c);
     for (int i = 0; i < n; i++) vec_push(&c->locals, ps->items[i].local);
     Expr *body = e->as.lambda.body;
-    Type *bt = check_expr(c, body, want_ret && want_ret->kind != TY_VOID ? want_ret : NULL);
-    if (want_ret && want_ret->kind != TY_VOID) expect_type(c, body, want_ret, "lambda result");
+    /* fn(x) => try f(x): a lambda that can fail, R! for f's R!; one given
+       where an R! function is wanted is one too (its body gives the R) */
+    bool fails = want_ret ? want_ret->kind == TY_RESULT : body->kind == EX_TRY;
+    if (fails && !want_ret) fn->ret = result_of(&type_error); /* for now: lets the try through */
+    Type *want_val = fails && want_ret ? want_ret->elem : want_ret;
+    Type *bt = check_expr(c, body, want_val && want_val->kind != TY_VOID ? want_val : NULL);
+    if (want_val && want_val->kind != TY_VOID) expect_type(c, body, want_val, "lambda result");
+    if (fails && !want_ret) fn->ret = is_error(bt) ? &type_error : result_of(bt);
     pop_scope(c);
     c->lambda = lc.outer;
     c->fn = saved_fn;
@@ -2277,7 +2283,7 @@ static Type *check_lambda(Checker *c, Expr *e, Type **want_params, int want_n, T
     Stmt *s = arena_new(c->arena, Stmt);
     s->line = body->line;
     s->col = body->col;
-    if (fn->ret->kind == TY_VOID) {
+    if (fn->ret->kind == TY_VOID || (fn->ret->kind == TY_RESULT && fn->ret->elem->kind == TY_VOID)) {
         s->kind = ST_EXPR;
         s->as.expr.expr = body;
     } else {
@@ -3009,16 +3015,17 @@ static Type *check_call(Checker *c, Expr *e) {
             check_fn_args(c, e, m, arena_printf(c->arena, "%s.%s()", id->name, name), false);
             return m->ret ? m->ret : &type_error;
         }
-        if (ot->kind == TY_TASK) { /* t.wait(): the result, once the task is done */
-            if (name != intern_cstr("wait")) {
-                err(c, callee->line, callee->col, "tasks have one method, wait()");
+        if (ot->kind == TY_TASK) { /* t.wait(): the result, once the task is done; t.done(): whether it is */
+            bool is_done = name == intern_cstr("done");
+            if (name != intern_cstr("wait") && !is_done) {
+                err(c, callee->line, callee->col, "tasks have two methods, wait() and done()");
                 return &type_error;
             }
-            if (e->as.call.args.len) err(c, e->line, e->col, "wait() takes no arguments");
+            if (e->as.call.args.len) err(c, e->line, e->col, is_done ? "done() takes no arguments" : "wait() takes no arguments");
             e->as.call.kind = CALL_BUILTIN;
-            e->as.call.builtin = BI_WAIT;
+            e->as.call.builtin = is_done ? BI_DONE : BI_WAIT;
             e->as.call.receiver = obj;
-            return ot->elem;
+            return is_done ? &type_bool : ot->elem;
         }
         if (ot->kind == TY_CHAN) { /* ch.send(v), ch.recv(), ch.close() */
             e->as.call.kind = CALL_BUILTIN;
@@ -6016,7 +6023,9 @@ static void check_signature(Checker *c, FnDecl *fn) {
                     "extern functions take numbers, bool, txt or ptr[T], not %s", t->name);
         }
         Type *r = fn->ret;
-        if (!is_error(r) && r->kind != TY_VOID && !type_is_numeric(r) && r->kind != TY_BOOL && r->kind != TY_TXT && r->kind != TY_PTR)
+        /* the one exception: net's socket keeper, a channel[int] the runtime makes (messer_rt.h) */
+        bool keeper = r->kind == TY_CHAN && fn->c_name && !strcmp(fn->c_name, "msr_net_keeper");
+        if (!is_error(r) && !keeper && r->kind != TY_VOID && !type_is_numeric(r) && r->kind != TY_BOOL && r->kind != TY_TXT && r->kind != TY_PTR)
             err(c, fn->line, fn->col, "extern functions return numbers, bool, txt, ptr[T] or nothing, not %s", r->name);
     } else {
         for (int i = 0; i < fn->params.len; i++) {

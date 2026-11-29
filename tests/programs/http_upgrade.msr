@@ -1,0 +1,72 @@
+# http.serve with a WebSocket upgrade in its handler, next to ordinary
+# pages: three sockets open at once (a thread per connection), answered in
+# the order the client writes to them; a page while they're open; a plain
+# request to the socket's address gets 426. The server stops right after
+# the last request although a client keeps an idle connection open.
+import http
+import net
+import time
+import websocket
+
+fn echo(socket: websocket.WebSocket, req: http.Request) -> !:
+    var ws = socket
+    try ws.send("hello {req.query.get("n") ?? "?"}")
+    while true:
+        m = try ws.receive()
+        if m == none:
+            return
+        try ws.send("echo " + (m ?? websocket.Message("")).data)
+
+fn handle(req: http.Request) -> http.Response!:
+    if req.path == "/chat":
+        return websocket.upgrade(req, echo)
+    return http.text("page {req.path}")
+
+fn serve(s: net.Listener, n: int) -> !:
+    try http.serve_on(s, handle, requests=n)
+
+fn said(var ws: websocket.WebSocket) -> txt!:
+    return ((try ws.receive()) ?? websocket.Message("none")).data
+
+fn main() -> !:
+    s = try net.listen(0, host="127.0.0.1")
+    port = s.port()
+    t = spawn serve(s, 6)
+
+    # a keep-alive client: one request, then it stays connected, saying nothing
+    var idle = try net.connect("127.0.0.1", port, timeout=5.0)
+    try idle.write("GET /first HTTP/1.1\r\nHost: x\r\n\r\n")
+    r = try http.read_head(idle, "idle")
+    print(r.status, try http.read_body(idle, r.headers, 1000, false))
+
+    var a = try websocket.connect("ws://127.0.0.1:{port}/chat?n=1")
+    var b = try websocket.connect("ws://127.0.0.1:{port}/chat?n=2")
+    var c = try websocket.connect("ws://127.0.0.1:{port}/chat?n=3")
+    print(try said(a), try said(b), try said(c))
+    try c.send("third")
+    print(try said(c))
+    try b.send("second")
+    print(try said(b))
+    page = try http.get("http://127.0.0.1:{port}/while-open")
+    print(page.status, page.body)
+    try a.send("first")
+    print(try said(a))
+    plain = try http.get("http://127.0.0.1:{port}/chat")
+    print(plain.status, plain.header("upgrade") ?? "")
+    a.close()
+    b.close()
+    c.close()
+
+    started = time.now()
+    try t.wait()
+    print("stopped", time.now() - started < 5.0)
+    idle.close()
+
+# expect: 200 page /first
+# expect: hello 1 hello 2 hello 3
+# expect: echo third
+# expect: echo second
+# expect: 200 page /while-open
+# expect: echo first
+# expect: 426 websocket
+# expect: stopped true

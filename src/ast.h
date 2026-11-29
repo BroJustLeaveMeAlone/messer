@@ -223,6 +223,7 @@ typedef enum {
     BI_NONE,
     BI_PRINT,
     BI_WAIT,  /* task.wait() */
+    BI_DONE,  /* task.done(): has the thread finished? */
     BI_CHAN_NEW, /* channel[T]() */
     BI_SEND,  /* ch.send(v) */
     BI_RECV,  /* ch.recv() -> T? */

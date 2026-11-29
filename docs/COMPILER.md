@@ -733,8 +733,19 @@ frees.
   var arguments; its type is `task_of(R)` (`TY_TASK`, R = the call's type,
   possibly `R!` or void). It spoils every enclosing loop region, is refused
   in arenas and defers, and sets `Module.uses_threads`. `t.wait()` is
-  `BI_WAIT`, typed R, so an `R!` must be handled like any failing call. A
-  `spawn` statement on its own is an error.
+  `BI_WAIT`, typed R, so an `R!` must be handled like any failing call.
+  `t.done()` is `BI_DONE`, a bool that never waits (`msr_task_finished`:
+  a zero-timeout wait on the thread on Windows, a flag the thread sets as
+  its last step elsewhere, in the padding after `joined`, so the task
+  header keeps its size). A `spawn` statement on its own is an error.
+- A lambda whose body is `try ...` (or one checked against an `R!`
+  function type) gets an `R!` result: `check_lambda` gives `fn->ret` a
+  result type before checking the body, so the `try` is allowed, and its
+  one statement is a `return` of the body's R (an expression statement
+  for `!`).
+- One extern may return a managed value: `msr_net_keeper`, a `channel[int]`
+  the runtime makes with the socket handle queued and a drop that closes
+  it; `net`'s `Conn`, `Listener` and `Udp` hold one each (decision 187).
 - C backend: the program gets `#define MSR_THREADS 1` before the runtime.
   Per R, `task_struct` emits `TK_<R> { msr_task h; R res; }` and its drop;
   per site, `gen_spawn` emits `SP<n> { TK k; args... }` and `SP<n>__run`

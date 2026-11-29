@@ -710,6 +710,7 @@ static void scope_pop(Gen *g, bool emit_releases) {
    MSR_FAILING() right after the call. Lambdas, C functions and calls through
    function values or interfaces keep the result struct (R_T); wrappers turn
    one into the other where they meet (thunks, vtables, spawn, main). */
+static bool ends_with_jump(Block *b);
 static bool flagged(const FnDecl *fn) { return fn && fn->ret && fn->ret->kind == TY_RESULT && !fn->is_extern && !fn->is_lambda; }
 static bool flag_call(const Expr *e) {
     return e && e->kind == EX_CALL && (e->as.call.kind == CALL_FN || e->as.call.kind == CALL_METHOD) && flagged(e->as.call.fn);
@@ -1421,6 +1422,10 @@ static CVal gen_builtin(Gen *g, Expr *e) {
         emit(g, "msr_chan_close(%s);", c.code);
         return val("", true);
     }
+    case BI_DONE: { /* t.done(): without waiting */
+        CVal t = gen_expr(g, e->as.call.receiver);
+        return val(F("msr_task_finished(%s)", t.code), false);
+    }
     case BI_WAIT: { /* t.wait(): once the thread is done, a copy of its result */
         Type *tt = e->as.call.receiver->type;
         const char *K = task_struct(g, tt);
@@ -1879,6 +1884,8 @@ static void gen_lambda_fn(Gen *g, Expr *e) {
     if (nc) emit(g, "Lam%d_env *env = (Lam%d_env *)envp;", id, id);
     else emit(g, "(void)envp;");
     gen_block_body(g, &fn->body);
+    if (fn->ret->kind == TY_RESULT && fn->ret->elem->kind == TY_VOID && !ends_with_jump(&fn->body))
+        emit(g, "return (R_void){ .ok = true };"); /* fn(x) => try f(x) with f -> !: it got through */
     g->indent--;
     emit(g, "}");
     emit(g, "");

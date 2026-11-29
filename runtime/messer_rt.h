@@ -3457,6 +3457,7 @@ typedef struct msr_task {
     pthread_t tid;
     pthread_mutex_t lock;
     int joined;
+    int finished; /* set as the thread ends (t.done()); fits the padding after joined */
 #endif
 } msr_task;
 typedef msr_task *msr_taskp; /* task[R] values */
@@ -3488,6 +3489,7 @@ MSR_FN void msr_task_start(msr_task *t) {
     if (!t->thread) msr_panic("can't start a thread", 0);
 }
 MSR_FN void msr_task_join(msr_task *t) { WaitForSingleObject(t->thread, 0xFFFFFFFFul); }
+MSR_FN bool msr_task_finished(msr_task *t) { return WaitForSingleObject(t->thread, 0) == 0; }
 static void msr_task_close(msr_task *t) { CloseHandle(t->thread); }
 #else
 static void *msr_task_main(void *p) {
@@ -3496,8 +3498,10 @@ static void *msr_task_main(void *p) {
     t->run(t);
     msr_pool_drain();
     __atomic_sub_fetch(&msr_mt, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
     return NULL;
 }
+MSR_FN bool msr_task_finished(msr_task *t) { return __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE) != 0; }
 MSR_FN void msr_task_start(msr_task *t) {
     __atomic_add_fetch(&msr_mt, 1, __ATOMIC_SEQ_CST);
     pthread_attr_t a;
@@ -4226,6 +4230,27 @@ MSR_FN void msr_net_close(int64_t h) {
     if (s != MSR_NO_SOCK) msr_net_close_sock(s); /* closing twice is fine */
 }
 
+/* A socket closes itself when nothing holds it any more: net's structs
+   (Conn, Listener, Udp) keep a counted keeper next to their handle, a
+   channel holding the handle whose drop closes it. Copies of the struct
+   share the keeper, so the last copy to go closes the socket; an earlier
+   close() makes that a no-op (the handle's generation no longer matches). */
+static void msr_net_keeper_drop(msr_chan *c, void *p) {
+    (void)c;
+    msr_net_close(*(int64_t *)p);
+}
+MSR_FN msr_chanp msr_net_keeper(int64_t h) {
+    msr_chan *c = msr_chan_new(8, msr_net_keeper_drop);
+    c->kind = 0; /* the native runtime's int kind: nothing to release but the handle */
+    c->closed = 1;
+    c->buf = malloc(8);
+    if (!c->buf) msr_panic("out of memory", 0);
+    memcpy(c->buf, &h, 8);
+    c->cap = 1;
+    c->n = 1;
+    return c;
+}
+
 static msr_sock msr_net_any(int64_t h) {
     int64_t i = (h & 0xffffff) - 1;
     msr_sock s = MSR_NO_SOCK;
@@ -4235,6 +4260,7 @@ static msr_sock msr_net_any(int64_t h) {
     return s;
 }
 /* the local port (a server on port 0 gets one from the system) */
+MSR_FN bool msr_net_is_open(int64_t h) { return msr_net_any(h) != MSR_NO_SOCK; }
 MSR_FN int64_t msr_net_local_port(int64_t h) {
     msr_sock s = msr_net_any(h);
     if (s == MSR_NO_SOCK) return 0;

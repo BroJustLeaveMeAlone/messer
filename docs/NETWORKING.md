@@ -19,12 +19,11 @@ url.msr ◄──────┘        └───► mbedTLS (only in program
   becomes an error, never memory corruption, and both backends get the code
   for free (the native backend through one `msrn_lib_` wrapper per C function).
 - **Binary data is `txt`**, which already holds any bytes (as `fs.read` does).
-- **Servers run a pool of threads** (`spawn`, 64 by default), each accepting
-  and serving one connection at a time with plain blocking code and
-  timeouts. A thread per connection was the first plan, but a task is waited
-  for when its variable goes away, so an accept loop would wait for each
-  connection before the next; a pool also caps how many run at once. No
-  event loop or async/await in the language.
+- **A thread per connection** (`spawn`), with plain blocking code and
+  timeouts. The accept loop keeps the connections' tasks in a list and lets
+  the finished ones go (`t.done()`), so it never waits on one connection
+  before taking the next; `max_clients` (1000) caps how many run at once.
+  No event loop or async/await in the language.
 
 Rejected: everything in C (thousands of lines parsing untrusted input in an
 unsafe language); calling `curl` (no server or WebSockets, depends on what's
@@ -47,9 +46,13 @@ be shipped on Windows).
 - UDP: `net.udp(port) -> Udp!`, `send_to(data, host, port)`,
   `receive() -> Packet!` (data, host, port).
 - `net.lookup(host) -> list[txt]!`.
-- A connection is closed with `close()`, usually as `defer c.close()` right
-  after opening it (Messer has `defer`, not destructors); `http` and
-  `websocket` close their own connections. Ending the program closes all.
+- A socket closes itself when the last copy of its struct goes away. Each
+  `Conn`, `Listener` and `Udp` holds a small counted keeper from the runtime
+  next to its handle (a `channel[int]` whose drop closes the handle), so
+  copies share one socket and the last to go closes it, through the
+  reference counting every value already has. `close()` closes at once; the
+  handle's generation makes any later close a no-op. Messer has no
+  destructors, and this needs none.
 
 **`http`:**
 - Client: `http.get(url)`, `http.post(url, body=, json=)`,
@@ -58,8 +61,8 @@ be shipped on Windows).
   Redirects are followed (up to 10); `Content-Length` and chunked bodies are
   read. A 404 or a 500 is a response, not an error.
 - Server: `http.serve(port, handler)`, where the handler is
-  `fn(req: Request) -> Response`. `Request` has the method, path, query,
-  headers and body; the helpers are `http.text`, `http.html`,
+  `fn(req: Request) -> Response!`. `Request` has the method, path, query,
+  headers, body and the connection it came on; the helpers are `http.text`, `http.html`,
   `http.json_response`, `http.not_found` and `http.redirect`. A handler that
   raises gets a 500 for that request and the server goes on; a panic ends
   the program, as it does anywhere in Messer.
@@ -67,9 +70,11 @@ be shipped on Windows).
 **`websocket`:** `websocket.connect(url) -> WebSocket!` (`ws://` and
 `wss://`); `send(text)`, `send_binary(data)`, `receive() -> Message!`
 (`data`, `is_binary`), `close()`. Pings are answered automatically. Server
-side: `websocket.serve(port, on_socket)`, where `on_socket(ws, req)` runs for each
-client on a thread of its own (an `http` handler doesn't get the connection, so
-upgrading from `http.serve` waits for a way to hand it over).
+side: in an `http.serve` handler, `return websocket.upgrade(req, on_socket)`
+answers the handshake over `req.conn` and runs `on_socket(ws, req)` on that
+connection's thread; the 101 it returns tells the server the connection was
+taken over. `websocket.serve(port, on_socket)` is `http.serve_on` with
+`upgrade` as the handler.
 
 Also `base64` (both alphabets), which the WebSocket handshake needs.
 
@@ -86,9 +91,10 @@ Also `base64` (both alphabets), which the WebSocket handshake needs.
   CA bundle files on Linux, `/etc/ssl/cert.pem` on macOS. `SSL_CERT_FILE`
   overrides them, and `ca_file=` names a file for one connection.
 - HTTP server limits: headers up to 64 KB, bodies up to 10 MB (changeable), a
-  timeout for slow clients, as many connections at once as it has threads
-  (64 by default). Paths with
-  `..` are refused before a handler sees them.
+  timeout for slow clients, up to `max_clients` connections at once (1000).
+  Paths with `..` are refused before a handler sees them. Between requests a
+  connection waits a second at a time, so a server that stops lets idle
+  clients go within a second.
 - `messer audit` lists where a program listens on the network.
 
 ## mbedTLS
