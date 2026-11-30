@@ -73,8 +73,8 @@ fn request(method: txt, address: txt, body: txt = "", headers: dict[txt, txt] = 
         if r.status == 303 or ((r.status == 301 or r.status == 302) and m == "POST"):
             m = "GET"     # as browsers do: the body isn't sent again
             data = ""
-        if next.host != u.host:
-            hs = _without(hs, "authorization")   # credentials stay with the host they were for
+        if next.host != u.host or (u.scheme == "https" and next.scheme != "https"):
+            hs = _without(hs, "authorization")   # credentials stay with the host they were for, and off plain http
             hs = _without(hs, "cookie")
         where = next.text()
 
@@ -179,7 +179,11 @@ fn read_head(var c: net.Conn, where: txt) -> Response!:
     hs = try read_headers(c, where)
     return Response(status, reason, hs, "", where)
 
-# header lines up to the empty one: names in lower case, repeats joined
+# header lines up to the empty one: names in lower case, repeats joined.
+# Strict, as anything ambiguous lets a request hide inside another (request
+# smuggling): a name is letters, digits and !#$%&'*+-.^_`|~ only, right up
+# to its colon; a line can't start with a space (an old way to continue the
+# previous header); a value can't hold a NUL or a carriage return.
 fn read_headers(var c: net.Conn, where: txt) -> dict[txt, txt]!:
     var hs: dict[txt, txt] = {}
     var total = 0
@@ -193,6 +197,13 @@ fn read_headers(var c: net.Conn, where: txt) -> dict[txt, txt]!:
         colon = _find(line, ":", 0)
         if colon <= 0:
             raise "{where} sent a header line without a name: '{_bytes(line, 0, 60)}'"
+        for i in 0..colon:
+            if not _tchar(_byte(line, i)):
+                raise "{where} sent a header with a bad name: '{_bytes(line, 0, 60)}'"
+        for i in colon + 1.._blen(line):
+            b = _byte(line, i)
+            if b == 0 or b == 13 or b == 10:
+                raise "{where} sent a header with a control character in its value"
         name = _bytes(line, 0, colon).lower()
         value = _bytes(line, colon + 1, _blen(line)).trim()
         prev = hs.get(name)
@@ -203,22 +214,33 @@ fn read_headers(var c: net.Conn, where: txt) -> dict[txt, txt]!:
 
 # the body that follows headers: chunked, with a Content-Length, or (when
 # until_close, as for a response) everything until the connection closes
+# A Transfer-Encoding other than plain "chunked", or one together with a
+# Content-Length, is refused: two programs could read such a body to
+# different lengths.
 fn read_body(var c: net.Conn, headers: dict[txt, txt], max_body: int, until_close: bool) -> txt!:
     te = (headers.get("transfer-encoding") ?? "").lower()
-    if _find(te, "chunked", 0) >= 0:
+    if "transfer-encoding" in headers and te != "chunked":
+        raise "a Transfer-Encoding other than chunked: '{_bytes(te, 0, 40)}'"
+    if te == "chunked" and "content-length" in headers:
+        raise "both a Transfer-Encoding and a Content-Length"
+    if te == "chunked":
         var body = ""
         while true:
             size_line = (try c.read_line(max=1024)) ?? ""
             var n = 0
             var digits = 0
+            var end = _blen(size_line)
             for i in 0.._blen(size_line):
                 d = _hexval(_byte(size_line, i))
                 if d < 0:
+                    end = i
                     break
                 n = n * 16 + d
                 digits += 1
                 if n > max_body:
                     raise "the body is larger than {max_body} bytes"
+            if end < _blen(size_line) and _byte(size_line, end) != 59:   # after the size: nothing, or ";" and an extension
+                digits = 0
             if digits == 0:
                 raise "a chunked body with a broken chunk size: '{_bytes(size_line, 0, 40)}'"
             if n == 0:
@@ -248,10 +270,33 @@ fn read_body(var c: net.Conn, headers: dict[txt, txt], max_body: int, until_clos
         return try c.read_exactly(n)
     if not until_close:
         return ""
-    all = try c.read_all()
-    if _blen(all) > max_body:
-        raise "the body is larger than {max_body} bytes"
-    return all
+    var all = ""
+    while true:   # a piece at a time, so a body past max_body stops being read
+        more = try c.read()
+        if _blen(more) == 0:
+            return all
+        all += more
+        if _blen(all) > max_body:
+            raise "the body is larger than {max_body} bytes"
+
+# the body's size by its Content-Length (chunked or none: 1 MB, for its deadline)
+fn _declared(hs: dict[txt, txt]) -> int:
+    cl = hs.get("content-length") ?? ""
+    if _blen(cl) == 0 or _blen(cl) > 15:
+        return 1048576
+    var n = 0
+    for i in 0.._blen(cl):
+        d = _byte(cl, i) - 48
+        if d < 0 or d > 9:
+            return 0
+        n = n * 10 + d
+    return n
+
+# a byte that may be in a header name (RFC 9110's tchar)
+fn _tchar(b: int) -> bool:
+    if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122):
+        return true
+    return b == 33 or (b >= 35 and b <= 39) or b == 42 or b == 43 or b == 45 or b == 46 or (b >= 94 and b <= 96) or b == 124 or b == 126
 
 fn _hexval(b: int) -> int:
     if b >= 48 and b <= 57:
@@ -423,6 +468,7 @@ fn _count(s: net.Listener, done: channel[int], requests: int) -> int:
 # requests on one connection (keep-alive) until the client is done; how many
 fn _connection(conn: net.Conn, s: net.Listener, handler: fn(Request) -> Response!, read_timeout: float, max_body: int, done: channel[int], log: bool) -> int:
     var c = conn
+    c.panic_closes(http_500=true)   # a bug in the handler costs this request a 500, not the server
     peer = c.peer()
     var n = 0
     while n < 1000:
@@ -433,7 +479,7 @@ fn _connection(conn: net.Conn, s: net.Listener, handler: fn(Request) -> Response
         if _blen(request_line) == 0:
             continue   # a stray empty line between requests is allowed
         var keep = true
-        var resp = _handle(c, request_line, peer, handler, max_body, keep) except e: respond(400, "bad request: {e}\n")
+        var resp = _handle(c, request_line, peer, handler, max_body, read_timeout, keep) except e: respond(400, "bad request: {e}\n")
         n += 1
         if resp.status == 101:
             # the handler took the connection over (websocket.upgrade) and is done with it
@@ -441,7 +487,7 @@ fn _connection(conn: net.Conn, s: net.Listener, handler: fn(Request) -> Response
             if log:
                 print("{peer} {request_line} -> 101")
             return n
-        if resp.status == 400 or resp.status == 413 or resp.status == 431:
+        if resp.status == 400 or resp.status == 408 or resp.status == 413 or resp.status == 431:
             keep = false
         method = _bytes(request_line, 0, max(0, _find(request_line, " ", 0)))
         ok = _send(c, resp, method == "HEAD", keep)
@@ -472,7 +518,7 @@ fn _next_line(var c: net.Conn, s: net.Listener, idle: float) -> txt?!:
 
 # one request: its parts, then the handler's answer. keep: whether the
 # client wants the connection kept (HTTP/1.1 unless "Connection: close")
-fn _handle(var c: net.Conn, line: txt, peer: txt, handler: fn(Request) -> Response!, max_body: int, var keep: bool) -> Response!:
+fn _handle(var c: net.Conn, line: txt, peer: txt, handler: fn(Request) -> Response!, max_body: int, read_timeout: float, var keep: bool) -> Response!:
     sp1 = _find(line, " ", 0)
     sp2 = _find(line, " ", sp1 + 1) if sp1 > 0 else -1
     if sp1 <= 0 or sp2 < 0:
@@ -489,15 +535,23 @@ fn _handle(var c: net.Conn, line: txt, peer: txt, handler: fn(Request) -> Respon
     if _blen(target) == 0 or (_byte(target, 0) != 47 and target != "*"):   # "/..." (absolute URLs aren't served)
         keep = false
         return respond(400, "the request target must start with /\n")
+    for i in 0.._blen(target):
+        b = _byte(target, i)
+        if b <= 32 or b >= 127:
+            keep = false
+            return respond(400, "bad request line\n")
     if _find(version, "HTTP/", 0) != 0:
         keep = false
         return respond(400, "bad request line\n")
     if version != "HTTP/1.1" and version != "HTTP/1.0":
         keep = false
         return respond(505, "only HTTP/1.0 and 1.1\n")
-    hs = _read_request_headers(c, peer) except e:
+    c.deadline = time.now() + read_timeout   # all the headers within read_timeout, however slowly they come (slowloris)
+    hs = read_headers(c, "the client") except e:
         keep = false
-        return respond(431, "{e}\n")
+        if _find(txt(e), "timed out", 0) >= 0:
+            return respond(408, "the request took too long to arrive\n")
+        return respond(431 if _find(txt(e), "longer than", 0) >= 0 else 400, "{e}\n")
     conn = (hs.get("connection") ?? "").lower()
     if version == "HTTP/1.0":
         keep = _find(conn, "keep-alive", 0) >= 0
@@ -505,8 +559,13 @@ fn _handle(var c: net.Conn, line: txt, peer: txt, handler: fn(Request) -> Respon
         keep = false
     if _find((hs.get("expect") ?? "").lower(), "100-continue", 0) >= 0:
         try c.write("HTTP/1.1 100 Continue\r\n\r\n")
+    # the body: read_timeout, and a second more per 64 KB it may have
+    c.deadline = time.now() + read_timeout + float(min(_declared(hs), max_body)) / 65536.0
     body = read_body(c, hs, max_body, false) except e:
+        c.deadline = 0.0
         keep = false
+        if _find(txt(e), "timed out", 0) >= 0:
+            return respond(408, "the request took too long to arrive\n")
         if _find(txt(e), "larger than", 0) >= 0:
             return respond(413, "the body is larger than {max_body} bytes\n")
         return respond(400, "{e}\n")
@@ -516,15 +575,13 @@ fn _handle(var c: net.Conn, line: txt, peer: txt, handler: fn(Request) -> Respon
     if q >= 0:
         raw_path = _bytes(target, 0, q)
         raw_query = _bytes(target, q + 1, _blen(target))
+    c.deadline = 0.0
     path = url.unquote(raw_path)
     if not _safe_path(path):
         return respond(400, "the path isn't allowed\n")
     req = Request(method, path, url.parse_query(raw_query), raw_query, hs, body, peer, c)
     resp = handler(req) except e: respond(500, "internal server error\n")
     return resp
-
-fn _read_request_headers(var c: net.Conn, peer: txt) -> dict[txt, txt]!:
-    return try read_headers(c, peer)
 
 # no ".." segment, no NUL, no backslash (a Windows path separator)
 fn _safe_path(p: txt) -> bool:

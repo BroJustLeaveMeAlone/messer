@@ -231,7 +231,7 @@ MSRN void msrn_region_end(void) { msr_region_end(); }
    one is released); returns the next offset, or -1 at the end */
 MSRN int64_t msrn_txt_next(T *c, const T *s, int64_t off) {
     if (off >= s->len) return -1;
-    int64_t n = msr_utf8_len((unsigned char)s->ptr[off]);
+    int64_t n = msr_char_bytes(s->ptr, s->len, off);
     if (off + n > s->len) n = s->len - off;
     msr_txt_release(*c);
     T v = {s->ptr + off, (int32_t)n, s->back ? s->back + (uint32_t)off : 0};
@@ -352,12 +352,30 @@ MSRN NF *msrn_box_new(void *vt, const SDesc *d, const void *src) {
 MSRN void msrn_fn_retain(NF **f) {
     if (*f && (*f)->rc >= 0) MSR_RC_INC((*f)->rc);
 }
+/* Boxes close cycles of types (a linked list's next), so freeing one can
+   free a chain as long as the data. One freed while another is being freed
+   waits in a list (linked through its code pointer, no longer needed) that
+   the outer release works through: a loop, not a recursion, so a list of a
+   million nodes doesn't overflow the stack. */
+static MSR_TLS NF *nf_pend;
+static MSR_TLS bool nf_busy;
 MSRN void msrn_fn_release(NF **f) {
     NF *c = *f;
     if (!c || c->rc < 0 || !MSR_RC_DROP(c->rc)) return;
-    if (c->caps && c->caps->managed) ev_release((int64_t)(intptr_t)c->caps, c->data);
-    msr_free(c);
-    MSR_LIVE(-1);
+    if (nf_busy) {
+        c->code = nf_pend;
+        nf_pend = c;
+        return;
+    }
+    nf_busy = true;
+    for (;;) {
+        if (c->caps && c->caps->managed) ev_release((int64_t)(intptr_t)c->caps, c->data);
+        msr_free(c);
+        MSR_LIVE(-1);
+        if (!(c = nf_pend)) break;
+        nf_pend = c->code;
+    }
+    nf_busy = false;
 }
 /* ---- boxed fields (decision 154) ----
    A field that closes a cycle (left: Node? in Node) holds an NF box of the
@@ -423,6 +441,32 @@ MSRN void msrn_rbox_unshare(NF *f, void *dst, const SDesc *d) {
 MSRN void msrn_rbox_free(NF *f) {
     msr_free(f);
     MSR_LIVE(-1);
+}
+/* A boxed field's box, its last reference gone: its value released by sx
+   (the type's stub; NULL: nothing counted in it), then the box freed. One
+   that goes while another is being let go waits in a list (linked through
+   its code word, its stub in its descriptor's), as msrn_fn_release does:
+   a long chain of boxes is let go in a loop, not a recursion. */
+typedef void(MSRN *msrn_sx_fn)(void *);
+static MSR_TLS NF *rb_pend;
+static MSR_TLS bool rb_busy;
+MSRN void msrn_rbox_last(NF *b, msrn_sx_fn sx) {
+    if (rb_busy) {
+        b->caps = (const SDesc *)(void *)sx;
+        b->code = rb_pend;
+        rb_pend = b;
+        return;
+    }
+    rb_busy = true;
+    for (;;) {
+        if (sx) sx(b->data);
+        msr_free(b);
+        MSR_LIVE(-1);
+        if (!(b = rb_pend)) break;
+        rb_pend = b->code;
+        sx = (msrn_sx_fn)(void *)b->caps;
+    }
+    rb_busy = false;
 }
 /* *slot = a box of the owned value at src (as msrn_rbox_new), the old box released */
 MSRN void msrn_rbox_set(NF **slot, void *src, const SDesc *d) {
@@ -1522,6 +1566,9 @@ TXT_OUT(native_error, (T *out)) { put_t(out, msr_native_error()); }
 MSRN void msrn_lib_random_seed(int64_t seed) { msr_random_seed(seed); }
 MSRN double msrn_lib_random_float(void) { return msr_random_float(); }
 MSRN int64_t msrn_lib_random_between(int64_t lo, int64_t hi) { return msr_random_between(lo, hi); }
+MSRN int64_t msrn_lib_random_secure_between(int64_t lo, int64_t hi) { return msr_random_secure_between(lo, hi); }
+TXT_OUT(random_secure, (T *out, int64_t n)) { put_t(out, msr_random_secure(n)); }
+TXT_OUT(random_token, (T *out, int64_t n)) { put_t(out, msr_random_token(n)); }
 MSRN int64_t msrn_lib_arg_count(void) { return msr_arg_count(); }
 TXT_OUT(arg, (T *out, int64_t i)) { put_t(out, msr_arg(i)); }
 TXT_OUT(getenv, (T *out, const T *name)) { put_t(out, msr_getenv(*name)); }
@@ -1580,6 +1627,7 @@ MSRN void msrn_lib_net_close(int64_t h) { msr_net_close(h); }
 MSRN void msrn_lib_net_keeper(msr_chan **out, int64_t h) { *out = msr_net_keeper(h); }
 MSRN int64_t msrn_lib_net_local_port(int64_t h) { return msr_net_local_port(h); }
 MSRN bool msrn_lib_net_is_open(int64_t h) { return msr_net_is_open(h); }
+MSRN void msrn_lib_net_panic_guard(int64_t h, bool answer) { msr_net_panic_guard(h, answer); }
 TXT_OUT(net_peer, (T *out, int64_t h)) { put_t(out, msr_net_peer(h)); }
 TXT_OUT(net_lookup, (T *out, const T *host)) { put_t(out, msr_net_lookup(*host)); }
 MSRN int64_t msrn_lib_net_udp(const T *host, int64_t port) { return msr_net_udp(*host, port); }

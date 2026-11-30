@@ -246,6 +246,7 @@ typedef struct {
     Vec(int) loop_tt;              /* per loop being generated: the temporaries in use before its body */
     const bool *sink_of;           /* the next pass_args: which arguments go to kept parameters (own.c) */
     bool borrow_args;              /* the next pass_args: the callee changes nothing of the caller's, so places pass by address */
+    bool changes_recv;             /* the next pass_args: a method that changes its receiver (arguments are pinned) */
     bool threads;                  /* the program spawns: counts change with lock, the error slot is per thread */
     int nspawn;                    /* spawn sites so far (SP<n>) */
     StrBuf spawns;                 /* the code each spawned thread runs */
@@ -899,8 +900,9 @@ static void stub_field(StrBuf *a, int k, int off, bool retain, int *lbl, bool th
         txt_dec(a, threads, l, ".g", l);
         sb_printf(a, "    jmp .f%d\n.g%d:\n", l, l);
         if (k == EK_RBOX && box_id >= 0) { /* the last reference to a boxed field: its value released by its own stub, then the box freed */
-            if (sts.items[box_id].managed) sb_printf(a, "    lea rcx, [rax+24]\n    call SX%d\n", box_id);
-            sb_printf(a, "    mov rcx, qword [rbx+%d]\n    call msrn_rbox_free\n.f%d:\n", off, l);
+            /* through the runtime, which lets a chain of boxes go in a loop (no recursion) */
+            if (sts.items[box_id].managed) sb_printf(a, "    mov rcx, rax\n    lea rdx, [rel SX%d]\n    call msrn_rbox_last\n.f%d:\n", box_id, l);
+            else sb_printf(a, "    mov rcx, rax\n    call msrn_rbox_free\n.f%d:\n", l);
         } else {
             sb_printf(a, "    lea rcx, [rbx+%d]\n    call msrn_fn_release\n.f%d:\n", off, l);
         }
@@ -1305,6 +1307,19 @@ static void own(N *g, TV v) {
 static bool calls(Expr *e);
 static TV stable(N *g, TV v, Expr *later) {
     if ((v.kind != TV_LOCAL && v.kind != TV_PARAM) || !later || !calls(later)) return v;
+    TV t = new_temp(g, v.mk);
+    emit(g, "lea r11, %s", temp_addr(g, t.k));
+    copy_to_r11(g, v);
+    tv_addr(g, t, "rcx");
+    call_retain(g, v.mk);
+    return t;
+}
+
+/* A borrowed value given a reference of its own in a new temporary, so a
+   call that changes where it was borrowed from (a method changing its
+   receiver: b.reset(b.nums)) can't change or free it under the callee. */
+static TV pin(N *g, TV v) {
+    if ((v.kind == TV_TEMP && v.owned) || v.mv || v.kind == TV_STATIC || !mk_rc(v.mk)) return v;
     TV t = new_temp(g, v.mk);
     emit(g, "lea r11, %s", temp_addr(g, t.k));
     copy_to_r11(g, v);
@@ -2922,6 +2937,8 @@ static int pass_args(N *g, Expr **args, Type **types, const bool *var, int n, co
     g->sink_of = NULL;
     bool borrow = g->borrow_args;
     g->borrow_args = false;
+    bool pin_args = g->changes_recv && recv;
+    g->changes_recv = false;
     const char **src = arena_alloc(g->arena, sizeof(char *) * (size_t)(n + 1));
     memset(src, 0, sizeof(char *) * (size_t)(n + 1));
     TV *tv = arena_alloc(g->arena, sizeof(TV) * (size_t)(n + 1));
@@ -2980,6 +2997,7 @@ static int pass_args(N *g, Expr **args, Type **types, const bool *var, int n, co
         }
         if (mkind(types[i])) {
             tv[i] = gen_as_mk(g, args[i], mkind(types[i]));
+            if (pin_args) tv[i] = pin(g, tv[i]);
             for (int j = i + 1; j < n; j++) tv[i] = stable(g, tv[i], args[j]);
             if (sink && sink[i]) { /* +1 now (a temporary or a variable at its last use already is); emptied after the call */
                 own(g, tv[i]);
@@ -3193,7 +3211,7 @@ static bool c_layout(Type *t) {
 static bool lib_fn(const char *c) {
     static const char *names[] = {
         "msr_fs_read", "msr_fs_write", "msr_fs_remove", "msr_fs_exists", "msr_native_ok", "msr_native_error",
-        "msr_random_seed", "msr_random_float", "msr_random_between", "msr_arg_count", "msr_arg", "msr_getenv",
+        "msr_random_seed", "msr_random_float", "msr_random_between", "msr_random_secure", "msr_random_token", "msr_random_secure_between", "msr_arg_count", "msr_arg", "msr_getenv",
         "msr_exit", "msr_txt_find", "msr_txt_find_byte", "msr_txt_byte_len", "msr_txt_bytes", "msr_txt_view", "msr_txt_share", "msr_parse_int",
         "msr_parse_float", "msr_time_now", "msr_time_sleep", "msr_eprint", "msr_time_offset", "msr_os_list", "msr_os_is_dir",
         "msr_os_is_file", "msr_os_size", "msr_os_mtime", "msr_os_mkdir", "msr_os_rmdir", "msr_os_rename", "msr_os_cwd",
@@ -3386,6 +3404,7 @@ static TV gen_fn_call(N *g, Expr *e) {
         }
         g->sink_of = sink;
         g->borrow_args = lends;
+        g->changes_recv = fn->is_mutating;
         int nwb = pass_args(g, args, types, var, n, &r, recv);
         emit(g, "call %s", sym);
         for (int k = sm; k < g->sinks.len; k++) moved(g, g->sinks.items[k]);
@@ -3396,6 +3415,7 @@ static TV gen_fn_call(N *g, Expr *e) {
     }
     g->sink_of = sink;
     g->borrow_args = lends;
+    g->changes_recv = fn->is_mutating;
     int nwb = pass_args(g, args, types, var, n, NULL, recv);
     emit(g, "call %s", sym);
     for (int k = sm; k < g->sinks.len; k++) moved(g, g->sinks.items[k]);
@@ -9890,7 +9910,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_tuple_list", "msrn_fn_new", "msrn_fn_retain", "msrn_fn_release", "msrn_err_stash", "msrn_err_unstash", "msrn_box_new", "msrn_put_u64", "msrn_put_f32", "msrn_int_from_i64",
     "msrn_int_from_u64", "msrn_int_from_f64", "msrn_pow_int", "msrn_div_u64", "msrn_u64_to_f64", "msrn_u64_to_f32",
     "msrn_floordiv_f32", "msrn_mod_f32", "msrn_pow_f32", "msrn_list_sum_int", "msrn_list_sum_f32", "msrn_region_begin", "msrn_region_end", "msrn_list_new", "msrn_dict_take_at", "msrn_finish_on",
-    "msrn_rbox_new", "msrn_rbox_get", "msrn_rbox_set", "msrn_rbox_free", "msrn_rbox_take", "msrn_rbox_unshare",
+    "msrn_rbox_new", "msrn_rbox_get", "msrn_rbox_set", "msrn_rbox_free", "msrn_rbox_last","msrn_rbox_take", "msrn_rbox_unshare",
 };
 
 static void sd_field(N *g, StrBuf *sd, int off, int ek, const char *name) {

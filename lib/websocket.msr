@@ -19,6 +19,10 @@
 #           return websocket.upgrade(req, chat)
 #       return http.html("<p>hello</p>")
 # Pings are answered for you; a message may be up to max_message bytes.
+# A browser lets any web page open a WebSocket to any server, sending the
+# page's address as Origin: give origins (["https://example.com"]) to accept
+# only pages of yours. idle_timeout > 0: a socket that receives nothing for
+# that many seconds is closed (0: no limit).
 import base64
 import http
 import net
@@ -208,8 +212,9 @@ fn connect(address: txt, headers: dict[txt, txt] = {}, timeout: float = 30.0, ve
 # In an http.serve handler: answers the request's WebSocket handshake,
 # runs on_socket on this connection's thread and closes the socket when it
 # returns; the handler then returns what this gives. A request that isn't a
-# handshake gets 426 Upgrade Required.
-fn upgrade(req: http.Request, on_socket: fn(WebSocket, http.Request) -> !, max_message: int = 16777216) -> http.Response:
+# handshake gets 426 Upgrade Required; one from an Origin not in origins
+# (when given) gets 403.
+fn upgrade(req: http.Request, on_socket: fn(WebSocket, http.Request) -> !, max_message: int = 16777216, origins: list[txt] = [], idle_timeout: float = 0.0) -> http.Response:
     key = req.header("sec-websocket-key") ?? ""
     is_ws = (req.header("upgrade") ?? "").lower() == "websocket"
     if req.method != "GET" or not is_ws or req.header("sec-websocket-version") != "13" or _blen(key) != 24:
@@ -217,10 +222,13 @@ fn upgrade(req: http.Request, on_socket: fn(WebSocket, http.Request) -> !, max_m
         r.headers["Upgrade"] = "websocket"
         r.headers["Sec-WebSocket-Version"] = "13"
         return r
+    if len(origins) > 0 and (req.header("origin") ?? "") not in origins:
+        return http.respond(403, "this page may not open a WebSocket here\n")
     var c = req.conn
     c.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_key(key)}\r\n\r\n") except e:
         return http.respond(101)   # the client left
-    c.timeout = 0.0                # messages may be far apart (set_timeout changes it)
+    c.timeout = idle_timeout       # messages may be far apart (0: wait as long as it takes; set_timeout changes it)
+    c.panic_closes()               # past the handshake a panic just closes the socket (no 500)
     var ws = WebSocket(c, false, false, max_message)
     on_socket(ws, req) except e: pass
     ws.close()
@@ -231,10 +239,10 @@ fn upgrade(req: http.Request, on_socket: fn(WebSocket, http.Request) -> !, max_m
 # opened it. Other requests get 426. A client that doesn't finish the
 # handshake within handshake_timeout seconds is let go. With cert_file and
 # key_file it serves wss://. connections > 0: stop after that many (for tests).
-fn serve(port: int, on_socket: fn(WebSocket, http.Request) -> !, host: txt = "", max_clients: int = 1000, handshake_timeout: float = 30.0, max_message: int = 16777216, cert_file: txt = "", key_file: txt = "", connections: int = 0) -> !:
+fn serve(port: int, on_socket: fn(WebSocket, http.Request) -> !, host: txt = "", max_clients: int = 1000, handshake_timeout: float = 30.0, max_message: int = 16777216, cert_file: txt = "", key_file: txt = "", connections: int = 0, origins: list[txt] = [], idle_timeout: float = 0.0) -> !:
     s = try net.listen(port, host=host, cert_file=cert_file, key_file=key_file)
-    try serve_on(s, on_socket, max_clients=max_clients, handshake_timeout=handshake_timeout, max_message=max_message, connections=connections)
+    try serve_on(s, on_socket, max_clients=max_clients, handshake_timeout=handshake_timeout, max_message=max_message, connections=connections, origins=origins, idle_timeout=idle_timeout)
 
 # serve, on a listener of yours (net.listen): its port is known first
-fn serve_on(s: net.Listener, on_socket: fn(WebSocket, http.Request) -> !, max_clients: int = 1000, handshake_timeout: float = 30.0, max_message: int = 16777216, connections: int = 0) -> !:
-    try http.serve_on(s, fn(req) => upgrade(req, on_socket, max_message), max_clients=max_clients, read_timeout=handshake_timeout, requests=connections)
+fn serve_on(s: net.Listener, on_socket: fn(WebSocket, http.Request) -> !, max_clients: int = 1000, handshake_timeout: float = 30.0, max_message: int = 16777216, connections: int = 0, origins: list[txt] = [], idle_timeout: float = 0.0) -> !:
+    try http.serve_on(s, fn(req) => upgrade(req, on_socket, max_message, origins=origins, idle_timeout=idle_timeout), max_clients=max_clients, read_timeout=handshake_timeout, requests=connections)

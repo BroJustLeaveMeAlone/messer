@@ -21,7 +21,7 @@ compiler: when a feature lands, it lands here too.
 | `messer build file.msr --native --emit-asm` | Also keep the generated assembly (`file.asm`). |
 | `messer build file.msr --explain` | Build, and print what the compiler decided about memory and speed (see §20b). |
 | `messer explain file.msr` | Only the `--explain` report (no C compiler needed). |
-| `messer audit file.msr [--all]` | Security report: shell commands built from data, `unsafe:`, `extern`, secrets in the source (exit code 1 if any; see SECURITY.md). |
+| `messer audit file.msr [--all]` | Security report: shell commands and programs to run built from data, files read or changed at paths from data, `random` used for secrets, `unsafe:`, `extern`, secrets in the source, certificate checks off, servers (exit code 1 if any high or medium; see SECURITY.md). |
 | `messer ide file.msr [--stdin]` | Every name in the file with its kind, type, definition and docs, as JSON (what the VS Code extension uses; `--stdin` reads unsaved text). |
 | `messer check file.msr` | Report errors only; don't compile. Fast. |
 | `messer test dir [filter]` | Run every `.msr` in `dir` against its `# expect` comments (see §19). |
@@ -35,6 +35,7 @@ compiler: when a feature lands, it lands here too.
 | Variable | Effect |
 |---|---|
 | `MESSER_CC` | C compiler to use (default `gcc`; e.g. `clang`). |
+| `MESSER_CACHE` | Where built executables are kept, so a program that hasn't changed builds in milliseconds (default: `%LOCALAPPDATA%\messer\cache` on Windows, `~/.cache/messer` elsewhere; the newest 64). `off` turns it off. |
 | `MESSER_CHECK_LEAKS` | If set, a program that ends with live text/list/dict memory exits with code 102. `messer test` sets it. |
 | `MESSER_NO_SOA` / `MESSER_SOA_ALL` | If set when compiling, lists of structs keep the ordinary layout / use struct-of-arrays whenever possible (for comparing; output never changes). |
 | `MESSER_HASH_SEED` | Fixes the secret seed of dict hashing (a number), for reproducible debugging. Normally it's random per run. `messer test` sets it to 0. Output never depends on it. |
@@ -236,6 +237,12 @@ doc = r"""{"name": "Dana", "tags": ["a", "b"]}"""   # raw and multi-line: JSON, 
 | `s.repeat(n)` | txt repeated `n` times |
 
 A text is at most 2 GB (longer panics); a txt value itself is 16 bytes.
+
+A txt holds any bytes (a file or network data may not be valid UTF-8). Broken
+text still follows one rule everywhere, so `len`, `for`, `s[i]`, slices and
+`ord` always agree: each stray byte is a character of its own, and `ord` of
+one gives 65533 (U+FFFD, the replacement character). `text.byte_len(s)` counts
+bytes.
 
 ---
 
@@ -1010,6 +1017,7 @@ in Messer itself; read `lib/*.msr` to see exactly what a function does.
 | `parse_int(s)` | `int!` (surrounding spaces allowed) |
 | `parse_float(s)` | `float!` |
 | `is_digit(ch)`, `is_letter(ch)`, `is_space(ch)` | ASCII character tests |
+| `byte_len(s)` | bytes in `s` (`len` counts characters): for binary data |
 
 ### `fs` (files)
 
@@ -1022,7 +1030,9 @@ in Messer itself; read `lib/*.msr` to see exactly what a function does.
 | `remove(path)` | `!` |
 | `exists(path)` | `bool` |
 
-Errors read like `can't read 'x.txt': No such file or directory`.
+Errors read like `can't read 'x.txt': No such file or directory`. A path with a
+NUL byte is refused by every file and folder function (the system would cut it
+short at the NUL: `"evil.bat\0.txt"` would open `evil.bat`).
 
 ### `time`
 
@@ -1032,10 +1042,19 @@ Errors read like `can't read 'x.txt': No such file or directory`.
 | `since(start)` | seconds since an earlier `now()` |
 | `sleep(seconds)` | pause |
 
-### `random` (not for security)
+### `random`
+
+Each thread has its own generator. `between` and the rest are fast and
+repeatable, but someone who sees a few results can work out the rest: for
+passwords, keys and session tokens use `token`, `secure_bytes` or
+`secure_between`, which come from the system's secure generator (`messer
+audit` reports `random.between` for something named like a secret).
 
 | Name | Result |
 |---|---|
+| `token(n=32)` | `n` secure random bytes as `2n` hex digits: `"9f04c1..."` (sessions, password resets, API keys) |
+| `secure_bytes(n)` | `n` secure random bytes |
+| `secure_between(lo, hi)` | a whole number from the secure generator, both ends included |
 | `seed(n)` | same seed → same sequence (otherwise seeded from the clock) |
 | `between(lo, hi)` | whole number, both ends included |
 | `float01()` | `0.0 <= x < 1.0` |
@@ -1285,7 +1304,7 @@ about the same memory; writing is about 2× faster than `json.dumps`.
 | `remove_dir(p)`, `remove_tree(p)` | `!`: an empty folder / a folder and everything in it |
 | `rename(src, dst)` | `!`: move or rename (replaces a file at `dst`) |
 | `cwd()`, `change_dir(p)` | the current folder / `!` change it |
-| `run_args(argv)` | run a program without a shell: `["git", "commit", "-m", msg]`; each argument passed as it is, so text from users can't add commands; its exit code (-1: couldn't start) |
+| `run_args(argv)` | run a program without a shell: `["git", "commit", "-m", msg]`; each argument passed as it is, so text from users can't add commands; its exit code (-1: couldn't start). Refused (-1): an argument with a NUL byte; on Windows, for a `.bat` / `.cmd` file (cmd.exe runs those), an argument with `& \| < > ^ % ! " ( )` |
 | `output_args(argv)` | `txt!`: the same, what it printed |
 | `run(command)` | run in the shell; its exit code. **Never with text from users** (use `run_args`) |
 | `output(command)` | `txt!`: run in the shell, what it printed (same warning) |
@@ -1296,6 +1315,7 @@ about the same memory; writing is about 2× faster than `json.dumps`.
 | Name | Result |
 |---|---|
 | `join(a, b)`, `join_all(parts)` | `"data/log.txt"` (an absolute part starts over) |
+| `safe_join(folder, p)` | `txt!`: `p` inside `folder`, for a path from outside (a request's path, an upload's name): `safe_join("public", req.path)`; `..`, a drive or stream (`:`) or a NUL byte is an error, and a leading `/` counts as `folder` |
 | `name(p)`, `parent(p)` | `"c.txt"` / `"a/b"` for `"a/b/c.txt"` |
 | `ext(p)`, `stem(p)` | `".txt"` / `"c"` |
 | `with_ext(p, e)` | `with_ext("a/b.txt", ".md") == "a/b.md"` |
@@ -1393,6 +1413,8 @@ line = try client.read_line()         # txt?: none once the other side closed
 | `connect(host, port, timeout=30.0, tls=false, verify=true, ca_file="")` | `Conn!` (a name or an address, IPv4 or IPv6). `tls=true` encrypts it: the certificate must be valid for host and signed by a root the system trusts, or by one in `ca_file` (PEM). `verify=false` skips the check (`messer audit` reports it) |
 | `c.read()` / `c.read_line()` / `c.read_exactly(n)` / `c.read_all()` | what has arrived (up to 64 KB; `""` once closed) / one line without `\r\n` (`txt?`) / exactly n bytes / everything until the other side closes. Each waits at most `c.timeout` seconds |
 | `c.write(data)` / `c.peer()` / `c.close()` | all of data / `"ip:port"` of the other side / close now |
+| `c.deadline = time.now() + 10.0` | reads must be done by then, however slowly data comes (0: none, the default) |
+| `c.panic_closes(http_500=false)` | on a server's thread for this connection: a panic from then on ends only the thread and closes the connection (after an HTTP 500 when `http_500`) |
 | `listen(port, host="", backlog=128, cert_file="", key_file="")` | `Listener!`: port 0 lets the system pick (`s.port()`); host `"127.0.0.1"` listens only to this computer. With a certificate and its key (PEM files) it's a TLS server |
 | `s.accept(timeout=0.0, read_timeout=30.0)` | `Conn!`: the next client (timeout 0: wait as long as it takes); a TLS server's handshake gets `read_timeout` |
 | `s.port()` / `s.is_open()` / `s.close()` | the port it listens on / false once closed (here or by another thread) / stop listening |
@@ -1458,11 +1480,21 @@ data can't add headers.
 
 Each connection gets a thread of its own, up to `max_clients` at once (more
 wait to be accepted), and stays open between requests. A handler that raises
-answers 500 and the server goes on; a panic still stops the program. Before a
-handler sees a request: paths with a `..` segment, a backslash or a NUL get
-400, bodies over `max_body` get 413, headers over 64 KB get 431, and a client
-that sends nothing for `read_timeout` seconds is let go. A server that
-stops doesn't wait for idle clients: they're let go within a second.
+answers 500 and the server goes on; so does one that panics (an index out of
+range...): the panic is printed, that request gets a 500 and its connection
+is closed, and what its thread held is not freed. Before a handler sees a
+request: paths with a `..` segment, a backslash or a NUL get 400, bodies over
+`max_body` get 413, headers over 64 KB get 431, and a client that sends
+nothing for `read_timeout` seconds is let go; so is one whose headers take
+longer than that in all, however slowly they come (408). Requests that two
+programs could read differently are refused with 400 (request smuggling):
+`Transfer-Encoding` with `Content-Length`, an encoding other than `chunked`,
+a header name with a space or a byte outside letters, digits and
+``!#$%&'*+-.^_`|~``, a line that continues the previous header, junk after a
+chunk's size. On an HTTPS server each client's TLS handshake runs on its own
+thread. A server that stops doesn't wait for idle clients: they're let go
+within a second. To serve files from a folder, build the path with
+`path.safe_join(folder, req.path)`.
 
 ### `websocket` (messages both ways, `ws://` and `wss://`)
 
@@ -1497,13 +1529,15 @@ fn handle(req: http.Request) -> http.Response!:   # or next to pages, on one htt
 | `ws.send(text)` / `ws.send_binary(data)` / `ws.ping(data="")` | `!` |
 | `ws.receive()` | `Message?!`: `data`, `is_binary`; none once closed. Pings are answered meanwhile |
 | `ws.set_timeout(seconds)` / `ws.close(code=1000, reason="")` | how long `receive` waits (0: no limit, the default) / say goodbye and close |
-| `upgrade(req, on_socket, max_message=16 MB)` | in an `http.serve` handler: answers the handshake, runs `on_socket(ws, req)` on that connection's thread, closes the socket; return what it gives. A request that isn't a handshake gets 426 |
-| `serve(port, on_socket, host="", max_clients=1000, handshake_timeout=30.0, max_message=16 MB, cert_file="", key_file="", connections=0)` | a server of WebSockets only: `upgrade` for every request |
+| `upgrade(req, on_socket, max_message=16 MB, origins=[], idle_timeout=0.0)` | in an `http.serve` handler: answers the handshake, runs `on_socket(ws, req)` on that connection's thread, closes the socket; return what it gives. A request that isn't a handshake gets 426; with `origins`, one from a page not listed gets 403. `idle_timeout > 0`: `receive` waits at most that long |
+| `serve(port, on_socket, host="", max_clients=1000, handshake_timeout=30.0, max_message=16 MB, cert_file="", key_file="", connections=0, origins=[], idle_timeout=0.0)` | a server of WebSockets only: `upgrade` for every request |
 | `serve_on(listener, on_socket, ...)` / `accept_key(key)` | on a `net.listen(...)` of yours / the handshake's answer |
 
 Frames that break the protocol (unmasked from a client, masked from a server,
 reserved bits, a control frame over 125 bytes, a message over `max_message`)
-close the connection with the matching code and raise.
+close the connection with the matching code and raise. A browser lets any web
+page open a WebSocket to any server, with the visitor's cookies: a server
+behind a login should give `origins=["https://your.site"]`.
 
 ### `base64`
 
@@ -1691,6 +1725,10 @@ The compiler stops anything from outliving the block:
 - You can't store a managed value (txt, list, dict...) in a variable from
   outside the block, append it to an outside list, or `return` it from inside.
 - `raise` and `try` aren't allowed inside (the error would be freed); use `except`.
+- A channel from outside the block can't be sent a value that holds memory,
+  or be passed to a function (which could send one): the channel would keep
+  it after the block freed it. Channels of numbers are fine, and so is a
+  channel made inside the block.
 - Numbers, bools and plain structs of them can leave freely, and outside values
   can be read. Arenas can be nested; `break`, `continue`, `return` and `defer`
   work as usual.

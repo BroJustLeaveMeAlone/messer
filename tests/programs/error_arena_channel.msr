@@ -1,0 +1,18 @@
+# A value sent on a channel from outside 'with arena' would be freed with
+# the block while the channel still holds it: sending one, or handing the
+# channel to a function that could, is refused. Numbers are fine, and so is
+# a channel made inside the block.
+fn post(ch: channel[txt], n: int):
+    ch.send("item {n}")
+
+fn main():
+    ch = channel[txt]()
+    counts = channel[int]()
+    with arena:
+        ch.send("made in the block")
+        post(ch, 1)
+        counts.send(5)
+        inner = channel[txt]()
+        inner.send("fine")
+# expect-error: can't send() on 'ch' inside 'with arena'
+# expect-error: can't pass 'ch' inside 'with arena'

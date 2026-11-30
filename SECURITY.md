@@ -33,11 +33,20 @@ messer audit app.msr --all    # also the informational ones
 | Level | Finding | What to do |
 |---|---|---|
 | high | `os.run` / `os.output` with a command built from data | `os.run_args(["prog", arg, ...])` / `os.output_args([...])`: no shell, every argument passed as it is |
+| high | `random.between` and friends for something named like a secret (`token`, `password`, `key`...) | `random.token()`, `random.secure_bytes(n)`, `random.secure_between(lo, hi)`: the system's secure generator |
+| high | `verify=false` on a TLS connection | trust a specific certificate with `ca_file=` |
+| medium | `os.run_args` whose program (the first item) comes from data | name the program in the source |
 | medium | `unsafe:` blocks | raw memory without checks: keep them small |
 | medium | your own `extern` functions | C code: its memory safety is up to it |
 | medium | secrets in the source (API keys, private keys, `password = "..."`) | read them from the environment (`sys.env`) or a file outside version control |
-| info | files written or removed at paths built from data | make sure `..` or absolute paths can't escape where they should be |
+| info | files read, written or removed at paths built from data; `path.join(folder, x)` with `x` from data | `path.safe_join(folder, x)` refuses `..`, absolute paths and drives |
 | info | regex patterns built from data | an invalid pattern stops the program: `regex.check(p)` first |
+| info | servers (`net.listen`, `http.serve`, `websocket.serve`); WebSocket servers without `origins=` | `host="127.0.0.1"` keeps a server to this computer; list the pages that may open your WebSockets |
+
+The libraries also guard the usual mistakes themselves: `http.serve` refuses
+ambiguous requests (request smuggling), gives slow clients a deadline and
+answers 500 when a handler panics; file functions refuse paths with a NUL
+byte; `os.run_args` refuses arguments a `.bat` file would run as commands.
 
 ## The compiler
 

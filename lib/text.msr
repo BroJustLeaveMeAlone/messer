@@ -110,3 +110,7 @@ fn is_letter(ch: txt) -> bool:
 
 fn is_space(ch: txt) -> bool:
     return ch == " " or ch == "\t" or ch == "\n" or ch == "\r"
+
+# the bytes in s (len counts characters): for binary data, like random.secure_bytes
+fn byte_len(s: txt) -> int:
+    return _byte_len(s)

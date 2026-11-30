@@ -567,42 +567,72 @@ static FnDecl *find_method(StructDecl *sd, const char *name) {
     return NULL;
 }
 
-/* A top-level declaration named 
-ame in module mi. */
+/* Top-level declarations by (module, name), in a hash table: looked up for
+   every name a program uses, so a scan of all of them each time made
+   checking grow with the square of the program. Rebuilt when declarations
+   were added since (generic instances, while checking). The first of each
+   name wins, in lookup_decl_scan's order. */
+typedef struct {
+    ModuleInfo *mod;
+    const char *name;
+    Resolved r;
+    EnumDecl *ed;  /* an enum or interface: its type is read when looked up (it may be made later) */
+    IfaceDecl *id;
+} DeclSlot;
+static DeclSlot *decl_tab;
+static size_t decl_cap;
+static int decl_built_for; /* the declaration count the table was built for (-1: none) */
+static Module *decl_mod;
+
+static size_t decl_hash(ModuleInfo *mi, const char *name) {
+    uint64_t h = ((uint64_t)(uintptr_t)mi * 0x9E3779B97F4A7C15ull) ^ ((uint64_t)(uintptr_t)name * 0xC2B2AE3D27D4EB4Full);
+    return (size_t)(h ^ (h >> 29));
+}
+static void decl_put(ModuleInfo *mi, const char *name, Resolved r, EnumDecl *ed, IfaceDecl *id) {
+    size_t i = decl_hash(mi, name) & (decl_cap - 1);
+    while (decl_tab[i].name) {
+        if (decl_tab[i].mod == mi && decl_tab[i].name == name) return; /* an earlier one wins */
+        i = (i + 1) & (decl_cap - 1);
+    }
+    decl_tab[i].mod = mi;
+    decl_tab[i].name = name;
+    decl_tab[i].r = r;
+    decl_tab[i].ed = ed;
+    decl_tab[i].id = id;
+}
+static int decl_count(Module *m) { return m->consts.len + m->fns.len + m->structs.len + m->enums.len + m->ifaces.len; }
+static void decl_build(Module *m) {
+    int n = decl_count(m);
+    size_t cap = 64;
+    while (cap < (size_t)n * 2 + 16) cap *= 2;
+    free(decl_tab);
+    decl_tab = calloc(cap, sizeof *decl_tab);
+    if (!decl_tab) {
+        fprintf(stderr, "messer: out of memory\n");
+        exit(1);
+    }
+    decl_cap = cap;
+    for (int i = 0; i < m->consts.len; i++) decl_put(m->consts.items[i]->mod, m->consts.items[i]->name, (Resolved){.ref = REF_CONST, .cnst = m->consts.items[i]}, NULL, NULL);
+    for (int i = 0; i < m->fns.len; i++) decl_put(m->fns.items[i]->mod, m->fns.items[i]->name, (Resolved){.ref = REF_FN, .fn = m->fns.items[i]}, NULL, NULL);
+    for (int i = 0; i < m->structs.len; i++) decl_put(m->structs.items[i]->mod, m->structs.items[i]->name, (Resolved){.ref = REF_STRUCT, .strukt = m->structs.items[i]}, NULL, NULL);
+    for (int i = 0; i < m->enums.len; i++) decl_put(m->enums.items[i]->mod, m->enums.items[i]->name, (Resolved){.ref = REF_ENUM}, m->enums.items[i], NULL);
+    for (int i = 0; i < m->ifaces.len; i++) decl_put(m->ifaces.items[i]->mod, m->ifaces.items[i]->name, (Resolved){.ref = REF_TYPE}, NULL, m->ifaces.items[i]);
+    decl_built_for = n;
+    decl_mod = m;
+}
+
+/* A top-level declaration named name in module mi. */
 static Resolved lookup_decl(Checker *c, ModuleInfo *mi, const char *name) {
-    Resolved r = {0};
     Module *m = c->mod;
-    for (int i = 0; i < m->consts.len; i++)
-        if (m->consts.items[i]->mod == mi && m->consts.items[i]->name == name) {
-            r.ref = REF_CONST;
-            r.cnst = m->consts.items[i];
+    if (decl_mod != m || decl_built_for != decl_count(m)) decl_build(m);
+    for (size_t i = decl_hash(mi, name) & (decl_cap - 1); decl_tab[i].name; i = (i + 1) & (decl_cap - 1))
+        if (decl_tab[i].mod == mi && decl_tab[i].name == name) {
+            Resolved r = decl_tab[i].r;
+            if (decl_tab[i].ed) r.conv = decl_tab[i].ed->type;
+            if (decl_tab[i].id) r.conv = decl_tab[i].id->type;
             return r;
         }
-    for (int i = 0; i < m->fns.len; i++)
-        if (m->fns.items[i]->mod == mi && m->fns.items[i]->name == name) {
-            r.ref = REF_FN;
-            r.fn = m->fns.items[i];
-            return r;
-        }
-    for (int i = 0; i < m->structs.len; i++)
-        if (m->structs.items[i]->mod == mi && m->structs.items[i]->name == name) {
-            r.ref = REF_STRUCT;
-            r.strukt = m->structs.items[i];
-            return r;
-        }
-    for (int i = 0; i < m->enums.len; i++)
-        if (m->enums.items[i]->mod == mi && m->enums.items[i]->name == name) {
-            r.ref = REF_ENUM;
-            r.conv = m->enums.items[i]->type;
-            return r;
-        }
-    for (int i = 0; i < m->ifaces.len; i++)
-        if (m->ifaces.items[i]->mod == mi && m->ifaces.items[i]->name == name) {
-            r.ref = REF_TYPE; /* Shape(circle) converts explicitly */
-            r.conv = m->ifaces.items[i]->type;
-            return r;
-        }
-    return r;
+    return (Resolved){0};
 }
 
 static bool is_private(const char *name) { return name[0] == '_' && name[1] != '\0'; }
@@ -613,6 +643,27 @@ static Resolved lookup_member(Checker *c, ModuleInfo *mi, const char *name, int 
     if (r.ref != REF_NONE && is_private(name) && mi != c->cur_mod) /* reported; keep going with it */
         err(c, line, col, "'%s' is private to module %s (names starting with _ aren't exported)", name, mi->name);
     return r;
+}
+
+/* The built-in functions' and type names' interned names, made once (they
+   were interned again for every name looked up). */
+static const char *builtin_interned[COUNT(builtin_fns)], *type_interned[COUNT(type_names)];
+static void intern_builtin_names(void) {
+    if (builtin_interned[0]) return;
+    for (int i = 0; i < COUNT(builtin_fns); i++) builtin_interned[i] = intern_cstr(builtin_fns[i].name);
+    for (int i = 0; i < COUNT(type_names); i++) type_interned[i] = intern_cstr(type_names[i].name);
+}
+static int builtin_index(const char *name) {
+    intern_builtin_names();
+    for (int i = 0; i < COUNT(builtin_fns); i++)
+        if (builtin_interned[i] == name) return i;
+    return -1;
+}
+static int type_name_index(const char *name) {
+    intern_builtin_names();
+    for (int i = 0; i < COUNT(type_names); i++)
+        if (type_interned[i] == name) return i;
+    return -1;
 }
 
 static Resolved resolve_global(Checker *c, const char *name) {
@@ -638,18 +689,18 @@ static Resolved resolve_global(Checker *c, const char *name) {
             return r;
         }
     }
-    for (int i = 0; i < COUNT(builtin_fns); i++)
-        if (intern_cstr(builtin_fns[i].name) == name) {
-            r.ref = REF_BUILTIN;
-            r.builtin = builtin_fns[i].builtin;
-            return r;
-        }
-    for (int i = 0; i < COUNT(type_names); i++)
-        if (intern_cstr(type_names[i].name) == name) {
-            r.ref = REF_TYPE;
-            r.conv = type_names[i].type;
-            return r;
-        }
+    int k = builtin_index(name);
+    if (k >= 0) {
+        r.ref = REF_BUILTIN;
+        r.builtin = builtin_fns[k].builtin;
+        return r;
+    }
+    k = type_name_index(name);
+    if (k >= 0) {
+        r.ref = REF_TYPE;
+        r.conv = type_names[k].type;
+        return r;
+    }
     return r;
 }
 
@@ -1291,6 +1342,19 @@ static bool arena_outer(Checker *c, Local *root, bool self_rooted) {
     for (int i = c->locals.len - 1; i >= base; i--)
         if (c->locals.items[i] == root) return false;
     return true;
+}
+
+/* Does a value of type t hold a channel whose elements hold memory? A
+   value sent on it inside 'with arena' would be freed with the block while
+   the channel still holds it. */
+static bool holds_counted_channel(Type *t, int depth) {
+    if (!t || depth > 8) return false;
+    if (t->kind == TY_CHAN) return type_is_managed(t->elem);
+    if (t->kind == TY_OPTIONAL || t->kind == TY_LIST) return holds_counted_channel(t->elem, depth + 1);
+    if (t->kind == TY_STRUCT && t->decl)
+        for (int i = 0; i < t->decl->fields.len; i++)
+            if (holds_counted_channel(t->decl->fields.items[i].type, depth + 1)) return true;
+    return false;
 }
 
 static void arena_error(Checker *c, const char *name, int line, int col, const char *action) {
@@ -2083,6 +2147,13 @@ static void check_fn_args(Checker *c, Expr *e, FnDecl *fn, const char *what, boo
             if (root && nvar < 64) var_roots[nvar++] = root;
         } else {
             expect_type(c, a->value, pt, arena_printf(c->arena, "argument '%s'", p->name));
+            if (c->arenas.len && holds_counted_channel(pt, 0)) { /* the callee could send region memory on it */
+                Local *root;
+                bool self_rooted;
+                const char *name;
+                mutability(c, a->value, &root, &self_rooted, &name);
+                if (arena_outer(c, root, self_rooted)) arena_error(c, name, a->value->line, a->value->col, "pass");
+            }
         }
     }
     /* A value passed as `var` can't also appear in another argument: the
@@ -3036,6 +3107,13 @@ static Type *check_call(Checker *c, Expr *e) {
                 check_args_count(c, e, 1, 1, "send()");
                 if (n == 1) expect_type(c, e->as.call.args.items[0].value, (arg_type(c, e, 0, ot->elem), ot->elem), "value sent");
                 region_spoil_all(c); /* the value leaves the loop's memory for another thread */
+                if (c->arenas.len && type_is_managed(ot->elem)) { /* ... and must outlive a with-arena block */
+                    Local *root;
+                    bool self_rooted;
+                    const char *rname;
+                    mutability(c, obj, &root, &self_rooted, &rname);
+                    if (arena_outer(c, root, self_rooted)) arena_error(c, rname, obj->line, obj->col, "send() on");
+                }
                 return &type_void;
             }
             if (name == intern_cstr("recv")) {
@@ -4118,6 +4196,12 @@ static Type *check_expr_inner(Checker *c, Expr *e, Type *expected) {
                 check_expr(c, items->items[i], et);
                 expect_type(c, items->items[i], et, "list element");
             }
+        }
+        int depth = 1; /* lists of lists ... more than 32 deep: the generated code would grow out of all proportion */
+        for (Type *t = et; t && (t->kind == TY_LIST || t->kind == TY_OPTIONAL || t->kind == TY_DICT); t = t->elem) depth++;
+        if (depth > 32) {
+            if (depth == 33) err(c, e->line, e->col, "lists nested more than 32 deep aren't supported");
+            return set(e, &type_error);
         }
         return set(e, list_of(et));
     }
@@ -6079,22 +6163,32 @@ static void check_duplicates(Checker *c) {
     for (int i = 0; i < m->fns.len; i++) vec_push(&seen, ((G){m->fns.items[i]->name, m->fns.items[i]->line, m->fns.items[i]->col, m->fns.items[i]->mod}));
     for (int i = 0; i < m->enums.len; i++) vec_push(&seen, ((G){m->enums.items[i]->name, m->enums.items[i]->line, m->enums.items[i]->col, m->enums.items[i]->mod}));
     for (int i = 0; i < m->ifaces.len; i++) vec_push(&seen, ((G){m->ifaces.items[i]->name, m->ifaces.items[i]->line, m->ifaces.items[i]->col, m->ifaces.items[i]->mod}));
+    /* (module, name) -> the first G with it, in a hash table (a scan of the
+       earlier ones per name grew with the square of the program) */
+    size_t cap = 64;
+    while (cap < (size_t)seen.len * 2 + 16) cap *= 2;
+    int *first = malloc(sizeof(int) * cap);
+    if (!first) {
+        fprintf(stderr, "messer: out of memory\n");
+        exit(1);
+    }
+    for (size_t k = 0; k < cap; k++) first[k] = -1;
     for (int i = 0; i < seen.len; i++) {
         G *g = &seen.items[i];
         enter_module(c, g->mod);
-        for (int j = 0; j < i; j++)
-            if (seen.items[j].mod == g->mod && seen.items[j].name == g->name) {
-                err(c, g->line, g->col, "'%s' is already defined", g->name);
-                diag_note(c->diags, seen.items[j].line, seen.items[j].col, "first defined here");
-                break;
-            }
-        for (int k = 0; k < COUNT(type_names); k++)
-            if (intern_cstr(type_names[k].name) == g->name)
-                err(c, g->line, g->col, "'%s' is a built-in type name", g->name);
-        for (int k = 0; k < COUNT(builtin_fns); k++)
-            if (intern_cstr(builtin_fns[k].name) == g->name)
-                err(c, g->line, g->col, "'%s' is a built-in function name", g->name);
+        size_t h = decl_hash(g->mod, g->name) & (cap - 1);
+        while (first[h] >= 0 && !(seen.items[first[h]].mod == g->mod && seen.items[first[h]].name == g->name)) h = (h + 1) & (cap - 1);
+        if (first[h] >= 0) {
+            G *j = &seen.items[first[h]];
+            err(c, g->line, g->col, "'%s' is already defined", g->name);
+            diag_note(c->diags, j->line, j->col, "first defined here");
+        } else {
+            first[h] = i;
+        }
+        if (type_name_index(g->name) >= 0) err(c, g->line, g->col, "'%s' is a built-in type name", g->name);
+        if (builtin_index(g->name) >= 0) err(c, g->line, g->col, "'%s' is a built-in function name", g->name);
     }
+    free(first);
     vec_free(&seen);
 
     /* imports: names must exist, be public, and not clash with this file's own names */
@@ -6798,6 +6892,11 @@ static StructDecl *infer_instance(Checker *c, Expr *e, StructDecl *g) {
 
 bool check_module(Module *m, Arena *arena, Diags *diags) {
     c_module = m;
+    /* a fresh start: `messer test` checks many programs in one process, and
+       a new module (or interned name) can reuse an old one's address */
+    decl_mod = NULL;
+    decl_built_for = -1;
+    builtin_interned[0] = NULL;
     Checker C = {0};
     Checker *c = &C;
     list_types.len = 0; /* list types belong to one compilation (they can point at its structs) */

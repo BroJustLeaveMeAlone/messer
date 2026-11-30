@@ -22,6 +22,8 @@ extern "msr_net_keeper" fn _keeper(h: int) -> channel[int]
 extern "msr_net_local_port" fn _local_port(h: int) -> int
 extern "msr_net_is_open" fn _is_open(h: int) -> bool
 extern "msr_net_peer" fn _peer(h: int) -> txt
+extern "msr_time_now" fn _now() -> float
+extern "msr_net_panic_guard" fn _panic_guard(h: int, answer: bool)
 extern "msr_net_lookup" fn _lookup(host: txt) -> txt
 extern "msr_net_udp" fn _udp(host: txt, port: int) -> int
 extern "msr_net_send_to" fn _send_to(h: int, data: txt, host: txt, port: int)
@@ -39,6 +41,18 @@ struct Conn:
     _keep: channel[int]          # closes _h when the last copy goes away
     timeout: float = 30.0
     _buf: txt = ""
+    deadline: float = 0.0        # a time.now() by which reads must be done, however slowly data comes (0: none)
+
+    # how long the next read may wait: timeout, cut to what's left before the deadline
+    fn _wait() -> float:
+        if deadline <= 0.0:
+            return timeout
+        left = deadline - _now()
+        if left <= 0.0:
+            return 0.000001
+        if timeout <= 0.0 or left < timeout:
+            return left
+        return timeout
 
     # what has arrived (up to 64 KB, waiting for at least a byte); "" once
     # the other side has closed
@@ -47,7 +61,7 @@ struct Conn:
             got = _buf
             _buf = ""
             return got
-        data = _read(_h, 65536, timeout)
+        data = _read(_h, 65536, _wait())
         if not _ok():
             raise _error()
         return data
@@ -68,7 +82,7 @@ struct Conn:
             if _blen(_buf) > max:
                 raise "a line longer than {max} bytes"
             scan = _blen(_buf)
-            more = _read(_h, 65536, timeout)
+            more = _read(_h, 65536, _wait())
             if not _ok():
                 raise _error()
             if _blen(more) == 0:
@@ -82,7 +96,7 @@ struct Conn:
     # exactly n bytes (an error if the other side closes first)
     fn read_exactly(n: int) -> txt!:
         while _blen(_buf) < n:
-            more = _read(_h, 65536, timeout)
+            more = _read(_h, 65536, _wait())
             if not _ok():
                 raise _error()
             if _blen(more) == 0:
@@ -97,7 +111,7 @@ struct Conn:
         var all = _buf
         _buf = ""
         while true:
-            more = _read(_h, 65536, timeout)
+            more = _read(_h, 65536, _wait())
             if not _ok():
                 raise _error()
             if _blen(more) == 0:
@@ -113,6 +127,12 @@ struct Conn:
     # "ip:port" of the other side
     fn peer() -> txt:
         return _peer(_h)
+
+    # For a server's thread that serves this connection: a panic on the
+    # thread from now on ends only the thread, closing this connection
+    # (after an HTTP 500 answer when http_500) instead of the program.
+    fn panic_closes(http_500: bool = false):
+        _panic_guard(_h, http_500)
 
     fn close():
         _close(_h)

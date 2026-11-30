@@ -64,8 +64,12 @@ be shipped on Windows).
   `fn(req: Request) -> Response!`. `Request` has the method, path, query,
   headers, body and the connection it came on; the helpers are `http.text`, `http.html`,
   `http.json_response`, `http.not_found` and `http.redirect`. A handler that
-  raises gets a 500 for that request and the server goes on; a panic ends
-  the program, as it does anywhere in Messer.
+  raises gets a 500 for that request and the server goes on. So does one
+  that panics: the connection's thread arms a guard first
+  (`Conn.panic_closes`, the runtime's `msr_net_panic_guard`), so a panic on
+  it prints as usual, answers 500, closes the connection and jumps back to
+  the start of the thread, which ends. What the thread held stays allocated:
+  a panic is still a bug, but one bad request no longer stops everyone.
 
 **`websocket`:** `websocket.connect(url) -> WebSocket!` (`ws://` and
 `wss://`); `send(text)`, `send_binary(data)`, `receive() -> Message!`
@@ -74,7 +78,9 @@ side: in an `http.serve` handler, `return websocket.upgrade(req, on_socket)`
 answers the handshake over `req.conn` and runs `on_socket(ws, req)` on that
 connection's thread; the 101 it returns tells the server the connection was
 taken over. `websocket.serve(port, on_socket)` is `http.serve_on` with
-`upgrade` as the handler.
+`upgrade` as the handler. `origins=[...]` turns away pages not listed (403):
+a browser lets any page open a WebSocket to any server, with the visitor's
+cookies. `idle_timeout` closes sockets that go quiet.
 
 Also `base64` (both alphabets), which the WebSocket handshake needs.
 
@@ -92,9 +98,23 @@ Also `base64` (both alphabets), which the WebSocket handshake needs.
   overrides them, and `ca_file=` names a file for one connection.
 - HTTP server limits: headers up to 64 KB, bodies up to 10 MB (changeable), a
   timeout for slow clients, up to `max_clients` connections at once (1000).
-  Paths with `..` are refused before a handler sees them. Between requests a
-  connection waits a second at a time, so a server that stops lets idle
-  clients go within a second.
+  The headers must all arrive within `read_timeout` however slowly they come
+  (`Conn.deadline`; slowloris), and a body gets `read_timeout` and a second
+  per 64 KB. Paths with `..` are refused before a handler sees them. Between
+  requests a connection waits a second at a time, so a server that stops
+  lets idle clients go within a second.
+- HTTP parsing is strict, so a proxy in front and the server can't read one
+  request two ways (request smuggling): `Transfer-Encoding` together with
+  `Content-Length`, an encoding other than `chunked`, header names outside
+  RFC 9110's characters (a space before the colon), folded header lines and
+  junk after a chunk size are all 400.
+- A TLS server sets each connection up when it accepts it and runs the
+  handshake on the connection's first read or write, so on the connection's
+  own thread: a client that connects and says nothing holds up nobody. The
+  server's settings are counted, so connections outlive a closed listener.
+- The client drops `Authorization` and `Cookie` on a redirect to another host
+  or from https to http, and stops reading a body without a length once it
+  passes `max_body`.
 - `messer audit` lists where a program listens on the network.
 
 ## mbedTLS

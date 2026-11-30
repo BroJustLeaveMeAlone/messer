@@ -1,9 +1,13 @@
 # A program with one of everything messer audit looks for.
 import fs
+import http
 import net
 import os
+import path
+import random
 import regex
 import sys
+import websocket
 
 const API_TOKEN = "s3cr3t-value"
 const KEY = "AKIAABCDEFGHIJKLMNOP"
@@ -26,3 +30,13 @@ fn main():
     c.close()
     s = net.listen(8080) except e: return            # info: a server
     s.close()
+    page = fs.read(path.join("public", name)) except: ""   # info twice: a read from data, path.join with data
+    os.run_args([name, "--help"])                       # medium: the program comes from data
+    session_token = "{random.between(0, 1000000)}"      # high: a guessable secret
+    print(page, session_token)
+
+fn chat(socket: websocket.WebSocket, req: http.Request) -> !:
+    pass
+
+fn handle(req: http.Request) -> http.Response!:
+    return websocket.upgrade(req, chat)                 # info: no origins

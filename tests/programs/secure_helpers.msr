@@ -1,0 +1,44 @@
+# Helpers for code that handles input from outside: secure random numbers
+# (tokens, keys) from the system's generator, and path.safe_join, which
+# keeps a path from a request inside its folder.
+import path
+import random
+import text
+
+fn hex_only(s: txt) -> bool:
+    for ch in s:
+        if ch not in "0123456789abcdef":
+            return false
+    return true
+
+fn main():
+    t = random.token()
+    print(len(t), hex_only(t), random.token(8) != random.token(8), len(random.token(4)))
+    print(text.byte_len(random.secure_bytes(16)), text.byte_len(random.secure_bytes(0)))
+    var ok = true
+    for i in 0..1000:
+        n = random.secure_between(-3, 3)
+        if n < -3 or n > 3:
+            ok = false
+    print("secure_between in range:", ok)
+
+    print(path.safe_join("public", "/css/site.css") except e: "error: {e}")
+    print(path.safe_join("public", "a/./b\\c.txt") except e: "error: {e}")
+    print(path.safe_join("public", "/") except e: "error: {e}")
+    print(path.safe_join("public", "/../secret.txt") except e: "error: {e}")
+    print(path.safe_join("public", "a/../../x") except e: "error: {e}")
+    print(path.safe_join("public", "C:/Windows/win.ini") except e: "error: {e}")
+    print(path.safe_join("public", "notes.txt:hidden") except e: "error: {e}")
+    print(path.safe_join("", "x/y") except e: "error: {e}")
+
+# expect: 64 true true 8
+# expect: 16 0
+# expect: secure_between in range: true
+# expect: public/css/site.css
+# expect: public/a/b/c.txt
+# expect: public
+# expect: error: the path '/../secret.txt' leaves its folder (..)
+# expect: error: the path 'a/../../x' leaves its folder (..)
+# expect: error: the path 'C:/Windows/win.ini' names a drive, a stream or has a NUL byte
+# expect: error: the path 'notes.txt:hidden' names a drive, a stream or has a NUL byte
+# expect: x/y

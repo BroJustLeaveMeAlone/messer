@@ -1,0 +1,111 @@
+# http.serve refuses requests that two programs could read differently
+# (request smuggling): Transfer-Encoding with Content-Length, encodings
+# other than chunked, bad header names, folded headers, junk after a chunk
+# size, control bytes in the target. A panic in a handler costs only that
+# request (a 500): the server goes on. On an HTTPS server a client that
+# connects and never starts its handshake holds up nobody else. Run from
+# the repository's folder (tests/certs).
+import http
+import net
+import time
+import websocket
+
+fn handle(req: http.Request) -> http.Response!:
+    if req.path == "/boom":
+        xs = [1, 2, 3]
+        return http.text("{xs[len(req.path) + 10]}")   # index out of range: a panic
+    if req.method == "POST":
+        return http.text("got {req.body}")
+    return http.text("ok {req.path}")
+
+fn serve(s: net.Listener) -> !:
+    try http.serve_on(s, handle)
+
+fn noop(socket: websocket.WebSocket, req: http.Request) -> !:
+    pass
+
+fn handle_fast(req: http.Request) -> http.Response!:
+    if req.path == "/ws":
+        return websocket.upgrade(req, noop, origins=["https://good.example"])
+    return http.text("fast {req.path}")
+
+fn serve_fast(s: net.Listener) -> !:
+    try http.serve_on(s, handle_fast, read_timeout=1.0)
+
+# headers a line at a time, each in time for read_timeout (1 s): 0.9 s of them,
+# then nothing. The deadline for all the headers ends it at 1 s; without it,
+# the wait for the next line would last until 1.9 s
+fn slow_client(port: int) -> txt!:
+    var c = try net.connect("127.0.0.1", port, timeout=5.0)
+    defer c.close()
+    try c.write("GET /slow HTTP/1.1\r\nHost: x\r\n")
+    for i in 0..3:
+        time.sleep(0.3)
+        c.write("X-Line-{i}: 1\r\n") except e: break
+    r = try http.read_head(c, "server")
+    return "{r.status}"
+
+# one raw request: "status body"
+fn ask(port: int, raw: txt) -> txt!:
+    var c = try net.connect("127.0.0.1", port, timeout=5.0)
+    defer c.close()
+    try c.write(raw)
+    r = try http.read_head(c, "server")
+    body = try http.read_body(c, r.headers, 100000, false)
+    return "{r.status} {body.trim()}"
+
+fn main() -> !:
+    s = try net.listen(0, host="127.0.0.1")
+    port = s.port()
+    t = spawn serve(s)
+
+    print(try ask(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))
+    print(try ask(port, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: xchunked\r\n\r\n0\r\n\r\n"))
+    print(try ask(port, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n"))
+    print(try ask(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length : 5\r\n\r\nhello"))
+    print(try ask(port, "GET / HTTP/1.1\r\nHost: x\r\nX-A: 1\r\n folded: 2\r\n\r\n"))
+    print(try ask(port, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5x\r\nhello\r\n0\r\n\r\n"))
+    print(try ask(port, "GET /a\tb HTTP/1.1\r\nHost: x\r\n\r\n"))
+    print(try ask(port, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: Chunked\r\n\r\n5;name=v\r\nhello\r\n0\r\n\r\n"))
+    print(try ask(port, "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi"))
+
+    print(try ask(port, "GET /boom HTTP/1.1\r\nHost: x\r\n\r\n"))
+    print(try ask(port, "GET /after HTTP/1.1\r\nHost: x\r\n\r\n"))
+    s.close()
+    try t.wait()
+
+    fs = try net.listen(0, host="127.0.0.1")
+    fport = fs.port()
+    tf = spawn serve_fast(fs)
+    began = time.now()
+    print(try slow_client(fport), time.now() - began < 1.5)
+    hand = "GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    print(try ask(fport, hand + "Origin: https://evil.example\r\n\r\n"))
+    fs.close()
+    try tf.wait()
+
+    hs = try net.listen(0, host="localhost", cert_file="tests/certs/server.pem", key_file="tests/certs/server.key")
+    hport = hs.port()
+    t2 = spawn serve(hs)
+    var silent = try net.connect("localhost", hport, timeout=5.0)   # connects, never says hello
+    started = time.now()
+    page = try http.get("https://localhost:{hport}/secure", ca_file="tests/certs/ca.pem")
+    print(page.status, page.body, time.now() - started < 3.0)
+    silent.close()
+    hs.close()
+    try t2.wait()
+
+# expect: 400 both a Transfer-Encoding and a Content-Length
+# expect: 400 a Transfer-Encoding other than chunked: 'xchunked'
+# expect: 400 a Transfer-Encoding other than chunked: 'gzip, chunked'
+# expect: 400 the client sent a header with a bad name: 'Content-Length : 5'
+# expect: 400 the client sent a header with a bad name: ' folded: 2'
+# expect: 400 a chunked body with a broken chunk size: '5x'
+# expect: 400 bad request line
+# expect: 200 got hello
+# expect: 200 got hi
+# expect: 500 internal server error
+# expect: 200 ok /after
+# expect: 408 true
+# expect: 403 this page may not open a WebSocket here
+# expect: 200 ok /secure true

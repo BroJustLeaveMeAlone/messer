@@ -1,0 +1,52 @@
+# Paths and program arguments that the system would read differently than
+# the program means: a NUL byte cuts a path short ("evil.bat\0.txt" would
+# open evil.bat) and splits an argument in two, so both are refused; on
+# Windows a .bat file's arguments go through cmd.exe, so ones that cmd.exe
+# would run as commands are refused. And random numbers on threads: each
+# thread has its own generator, seeded apart.
+import fs
+import os
+import random
+
+fn draw(n: int) -> int:
+    return random.between(1, 1000000000) + n * 0
+
+fn main() -> !:
+    bad = "os_safety_out.bat" + chr(0) + ".txt"
+    fs.write(bad, "x") except e: print(e)
+    fs.read(bad) except e: print(e)
+    print(fs.exists(bad), os.is_file(bad), fs.exists("os_safety_out.bat"))
+    os.make_dir(bad) except e: print(e)
+
+    print(os.run_args(["echo", "a" + chr(0) + "b"]))
+    os.output_args(["echo", "a" + chr(0) + "b"]) except e: print(e)
+
+    if os.name() == "windows":
+        try fs.write("os_safety_echo.bat", "@echo off\r\necho [%1]\r\n")
+        print((try os.output_args([".\\os_safety_echo.bat", "plain"])).trim())
+        os.output_args([".\\os_safety_echo.bat", "a&echo injected"]) except e: print(e)
+        print(os.run_args([".\\os_safety_echo.bat", "50%"]))
+        try fs.remove("os_safety_echo.bat")
+    else:
+        print("[plain]")
+        print("can't pass 'a&echo injected' to the batch file '.\\os_safety_echo.bat': cmd.exe would read the & in it as part of a command")
+        print(-1)
+
+    tasks = [spawn draw(1), spawn draw(2), spawn draw(3), spawn draw(4)]
+    var seen: list[int] = []
+    for t in tasks:
+        v = t.wait()
+        if v not in seen:
+            seen.append(v)
+    print("threads drew", len(seen), "different numbers")
+
+# expect: the path 'os_safety_out.bat' (and more after it) contains a NUL byte
+# expect: the path 'os_safety_out.bat' (and more after it) contains a NUL byte
+# expect: false false false
+# expect: the path 'os_safety_out.bat' (and more after it) contains a NUL byte
+# expect: -1
+# expect: an argument contains a NUL byte (it would be cut in two)
+# expect: [plain]
+# expect: can't pass 'a&echo injected' to the batch file '.\os_safety_echo.bat': cmd.exe would read the & in it as part of a command
+# expect: -1
+# expect: threads drew 4 different numbers

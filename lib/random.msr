@@ -1,10 +1,20 @@
 # random: random numbers (xoshiro256**; seeded from the clock unless you call seed).
 #   import random        then  random.between(1, 6), random.choice(names)
-# Not for passwords or security.
+# Each thread has its own generator. These are fast and repeatable but
+# guessable: for passwords, keys and session tokens use the secure ones
+# below (token, secure_bytes, secure_between), from the system's generator.
 
 extern "msr_random_seed" fn seed(n: int)             # same seed -> same sequence
 extern "msr_random_float" fn float01() -> float      # 0.0 <= x < 1.0
 extern "msr_random_between" fn between(lo: int, hi: int) -> int   # lo..hi, both included
+extern "msr_random_token" fn _token(n: int) -> txt
+extern "msr_random_secure" fn secure_bytes(n: int) -> txt         # n secure random bytes
+extern "msr_random_secure_between" fn secure_between(lo: int, hi: int) -> int   # lo..hi, from the secure generator
+
+# a token for sessions, password resets, API keys: n secure random bytes as
+# 2n hex digits ("9f04c1...")
+fn token(n: int = 32) -> txt:
+    return _token(n)
 
 # a float in [lo, hi)
 fn uniform(lo: float, hi: float) -> float:

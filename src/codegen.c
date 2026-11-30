@@ -54,6 +54,7 @@ typedef struct {
     Vec(struct DeferEntry { Block *body; int scope; int unsafe; }) defers; /* pending defer blocks, their scope, unsafe or not */
     Vec(Local *) captures; /* inside a lambda: outside variables, read from env->cN */
     Vec(int) arena_scopes; /* scopes that are with-arena blocks */
+    int bin_nest;          /* binary operators being generated inside each other (left operands) */
     StrBuf *lambdas;       /* generated lambda functions (placed before the program's functions) */
     int unsafe;            /* inside unsafe: no bounds or overflow checks */
     Vec(Local *) nocow;    /* lists made unshared before the current loop: writes skip the sharing check */
@@ -2153,7 +2154,13 @@ static CVal gen_expr(Gen *g, Expr *e) {
         if (op == TOK_QQ) return gen_coalesce(g, e);
         Expr *l = e->as.binary.left, *r = e->as.binary.right;
         Type *ot = e->as.binary.operand_type;
+        g->bin_nest++;
         CVal lv = gen_expr(g, l);
+        g->bin_nest--;
+        /* a long chain (1 + 2 + ... with thousands of terms) nests that deep
+           in C, past what C compilers take: every 32 levels the left side
+           goes into a variable */
+        if (l->kind == EX_BINARY && g->bin_nest % 32 == 31 && l->type && !type_is_managed(l->type)) lv = hoist(g, l->type, lv.code, false);
         if (has_call(r)) lv = guard(g, l, lv);
         CVal rv = gen_expr(g, r);
         if (ot->kind == TY_OPTIONAL && (l->kind == EX_NONE || r->kind == EX_NONE) && (op == TOK_EQEQ || op == TOK_BANGEQ)) {
@@ -2958,7 +2965,7 @@ static void gen_for_each(Gen *g, Stmt *s) {
         const char *n = new_tmp(g);
         emit(g, "for (int64_t %s = 0, %s = 0; %s < %s.len; %s += %s) {", i, n, i, snap, i, n);
         g->indent++;
-        emit(g, "%s = msr_utf8_len((unsigned char)%s.ptr[%s]);", n, snap, i);
+        emit(g, "%s = msr_txt_char_bytes(%s, %s);", n, snap, i);
         emit(g, "if (%s + %s > %s.len) %s = %s.len - %s;", i, n, snap, n, snap, i);
         emit(g, "msr_txt %s = {%s.ptr + %s, (int32_t)%s, %s.back ? %s.back + (uint32_t)%s : 0};", var, snap, i, n, snap, snap, i);
         g->indent--;
@@ -3244,6 +3251,14 @@ static void gen_assign(Gen *g, Stmt *s) {
         lv = F("(*%s)", p);
     }
     CVal rv = gen_expr(g, value);
+    if (ot->kind == TY_LIST && bin == TOK_PLUS) { /* xs += ys where ys may be xs itself: a new list, then the old one goes */
+        const char *t = new_tmp(g);
+        emit(g, "%s %s = %s__concat(%s, %s);", ctype(g, tt), t, list_name(g, ot), lv, rv.code);
+        emit_release(g, tt, lv);
+        emit(g, "%s = %s;", lv, t);
+        stmt_end(g, m);
+        return;
+    }
     Type *rt = (bin == TOK_SHL || bin == TOK_SHR) ? value->type : ot;
     const char *code = binop(g, bin, ot, cast(g, lv, tt, ot), cast(g, rv.code, value->type, rt), s->line);
     if (ot->kind == TY_TXT) { /* s += "x": grows s in place when it isn't shared */
@@ -5153,13 +5168,32 @@ static void emit_bx_helpers(Gen *g, Type *t, bool protos_only) {
     emit(g, "    return r;");
     emit(g, "}");
     emit(g, "static void %s__retain(%s *b) { if (b) MSR_RC_INC(b->rc); }", B, B);
+    /* Boxes close cycles of types (a linked list's next), so freeing one can
+       free a chain as long as the data. A box freed while another of its
+       type is being freed waits in a list (linked through its count, which
+       is no longer needed) that the outer release works through: a loop,
+       not a recursion, so a list of a million nodes doesn't overflow the
+       stack. */
+    emit(g, "static MSR_TLS %s *%s__pend;", B, B);
+    emit(g, "static MSR_TLS bool %s__busy;", B);
     emit(g, "static void %s__release(%s *b) {", B, B);
     emit(g, "    if (!b || !MSR_RC_DROP(b->rc)) return;");
-    g->indent++;
+    emit(g, "    if (%s__busy) {", B);
+    emit(g, "        b->rc = (int64_t)(intptr_t)%s__pend;", B);
+    emit(g, "        %s__pend = b;", B);
+    emit(g, "        return;");
+    emit(g, "    }");
+    emit(g, "    %s__busy = true;", B);
+    emit(g, "    for (;;) {");
+    g->indent += 2;
     emit_release(g, t, "b->val");
-    g->indent--;
-    emit(g, "    msr_free(b);");
-    emit(g, "    MSR_LIVE(-1);");
+    g->indent -= 2;
+    emit(g, "        msr_free(b);");
+    emit(g, "        MSR_LIVE(-1);");
+    emit(g, "        if (!(b = %s__pend)) break;", B);
+    emit(g, "        %s__pend = (%s *)(intptr_t)b->rc;", B, B);
+    emit(g, "    }");
+    emit(g, "    %s__busy = false;", B);
     emit(g, "}");
     emit(g, "static %s *%s__from(%s v) {", B, B, T);
     emit(g, "    %s *b = msr_alloc(sizeof(%s));", B, B);

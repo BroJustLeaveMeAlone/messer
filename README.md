@@ -269,7 +269,7 @@ standard library. The details are in [How the compiler works](docs/COMPILER.md).
 
 Messer is young: this is version 0.1.0. The whole language described in the
 [cheat sheet](docs/CHEATSHEET.md) works on both backends. Every push runs the
-test suite (209 programs) on Windows, Linux and macOS, with both backends on
+test suite (214 programs) on Windows, Linux and macOS, with both backends on
 Windows, x86-64 Linux and Intel Macs, plus a compiler fuzzer and a check of the
 runtime's regex, JSON and CSV against Python's. What's not there yet:
 
@@ -287,7 +287,7 @@ Found a bug or something confusing? [Open an issue](https://github.com/BroJustLe
 | `messer build app.msr [-o out] [--release]` | make an executable (`--release`: fastest, no overflow checks) |
 | `messer check app.msr` | report errors without building |
 | `messer explain app.msr` | what the compiler decided about memory, line by line |
-| `messer audit app.msr` | security report: shell commands built from data, `unsafe:`, secrets |
+| `messer audit app.msr` | security report: shell commands and paths built from data, guessable random secrets, `unsafe:`, secrets in the source |
 | `messer test folder` | run test programs (`# expect:` comments) |
 | `--native` (with run/build) | Messer's own x86-64 code generator instead of C (Windows, Linux, Intel Macs) |
 

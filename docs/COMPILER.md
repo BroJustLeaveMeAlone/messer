@@ -475,6 +475,11 @@ unsafe code may hand it to C. `--explain` reports structs that got smaller
     constructor's value.
   - `emit_fields`, `type_align` and `emit_field_deps` treat the field as an
     8-byte pointer, and `is_lvalue` stops at it.
+  - `__release` never recurses into another box of its type: one released
+    while another is being released (`__busy`) goes on a list
+    (`__pend`, linked through its no-longer-needed count) that the outer
+    call works through. A linked list of a million nodes frees in a loop
+    (decision 188).
 - **Native backend:** the field's kind is `EK_RBOX` (`field_ek`): an `NF`
   box like a function value's.
   - The box holds the field's whole value, a `T?` included. Its descriptor
@@ -487,9 +492,13 @@ unsafe code may hand it to C. `--explain` reports structs that got smaller
     `+24`) and retains them with the type's own stub; box and closure counts
     (`MK_BOX`/`MK_FN`, the first word, -1 static) change inline in
     `call_retain`/`call_release` and in the `SR`/`SX` stubs (`stub_field`);
-    the last reference to a boxed field's box releases its value with the
-    type's `SX` stub and frees the box (`msrn_rbox_free`), no descriptor
-    walk. Boxed field types are registered before the stubs are written.
+    the last reference to a boxed field's box goes to `msrn_rbox_last` with
+    the type's `SX` stub, which releases the value and frees the box, no
+    descriptor walk. A box let go while another is (`rb_busy`) waits on a
+    list (its code word links it, its stub sits in the descriptor word), so a
+    chain is freed in a loop; `msrn_fn_release` does the same for the
+    descriptor-walking path. Boxed field types are registered before the
+    stubs are written.
   - Lent in place: an argument `p.f` (f boxed, p a place `read_place_ok`
     accepts) to a parameter that only reads it is passed as the address
     inside the box (`+24`), or `RBZ`'s zeros for none (`lend_ok`, the box

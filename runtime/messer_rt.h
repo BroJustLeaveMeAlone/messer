@@ -42,6 +42,7 @@ __declspec(dllimport) int __stdcall SetConsoleOutputCP(unsigned int);
 #endif
 
 static int64_t msr_live_bufs; /* live text buffers, for the leak check */
+static bool msr_panicked;     /* a panic ended a thread only (msr_net_panic_guard): what it held is gone for good */
 
 /* Threads (MSR_THREADS: the compiler defines it for programs that spawn).
    Values are never changed while shared, so the only thing threads share is
@@ -121,6 +122,17 @@ static void msr_rc_sites_print(void) {
 /* Panics                                                              */
 /* ------------------------------------------------------------------ */
 
+/* A thread that serves one connection of a server (http, websocket) can
+   ask that a panic end only that thread: msr_net_panic_guard(handle) arms it,
+   and a panic then answers 500 on the connection (or just closes it),
+   reports itself as usual and jumps back to the start of the thread, which
+   ends. What the thread held is not released: a panic is still a bug. */
+#ifdef MSR_THREADS
+static MSR_TLS void **msr_guard_jb;     /* the thread's start (msr_task_main) */
+static MSR_TLS int64_t msr_guard_conn;  /* the connection, 0: not armed */
+static MSR_TLS bool msr_guard_answer;   /* a 500 first (no: just close it) */
+static void (*msr_guard_end)(int64_t conn, bool answer);
+#endif
 static void msr_panicf(int line, const char *fmt, ...) MSR_NORETURN __attribute__((unused, format(printf, 2, 3)));
 static void msr_panicf(int line, const char *fmt, ...) {
     va_list ap;
@@ -131,6 +143,17 @@ static void msr_panicf(int line, const char *fmt, ...) {
     va_end(ap);
     if (line > 0) fprintf(stderr, "\n  at %s:%d\n", MSR_SOURCE_FILE, line);
     else fputs("\n", stderr); /* from library code: no line of the program to point at */
+#ifdef MSR_THREADS
+    if (msr_guard_jb && msr_guard_conn && msr_guard_end) {
+        fputs(msr_guard_answer ? "  (in a request: it got a 500; the server goes on)\n" : "  (in a connection: it was closed; the server goes on)\n", stderr);
+        fflush(stderr);
+        int64_t conn = msr_guard_conn;
+        msr_guard_conn = 0;
+        msr_panicked = true;
+        msr_guard_end(conn, msr_guard_answer);
+        __builtin_longjmp(msr_guard_jb, 1);
+    }
+#endif
     exit(101);
 }
 
@@ -689,12 +712,36 @@ MSR_FN bool msr_txt_ascii(msr_txt s) {
     return sbuf->ascii == 1;
 }
 
+/* Characters in text that may not be valid UTF-8 (a txt holds any bytes):
+   one rule everywhere, so len, for, [i], slices and ord always agree. A
+   character is a byte that isn't a continuation byte (10xxxxxx), or a
+   continuation byte with three before it or none, together with the (up to
+   three) continuation bytes that follow it. For valid UTF-8 that's exactly
+   its characters; each stray byte of broken text is a character of its own
+   (ord gives 0xFFFD, the replacement character, for one that isn't valid). */
+static inline int64_t msr_char_bytes(const char *p, int64_t n, int64_t i) {
+    int64_t k = 1;
+    while (k < 4 && i + k < n && ((unsigned char)p[i + k] & 0xC0) == 0x80) k++;
+    return k;
+}
+/* the characters in p[0..n), p starting a character */
+static int64_t msr_count_chars(const char *p, int64_t n) {
+    int64_t c = 0, run = 3;
+    for (int64_t i = 0; i < n; i++) {
+        if (((unsigned char)p[i] & 0xC0) != 0x80 || run >= 3) {
+            c++;
+            run = 0;
+        } else {
+            run++;
+        }
+    }
+    return c;
+}
+
 /* Number of characters (code points). */
 MSR_FN int64_t msr_txt_len(msr_txt s) {
     if (msr_txt_ascii(s)) return s.len;
-    int64_t n = 0;
-    for (int64_t i = 0; i < s.len; i++) n += ((unsigned char)s.ptr[i] & 0xC0) != 0x80;
-    return n;
+    return msr_count_chars(s.ptr, s.len);
 }
 
 static int64_t msr_find(msr_txt s, msr_txt sub, int64_t from) {
@@ -1043,17 +1090,20 @@ MSR_FN void msr_slice_bounds(int64_t *a, int64_t *b, int64_t len) {
     if (*a > len) *a = len;
 }
 
-/* Bytes in the UTF-8 character starting with byte c. */
+/* Bytes in the UTF-8 character starting with byte c (valid text only:
+   msr_char_bytes for text that may be broken). */
 MSR_FN int64_t msr_utf8_len(unsigned char c) {
     return c < 0x80 ? 1 : c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
 }
+/* Bytes in the character of s at byte off (for v in s). */
+MSR_FN int64_t msr_txt_char_bytes(msr_txt s, int64_t off) { return msr_char_bytes(s.ptr, s.len, off); }
 
 /* Byte offset of character number `ch` (clamped to the end). */
 MSR_FN int64_t msr_char_offset(msr_txt s, int64_t ch) {
     if (msr_txt_ascii(s)) return ch < s.len ? ch : s.len;
     int64_t off = 0;
     while (ch > 0 && off < s.len) {
-        off += msr_utf8_len((unsigned char)s.ptr[off]);
+        off += msr_char_bytes(s.ptr, s.len, off);
         ch--;
     }
     return off < s.len ? off : s.len;
@@ -1064,8 +1114,7 @@ MSR_FN msr_txt msr_txt_char_at(msr_txt s, int64_t i, int line) {
     int64_t k = msr_index(i, i < 0 ? msr_txt_len(s) : INT64_MAX, line);
     int64_t off = msr_char_offset(s, k);
     if (off >= s.len) msr_panicf(line, "index %" PRId64 " is out of range (length %" PRId64 ")", i, msr_txt_len(s));
-    int64_t n = msr_utf8_len((unsigned char)s.ptr[off]);
-    if (off + n > s.len) n = s.len - off;
+    int64_t n = msr_char_bytes(s.ptr, s.len, off);
     msr_txt t = {s.ptr + off, (int32_t)n, s.back ? s.back + (uint32_t)off : 0};
     return t;
 }
@@ -1324,8 +1373,7 @@ MSR_FN void msr_sb_txt_repr(msr_sb *sb, msr_txt s) {
 
 /* Pad what was written since `start` to `width` characters. */
 MSR_FN void msr_sb_pad(msr_sb *sb, int64_t start, int width, char align, bool zero, bool numeric) {
-    int64_t chars = 0;
-    for (int64_t i = start; i < sb->len; i++) chars += ((unsigned char)sb->b->data[i] & 0xC0) != 0x80;
+    int64_t chars = msr_count_chars(sb->b->data + start, sb->len - start);
     if (chars >= width) return;
     int64_t pad = width - chars;
     if (!align) align = numeric ? '>' : '<';
@@ -1626,11 +1674,14 @@ MSR_FN msr_txt msr_txt_from(const char *s, int64_t n) {
 MSR_FN int64_t msr_ord(msr_txt s, int line) {
     if (s.len > 0) {
         const unsigned char *p = (const unsigned char *)s.ptr;
-        int64_t n = msr_utf8_len(p[0]);
+        int64_t n = msr_char_bytes(s.ptr, s.len, 0);
         if (n == s.len) {
-            if (n == 1) return p[0];
+            if (n == 1) return p[0] < 0x80 ? p[0] : 0xFFFD; /* a stray byte of broken text */
+            if (msr_utf8_len(p[0]) != n) return 0xFFFD;
             uint32_t c = p[0] & (0x7Fu >> n);
             for (int64_t i = 1; i < n; i++) c = c << 6 | (p[i] & 0x3Fu);
+            static const uint32_t least[5] = {0, 0, 0x80, 0x800, 0x10000};
+            if (c < least[n] || c > 0x10FFFF || (c >= 0xD800 && c < 0xE000)) return 0xFFFD; /* overlong, too big, a surrogate */
             return c;
         }
     }
@@ -1710,9 +1761,7 @@ MSR_FN int64_t msr_txt_find(msr_txt s, msr_txt sub, int64_t from) {
     int64_t at = msr_find(s, sub, off);
     if (at < 0) return -1;
     if (msr_txt_ascii(s)) return at;
-    int64_t chars = from;
-    for (int64_t i = off; i < at; i++) chars += ((unsigned char)s.ptr[i] & 0xC0) != 0x80;
-    return chars;
+    return from + msr_count_chars(s.ptr + off, at - off);
 }
 
 /* The common shapes read in place (no copy): [spaces] [+-] digits [spaces].
@@ -1796,8 +1845,20 @@ MSR_FN double msr_parse_float(msr_txt s) {
 
 /* ---- files ---- */
 
+/* A path with a NUL byte in it would be cut short at the NUL by the system
+   ("evil.bat\0.txt" passes a check for ".txt" and opens evil.bat): such a
+   path is refused. */
+static bool msr_nul_path(msr_txt path) {
+    if (!path.len || !memchr(path.ptr, 0, (size_t)path.len)) return false;
+    msr_native_fail("the path '%s' (and more after it) contains a NUL byte", path.ptr);
+    return true;
+}
+#define MSR_NUL_PATH(t, ret) \
+    if (msr_nul_path(t)) return ret
+
 MSR_FN msr_txt msr_fs_read(msr_txt path) {
     msr_native_failed = false;
+    MSR_NUL_PATH(path, MSR_LIT("", 0));
     char *p = msr_cstr(path);
     FILE *f = fopen(p, "rb");
     if (!f) {
@@ -1816,6 +1877,7 @@ MSR_FN msr_txt msr_fs_read(msr_txt path) {
 
 MSR_FN void msr_fs_write(msr_txt path, msr_txt data, bool append) {
     msr_native_failed = false;
+    MSR_NUL_PATH(path, );
     char *p = msr_cstr(path);
     FILE *f = fopen(p, append ? "ab" : "wb");
     if (!f || fwrite(data.ptr, 1, (size_t)data.len, f) != (size_t)data.len) msr_native_fail("can't write '%s': %s", p, strerror(errno));
@@ -1824,6 +1886,7 @@ MSR_FN void msr_fs_write(msr_txt path, msr_txt data, bool append) {
 }
 
 MSR_FN bool msr_fs_exists(msr_txt path) {
+    if (path.len && memchr(path.ptr, 0, (size_t)path.len)) return false;
     char *p = msr_cstr(path);
     FILE *f = fopen(p, "rb");
     if (f) fclose(f);
@@ -1833,6 +1896,7 @@ MSR_FN bool msr_fs_exists(msr_txt path) {
 
 MSR_FN void msr_fs_remove(msr_txt path) {
     msr_native_failed = false;
+    MSR_NUL_PATH(path, );
     char *p = msr_cstr(path);
     if (remove(p) != 0) msr_native_fail("can't remove '%s': %s", p, strerror(errno));
     msr_free(p);
@@ -1863,8 +1927,13 @@ MSR_FN void msr_time_sleep(double seconds) {
 
 /* ---- random (xoshiro256**, seeded from the clock unless seeded) ---- */
 
+/* Each thread has its own generator (and its own seed: random.seed seeds
+   the calling thread's). An unseeded thread seeds itself from the clock and
+   a count of threads seeded so far, so threads started in the same
+   microsecond still differ. */
 static MSR_TLS uint64_t msr_rng[4];
-static bool msr_rng_ready;
+static MSR_TLS bool msr_rng_ready;
+static uint64_t msr_rng_threads;
 
 MSR_FN void msr_random_seed(int64_t seed) {
     uint64_t x = (uint64_t)seed;
@@ -1879,7 +1948,8 @@ MSR_FN void msr_random_seed(int64_t seed) {
 }
 
 MSR_FN uint64_t msr_random_u64(void) {
-    if (!msr_rng_ready) msr_random_seed((int64_t)(msr_time_now() * 1e6));
+    if (!msr_rng_ready)
+        msr_random_seed((int64_t)(msr_time_now() * 1e6) ^ (int64_t)(__atomic_add_fetch(&msr_rng_threads, 1, __ATOMIC_RELAXED) * 0xd1b54a32d192ed03ull));
     uint64_t *s = msr_rng;
     uint64_t r = s[1] * 5;
     r = ((r << 7) | (r >> 57)) * 9;
@@ -1902,6 +1972,69 @@ MSR_FN int64_t msr_random_between(int64_t lo, int64_t hi) {
     if (span == 0) return (int64_t)msr_random_u64(); /* the full 64-bit range */
     uint64_t limit = UINT64_MAX - UINT64_MAX % span, r; /* reject to avoid bias */
     do r = msr_random_u64(); while (r >= limit);
+    return (int64_t)((uint64_t)lo + r % span);
+}
+
+/* ---- secure random: the system's generator, for keys, tokens and
+   passwords (random.between is fast and repeatable, but guessable) ---- */
+#ifdef _WIN32
+int rand_s(unsigned int *); /* the C runtime's, from the system's RtlGenRandom */
+#elif defined(__APPLE__)
+void arc4random_buf(void *, size_t);
+#endif
+static void msr_secure_fill(unsigned char *buf, size_t n) {
+#ifdef _WIN32
+    for (size_t i = 0; i < n; i += 4) {
+        unsigned int r = 0;
+        if (rand_s(&r) != 0) msr_panic("the system's secure random generator failed", 0);
+        memcpy(buf + i, &r, n - i < 4 ? n - i : 4);
+    }
+#elif defined(__APPLE__)
+    arc4random_buf(buf, n);
+#else
+    FILE *f = fopen("/dev/urandom", "rb");
+    size_t got = f ? fread(buf, 1, n, f) : 0;
+    if (f) fclose(f);
+    if (got != n) msr_panic("the system's secure random generator (/dev/urandom) can't be read", 0);
+#endif
+}
+/* n secure random bytes */
+MSR_FN msr_txt msr_random_secure(int64_t n) {
+    if (n <= 0) return MSR_LIT("", 0);
+    if (n > (1 << 24)) msr_panicf(0, "secure_bytes(%" PRId64 "): at most 16 MB at a time", n);
+    unsigned char *b = msr_alloc((size_t)n);
+    msr_secure_fill(b, (size_t)n);
+    msr_txt t = msr_txt_from((const char *)b, n);
+    msr_free(b);
+    return t;
+}
+/* n secure random bytes as 2n hex digits */
+MSR_FN msr_txt msr_random_token(int64_t n) {
+    if (n <= 0) return MSR_LIT("", 0);
+    if (n > (1 << 20)) msr_panicf(0, "token(%" PRId64 "): at most 1 MB at a time", n);
+    unsigned char *b = msr_alloc((size_t)n);
+    char *h = msr_alloc((size_t)n * 2);
+    msr_secure_fill(b, (size_t)n);
+    for (int64_t i = 0; i < n; i++) {
+        h[2 * i] = "0123456789abcdef"[b[i] >> 4];
+        h[2 * i + 1] = "0123456789abcdef"[b[i] & 15];
+    }
+    msr_txt t = msr_txt_from(h, 2 * n);
+    msr_free(b);
+    msr_free(h);
+    return t;
+}
+/* lo..hi (both included) from the secure generator, without bias */
+MSR_FN int64_t msr_random_secure_between(int64_t lo, int64_t hi) {
+    if (hi < lo) msr_panicf(0, "random range is empty (%" PRId64 " > %" PRId64 ")", lo, hi);
+    uint64_t span = (uint64_t)hi - (uint64_t)lo + 1, r;
+    if (span == 0) {
+        msr_secure_fill((unsigned char *)&r, 8);
+        return (int64_t)r;
+    }
+    uint64_t limit = UINT64_MAX - UINT64_MAX % span;
+    do msr_secure_fill((unsigned char *)&r, 8);
+    while (r >= limit);
     return (int64_t)((uint64_t)lo + r % span);
 }
 
@@ -2960,6 +3093,10 @@ MSR_FN int64_t msr_time_offset(double t) {
 #endif
 
 static int msr_os_stat(msr_txt path, struct stat *st) {
+    if (path.len && memchr(path.ptr, 0, (size_t)path.len)) {
+        errno = EINVAL; /* a NUL byte would cut the path short */
+        return -1;
+    }
     char *p = msr_cstr(path);
     int r = stat(p, st);
     msr_free(p);
@@ -2969,6 +3106,7 @@ static int msr_os_stat(msr_txt path, struct stat *st) {
 /* The names in a directory, one per line ("." and ".." left out). */
 MSR_FN msr_txt msr_os_list(msr_txt path) {
     msr_native_failed = false;
+    MSR_NUL_PATH(path, MSR_LIT("", 0));
     char *p = msr_cstr(path);
     DIR *d = opendir(p);
     if (!d) {
@@ -3022,6 +3160,7 @@ MSR_FN double msr_os_mtime(msr_txt path) {
 
 MSR_FN void msr_os_mkdir(msr_txt path) {
     msr_native_failed = false;
+    MSR_NUL_PATH(path, );
     char *p = msr_cstr(path);
 #ifdef _WIN32
     int r = _mkdir(p);
@@ -3034,6 +3173,7 @@ MSR_FN void msr_os_mkdir(msr_txt path) {
 
 MSR_FN void msr_os_rmdir(msr_txt path) {
     msr_native_failed = false;
+    MSR_NUL_PATH(path, );
     char *p = msr_cstr(path);
 #ifdef _WIN32
     int r = _rmdir(p);
@@ -3046,6 +3186,8 @@ MSR_FN void msr_os_rmdir(msr_txt path) {
 
 MSR_FN void msr_os_rename(msr_txt from, msr_txt to) {
     msr_native_failed = false;
+    MSR_NUL_PATH(from, );
+    MSR_NUL_PATH(to, );
     char *a = msr_cstr(from), *b = msr_cstr(to);
 #ifdef _WIN32
     remove(b); /* rename doesn't replace on Windows */
@@ -3068,6 +3210,7 @@ MSR_FN msr_txt msr_os_cwd(void) {
 
 MSR_FN void msr_os_chdir(msr_txt path) {
     msr_native_failed = false;
+    MSR_NUL_PATH(path, );
     char *p = msr_cstr(path);
 #ifdef _WIN32
     int r = _chdir(p);
@@ -3207,7 +3350,11 @@ static wchar_t *msr_find_program(const wchar_t *name) {
 #include <sys/wait.h>
 #endif
 
+/* why the last msr_run_argv refused to start a program ("" if it didn't) */
+static MSR_TLS char msr_run_refused[300];
+
 static int64_t msr_run_argv(msr_txt joined, msr_sb *out) {
+    msr_run_refused[0] = 0;
     fflush(stdout);
     fflush(stderr);
     if (joined.len == 0) return -1;
@@ -3232,7 +3379,26 @@ static int64_t msr_run_argv(msr_txt joined, msr_sb *out) {
     wchar_t *exe = msr_find_program(wname);
     bool has_dir = wcspbrk(wname, L"\\/:") != NULL;
     int64_t code = -1;
-    if (exe || has_dir) { /* never from the current folder */
+    /* A .bat or .cmd file runs in cmd.exe, which reads its arguments again
+       with its own rules: & | < > ^ % ! and quotes in them could start other
+       commands (no quoting is safe for every case), so such arguments are
+       refused. */
+    const wchar_t *target = exe ? exe : wname;
+    size_t tl = wcslen(target);
+    if ((exe || has_dir) && tl >= 4 && (!_wcsicmp(target + tl - 4, L".bat") || !_wcsicmp(target + tl - 4, L".cmd"))) {
+        for (int64_t i = n0 + 1, start = n0 + 1; i <= joined.len && !msr_run_refused[0]; i++) {
+            if (i < joined.len && joined.ptr[i] != '\0') continue;
+            for (int64_t j = start; j < i; j++)
+                if (strchr("&|<>^%!\"()\r\n", joined.ptr[j])) {
+                    snprintf(msr_run_refused, sizeof msr_run_refused,
+                             "can't pass '%.*s' to the batch file '%.*s': cmd.exe would read the %c in it as part of a command",
+                             (int)(i - start > 60 ? 60 : i - start), joined.ptr + start, (int)n0, joined.ptr, joined.ptr[j]);
+                    break;
+                }
+            start = i + 1;
+        }
+    }
+    if ((exe || has_dir) && !msr_run_refused[0]) { /* never from the current folder */
         int fds[2] = {-1, -1}, saved = -1;
         if (out && _pipe(fds, 65536, 0x8000 /* _O_BINARY */ | 0x0080 /* _O_NOINHERIT */) == 0) {
             saved = _dup(1);
@@ -3313,7 +3479,8 @@ MSR_FN msr_txt msr_os_output_args(msr_txt joined) {
         msr_txt_release(msr_sb_finish(&sb));
         int64_t n = 0;
         while (n < joined.len && joined.ptr[n]) n++;
-        msr_native_fail("can't run '%.*s'", (int)n, joined.ptr);
+        if (msr_run_refused[0]) msr_native_fail("%s", msr_run_refused);
+        else msr_native_fail("can't run '%.*s'", (int)n, joined.ptr);
         return MSR_LIT("", 0);
     }
     return msr_sb_finish(&sb);
@@ -3477,8 +3644,14 @@ static unsigned long __stdcall msr_task_main(void *p) {
     unsigned long reserve = 64 * 1024; /* as the main thread: room for the stack overflow message */
     SetThreadStackGuarantee(&reserve);
     MSR_THREAD_INIT();
-    msr_task *t = p;
-    t->run(t);
+    msr_task *volatile t = p;
+    void *jb[5];
+    if (__builtin_setjmp(jb) == 0) {
+        msr_guard_jb = jb;
+        t->run(t);
+    }
+    msr_guard_jb = NULL;
+    msr_guard_conn = 0;
     msr_pool_drain();
     __atomic_sub_fetch(&msr_mt, 1, __ATOMIC_RELEASE); /* the last thing this thread does with values */
     return 0;
@@ -3494,8 +3667,14 @@ static void msr_task_close(msr_task *t) { CloseHandle(t->thread); }
 #else
 static void *msr_task_main(void *p) {
     MSR_THREAD_INIT();
-    msr_task *t = p;
-    t->run(t);
+    msr_task *volatile t = p;
+    void *jb[5];
+    if (__builtin_setjmp(jb) == 0) {
+        msr_guard_jb = jb;
+        t->run(t);
+    }
+    msr_guard_jb = NULL;
+    msr_guard_conn = 0;
     msr_pool_drain();
     __atomic_sub_fetch(&msr_mt, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&t->finished, 1, __ATOMIC_RELEASE);
@@ -3849,6 +4028,8 @@ typedef struct {
     int32_t gen;
     int32_t kind;
     void *tls; /* a TLS connection, or a TLS server's settings (runtime/messer_tls.c) */
+    int32_t hs_wait; /* a TLS server's connection whose handshake hasn't run yet */
+    int64_t hs_ms;   /* ... and the time it gets */
 } msr_net_slot;
 
 /* TLS: runtime/messer_tls.c (mbedTLS), linked into programs that use the
@@ -3862,6 +4043,7 @@ typedef struct msr_tls_api {
     int (*write)(void *c, const char *buf, int n, int64_t timeout_ms, char *err, size_t errn);
     void (*close)(void *c);
     void (*free_conf)(void *conf);
+    int (*handshake)(void *c, int64_t timeout_ms, char *err, size_t errn);
 } msr_tls_api;
 msr_tls_api *msr_tls_hook;
 static bool msr_tls_ready(void) {
@@ -3893,7 +4075,7 @@ static int64_t msr_net_add(msr_sock s, int kind, void *tls) {
         int64_t cap = msr_net_cap ? msr_net_cap * 2 : 16;
         msr_net_slot *t = realloc(msr_net_tab, sizeof *t * (size_t)cap);
         if (!t) msr_panic("out of memory", 0);
-        for (int64_t k = msr_net_cap; k < cap; k++) t[k] = (msr_net_slot){MSR_NO_SOCK, 0, MSR_NK_FREE, NULL};
+        for (int64_t k = msr_net_cap; k < cap; k++) t[k] = (msr_net_slot){MSR_NO_SOCK, 0, MSR_NK_FREE, NULL, 0, 0};
         msr_net_tab = t;
         msr_net_cap = cap;
     }
@@ -3906,23 +4088,41 @@ static int64_t msr_net_add(msr_sock s, int kind, void *tls) {
     msr_net_tab[i].s = s;
     msr_net_tab[i].kind = kind;
     msr_net_tab[i].tls = tls;
+    msr_net_tab[i].hs_wait = 0;
     msr_net_tab[i].gen = (msr_net_tab[i].gen + 1) & 0x7fffff;
     int64_t h = ((int64_t)msr_net_tab[i].gen << 24) | (i + 1);
     MSR_NET_UNLOCK();
     return h;
 }
+MSR_FN void msr_net_close(int64_t h);
 /* the socket behind handle h (and its TLS state in *tls), or MSR_NO_SOCK
-   after failing with "what is closed" */
+   after failing with "what is closed". A TLS server's connection does its
+   handshake here, on its first read or write: on the thread serving it. */
 static msr_sock msr_net_get(int64_t h, int kind, const char *what, void **tls) {
     int64_t i = (h & 0xffffff) - 1;
     msr_sock s = MSR_NO_SOCK;
+    bool hs = false;
+    int64_t hs_ms = 0;
     MSR_NET_LOCK();
     if (i >= 0 && i < msr_net_cap && msr_net_tab[i].gen == (int32_t)(h >> 24) && msr_net_tab[i].kind == kind) {
         s = msr_net_tab[i].s;
         if (tls) *tls = msr_net_tab[i].tls;
+        if (tls && msr_net_tab[i].hs_wait) {
+            hs = true;
+            hs_ms = msr_net_tab[i].hs_ms;
+            msr_net_tab[i].hs_wait = 0;
+        }
     }
     MSR_NET_UNLOCK();
     if (s == MSR_NO_SOCK) msr_native_fail("the %s is closed", what);
+    else if (hs) {
+        char terr[700];
+        if (!msr_tls_hook->handshake(*tls, hs_ms, terr, sizeof terr)) {
+            msr_net_close(h);
+            msr_native_fail("%s", terr);
+            return MSR_NO_SOCK;
+        }
+    }
     return s;
 }
 
@@ -4119,7 +4319,7 @@ MSR_FN int64_t msr_net_accept(int64_t h, double timeout, double handshake_timeou
 #ifdef SO_NOSIGPIPE
     setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
-    if (conf) {
+    if (conf) { /* the handshake waits for the connection's first read or write (msr_net_get) */
         char terr[700];
         void *c = msr_tls_hook->server(conf, (intptr_t)s, msr_net_ms(handshake_timeout), terr, sizeof terr);
         if (!c) {
@@ -4127,7 +4327,14 @@ MSR_FN int64_t msr_net_accept(int64_t h, double timeout, double handshake_timeou
             msr_native_fail("%s", terr);
             return 0;
         }
-        return msr_net_add(s, MSR_NK_TCP, c);
+        int64_t ch = msr_net_add(s, MSR_NK_TCP, c);
+        if (ch) {
+            MSR_NET_LOCK();
+            msr_net_tab[(ch & 0xffffff) - 1].hs_wait = 1;
+            msr_net_tab[(ch & 0xffffff) - 1].hs_ms = msr_net_ms(handshake_timeout);
+            MSR_NET_UNLOCK();
+        }
+        return ch;
     }
     return msr_net_add(s, MSR_NK_TCP, NULL);
 }
@@ -4220,6 +4427,7 @@ MSR_FN void msr_net_close(int64_t h) {
         msr_net_tab[i].kind = MSR_NK_FREE;
         msr_net_tab[i].s = MSR_NO_SOCK;
         msr_net_tab[i].tls = NULL;
+        msr_net_tab[i].hs_wait = 0;
     }
     MSR_NET_UNLOCK();
 #ifndef _WIN32
@@ -4258,6 +4466,24 @@ static msr_sock msr_net_any(int64_t h) {
     if (i >= 0 && i < msr_net_cap && msr_net_tab[i].gen == (int32_t)(h >> 24) && msr_net_tab[i].kind != MSR_NK_FREE) s = msr_net_tab[i].s;
     MSR_NET_UNLOCK();
     return s;
+}
+#ifdef MSR_THREADS
+static void msr_guard_close(int64_t h, bool answer) {
+    static const char e500[] = "HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nContent-Length: 22\r\nConnection: close\r\n\r\ninternal server error\n";
+    if (answer) msr_net_write(h, MSR_LIT(e500, sizeof e500 - 1), 5.0);
+    msr_net_close(h);
+}
+#endif
+/* On a spawned thread: a panic from here on ends only this thread, after
+   answering 500 on connection h (answer) or just closing it. 0: disarm. */
+MSR_FN void msr_net_panic_guard(int64_t h, bool answer) {
+#ifdef MSR_THREADS
+    msr_guard_end = msr_guard_close;
+    msr_guard_conn = h;
+    msr_guard_answer = answer;
+#else
+    (void)h, (void)answer;
+#endif
 }
 /* the local port (a server on port 0 gets one from the system) */
 MSR_FN bool msr_net_is_open(int64_t h) { return msr_net_any(h) != MSR_NO_SOCK; }
@@ -4505,7 +4731,7 @@ MSR_FN int msr_rt_exit(int code) {
 #endif
     msr_txt_release(msr_native_err); /* the last library error nobody asked for: the runtime's, not a leak */
     msr_native_err = MSR_LIT("", 0);
-    if (getenv("MESSER_CHECK_LEAKS") && msr_live_bufs != 0) {
+    if (getenv("MESSER_CHECK_LEAKS") && msr_live_bufs != 0 && !msr_panicked) {
         fprintf(stderr, "leak check: %" PRId64 " text buffer(s) still alive at exit\n", msr_live_bufs);
         return 102;
     }

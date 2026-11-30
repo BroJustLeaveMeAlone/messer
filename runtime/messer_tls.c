@@ -62,6 +62,7 @@ typedef struct msr_tls_api {
     int (*write)(void *c, const char *buf, int n, int64_t timeout_ms, char *err, size_t errn);
     void (*close)(void *c);
     void (*free_conf)(void *conf);
+    int (*handshake)(void *c, int64_t timeout_ms, char *err, size_t errn);
 } msr_tls_api;
 extern msr_tls_api *msr_tls_hook;
 
@@ -75,15 +76,21 @@ typedef struct {
     int64_t timeout_ms;
     int timed_out;
     int own_conf;
+    void *server; /* a server's connection: the sconf_t it holds a count on */
 } conn_t;
 
+/* a TLS server's settings, counted: the listener holds one count and each
+   connection another, so closing the listener while connections still run
+   (or still wait for their handshake) frees nothing they use */
 typedef struct {
     mbedtls_ssl_config conf;
     mbedtls_x509_crt cert;
     mbedtls_pk_context key;
     mbedtls_ctr_drbg_context drbg;
     mbedtls_entropy_context entropy;
+    int refs;
 } sconf_t;
+static void sconf_release(sconf_t *s);
 
 /* ---- once: PSA crypto and the system's trusted roots ---- */
 
@@ -224,6 +231,7 @@ static void conn_free(conn_t *c) {
     mbedtls_x509_crt_free(&c->ca);
     mbedtls_ctr_drbg_free(&c->drbg);
     mbedtls_entropy_free(&c->entropy);
+    if (c->server) sconf_release(c->server);
     free(c);
 }
 
@@ -231,7 +239,8 @@ static int handshake(conn_t *c, const char *host, char *err, size_t errn) {
     int r;
     while ((r = mbedtls_ssl_handshake(&c->ssl)) != 0) {
         if (r == MBEDTLS_ERR_SSL_WANT_READ || r == MBEDTLS_ERR_SSL_WANT_WRITE) continue;
-        if (c->timed_out) snprintf(err, errn, "timed out during the TLS handshake with %s", host);
+        if (c->timed_out && !host[0]) snprintf(err, errn, "a client took too long over its TLS handshake");
+        else if (c->timed_out) snprintf(err, errn, "timed out during the TLS handshake with %s", host);
         else if (r == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) verify_text(c, host, err, errn);
         else say(err, errn, host[0] ? "the TLS handshake failed" : "a client's TLS handshake failed", r);
         return 0;
@@ -338,12 +347,12 @@ static void *tls_server_conf(const char *cert_file, const char *key_file, char *
         free(s);
         return NULL;
     }
+    s->refs = 1;
     return s;
 }
 
-static void tls_free_conf(void *p) {
-    sconf_t *s = p;
-    if (!s) return;
+static void sconf_release(sconf_t *s) {
+    if (!s || __atomic_sub_fetch(&s->refs, 1, __ATOMIC_ACQ_REL) != 0) return;
     mbedtls_ssl_config_free(&s->conf);
     mbedtls_x509_crt_free(&s->cert);
     mbedtls_pk_free(&s->key);
@@ -351,9 +360,13 @@ static void tls_free_conf(void *p) {
     mbedtls_entropy_free(&s->entropy);
     free(s);
 }
+static void tls_free_conf(void *p) { sconf_release(p); }
 
 /* The server's drbg is shared by its connections, which may be on different
-   threads: mbedTLS's ctr_drbg locks itself when built with threads. */
+   threads: mbedTLS's ctr_drbg locks itself when built with threads. This
+   only sets the connection up: its handshake (tls_handshake) runs later, on
+   the thread that serves the connection, so a client that connects and says
+   nothing holds up only its own thread. */
 static void *tls_server(void *conf, intptr_t sock, int64_t timeout_ms, char *err, size_t errn) {
     sconf_t *s = conf;
     conn_t *c = calloc(1, sizeof *c);
@@ -367,6 +380,8 @@ static void *tls_server(void *conf, intptr_t sock, int64_t timeout_ms, char *err
     mbedtls_x509_crt_init(&c->ca);
     mbedtls_ctr_drbg_init(&c->drbg);
     mbedtls_entropy_init(&c->entropy);
+    __atomic_add_fetch(&s->refs, 1, __ATOMIC_ACQ_REL);
+    c->server = s;
     int r = mbedtls_ssl_setup(&c->ssl, &s->conf);
     if (r) {
         say(err, errn, "TLS couldn't start", r);
@@ -374,11 +389,14 @@ static void *tls_server(void *conf, intptr_t sock, int64_t timeout_ms, char *err
         return NULL;
     }
     mbedtls_ssl_set_bio(&c->ssl, c, bio_send, bio_recv, NULL);
-    if (!handshake(c, "", err, errn)) {
-        conn_free(c);
-        return NULL;
-    }
     return c;
+}
+/* a server connection's handshake: 1 done, 0 failed (err says why) */
+static int tls_handshake(void *p, int64_t timeout_ms, char *err, size_t errn) {
+    conn_t *c = p;
+    c->timeout_ms = timeout_ms;
+    c->timed_out = 0;
+    return handshake(c, "", err, errn);
 }
 
 /* > 0: bytes read; 0: the other side closed; -1: failed (err says why) */
@@ -427,6 +445,6 @@ static void tls_close(void *p) {
     conn_free(c);
 }
 
-static msr_tls_api api = {tls_client, tls_server_conf, tls_server, tls_read, tls_write, tls_close, tls_free_conf};
+static msr_tls_api api = {tls_client, tls_server_conf, tls_server, tls_read, tls_write, tls_close, tls_free_conf, tls_handshake};
 
 __attribute__((constructor)) static void messer_tls_register(void) { msr_tls_hook = &api; }

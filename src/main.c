@@ -2,10 +2,13 @@
 
 #define _DEFAULT_SOURCE  /* readlink (Linux) */
 #define _DARWIN_C_SOURCE /* the same on macOS */
+#include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -383,6 +386,10 @@ static bool assemble(const char *asm_path, const char *exe_path, bool release, c
     int nn = 0;
     nargv[nn++] = nasm;
     for (int i = 0; nasm_format[i]; i++) nargv[nn++] = nasm_format[i];
+    /* NASM's default, -Ox, sizes jumps over as many passes as it takes, which
+       grows with the square of the program (a 1,000-function program: 3
+       minutes); -O1 is one pass (2.5 seconds), its code a little larger */
+    nargv[nn++] = "-O1";
     nargv[nn++] = "-o";
     nargv[nn++] = obj;
     nargv[nn++] = asm_path;
@@ -476,6 +483,7 @@ static bool compile_c(const char *c_path, const char *exe_path, bool release, co
     argv[n++] = "-std=gnu11";
     argv[n++] = release ? "-O3" : "-O1";
     argv[n++] = "-w";
+    argv[n++] = "-pipe"; /* the compiler's stages hand on in memory, not through temporary files */
     for (int i = 0; harden_compile[i]; i++) argv[n++] = harden_compile[i];
     n += extra_cflags(argv + n, 24);
     argv[n++] = "-o";
@@ -635,6 +643,190 @@ typedef struct {
     int run_argc;
 } BuildArgs;
 
+/* The name quoted after `pat` in the C compiler's or linker's message
+   (quotes '', `', or gcc's curly ones), or NULL. */
+static char *quoted_after(const char *msg, const char *pat) {
+    const char *p = strstr(msg, pat);
+    if (!p) return NULL;
+    p += strlen(pat);
+    while (*p == ' ') p++;
+    if (!strncmp(p, "\xE2\x80\x98", 3)) p += 3; /* ‘ */
+    else if (*p == '\'' || *p == '`' || *p == '"') p++;
+    const char *e = p;
+    while (*e && (isalnum((unsigned char)*e) || *e == '_' || *e == '.')) e++;
+    if (e == p) return NULL;
+    char *name = xmalloc((size_t)(e - p) + 1);
+    memcpy(name, p, (size_t)(e - p));
+    name[e - p] = 0;
+    return name;
+}
+
+/* A failure that comes from an extern declaration in the program, not from
+   Messer: a C function that doesn't exist, or one declared with other types
+   than the C library's own declaration. Says so (true) instead of blaming
+   Messer. The runtime's and the generated code's own names (msr..., fn_...)
+   don't count. */
+static bool explain_extern_failure(const char *msg) {
+    static const char *const missing[] = {"implicit declaration of function", "undefined reference to", "undefined symbol:",
+                                          "unresolved external symbol", "call to undeclared function", NULL};
+    for (int i = 0; missing[i]; i++) {
+        char *name = quoted_after(msg, missing[i]);
+        if (!name) continue;
+        const char *n = name[0] == '_' && strncmp(name, "_t", 2) ? name + 1 : name; /* macOS puts _ in front */
+        bool ours = !strncmp(n, "msr", 3) || !strncmp(n, "fn_", 3) || !strncmp(n, "__", 2);
+        if (!ours)
+            fprintf(stderr, "messer: there's no C function '%s' to link with: check the name in its extern declaration (and that its library is linked)\n", n);
+        free(name);
+        if (!ours) return true;
+    }
+    static const char *const clash[] = {"conflicting types for", "too many arguments to function", "too few arguments to function", NULL};
+    char *name = NULL;
+    for (int i = 0; clash[i] && !name; i++) name = quoted_after(msg, clash[i]);
+    /* "passing argument 1 of 'puts' makes pointer from integer", "incompatible type for argument 1 of 'f'" */
+    for (const char *a = strstr(msg, "argument "); a && !name; a = strstr(a + 1, "argument ")) {
+        const char *of = strstr(a, " of ");
+        if (of && of - a < 16 && (strstr(a, "error") == NULL || strstr(a, "error") > of)) name = quoted_after(of, " of ");
+    }
+    if (!name) return false;
+    bool ours = !strncmp(name, "msr", 3) || !strncmp(name, "fn_", 3);
+    if (!ours)
+        fprintf(stderr, "messer: the extern declaration of '%s' doesn't match the C library's own declaration of it: "
+                        "give it the same parameters and return type (the compiler's message below says which differ)\n%s",
+                name, msg);
+    free(name);
+    return !ours;
+}
+
+/* ---- the build cache ----
+   An executable is kept under a hash of everything that made it: the
+   generated C or assembly (which holds the program, the libraries it uses
+   and the runtime), the build's options, the C compiler or assembler it went
+   through and this compiler itself. Building a program that hasn't changed
+   then takes the kept executable instead of running gcc or NASM again (half
+   a second or more). The folder: MESSER_CACHE, or the user's cache folder
+   (%LOCALAPPDATA%\messer\cache, ~/.cache/messer); MESSER_CACHE=off turns it
+   off. It keeps the newest CACHE_KEEP executables. */
+#define CACHE_KEEP 64
+
+static uint64_t fnv(uint64_t h, const void *p, size_t n) {
+    const unsigned char *b = p;
+    for (size_t i = 0; i < n; i++) h = (h ^ b[i]) * 0x100000001b3ull;
+    return h;
+}
+static uint64_t fnv_str(uint64_t h, const char *s) { return fnv(h, s ? s : "", strlen(s ? s : "") + 1); }
+
+static void make_dir(const char *p) {
+#ifdef _WIN32
+    CreateDirectoryA(p, NULL);
+#else
+    mkdir(p, 0755);
+#endif
+}
+
+/* the cache folder (made if missing), or NULL when it's off or can't be made */
+static const char *cache_dir(void) {
+    static char dir[4200];
+    static int state; /* 0: not looked yet, 1: dir, -1: none */
+    if (state) return state > 0 ? dir : NULL;
+    state = -1;
+    const char *env = getenv("MESSER_CACHE");
+    if (env && (!strcmp(env, "off") || !strcmp(env, "0"))) return NULL;
+    if (env && *env) {
+        snprintf(dir, sizeof dir, "%s", env);
+        make_dir(dir);
+    } else {
+#ifdef _WIN32
+        const char *base = getenv("LOCALAPPDATA");
+        if (!base || !*base) return NULL;
+        snprintf(dir, sizeof dir, "%s\\messer", base);
+        make_dir(dir);
+        snprintf(dir, sizeof dir, "%s\\messer\\cache", base);
+#else
+        const char *xdg = getenv("XDG_CACHE_HOME"), *home = getenv("HOME");
+        if (xdg && *xdg) snprintf(dir, sizeof dir, "%s", xdg);
+        else if (home && *home) snprintf(dir, sizeof dir, "%s/.cache", home);
+        else return NULL;
+        make_dir(dir);
+        size_t n = strlen(dir);
+        snprintf(dir + n, sizeof dir - n, "/messer");
+#endif
+        make_dir(dir);
+    }
+    struct stat st;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return NULL;
+    state = 1;
+    return dir;
+}
+
+/* where the executable for this generated code would be kept, or NULL */
+static char *cache_path(const char *code, bool native, bool release) {
+    const char *dir = cache_dir();
+    if (!dir) return NULL;
+    uint64_t h = 0xcbf29ce484222325ull;
+    h = fnv_str(h, MESSER_VERSION);
+    h = fnv_str(h, native ? "native" : "c");
+    h = fnv_str(h, release ? "release" : "debug");
+    h = fnv_str(h, c_compiler());
+    h = fnv_str(h, getenv("MESSER_NASM"));
+    h = fnv_str(h, getenv("MESSER_CFLAGS"));
+    h = fnv_str(h, exe_dir);
+    char self[4300]; /* this compiler, as built: a new build of it makes new executables */
+    snprintf(self, sizeof self, "%s/messer" EXE_SUFFIX, exe_dir);
+    struct stat st;
+    if (stat(self, &st) == 0) {
+        long long stamp[2] = {(long long)st.st_size, (long long)st.st_mtime};
+        h = fnv(h, stamp, sizeof stamp);
+    }
+    h = fnv(h, code, strlen(code));
+    char *p = xmalloc(strlen(dir) + 40);
+    sprintf(p, "%s/%016llx" EXE_SUFFIX, dir, (unsigned long long)h);
+    return p;
+}
+
+static bool copy_file(const char *from, const char *to) {
+    size_t n;
+    char *data = read_file(from, &n);
+    if (!data) return false;
+    bool ok = write_file(to, data, n);
+    free(data);
+#ifndef _WIN32
+    if (ok) chmod(to, 0755);
+#endif
+    return ok;
+}
+
+/* the oldest kept executables go, past CACHE_KEEP */
+static void cache_prune(void) {
+    const char *dir = cache_dir();
+    DIR *d = dir ? opendir(dir) : NULL;
+    if (!d) return;
+    typedef struct {
+        char *path;
+        time_t t;
+    } Ent;
+    Vec(Ent) es = {0};
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.') continue;
+        char *p = xmalloc(strlen(dir) + strlen(de->d_name) + 2);
+        sprintf(p, "%s/%s", dir, de->d_name);
+        struct stat st;
+        if (stat(p, &st) == 0 && S_ISREG(st.st_mode)) vec_push(&es, ((Ent){p, st.st_mtime}));
+        else free(p);
+    }
+    closedir(d);
+    while (es.len > CACHE_KEEP) { /* drop the oldest, one at a time (the list is short) */
+        int old = 0;
+        for (int i = 1; i < es.len; i++)
+            if (es.items[i].t < es.items[old].t) old = i;
+        remove(es.items[old].path);
+        free(es.items[old].path);
+        es.items[old] = es.items[--es.len];
+    }
+    for (int i = 0; i < es.len; i++) free(es.items[i].path);
+    vec_free(&es);
+}
+
 static int cmd_build(const BuildArgs *a, bool run) {
     StrBuf report = {0};
     CompileOpts co = {a->release, stderr, a->explain ? &report : NULL, a->native, NULL};
@@ -649,6 +841,22 @@ static int cmd_build(const BuildArgs *a, bool run) {
                     : (a->output ? xstrdup(a->output) : replace_ext(a->input, EXE_SUFFIX));
     char *log = temp_path(".log");
     int rc = 1;
+    char *cached = a->emit_c ? NULL : cache_path(c, a->native, a->release);
+    bool exe_cached = false; /* exe is the kept executable itself */
+    struct stat cst;
+    if (cached && stat(cached, &cst) == 0 && cst.st_size > 0) { /* built before: no compiler or assembler this time */
+        if (run) {
+            free(exe);
+            exe = cached;
+            cached = NULL;
+            exe_cached = true;
+            goto have_exe;
+        }
+        if (copy_file(cached, exe)) {
+            rc = 0;
+            goto done;
+        }
+    }
 
     if (!write_file(c_path, c, strlen(c))) {
         fprintf(stderr, "messer: cannot write '%s'\n", c_path);
@@ -657,6 +865,10 @@ static int cmd_build(const BuildArgs *a, bool run) {
     if (!(a->native ? assemble(c_path, exe, a->release, log) : compile_c(c_path, exe, a->release, log))) {
         size_t n;
         char *msg = read_file(log, &n);
+        if (msg && explain_extern_failure(msg)) {
+            free(msg);
+            goto done;
+        }
         fprintf(stderr, a->native ? "messer: assembling or linking the generated code failed. This is a bug in Messer.\n"
                                   : "messer: the C compiler failed on the generated code. This is a bug in Messer.\n");
         if (msg) {
@@ -668,6 +880,14 @@ static int cmd_build(const BuildArgs *a, bool run) {
         c_path = NULL;
         goto done;
     }
+    if (cached) { /* kept for next time: copied in under a temporary name, then renamed (another build may be at it too) */
+        char *part = xmalloc(strlen(cached) + 24);
+        sprintf(part, "%s.%d.part", cached, (int)(clock() & 0xffff) ^ (int)(intptr_t)&part);
+        if (copy_file(exe, part) && rename(part, cached) == 0) cache_prune();
+        else remove(part);
+        free(part);
+    }
+have_exe:
     if (run) {
         const char **argv = xmalloc(sizeof(char *) * (size_t)(a->run_argc + 2));
         argv[0] = exe;
@@ -676,7 +896,7 @@ static int cmd_build(const BuildArgs *a, bool run) {
         fflush(stdout);
         rc = run_process(argv, NULL, NULL);
         free(argv);
-        remove(exe);
+        if (!exe_cached) remove(exe); /* a temporary; a kept one stays */
     } else {
         rc = 0;
     }
@@ -684,6 +904,7 @@ static int cmd_build(const BuildArgs *a, bool run) {
 done:
     if (c_path && !a->emit_c) remove(c_path);
     remove(log);
+    free(cached);
     free(c_path);
     free(exe);
     free(log);

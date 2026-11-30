@@ -1,0 +1,69 @@
+# Memory edge cases. A long linked list is freed in a loop, not by
+# recursion (a recursive free overflowed the stack at ~100k nodes). A
+# method that changes its receiver gets arguments taken from the receiver
+# as they were at the call (b.reset(b.nums)). A list added to itself.
+struct Node:
+    v: int
+    next: Node? = none
+
+enum Chain:
+    End
+    Link(v: int, rest: Chain)
+
+fn build(n: int) -> int:
+    var head: Node? = none
+    for i in 0..n:
+        head = Node(i, head)
+    var total = 0
+    var at = head
+    while at:
+        n2 = at ?? Node(0)
+        total += 1
+        at = n2.next
+    return total
+
+fn build_enum(n: int) -> int:
+    var c = Chain.End
+    for i in 0..n:
+        c = Chain.Link(i, c)
+    match c:
+        Link(v, rest): return v + 1
+        End: return 0
+
+struct Bag:
+    nums: list[int]
+    names: list[txt]
+
+    fn reset(ns: list[int]):
+        nums = [7, 8, 9]
+        print(ns)
+
+    fn grow(ns: list[int], first: txt):
+        nums.append(4)
+        names = []
+        for i in 0..1000:
+            names.append("filler {i} xxxxxxxxxxxxxxxxxxxx")
+        print(ns, first)
+
+fn main():
+    print(build(500000))
+    print(build_enum(500000))
+    var b = Bag([1, 2, 3], ["kept as it was"])
+    b.reset(b.nums)
+    b.grow(b.nums, b.names[0])
+    print(b.nums)
+    var l = ["x", "y"]
+    l += l
+    print(l)
+    var nested = [[1], [2]]
+    nested += nested
+    nested[0].append(5)
+    print(nested)
+
+# expect: 500000
+# expect: 500000
+# expect: [1, 2, 3]
+# expect: [7, 8, 9] kept as it was
+# expect: [7, 8, 9, 4]
+# expect: ["x", "y", "x", "y"]
+# expect: [[1, 5], [2], [1], [2]]

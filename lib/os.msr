@@ -120,16 +120,28 @@ fn change_dir(p: txt) -> !:
 # run a program without a shell: argv[0] is the program (found on PATH, never
 # in the current folder), the rest its arguments, each passed exactly as it is,
 # so text from users can't add commands. Its exit code, -1 if it couldn't start.
+# Refused (-1): an argument with a NUL byte, and on Windows, for a .bat or .cmd
+# file (which cmd.exe runs), an argument with any of & | < > ^ % ! " ( ).
 #   os.run_args(["git", "commit", "-m", message])
 fn run_args(argv: list[txt]) -> int:
+    if not _no_nul(argv):
+        return -1
     return _run_args(_join0(argv))
 
 # the same, giving back what the program printed
 fn output_args(argv: list[txt]) -> txt!:
+    if not _no_nul(argv):
+        raise "an argument contains a NUL byte (it would be cut in two)"
     s = _output_args(_join0(argv))
     if not _ok():
         raise _error()
     return s
+
+fn _no_nul(xs: list[txt]) -> bool:
+    for x in xs:
+        if chr(0) in x:
+            return false
+    return true
 
 fn _join0(xs: list[txt]) -> txt:
     var out = ""

@@ -39,7 +39,8 @@ fn main() -> !:
     print(try t.wait())
 
     u = spawn untrusted(port)
-    s.accept(timeout=10.0) except e: print("server refused the handshake:", len(txt(e)) > 0)
+    var bad = try s.accept(timeout=10.0)   # the handshake runs on the first read
+    bad.read_line() except e: print("server refused the handshake:", len(txt(e)) > 0)
     print(u.wait())
 
     v = spawn unchecked(port)

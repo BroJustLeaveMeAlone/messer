@@ -30,6 +30,7 @@ typedef struct {
     bool all;
     int high, medium, info;
     ModuleInfo *mod;
+    const char *secret_target; /* the variable, field or function being given a value, when its name says it's a secret */
 } Audit;
 
 static void report(Audit *A, int line, int col, const char *level, const char *what, const char *msg) {
@@ -113,6 +114,34 @@ static void check_call(Audit *A, Expr *e) {
          (!strcmp(mod, "os") && (!strcmp(fn, "remove_tree") || !strcmp(fn, "remove_dir") || !strcmp(fn, "rename")))) &&
         !fixed_text(a0))
         report(A, e->line, e->col, "info", "path", "a file changed at a path built from data: make sure it can't point outside where it should (\"..\", absolute paths)");
+    if (((!strcmp(mod, "fs") && !strcmp(fn, "read")) || (!strcmp(mod, "os") && (!strcmp(fn, "list_dir") || !strcmp(fn, "walk") || !strcmp(fn, "size"))) ||
+         (!strcmp(mod, "json") && !strcmp(fn, "load"))) &&
+        !fixed_text(a0))
+        report(A, e->line, e->col, "info", "path",
+               "a file read at a path built from data: a request's path or a name from a user can reach any file (\"..\", absolute paths); build it with path.safe_join(folder, name)");
+    if (!strcmp(mod, "path") && !strcmp(fn, "join") && e->as.call.args.len >= 2 && !fixed_text(e->as.call.args.items[1].value))
+        report(A, e->line, e->col, "info", "path",
+               "path.join(folder, x) with x from data: an absolute x replaces the folder and \"..\" leaves it; path.safe_join(folder, x) refuses both");
+    if (!strcmp(mod, "os") && (!strcmp(fn, "run_args") || !strcmp(fn, "output_args"))) {
+        Expr *prog = a0 && a0->kind == EX_LIST && a0->as.list.items.len ? a0->as.list.items.items[0] : NULL;
+        if (!prog || !fixed_text(prog))
+            report(A, e->line, e->col, "medium", "program",
+                   "the program to run comes from data: whoever controls it chooses what runs. Name the program in the source: os.run_args([\"git\", ...])");
+    }
+    if (!strcmp(mod, "random") && A->secret_target && strcmp(fn, "token") && strcmp(fn, "secure_bytes") && strcmp(fn, "secure_between") && strcmp(fn, "seed")) {
+        char msg[300];
+        snprintf(msg, sizeof msg, "'%s' looks like a secret, but random.%s is guessable (its numbers follow from a few seen ones); use random.token, random.secure_bytes or random.secure_between",
+                 A->secret_target, fn);
+        report(A, e->line, e->col, "high", "random", msg);
+    }
+    if (!strcmp(mod, "websocket") && (!strcmp(fn, "upgrade") || !strcmp(fn, "serve") || !strcmp(fn, "serve_on"))) {
+        bool origins = false;
+        for (int i = 0; i < e->as.call.args.len; i++)
+            if (!e->as.call.args.items[i].is_default && i < f->params.len && f->params.items[i].name && !strcmp(f->params.items[i].name, "origins")) origins = true;
+        if (!origins)
+            report(A, e->line, e->col, "info", "origin",
+                   "a WebSocket server without origins=[...]: a browser lets any web page open one to it (with the visitor's cookies); list the pages of yours that may");
+    }
     if (!strcmp(mod, "regex") && strcmp(fn, "check") && strcmp(fn, "escape") && a0 && !fixed_text(a0))
         report(A, e->line, e->col, "info", "regex", "a pattern built from data: an invalid one stops the program; check it first with regex.check (searches are never slow)");
     /* the network: certificate checks turned off, and servers */
@@ -127,7 +156,8 @@ static void check_call(Audit *A, Expr *e) {
             report(A, e->line, e->col, "high", "tls",
                    "verify=false: the server's certificate isn't checked, so anyone between the two computers can read and change everything. Trust a specific certificate with ca_file= instead");
     }
-    if ((!strcmp(mod, "net") && (!strcmp(fn, "listen") || !strcmp(fn, "udp"))) || (!strcmp(mod, "http") && !strcmp(fn, "serve")))
+    if ((!strcmp(mod, "net") && (!strcmp(fn, "listen") || !strcmp(fn, "udp"))) || (!strcmp(mod, "http") && !strcmp(fn, "serve")) ||
+        (!strcmp(mod, "websocket") && !strcmp(fn, "serve")))
         report(A, e->line, e->col, "info", "listen",
                "listens on the network: anyone who can reach this port can connect (host=\"127.0.0.1\" keeps it to this computer)");
 }
@@ -203,16 +233,23 @@ static void walk_stmt(Audit *A, Stmt *s) {
     if (!s) return;
     switch (s->kind) {
     case ST_EXPR: walk_expr(A, s->as.expr.expr); break;
-    case ST_LET:
+    case ST_LET: {
         check_named_secret(A, s->as.let.name, s->as.let.init, s->line, s->col);
+        const char *outer = A->secret_target;
+        if (s->as.let.name && secret_name(s->as.let.name)) A->secret_target = s->as.let.name;
         walk_expr(A, s->as.let.init);
+        A->secret_target = outer;
         break;
+    }
     case ST_ASSIGN: {
         Expr *t = s->as.assign.target;
         const char *name = t->kind == EX_NAME ? t->as.name.name : t->kind == EX_FIELD ? t->as.field.name : NULL;
         check_named_secret(A, name, s->as.assign.value, s->line, s->col);
         walk_expr(A, t);
+        const char *outer = A->secret_target;
+        if (name && secret_name(name)) A->secret_target = name;
         walk_expr(A, s->as.assign.value);
+        A->secret_target = outer;
         break;
     }
     case ST_IF:
@@ -269,11 +306,13 @@ static void walk_fn(Audit *A, FnDecl *f) {
         report(A, f->line, f->col, "medium", "extern", msg);
         return;
     }
+    A->secret_target = secret_name(f->name) ? f->name : NULL; /* fn new_token(): what it returns is a secret */
     walk_block(A, &f->body);
+    A->secret_target = NULL;
 }
 
 int audit_report(Module *m, bool all, bool release, FILE *out) {
-    Audit A = {out, all, 0, 0, 0, NULL};
+    Audit A = {out, all, 0, 0, 0, NULL, NULL};
     for (int i = 0; i < m->consts.len; i++) {
         ConstDecl *k = m->consts.items[i];
         if (!k->mod || k->mod->is_std) continue;

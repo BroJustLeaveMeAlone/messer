@@ -30,6 +30,26 @@ fn join(a: txt, b: txt) -> txt:
         return a + b
     return a + "/" + b
 
+# p inside the folder root, for a path that comes from outside (a request's
+# path, a file name in an upload): join(root, p) would let p name any file
+# ("../../secret", "/etc/passwd", "C:\x"). p is taken as relative to root
+# even if it starts with / (so safe_join("public", req.path) serves files
+# from public); a ".." part, a drive or stream (":"), or a NUL byte is
+# refused.
+#   path.safe_join("public", "/css/site.css")    # "public/css/site.css"
+#   path.safe_join("public", "/../secret.txt")   # an error
+fn safe_join(root: txt, p: txt) -> txt!:
+    var out = root
+    for part in parts(p):
+        if part == ".":
+            continue
+        if part == "..":
+            raise "the path '{p}' leaves its folder (..)"
+        if ":" in part or chr(0) in part:
+            raise "the path '{p}' names a drive, a stream or has a NUL byte"
+        out = join(out, part) if out != "" else part
+    return out if out != "" else "."
+
 fn join_all(parts: list[txt]) -> txt:
     var out = ""
     for p in parts:

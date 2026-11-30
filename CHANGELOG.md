@@ -5,6 +5,60 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Hardening, from a review of the whole project:
+  - `http.serve` refuses requests two programs could read differently
+    (request smuggling): `Transfer-Encoding` with `Content-Length`, encodings
+    other than `chunked`, header names with spaces or other bytes outside
+    RFC 9110's set, folded headers, junk after a chunk size, control bytes in
+    the request target. All the headers must arrive within `read_timeout`
+    however slowly they come (408), and a body gets `read_timeout` plus a
+    second per 64 KB.
+  - A panic in an `http` handler costs that request a 500, not the server:
+    the connection's thread ends and the server goes on (a WebSocket after
+    its handshake is just closed). New: `Conn.panic_closes()`.
+  - HTTPS servers: the TLS handshake runs on the connection's own thread, so
+    a client that connects and says nothing no longer holds up the others.
+  - `random` gives each thread its own generator (threads used to get the
+    same number every time). New: `random.token()`, `secure_bytes(n)` and
+    `secure_between(lo, hi)`, from the system's secure generator.
+  - `path.safe_join(folder, p)`: `p` (a request's path, an uploaded name)
+    kept inside `folder`; `..`, drives and NUL bytes refused.
+  - A NUL byte in a path is refused by every file function (it cut the path
+    short: `"evil.bat\0.txt"` opened `evil.bat`); in an `os.run_args`
+    argument too. On Windows, `run_args` refuses to pass a `.bat` / `.cmd`
+    file an argument with `& | < > ^ % ! " ( )`, which cmd.exe would run.
+  - The http client: credentials are dropped on a redirect from https to
+    http; a body without a length stops being read past `max_body`.
+  - `websocket.upgrade` / `serve` take `origins=[...]` (other pages get 403)
+    and `idle_timeout`.
+  - `net.Conn.deadline`: a time by which reads must finish.
+  - `messer audit` also reports: files read at paths built from data,
+    `path.join` with data, `run_args` whose program comes from data,
+    `random` used for something named like a secret (high), WebSocket
+    servers without `origins`, and `websocket.serve` as a listener.
+- Memory and correctness:
+  - Inside `with arena`, sending a value that holds memory on a channel from
+    outside the block (or passing such a channel to a call) is a compile
+    error: the channel kept freed memory (C backend).
+  - Freeing a long linked list (or any chain of boxed fields) is a loop, not
+    a recursion: half a million nodes overflowed the stack before.
+  - Native: a method that changes its receiver now sees its arguments as
+    they were at the call (`b.reset(b.nums)` saw its own changes).
+  - Text that isn't valid UTF-8 (a txt holds any bytes): `len`, `for`,
+    `[i]`, slices and `ord` follow one rule and agree; `ord` of a broken
+    character is 0xFFFD. New: `text.byte_len(s)`.
+  - C backend: `xs += xs` on a list compiles; a chain of thousands of `+`
+    compiles (the C is split into variables); lists nested more than 32 deep
+    are an error instead of megabytes of C.
+  - A wrong `extern` (a C function that doesn't exist, or other types than
+    C's own declaration) is reported as that, not as a bug in Messer.
+- Faster builds:
+  - A build cache: an unchanged program reuses its executable (about 50 ms
+    instead of about 700 ms on Windows; `MESSER_CACHE=off` turns it off).
+  - `--native` assembles with NASM's `-O1`: a 1,000-function program took 3
+    minutes, now 0.4 seconds.
+  - The checker looks names up in a hash table: 8,000 functions checked in
+    0.07 s instead of 3.4 s. The C compiler gets `-pipe`.
 - A program that can't be found says why: the folder it looked in, a file
   saved as `name.msr.txt` (Notepad adds `.txt` and Windows hides it, with the
   command to rename it), a name given without `.msr`, or a folder given
