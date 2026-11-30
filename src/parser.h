@@ -15,5 +15,7 @@ bool load_program(const char *path, Arena *arena, Diags *diags, Module *out);
 /* Where `import name` looks when name.msr isn't next to the importing file. */
 void loader_set_lib_dir(const char *dir);
 void loader_set_override(const char *path, const char *text, size_t len);
+/* the project folder holding dir (the nearest with a messer.toml, ending in a separator), or NULL */
+const char *loader_project_root(Arena *a, const char *dir);
 
 #endif

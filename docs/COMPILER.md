@@ -1877,6 +1877,21 @@ The library in `lib/` is ordinary Messer: `math.msr` maps straight onto the C
 math library; `text`, `fs`, `time`, `random` and `sys` wrap the runtime's
 `msr_*` natives and turn their failures into `T!` errors.
 
+## 8b2. Projects and packages (`pkg.c`, `loader.c`)
+
+`pkg.c` reads `messer.toml` / `messer.lock` with a small TOML reader (tables,
+`[[arrays]]`, strings, bare values, inline tables), runs git through
+`run_process` with `protocol.ext` and `protocol.fd` turned off, and
+implements `new`, `init`, `add`, `install`, `update`, `remove`, `pkg_ensure`
+(called by `run`, `build` and `test` to fetch missing packages) and
+`pkg_default_main`. `resolve` walks the dependencies breadth first, reuses a
+locked commit when the lock's `from` (tag, branch, rev or default) still
+matches, fetches the rest, rewrites the lock and deletes packages nothing
+needs. The loader's `candidate` gives the places a dotted import can be
+(next to the importer, `loader_project_root`, the packages, `lib/`); loaded
+modules are compared by absolute path and get a unique C prefix
+(`a__b__`, then `a__b_2__`).
+
 ## 8c. `messer test` and test functions
 
 `compile_to_c` with `CompileOpts.tests` collects the main file's test

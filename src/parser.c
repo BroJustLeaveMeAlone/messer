@@ -1700,7 +1700,9 @@ static EnumDecl *parse_enum(Parser *p) {
     return ed;
 }
 
-/* import geometry [as geo]   /   from geometry import Circle, area as surface */
+/* import geometry [as geo]   /   from geometry import Circle, area as surface
+   import game.physics: the file game/physics.msr (see loader.c), used as
+   physics (the last part) unless named with 'as' */
 static void parse_import(Parser *p, ModuleInfo *mi) {
     Token *t = advance(p);
     ImportDecl im = {0};
@@ -1709,13 +1711,21 @@ static void parse_import(Parser *p, ModuleInfo *mi) {
     im.is_from = t->kind == TOK_FROM;
     Token *name = expect(p, TOK_IDENT, "a module name");
     if (!name) return;
-    if (check(p, TOK_DOT)) {
-        error_tok(p, cur(p), "modules are files next to this one: write import %.*s (folders aren't supported yet)",
-                  name->length, name->start);
-        return;
+    StrBuf path = {0};
+    sb_printf(&path, "%.*s", name->length, name->start);
+    const char *last = tok_name(name);
+    while (accept(p, TOK_DOT)) {
+        Token *part = expect(p, TOK_IDENT, "a module name after '.' (import folder.module)");
+        if (!part) {
+            sb_free(&path);
+            return;
+        }
+        sb_printf(&path, ".%.*s", part->length, part->start);
+        last = tok_name(part);
     }
-    im.module = tok_name(name);
-    im.alias = im.module;
+    im.module = intern(sb_cstr(&path), path.len);
+    sb_free(&path);
+    im.alias = last;
     if (im.is_from) {
         if (!expect(p, TOK_IMPORT, "'import' after 'from <module>'")) return;
         if (accept(p, TOK_STAR)) { /* from random import *: every public name */

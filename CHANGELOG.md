@@ -5,6 +5,18 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Projects and packages: `messer new name` makes a project (`messer.toml`,
+  `main.msr`, a module, a test), `messer init` turns a folder into one, and
+  `messer run` / `build` / `test` with no file use it. `messer add <git url>`
+  (`--tag`, `--branch`, `--rev`) fetches a package and its own dependencies
+  into `.messer/packages/` and pins every commit in `messer.lock`;
+  `messer update`, `remove` and `install` maintain them, and a build fetches
+  missing packages itself. git runs without a shell, and URLs that look like
+  options or name git's command-running transports are refused.
+- Imports from folders: `import game.physics` is `game/physics.msr`, used as
+  `physics`. Modules are found next to the importer, at the project's root,
+  in packages, then in the standard library. Two modules with the same name
+  in different folders no longer clash.
 - `messer test` runs test functions: `fn test_...()` (or `-> !`) in a file,
   each in a process of its own so a panic fails only that test, with what it
   printed, the panic and its stack trace shown for a failure. With no folder

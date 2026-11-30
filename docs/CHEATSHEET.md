@@ -16,6 +16,8 @@ compiler: when a feature lands, it lands here too.
 | `messer build file.msr` | Build an executable next to the source (`file.exe` / `file`). |
 | `messer build file.msr -o out` | Choose the output path. |
 | `messer build file.msr --release` | Optimize (`-O3`) and turn off integer-overflow checks. |
+| `messer new name` / `messer init` | Make a project (below, *Projects and packages*); `messer run` / `build` / `test` with no file then use it. |
+| `messer add <git url>` / `remove` / `update` / `install` | Packages (section 16). |
 | `messer build file.msr --emit-c` | Also keep the generated C (`file.c`), to read or debug. |
 | `messer build file.msr --native` | Generate x86-64 machine code directly (no C compiler step; phase 6, see §20c). |
 | `messer build file.msr --native --emit-asm` | Also keep the generated assembly (`file.asm`). |
@@ -936,6 +938,11 @@ x: geometry.Circle = c
 ```
 
 - `import name` loads `name.msr` from the importing file's folder.
+- `import game.physics` loads `game/physics.msr` and is used as `physics`
+  (`import game.physics as phys` to name it). A module is looked for next to
+  the file that imports it, then at its project's root (the folder with
+  `messer.toml`, so `tests/` can import the project's modules), then in the
+  project's packages, then in the standard library.
 - `from name import a, b as c` picks names (functions, structs, enums,
   constants, interfaces), renaming any of them with `as`.
 - `from name import *` brings in every public name (not the `_private` ones);
@@ -943,6 +950,42 @@ x: geometry.Circle = c
 - Imported modules may only declare things (no top-level code).
 - Each module has its own names: two modules can both define `area`.
 - Import cycles and missing modules are reported clearly.
+
+### Projects and packages
+
+```
+messer new game          # game/: messer.toml, main.msr, game.msr, tests/game_test.msr
+cd game
+messer run               # runs the project's main file (messer.toml: main = "main.msr")
+messer test              # runs tests/*_test.msr
+messer add https://github.com/someone/vec2 --tag v1.0
+messer init              # an existing folder becomes a project
+```
+
+`messer.toml`:
+
+```toml
+[package]
+name = "game"
+version = "0.1.0"
+main = "main.msr"
+
+[dependencies]
+vec2 = { git = "https://github.com/someone/vec2", tag = "v1.0" }
+mathx = { git = "https://github.com/someone/mathx", branch = "main" }
+```
+
+- A package is a git repository that is itself a project: `import vec2` is
+  its `vec2.msr`, `import vec2.extra` its `extra.msr`.
+- `messer add <git url> [name] [--tag T | --branch B | --rev R]` adds it
+  (the name is the URL's last part unless given) and fetches it with its own
+  dependencies into `.messer/packages/` (git needs to be installed; add
+  `.messer/` to `.gitignore`, which `messer new` and `messer init` do).
+- `messer.lock` records the exact commit of every package: keep it in version
+  control and every build gets the same code. `messer update [name]` moves
+  packages to the newest commit of their tag, branch or default branch;
+  `messer remove name` drops one; `messer install` fetches what the lock
+  names (`run`, `build` and `test` also fetch missing packages themselves).
 
 ---
 

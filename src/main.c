@@ -29,6 +29,7 @@
 #include "native.h"
 #include "parser.h"
 #include "process.h"
+#include "pkg.h"
 
 #define MESSER_VERSION "0.1.1"
 
@@ -856,6 +857,7 @@ static void cache_prune(void) {
 }
 
 static int cmd_build(const BuildArgs *a, bool run) {
+    if (!pkg_ensure(a->input)) return 1;
     StrBuf report = {0};
     CompileOpts co = {a->release, stderr, a->explain ? &report : NULL, a->native, NULL, NULL};
     char *c = compile_to_c(a->input, &co);
@@ -1285,6 +1287,10 @@ static void find_test_files(const char *dir, StrList *out, int depth) {
 static int cmd_test(const char *target, const char *filter, bool native) {
     StrList files = {0};
     struct stat tst;
+    char ens[4200]; /* the project the tests are in: its packages first */
+    snprintf(ens, sizeof ens, "%s", !target ? "./." : target);
+    if (target && stat(target, &tst) == 0 && S_ISDIR(tst.st_mode)) snprintf(ens, sizeof ens, "%s/.", target);
+    if (!pkg_ensure(ens)) return 1;
     if (!target) {
         find_test_files(".", &files, 0);
         if (!files.len) {
@@ -1380,6 +1386,14 @@ static void usage(FILE *out) {
           "  messer check <file.msr>            report errors without compiling\n"
           "  messer ide <file.msr> [--stdin]    names, types and docs as JSON (for editors; --stdin: unsaved text)\n"
           "  messer audit <file.msr> [--all]    security report: shell commands built from data, unsafe, extern, secrets\n"
+          "  messer new <name>                  make a project: messer.toml, main.msr, a module, a test\n"
+          "  messer init                        make this folder a project (messer.toml)\n"
+          "  messer add <git url> [name] [--tag T | --branch B | --rev R]\n"
+          "                                     use a package (fetched into .messer/packages, pinned in messer.lock)\n"
+          "  messer remove <name>               stop using a package\n"
+          "  messer install                     fetch the packages messer.lock names\n"
+          "  messer update [name]               move packages to their newest commit\n"
+          "  messer run / build                 in a project: its main file\n"
           "  messer test [dir | file] [filter] [--native]\n"
           "                                     run the test_ functions of test files (each on its own),\n"
           "                                     and programs with # expect: comments; no dir: the test\n"
@@ -1409,6 +1423,37 @@ int main(int argc, char **argv) {
     if (!strcmp(cmd, "version") || !strcmp(cmd, "--version")) {
         puts("messer " MESSER_VERSION);
         return 0;
+    }
+    if (!strcmp(cmd, "init")) return pkg_cmd_init("", false);
+    if (!strcmp(cmd, "install")) return pkg_cmd_install();
+    if (!strcmp(cmd, "update")) return pkg_cmd_update(argc > 2 ? argv[2] : NULL);
+    if (!strcmp(cmd, "new")) {
+        if (argc < 3) {
+            fprintf(stderr, "messer: new what? messer new <name>\n");
+            return 1;
+        }
+        return pkg_cmd_new(argv[2]);
+    }
+    if (!strcmp(cmd, "add")) return pkg_cmd_add(argc - 2, argv + 2);
+    if (!strcmp(cmd, "remove")) {
+        if (argc < 3) {
+            fprintf(stderr, "messer: remove which package? messer remove <name>\n");
+            return 1;
+        }
+        return pkg_cmd_remove(argv[2]);
+    }
+    char *project_main = NULL; /* messer run / build in a project, with no file */
+    if ((!strcmp(cmd, "run") || !strcmp(cmd, "build")) && (argc < 3 || argv[2][0] == '-')) {
+        project_main = pkg_default_main();
+        if (!project_main) return 1;
+        char **nargv = xmalloc(sizeof(char *) * (size_t)(argc + 2));
+        nargv[0] = argv[0];
+        nargv[1] = argv[1];
+        nargv[2] = project_main;
+        for (int i = 2; i < argc; i++) nargv[i + 1] = argv[i];
+        nargv[argc + 1] = NULL;
+        argv = nargv;
+        argc++;
     }
     if (!strcmp(cmd, "test")) {
         bool native = false;
