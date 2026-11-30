@@ -30,7 +30,7 @@
 #include "parser.h"
 #include "process.h"
 
-#define MESSER_VERSION "0.1.0"
+#define MESSER_VERSION "0.1.1"
 
 /* --native writes x86-64 code for the system the compiler runs on */
 #if defined(_WIN32)

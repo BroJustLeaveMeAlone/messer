@@ -5,6 +5,8 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Release 0.1.1: the hardening and faster builds below, and macOS on Apple
+  silicon compiling programs with threads again.
 - Hardening, from a review of the whole project:
   - `http.serve` refuses requests two programs could read differently
     (request smuggling): `Transfer-Encoding` with `Content-Length`, encodings
