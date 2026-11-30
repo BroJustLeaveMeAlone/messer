@@ -1,0 +1,137 @@
+# bytes: numbers written as bytes and read back, for file formats and network
+# protocols. A txt holds any bytes; text.byte_len counts them.
+#   import bytes
+#   header = bytes.byte(1) + bytes.u32_le(len(items)) + bytes.u16_be(7) + bytes.f64_le(1.5)
+#   var r = bytes.Reader(header)
+#   n = try r.u32_le()
+#
+# _le: least significant byte first (x86, ARM, most file formats);
+# _be: most significant first ("network order").
+
+extern "msr_bytes_put_int" fn _put(v: int, size: int, big: bool) -> txt
+extern "msr_bytes_get_int" fn _get(data: txt, pos: int, size: int, big: bool, signed: bool) -> int
+extern "msr_bytes_put_float" fn _putf(x: float, size: int, big: bool) -> txt
+extern "msr_bytes_get_float" fn _getf(data: txt, pos: int, size: int, big: bool) -> float
+extern "msr_txt_byte_len" fn _blen(s: txt) -> int
+extern "msr_txt_bytes" fn _bytes(s: txt, a: int, b: int) -> txt
+extern "msr_native_ok" fn _ok() -> bool
+extern "msr_native_error" fn _error() -> txt
+
+fn byte(n: int) -> txt:
+    """One byte (the low 8 bits of n)."""
+    return _put(n, 1, false)
+
+fn u16_le(n: int) -> txt:
+    return _put(n, 2, false)
+
+fn u16_be(n: int) -> txt:
+    return _put(n, 2, true)
+
+fn u32_le(n: int) -> txt:
+    return _put(n, 4, false)
+
+fn u32_be(n: int) -> txt:
+    return _put(n, 4, true)
+
+fn u64_le(n: int) -> txt:
+    return _put(n, 8, false)
+
+fn u64_be(n: int) -> txt:
+    return _put(n, 8, true)
+
+fn f32_le(x: float) -> txt:
+    return _putf(x, 4, false)
+
+fn f32_be(x: float) -> txt:
+    return _putf(x, 4, true)
+
+fn f64_le(x: float) -> txt:
+    return _putf(x, 8, false)
+
+fn f64_be(x: float) -> txt:
+    return _putf(x, 8, true)
+
+# Reads numbers from data in order (pos: the next byte). Each read fails at
+# the end of the data.
+struct Reader:
+    data: txt
+    pos: int = 0
+
+    fn _int(size: int, big: bool, signed: bool) -> int!:
+        v = _get(data, pos, size, big, signed)
+        if not _ok():
+            raise _error()
+        pos += size
+        return v
+
+    fn _float(size: int, big: bool) -> float!:
+        v = _getf(data, pos, size, big)
+        if not _ok():
+            raise _error()
+        pos += size
+        return v
+
+    fn byte() -> int!:
+        """One byte, 0..255."""
+        return try _int(1, false, false)
+
+    fn signed_byte() -> int!:
+        """One byte as -128..127."""
+        return try _int(1, false, true)
+
+    fn u16_le() -> int!:
+        return try _int(2, false, false)
+
+    fn u16_be() -> int!:
+        return try _int(2, true, false)
+
+    fn i16_le() -> int!:
+        return try _int(2, false, true)
+
+    fn i16_be() -> int!:
+        return try _int(2, true, true)
+
+    fn u32_le() -> int!:
+        return try _int(4, false, false)
+
+    fn u32_be() -> int!:
+        return try _int(4, true, false)
+
+    fn i32_le() -> int!:
+        return try _int(4, false, true)
+
+    fn i32_be() -> int!:
+        return try _int(4, true, true)
+
+    fn i64_le() -> int!:
+        return try _int(8, false, true)
+
+    fn i64_be() -> int!:
+        return try _int(8, true, true)
+
+    fn f32_le() -> float!:
+        return try _float(4, false)
+
+    fn f32_be() -> float!:
+        return try _float(4, true)
+
+    fn f64_le() -> float!:
+        return try _float(8, false)
+
+    fn f64_be() -> float!:
+        return try _float(8, true)
+
+    fn take(n: int) -> txt!:
+        """The next n bytes."""
+        if n < 0 or pos + n > _blen(data):
+            raise "can't take {n} bytes at {pos}: the data has {_blen(data)}"
+        out = _bytes(data, pos, pos + n)
+        pos += n
+        return out
+
+    fn left() -> int:
+        """The bytes not read yet."""
+        return _blen(data) - pos
+
+    fn at_end() -> bool:
+        return pos >= _blen(data)

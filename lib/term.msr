@@ -1,0 +1,91 @@
+# term: colors, the terminal's size, and keys as they're pressed.
+#   import term
+#   print(term.green("ok"), term.bold(term.red("failed")))
+#   print(term.size())                 # (columns, rows)
+#   key = term.read_key()              # "a", "up", "enter", "ctrl+c"...
+#
+# Colors appear only when the output is a terminal and NO_COLOR isn't set, so
+# piping a program's output to a file gives plain text.
+import sys
+
+extern "msr_term_write" fn write(s: txt)  # s on the screen with no newline (after what print wrote)
+extern "msr_term_is_tty" fn _tty(fd: int) -> bool
+extern "msr_term_size" fn _size(rows: bool) -> int
+extern "msr_term_read_key" fn read_key() -> txt  # one key, without Enter or echo: the character, or up down left right home end delete page_up page_down enter esc backspace tab ctrl+a..ctrl+z ("" at the end of input)
+
+fn is_terminal() -> bool:
+    """Is the output a terminal (not a file or a pipe)?"""
+    return _tty(1)
+
+fn input_is_terminal() -> bool:
+    """Does input come from a terminal (keys), not a file or a pipe?"""
+    return _tty(0)
+
+fn colors() -> bool:
+    """Will the color functions add colors? (a terminal, and NO_COLOR not set)"""
+    return _tty(1) and (sys.env("NO_COLOR") ?? "") == ""
+
+fn size() -> (int, int):
+    """The terminal's columns and rows ((0, 0) when the output isn't a terminal)."""
+    return (_size(false), _size(true))
+
+fn style(s: txt, code: txt) -> txt:
+    """s with an ANSI style code ("1" bold, "31" red, "38;5;208" orange...), when colors are on."""
+    if not colors():
+        return s
+    return "\u{1b}[{code}m{s}\u{1b}[0m"
+
+fn bold(s: txt) -> txt:
+    return style(s, "1")
+
+fn dim(s: txt) -> txt:
+    return style(s, "2")
+
+fn italic(s: txt) -> txt:
+    return style(s, "3")
+
+fn underline(s: txt) -> txt:
+    return style(s, "4")
+
+fn red(s: txt) -> txt:
+    return style(s, "31")
+
+fn green(s: txt) -> txt:
+    return style(s, "32")
+
+fn yellow(s: txt) -> txt:
+    return style(s, "33")
+
+fn blue(s: txt) -> txt:
+    return style(s, "34")
+
+fn magenta(s: txt) -> txt:
+    return style(s, "35")
+
+fn cyan(s: txt) -> txt:
+    return style(s, "36")
+
+fn gray(s: txt) -> txt:
+    return style(s, "90")
+
+fn rgb(s: txt, r: int, g: int, b: int) -> txt:
+    """s in any color (terminals with 24-bit color)."""
+    return style(s, "38;2;{r};{g};{b}")
+
+fn clear():
+    """Clear the screen and put the cursor at the top left."""
+    if is_terminal():
+        write("\u{1b}[2J\u{1b}[H")
+
+fn move_to(column: int, row: int):
+    """Put the cursor at (column, row), counted from 1."""
+    if is_terminal():
+        write("\u{1b}[{row};{column}H")
+
+fn hide_cursor():
+    if is_terminal():
+        write("\u{1b}[?25l")
+
+fn show_cursor():
+    if is_terminal():
+        write("\u{1b}[?25h")

@@ -24,6 +24,7 @@ static void msrn_threads_start(void);
 #define MSR_MT_LINK /* msr_mt: the generated code checks it before counting atomically */
 #endif
 #define MSR_NET /* the networking functions (lib/net.msr) */
+#define MSR_CRYPTO /* hash and crypto (lib/hash.msr, lib/crypto.msr) */
 struct msr_frame;
 static struct msr_frame *msrn_trace_top(void); /* the generated code links the frames (native.c) */
 #define MSR_TRACE_TOP() msrn_trace_top()
@@ -1580,6 +1581,24 @@ MSRN int64_t msrn_lib_random_between(int64_t lo, int64_t hi) { return msr_random
 MSRN int64_t msrn_lib_random_secure_between(int64_t lo, int64_t hi) { return msr_random_secure_between(lo, hi); }
 TXT_OUT(random_secure, (T *out, int64_t n)) { put_t(out, msr_random_secure(n)); }
 TXT_OUT(random_token, (T *out, int64_t n)) { put_t(out, msr_random_token(n)); }
+TXT_OUT(txt_hex, (T *out, const T *s)) { put_t(out, msr_txt_hex(*s)); }
+TXT_OUT(bytes_put_int, (T *out, int64_t v, int64_t size, bool big)) { put_t(out, msr_bytes_put_int(v, size, big)); }
+MSRN int64_t msrn_lib_bytes_get_int(const T *d, int64_t pos, int64_t size, bool big, bool sign) { return msr_bytes_get_int(*d, pos, size, big, sign); }
+TXT_OUT(bytes_put_float, (T *out, double x, int64_t size, bool big)) { put_t(out, msr_bytes_put_float(x, size, big)); }
+MSRN double msrn_lib_bytes_get_float(const T *d, int64_t pos, int64_t size, bool big) { return msr_bytes_get_float(*d, pos, size, big); }
+MSRN bool msrn_lib_term_is_tty(int64_t fd) { return msr_term_is_tty(fd); }
+MSRN void msrn_lib_term_write(const T *s) { msr_term_write(*s); }
+MSRN int64_t msrn_lib_term_size(bool rows) { return msr_term_size(rows); }
+TXT_OUT(term_read_key, (T *out)) { put_t(out, msr_term_read_key()); }
+MSRN int64_t msrn_lib_txt_crc32(const T *s) { return msr_txt_crc32(*s); }
+MSRN bool msrn_lib_txt_same(const T *a, const T *b) { return msr_txt_same(*a, *b); }
+TXT_OUT(crypto_digest, (T *out, int64_t alg, const T *d)) { put_t(out, msr_crypto_digest(alg, *d)); }
+TXT_OUT(crypto_hmac, (T *out, int64_t alg, const T *k, const T *d)) { put_t(out, msr_crypto_hmac(alg, *k, *d)); }
+TXT_OUT(crypto_pbkdf2, (T *out, int64_t alg, const T *pw, const T *salt, int64_t it, int64_t len)) {
+    put_t(out, msr_crypto_pbkdf2(alg, *pw, *salt, it, len));
+}
+TXT_OUT(crypto_seal, (T *out, const T *key, const T *plain)) { put_t(out, msr_crypto_seal(*key, *plain)); }
+TXT_OUT(crypto_open, (T *out, const T *key, const T *sealed)) { put_t(out, msr_crypto_open(*key, *sealed)); }
 MSRN int64_t msrn_lib_arg_count(void) { return msr_arg_count(); }
 TXT_OUT(arg, (T *out, int64_t i)) { put_t(out, msr_arg(i)); }
 TXT_OUT(getenv, (T *out, const T *name)) { put_t(out, msr_getenv(*name)); }

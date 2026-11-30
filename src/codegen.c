@@ -5399,6 +5399,11 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
             sb_puts(&out, "#define MSR_NET 1\n");
             break;
         }
+    for (int i = 0; i < m->fns.len; i++) /* hash / crypto: mbedTLS, through the TLS library */
+        if (m->fns.items[i]->is_extern && m->fns.items[i]->c_name && !strncmp(m->fns.items[i]->c_name, "msr_crypto_", 11)) {
+            sb_puts(&out, "#define MSR_CRYPTO 1\n");
+            break;
+        }
     sb_printf(&out, "#define MSR_SOURCE_FILE %s\n\n", c_string(g, opts->source_name, (int)strlen(opts->source_name)));
     sb_putn(&out, messer_runtime, messer_runtime_len);
     sb_puts(&out, "\n/* ---- program ---- */\n\n");

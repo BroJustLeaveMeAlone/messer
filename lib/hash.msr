@@ -1,0 +1,86 @@
+# hash: fingerprints of data. The same data always gives the same digest, and
+# a different one (almost surely) a different digest.
+#   import hash      then  hash.sha256("abc")  ->  "ba7816bf..."
+#
+# For passwords use crypto.hash_password (slow on purpose), not these.
+# MD5 and SHA-1 are broken for security: only for checksums other systems ask for.
+
+extern "msr_crypto_digest" fn _digest(alg: int, data: txt) -> txt
+extern "msr_crypto_hmac" fn _hmac(alg: int, key: txt, data: txt) -> txt
+extern "msr_txt_hex" fn hex(data: txt) -> txt  # bytes as lowercase hex digits: hash.hex(hash.sha256_bytes(x))
+extern "msr_txt_crc32" fn crc32(data: txt) -> int  # CRC-32, as zip and PNG use it (not for security)
+extern "msr_native_ok" fn _ok() -> bool
+extern "msr_native_error" fn _error() -> txt
+
+const _MD5 = 0
+const _SHA1 = 1
+const _SHA224 = 2
+const _SHA256 = 3
+const _SHA384 = 4
+const _SHA512 = 5
+const _SHA3_256 = 6
+const _SHA3_512 = 7
+
+fn _d(alg: int, data: txt) -> txt:
+    r = _digest(alg, data)
+    if not _ok():
+        assert false, _error()
+    return r
+
+fn _h(alg: int, key: txt, data: txt) -> txt:
+    r = _hmac(alg, key, data)
+    if not _ok():
+        assert false, _error()
+    return r
+
+fn sha256(data: txt) -> txt:
+    """SHA-256 as 64 hex digits."""
+    return hex(_d(_SHA256, data))
+
+fn sha256_bytes(data: txt) -> txt:
+    """SHA-256 as 32 raw bytes."""
+    return _d(_SHA256, data)
+
+fn sha224(data: txt) -> txt:
+    """SHA-224 as 56 hex digits."""
+    return hex(_d(_SHA224, data))
+
+fn sha384(data: txt) -> txt:
+    """SHA-384 as 96 hex digits."""
+    return hex(_d(_SHA384, data))
+
+fn sha512(data: txt) -> txt:
+    """SHA-512 as 128 hex digits."""
+    return hex(_d(_SHA512, data))
+
+fn sha512_bytes(data: txt) -> txt:
+    """SHA-512 as 64 raw bytes."""
+    return _d(_SHA512, data)
+
+fn sha3_256(data: txt) -> txt:
+    """SHA3-256 as 64 hex digits."""
+    return hex(_d(_SHA3_256, data))
+
+fn sha3_512(data: txt) -> txt:
+    """SHA3-512 as 128 hex digits."""
+    return hex(_d(_SHA3_512, data))
+
+fn sha1(data: txt) -> txt:
+    """SHA-1 as 40 hex digits (broken for security: checksums only)."""
+    return hex(_d(_SHA1, data))
+
+fn md5(data: txt) -> txt:
+    """MD5 as 32 hex digits (broken for security: checksums only)."""
+    return hex(_d(_MD5, data))
+
+fn hmac_sha256(key: txt, data: txt) -> txt:
+    """HMAC-SHA-256 as 64 hex digits: proves data came from someone with the key."""
+    return hex(_h(_SHA256, key, data))
+
+fn hmac_sha256_bytes(key: txt, data: txt) -> txt:
+    """HMAC-SHA-256 as 32 raw bytes."""
+    return _h(_SHA256, key, data)
+
+fn hmac_sha512(key: txt, data: txt) -> txt:
+    """HMAC-SHA-512 as 128 hex digits."""
+    return hex(_h(_SHA512, key, data))

@@ -1,0 +1,29 @@
+# uuid: unique ids like 3f2b8c1e-9a4d-4f6b-8e2a-1c5d7b9e0f13.
+#   import uuid      then  id = uuid.v4()
+import random
+
+extern "msr_txt_hex" fn _hex(data: txt) -> txt
+extern "msr_txt_bytes" fn _bytes(s: txt, a: int, b: int) -> txt
+extern "msr_txt_byte_at" fn _byte(s: txt, i: int) -> int
+extern "msr_txt_of_byte" fn _of_byte(b: int) -> txt
+
+fn v4() -> txt:
+    """A random UUID (version 4), from the system's secure generator."""
+    r = random.secure_bytes(16)
+    b6 = _of_byte((_byte(r, 6) & 0x0F) | 0x40)  # version 4
+    b8 = _of_byte((_byte(r, 8) & 0x3F) | 0x80)  # the RFC 4122 variant
+    h = _hex(_bytes(r, 0, 6) + b6 + _bytes(r, 7, 8) + b8 + _bytes(r, 9, 16))
+    return "{h[0..8]}-{h[8..12]}-{h[12..16]}-{h[16..20]}-{h[20..32]}"
+
+fn is_valid(s: txt) -> bool:
+    """Is s a UUID written as 8-4-4-4-12 hex digits?"""
+    if len(s) != 36:
+        return false
+    for i in 0..36:
+        c = s[i]
+        if i == 8 or i == 13 or i == 18 or i == 23:
+            if c != "-":
+                return false
+        elif not ("0" <= c and c <= "9" or "a" <= c and c <= "f" or "A" <= c and c <= "F"):
+            return false
+    return true

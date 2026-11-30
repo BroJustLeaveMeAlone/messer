@@ -1604,6 +1604,89 @@ behind a login should give `origins=["https://your.site"]`.
 | `encode(data)` / `encode_url(data)` | `"aGVsbG8="` / the URL-safe alphabet (`-` `_`), no padding |
 | `decode(s)` | `txt!`: either alphabet, padding optional, line breaks and spaces ignored |
 
+### `hash` (fingerprints of data)
+
+| Name | Result |
+|---|---|
+| `sha256(data)` | 64 hex digits: `hash.sha256("abc")` → `"ba7816bf..."` |
+| `sha224` `sha384` `sha512` `sha3_256` `sha3_512` | the other SHA-2 and SHA-3 sizes, as hex |
+| `sha256_bytes(data)` / `sha512_bytes(data)` | the raw bytes (32 / 64) |
+| `hmac_sha256(key, data)` / `hmac_sha512` | a keyed fingerprint: proves data came from someone with the key (webhooks, signed tokens); `hmac_sha256_bytes` for the raw bytes |
+| `md5(data)` / `sha1(data)` | for checksums other systems ask for only: both are broken for security |
+| `crc32(data)` | the CRC-32 zip and PNG use, as an int |
+| `hex(bytes)` | bytes as lowercase hex digits |
+
+For passwords use `crypto.hash_password` (slow on purpose), not these.
+
+### `crypto` (passwords and encryption)
+
+```msr
+stored = crypto.hash_password(pw)             # keep this, never the password
+if crypto.check_password(attempt, stored): ...
+
+key = crypto.new_key()                        # 32 random bytes as base64: keep it secret
+secret = try crypto.encrypt(key, "message")   # base64 text, safe to store or send
+back = try crypto.decrypt(key, secret)        # fails if the key is wrong or secret was changed
+```
+
+| Name | Result |
+|---|---|
+| `hash_password(pw)` | `"pbkdf2-sha256$600000$salt$hash"`: PBKDF2-HMAC-SHA-256, a random salt, 600,000 rounds |
+| `check_password(pw, stored)` | `bool`, comparing in constant time |
+| `new_key()` | a random 256-bit key as base64 text |
+| `key_from_password(pw, salt)` | a key made from a password (store the salt) |
+| `encrypt(key, data)` / `decrypt(key, secret)` | `txt!`: AES-256-GCM with a fresh nonce each time; any change to `secret` is detected |
+| `equal(a, b)` | the same bytes? in a time that doesn't show where they differ (tokens, signatures) |
+
+### `uuid`
+
+| Name | Result |
+|---|---|
+| `v4()` | a random UUID: `"3f2b8c1e-9a4d-4f6b-8e2a-1c5d7b9e0f13"` |
+| `is_valid(s)` | written as 8-4-4-4-12 hex digits? |
+
+### `bytes` (numbers in binary formats)
+
+```msr
+data = bytes.byte(1) + bytes.u32_le(n) + bytes.u16_be(port) + bytes.f64_le(x)
+var r = bytes.Reader(data)
+kind = try r.byte()
+n = try r.u32_le()
+rest = try r.take(r.left())
+```
+
+| Name | Result |
+|---|---|
+| `byte(n)`, `u16_le/be(n)`, `u32_le/be(n)`, `u64_le/be(n)` | `n` as 1, 2, 4, 8 bytes (`_le`: least significant first; `_be`: network order) |
+| `f32_le/be(x)`, `f64_le/be(x)` | a float as 4 or 8 bytes |
+| `Reader(data)` | reads in order: `byte()`, `signed_byte()`, `u16_le()`, `i16_be()`, `u32_le()`, `i32_be()`, `i64_le()`, `f32_le()`, `f64_be()`... (each `!`: fails past the end), `take(n)`, `left()`, `at_end()`, `pos` |
+
+### `term` (the terminal)
+
+| Name | Result |
+|---|---|
+| `red(s)` `green` `yellow` `blue` `magenta` `cyan` `gray` `bold` `dim` `italic` `underline` | `s` in that style, only when the output is a terminal and `NO_COLOR` isn't set (a file or pipe gets plain text) |
+| `rgb(s, r, g, b)` / `style(s, code)` | any color / any ANSI code |
+| `size()` | `(columns, rows)`; `(0, 0)` when not a terminal |
+| `read_key()` | one key as it's pressed (no Enter, no echo): the character, or `"up"` `"down"` `"left"` `"right"` `"home"` `"end"` `"delete"` `"page_up"` `"page_down"` `"enter"` `"esc"` `"backspace"` `"tab"` `"ctrl+c"`... |
+| `write(s)` | `s` with no newline, shown at once |
+| `clear()`, `move_to(col, row)`, `hide_cursor()`, `show_cursor()` | screen control |
+| `is_terminal()`, `input_is_terminal()`, `colors()` | what the program is connected to |
+
+### `toml` (config files)
+
+```msr
+cfg = try toml.read("config.toml")                 # a json.Json
+port = cfg.get("server").get("port").int_or(8080)
+s = try toml.decode[Settings](text)                # straight into a struct
+```
+
+TOML 1.0: tables, `[[arrays of tables]]`, dotted keys, inline tables, all four
+kinds of strings, numbers with `_`, `0x` / `0o` / `0b`, `inf` and `nan`.
+Values become `json.Json` (so everything in `json` works on them); dates and
+times are kept as text. Errors say the line. `read_as[T](path)` reads a file
+straight into a struct.
+
 ---
 
 ## 18. Panics (bugs that stop the program, exit code 101)

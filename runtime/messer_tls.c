@@ -22,6 +22,9 @@
 #include "mbedtls/ctr_drbg.h"
 #include "mbedtls/entropy.h"
 #include "mbedtls/error.h"
+#include "mbedtls/gcm.h"
+#include "mbedtls/md.h"
+#include "mbedtls/pkcs5.h"
 #include "mbedtls/net_sockets.h" /* its error codes only (MBEDTLS_NET_C is off) */
 #include "mbedtls/pk.h"
 #include "mbedtls/ssl.h"
@@ -447,4 +450,59 @@ static void tls_close(void *p) {
 
 static msr_tls_api api = {tls_client, tls_server_conf, tls_server, tls_read, tls_write, tls_close, tls_free_conf, tls_handshake};
 
-__attribute__((constructor)) static void messer_tls_register(void) { msr_tls_hook = &api; }
+/* ---- hash and crypto (lib/hash.msr, lib/crypto.msr) ----
+   The same struct as in messer_rt.h. Algorithms: 0 MD5, 1 SHA-1, 2 SHA-224,
+   3 SHA-256, 4 SHA-384, 5 SHA-512, 6 SHA3-256, 7 SHA3-512. */
+typedef struct msr_crypto_api {
+    int (*digest)(int alg, const unsigned char *d, size_t n, unsigned char *out);
+    int (*hmac)(int alg, const unsigned char *k, size_t kn, const unsigned char *d, size_t n, unsigned char *out);
+    int (*pbkdf2)(int alg, const unsigned char *pw, size_t pn, const unsigned char *salt, size_t sn, unsigned iterations,
+                  unsigned char *out, size_t outn);
+    int (*seal)(const unsigned char *key, const unsigned char *iv, const unsigned char *pt, size_t n, unsigned char *ct_tag);
+    int (*open)(const unsigned char *key, const unsigned char *iv, const unsigned char *ct_tag, size_t n, unsigned char *pt);
+} msr_crypto_api;
+extern msr_crypto_api *msr_crypto_hook;
+
+static const mbedtls_md_info_t *md_of(int alg) {
+    static const mbedtls_md_type_t types[] = {MBEDTLS_MD_MD5,    MBEDTLS_MD_SHA1,   MBEDTLS_MD_SHA224,   MBEDTLS_MD_SHA256,
+                                              MBEDTLS_MD_SHA384, MBEDTLS_MD_SHA512, MBEDTLS_MD_SHA3_256, MBEDTLS_MD_SHA3_512};
+    return alg >= 0 && alg < 8 ? mbedtls_md_info_from_type(types[alg]) : NULL;
+}
+/* the digest's size, or -1 */
+static int c_digest(int alg, const unsigned char *d, size_t n, unsigned char *out) {
+    const mbedtls_md_info_t *mi = md_of(alg);
+    return mi && mbedtls_md(mi, d, n, out) == 0 ? (int)mbedtls_md_get_size(mi) : -1;
+}
+static int c_hmac(int alg, const unsigned char *k, size_t kn, const unsigned char *d, size_t n, unsigned char *out) {
+    const mbedtls_md_info_t *mi = md_of(alg);
+    return mi && mbedtls_md_hmac(mi, k, kn, d, n, out) == 0 ? (int)mbedtls_md_get_size(mi) : -1;
+}
+static int c_pbkdf2(int alg, const unsigned char *pw, size_t pn, const unsigned char *salt, size_t sn, unsigned iterations,
+                    unsigned char *out, size_t outn) {
+    const mbedtls_md_info_t *mi = md_of(alg);
+    return mi && mbedtls_pkcs5_pbkdf2_hmac_ext(mbedtls_md_get_type(mi), pw, pn, salt, sn, iterations, (uint32_t)outn, out) == 0 ? 0 : -1;
+}
+/* AES-256-GCM: n bytes of pt -> n bytes of ciphertext and a 16-byte tag */
+static int c_seal(const unsigned char *key, const unsigned char *iv, const unsigned char *pt, size_t n, unsigned char *ct_tag) {
+    mbedtls_gcm_context g;
+    mbedtls_gcm_init(&g);
+    int rc = mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, key, 256);
+    if (rc == 0) rc = mbedtls_gcm_crypt_and_tag(&g, MBEDTLS_GCM_ENCRYPT, n, iv, 12, NULL, 0, pt, ct_tag, 16, ct_tag + n);
+    mbedtls_gcm_free(&g);
+    return rc == 0 ? 0 : -1;
+}
+/* -1: the key is wrong or the data was changed (the tag doesn't match) */
+static int c_open(const unsigned char *key, const unsigned char *iv, const unsigned char *ct_tag, size_t n, unsigned char *pt) {
+    mbedtls_gcm_context g;
+    mbedtls_gcm_init(&g);
+    int rc = mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, key, 256);
+    if (rc == 0) rc = mbedtls_gcm_auth_decrypt(&g, n, iv, 12, NULL, 0, ct_tag + n, 16, ct_tag, pt);
+    mbedtls_gcm_free(&g);
+    return rc == 0 ? 0 : -1;
+}
+static msr_crypto_api capi = {c_digest, c_hmac, c_pbkdf2, c_seal, c_open};
+
+__attribute__((constructor)) static void messer_tls_register(void) {
+    msr_tls_hook = &api;
+    msr_crypto_hook = &capi;
+}

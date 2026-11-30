@@ -5,6 +5,21 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- New libraries:
+  - `hash`: SHA-2 (224 to 512), SHA-3, HMAC, MD5 and SHA-1 (for checksums),
+    CRC-32, hex.
+  - `crypto`: `hash_password` / `check_password` (PBKDF2-HMAC-SHA-256,
+    600,000 rounds), `encrypt` / `decrypt` (AES-256-GCM, any change
+    detected), keys, constant-time `equal`. Both use the mbedTLS already in
+    Messer, linked only into programs that use them.
+  - `uuid`: random UUIDs (`v4`) from the secure generator.
+  - `bytes`: numbers to and from bytes (8 to 64 bits, both byte orders,
+    floats) and a `Reader` for binary formats.
+  - `term`: colors and styles that turn themselves off when the output isn't
+    a terminal (or `NO_COLOR` is set), the terminal's size, `read_key()` for
+    single keys (arrows, Enter, Ctrl+letter), cursor control.
+  - `toml`: TOML 1.0 into `json.Json`, or straight into a struct with
+    `toml.decode[T]`.
 - `messer fmt`: one layout for Messer code (4-space blocks, spaces around
   operators and after commas and colons, `f(x=1)`, comments lined up as
   they were, no trailing spaces, at most two blank lines). It changes only

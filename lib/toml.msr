@@ -1,0 +1,472 @@
+# toml: read TOML, the config format of messer.toml, Cargo.toml, pyproject.toml.
+#   import toml
+#   cfg = try toml.read("config.toml")          # a json.Json
+#   port = cfg.get("server").get("port").int_or(8080)
+#   settings = try toml.decode[Settings](text)  # straight into a struct (json.decode's rules)
+#
+# Values become json.Json: tables are objects, arrays arrays, strings, numbers
+# and booleans themselves; dates and times are kept as text ("1979-05-27").
+import fs
+import json
+
+extern "msr_txt_byte_at" fn _byte(s: txt, i: int) -> int  # -1 past the end
+extern "msr_txt_byte_len" fn _blen(s: txt) -> int
+extern "msr_txt_bytes" fn _slice(s: txt, a: int, b: int) -> txt
+extern "msr_parse_int" fn _parse_int(s: txt) -> int
+extern "msr_parse_float" fn _parse_float(s: txt) -> float
+extern "msr_native_ok" fn _ok() -> bool
+extern "msr_native_error" fn _error() -> txt
+
+struct _P:
+    s: txt
+    pos: int = 0
+    n: int = 0
+
+fn parse(s: txt) -> json.Json!:
+    """The TOML document s as a json.Json object."""
+    var p = _P(s, 0, _blen(s))
+    var root = json.object()
+    var table: list[txt] = []
+    var defined: list[txt] = []
+    while true:
+        _blank(p)
+        if p.pos >= p.n:
+            break
+        if _byte(p.s, p.pos) == 91:  # [ or [[
+            arr = _byte(p.s, p.pos + 1) == 91
+            p.pos += 2 if arr else 1
+            segs = try _key(p)
+            _ws(p)
+            if arr:
+                if _byte(p.s, p.pos) != 93 or _byte(p.s, p.pos + 1) != 93:
+                    raise _err(p, "expected ']]' after the table's name")
+                p.pos += 2
+            else:
+                if _byte(p.s, p.pos) != 93:
+                    raise _err(p, "expected ']' after the table's name")
+                p.pos += 1
+            try _end_line(p)
+            name = _join(segs)
+            if not arr:
+                if name in defined:
+                    raise _err(p, "the table [{name}] is defined twice")
+                defined.append(name)
+            try _table(root, segs, 0, arr, p)
+            table = segs
+        else:
+            segs = try _key(p)
+            _ws(p)
+            if _byte(p.s, p.pos) != 61:
+                raise _err(p, "expected '=' after the key")
+            p.pos += 1
+            _ws(p)
+            v = try _value(p, 0)
+            try _end_line(p)
+            try _put(root, table + segs, 0, v, p)
+    return root
+
+fn decode[T](s: txt) -> T!:
+    """The TOML document s as a T (a struct): json.decode's rules."""
+    j = try parse(s)
+    return try json.decode[T](j)
+
+fn read(path: txt) -> json.Json!:
+    """The TOML file at path."""
+    data = try fs.read(path)
+    return try parse(data)
+
+fn read_as[T](path: txt) -> T!:
+    data = try fs.read(path)
+    return try decode[T](data)
+
+# ---- reading ----
+
+fn _join(segs: list[txt]) -> txt:
+    var out = ""
+    for i in 0..len(segs):
+        out += ("." if i > 0 else "") + segs[i]
+    return out
+
+# "toml: msg (line L)"
+fn _err(p: _P, msg: txt) -> txt:
+    var line = 1
+    for i in 0..p.pos:
+        if _byte(p.s, i) == 10:
+            line += 1
+    return "toml: {msg} (line {line})"
+
+# spaces and tabs
+fn _ws(var p: _P):
+    while p.pos < p.n:
+        c = _byte(p.s, p.pos)
+        if c != 32 and c != 9:
+            return
+        p.pos += 1
+
+# spaces, tabs, line ends and comments
+fn _blank(var p: _P):
+    while p.pos < p.n:
+        c = _byte(p.s, p.pos)
+        if c == 35:  # #
+            while p.pos < p.n and _byte(p.s, p.pos) != 10:
+                p.pos += 1
+        elif c == 32 or c == 9 or c == 10 or c == 13:
+            p.pos += 1
+        else:
+            return
+
+# the rest of the line: spaces, maybe a comment, then the line's end
+fn _end_line(var p: _P) -> !:
+    _ws(p)
+    if _byte(p.s, p.pos) == 35:
+        while p.pos < p.n and _byte(p.s, p.pos) != 10:
+            p.pos += 1
+    if p.pos >= p.n:
+        return
+    c = _byte(p.s, p.pos)
+    if c == 13 and _byte(p.s, p.pos + 1) == 10:
+        p.pos += 2
+        return
+    if c == 10:
+        p.pos += 1
+        return
+    raise _err(p, "expected the end of the line")
+
+fn _bare(c: int) -> bool:
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or (c >= 48 and c <= 57) or c == 95 or c == 45
+
+# a key: a.b."c d".'e'
+fn _key(var p: _P) -> list[txt]!:
+    var segs: list[txt] = []
+    while true:
+        _ws(p)
+        c = _byte(p.s, p.pos)
+        if c == 34:
+            segs.append(try _basic(p))
+        elif c == 39:
+            segs.append(try _literal(p))
+        else:
+            start = p.pos
+            while p.pos < p.n and _bare(_byte(p.s, p.pos)):
+                p.pos += 1
+            if p.pos == start:
+                raise _err(p, "expected a key")
+            segs.append(_slice(p.s, start, p.pos))
+        _ws(p)
+        if _byte(p.s, p.pos) != 46:  # .
+            return segs
+        p.pos += 1
+
+fn _value(var p: _P, depth: int) -> json.Json!:
+    if depth > 200:
+        raise _err(p, "nested too deeply")
+    c = _byte(p.s, p.pos)
+    if c == 34:
+        if _byte(p.s, p.pos + 1) == 34 and _byte(p.s, p.pos + 2) == 34:
+            return json.of_txt(try _multi_basic(p))
+        return json.of_txt(try _basic(p))
+    if c == 39:
+        if _byte(p.s, p.pos + 1) == 39 and _byte(p.s, p.pos + 2) == 39:
+            return json.of_txt(try _multi_literal(p))
+        return json.of_txt(try _literal(p))
+    if c == 91:
+        return try _array(p, depth)
+    if c == 123:
+        return try _inline(p, depth)
+    if c < 0:
+        raise _err(p, "expected a value")
+    return try _scalar(p)
+
+fn _hexval(c: int) -> int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return -1
+
+# after a backslash in a "..." string: what it stands for
+fn _escape(var p: _P) -> txt!:
+    e = _byte(p.s, p.pos + 1)
+    p.pos += 2
+    if e == 110:
+        return "\n"
+    if e == 116:
+        return "\t"
+    if e == 114:
+        return "\r"
+    if e == 34:
+        return "\""
+    if e == 92:
+        return "\\"
+    if e == 98:
+        return chr(8)
+    if e == 102:
+        return chr(12)
+    if e == 101:
+        return chr(27)
+    if e == 117 or e == 85:  # \uXXXX, \UXXXXXXXX
+        digits = 4 if e == 117 else 8
+        var cp = 0
+        for k in 0..digits:
+            d = _hexval(_byte(p.s, p.pos))
+            if d < 0:
+                raise _err(p, "expected {digits} hex digits after \\{chr(e)}")
+            cp = cp * 16 + d
+            p.pos += 1
+        if cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
+            raise _err(p, "\\{chr(e)} isn't a character")
+        return chr(cp)
+    raise _err(p, "unknown escape '\\{chr(e) if e >= 32 else "?"}'")
+
+fn _basic(var p: _P) -> txt!:
+    p.pos += 1
+    var out = ""
+    var start = p.pos
+    while true:
+        c = _byte(p.s, p.pos)
+        if c < 0 or c == 10:
+            raise _err(p, "unterminated string")
+        if c == 34:
+            out += _slice(p.s, start, p.pos)
+            p.pos += 1
+            return out
+        if c == 92:
+            out += _slice(p.s, start, p.pos)
+            out += try _escape(p)
+            start = p.pos
+        else:
+            p.pos += 1
+
+fn _literal(var p: _P) -> txt!:
+    p.pos += 1
+    start = p.pos
+    while true:
+        c = _byte(p.s, p.pos)
+        if c < 0 or c == 10:
+            raise _err(p, "unterminated string")
+        if c == 39:
+            p.pos += 1
+            return _slice(p.s, start, p.pos - 1)
+        p.pos += 1
+
+# a line end right after the opening quotes isn't part of the string
+fn _skip_first_newline(var p: _P):
+    if _byte(p.s, p.pos) == 10:
+        p.pos += 1
+    elif _byte(p.s, p.pos) == 13 and _byte(p.s, p.pos + 1) == 10:
+        p.pos += 2
+
+fn _multi_basic(var p: _P) -> txt!:
+    p.pos += 3
+    _skip_first_newline(p)
+    var out = ""
+    var start = p.pos
+    while true:
+        c = _byte(p.s, p.pos)
+        if c < 0:
+            raise _err(p, "unterminated string (missing \"\"\")")
+        if c == 34 and _byte(p.s, p.pos + 1) == 34 and _byte(p.s, p.pos + 2) == 34:
+            var end = p.pos
+            while _byte(p.s, end + 3) == 34 and end + 3 - p.pos < 2:  # """"" : quotes just before the end
+                end += 1
+            out += _slice(p.s, start, end)
+            p.pos = end + 3
+            return out
+        if c == 92:
+            out += _slice(p.s, start, p.pos)
+            n = _byte(p.s, p.pos + 1)
+            if n == 10 or n == 13 or n == 32 or n == 9:  # a backslash at a line's end: the line break and the spaces after it go
+                var k = p.pos + 1
+                while _byte(p.s, k) == 32 or _byte(p.s, k) == 9:
+                    k += 1
+                if _byte(p.s, k) == 10 or _byte(p.s, k) == 13:
+                    while _byte(p.s, k) == 32 or _byte(p.s, k) == 9 or _byte(p.s, k) == 10 or _byte(p.s, k) == 13:
+                        k += 1
+                    p.pos = k
+                    start = p.pos
+                    continue
+            out += try _escape(p)
+            start = p.pos
+        else:
+            p.pos += 1
+
+fn _multi_literal(var p: _P) -> txt!:
+    p.pos += 3
+    _skip_first_newline(p)
+    start = p.pos
+    while true:
+        c = _byte(p.s, p.pos)
+        if c < 0:
+            raise _err(p, "unterminated string (missing ''')")
+        if c == 39 and _byte(p.s, p.pos + 1) == 39 and _byte(p.s, p.pos + 2) == 39:
+            var end = p.pos
+            while _byte(p.s, end + 3) == 39 and end + 3 - p.pos < 2:
+                end += 1
+            p.pos = end + 3
+            return _slice(p.s, start, end)
+        p.pos += 1
+
+fn _array(var p: _P, depth: int) -> json.Json!:
+    p.pos += 1
+    var v = json.array([])
+    while true:
+        _blank(p)
+        if _byte(p.s, p.pos) == 93:
+            p.pos += 1
+            return v
+        v.items.append(try _value(p, depth + 1))
+        _blank(p)
+        c = _byte(p.s, p.pos)
+        if c == 44:
+            p.pos += 1
+        elif c == 93:
+            p.pos += 1
+            return v
+        else:
+            raise _err(p, "expected ',' or ']' in the array")
+
+fn _inline(var p: _P, depth: int) -> json.Json!:
+    p.pos += 1
+    var v = json.object()
+    _ws(p)
+    if _byte(p.s, p.pos) == 125:
+        p.pos += 1
+        return v
+    while true:
+        segs = try _key(p)
+        _ws(p)
+        if _byte(p.s, p.pos) != 61:
+            raise _err(p, "expected '=' after the key")
+        p.pos += 1
+        _ws(p)
+        x = try _value(p, depth + 1)
+        try _put(v, segs, 0, x, p)
+        _ws(p)
+        c = _byte(p.s, p.pos)
+        if c == 44:
+            p.pos += 1
+            _ws(p)
+        elif c == 125:
+            p.pos += 1
+            return v
+        else:
+            raise _err(p, "expected ',' or '}' in the inline table")
+
+fn _delim(c: int) -> bool:
+    return c < 0 or c == 32 or c == 9 or c == 10 or c == 13 or c == 44 or c == 93 or c == 125 or c == 35
+
+fn _digit(c: int) -> bool:
+    return c >= 48 and c <= 57
+
+# a number, a boolean, or a date / time (kept as text)
+fn _scalar(var p: _P) -> json.Json!:
+    start = p.pos
+    while not _delim(_byte(p.s, p.pos)):
+        p.pos += 1
+    var tok = _slice(p.s, start, p.pos)
+    if tok == "true":
+        return json.of_bool(true)
+    if tok == "false":
+        return json.of_bool(false)
+    n = _blen(tok)
+    date = n >= 10 and _byte(tok, 4) == 45 and _byte(tok, 7) == 45
+    time = n >= 8 and _byte(tok, 2) == 58 and _byte(tok, 5) == 58
+    if date or time:
+        if date and n == 10 and _byte(p.s, p.pos) == 32 and _digit(_byte(p.s, p.pos + 1)) and _byte(p.s, p.pos + 3) == 58:
+            p.pos += 1  # 1979-05-27 07:32:00: a date and a time
+            while not _delim(_byte(p.s, p.pos)):
+                p.pos += 1
+            tok = _slice(p.s, start, p.pos)
+        return json.of_txt(tok)
+    if tok == "inf" or tok == "+inf":
+        return json.of_num(1e308 * 10.0)
+    if tok == "-inf":
+        return json.of_num(-1e308 * 10.0)
+    if tok == "nan" or tok == "+nan" or tok == "-nan":
+        return json.of_num(1e308 * 10.0 - 1e308 * 10.0)
+    first = _byte(tok, 0)
+    if not (_digit(first) or first == 43 or first == 45 or first == 46):
+        raise _err(p, "'{tok}' isn't a value (strings go in quotes)")
+    # underscores only between digits
+    var clean = ""
+    for i in 0..n:
+        c = _byte(tok, i)
+        if c == 95:
+            if i == 0 or i == n - 1 or _hexval(_byte(tok, i - 1)) < 0 or _hexval(_byte(tok, i + 1)) < 0:
+                raise _err(p, "'{tok}' isn't a number (an _ goes between digits)")
+        else:
+            clean += _slice(tok, i, i + 1)
+    if _byte(clean, 0) == 48 and (_byte(clean, 1) == 120 or _byte(clean, 1) == 111 or _byte(clean, 1) == 98):  # 0x 0o 0b
+        base = 16 if _byte(clean, 1) == 120 else (8 if _byte(clean, 1) == 111 else 2)
+        var v = 0
+        m = _blen(clean)
+        if m < 3:
+            raise _err(p, "'{tok}' isn't a number")
+        for i in 2..m:
+            d = _hexval(_byte(clean, i))
+            if d < 0 or d >= base:
+                raise _err(p, "'{tok}' isn't a number")
+            v = v * base + d
+        return json.of_int(v)
+    var is_float = false
+    for i in 0..n:
+        c = _byte(tok, i)
+        if c == 46 or c == 101 or c == 69:
+            is_float = true
+    if is_float:
+        f = _parse_float(clean)
+        if not _ok():
+            raise _err(p, "'{tok}' isn't a number")
+        return json.of_num(f)
+    v = _parse_int(clean)
+    if not _ok():
+        raise _err(p, "'{tok}' isn't a value (strings go in quotes)")
+    return json.of_int(v)
+
+# ---- building the tree ----
+
+fn _is_table_array(j: json.Json) -> bool:
+    return j.kind == json.ARR and len(j.items) > 0 and j.items[len(j.items) - 1].kind == json.OBJ
+
+# value under segs (the current table, then the key's parts)
+fn _put(var t: json.Json, segs: list[txt], i: int, v: json.Json, p: _P) -> !:
+    k = segs[i]
+    if i == len(segs) - 1:
+        if t.has(k):
+            raise _err(p, "'{_join(segs)}' is given twice")
+        t.set(k, v)
+        return
+    var child = t.fields.get(k) ?? json.object()
+    if _is_table_array(child):
+        var last = child.items[len(child.items) - 1]
+        try _put(last, segs, i + 1, v, p)
+        child.items[len(child.items) - 1] = last
+    elif child.kind == json.OBJ:
+        try _put(child, segs, i + 1, v, p)
+    else:
+        raise _err(p, "'{k}' is a value, not a table")
+    t.set(k, child)
+
+# [a.b] or [[a.b]]: make the table (or add one to the array of tables)
+fn _table(var t: json.Json, segs: list[txt], i: int, arr: bool, p: _P) -> !:
+    k = segs[i]
+    last = i == len(segs) - 1
+    var child = t.fields.get(k) ?? (json.array([]) if last and arr else json.object())
+    if last:
+        if arr:
+            if child.kind != json.ARR or (len(child.items) > 0 and child.items[0].kind != json.OBJ):
+                raise _err(p, "'{k}' is already something other than an array of tables")
+            child.items.append(json.object())
+        elif child.kind != json.OBJ:
+            raise _err(p, "'{k}' is already a value, not a table")
+    elif _is_table_array(child):
+        var lastt = child.items[len(child.items) - 1]
+        try _table(lastt, segs, i + 1, arr, p)
+        child.items[len(child.items) - 1] = lastt
+    elif child.kind == json.OBJ:
+        try _table(child, segs, i + 1, arr, p)
+    else:
+        raise _err(p, "'{k}' is a value, not a table")
+    t.set(k, child)

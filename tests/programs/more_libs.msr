@@ -1,0 +1,100 @@
+# bytes, term (without a terminal) and toml.
+import bytes
+import term
+import toml
+import json
+import text
+
+struct Server:
+    host: txt
+    port: int
+
+struct Config:
+    title: txt
+    server: Server
+    tags: list[txt]
+
+fn toml_err(s: txt) -> txt:
+    j = toml.parse(s) except e:
+        return "error: {e}"
+    return "parsed {json.dump(j)}"
+
+fn main() -> !:
+    # bytes
+    data = bytes.byte(255) + bytes.u16_le(0x1234) + bytes.u16_be(0x1234) + bytes.u32_le(4000000000) + bytes.u64_be(-2) + bytes.f32_le(1.5) + bytes.f64_be(-0.25)
+    print(text.byte_len(data))
+    var r = bytes.Reader(data)
+    print(try r.byte(), try r.u16_le(), try r.u16_be(), try r.u32_le(), try r.i64_be(), try r.f32_le(), try r.f64_be(), r.at_end())
+    var s = bytes.Reader(bytes.u16_le(0xFFFF) + bytes.byte(0x80))
+    print(try s.i16_le(), try s.signed_byte(), s.left())
+    print(s.byte() except e: -1)
+    var t = bytes.Reader("abcdef")
+    print(try t.take(2), try t.take(4), t.take(1) except e: "error: {e}")
+
+    # term, with output that isn't a terminal: no colors, size (0, 0)
+    print(term.is_terminal(), term.colors(), term.red("plain"), term.bold(term.green("too")), term.size())
+
+    # toml
+    doc = r"""
+# a comment
+title = "TOML \u00e9xample"   # comment after a value
+version = 1_000
+pi = 3.14
+big = 0xff
+on = true
+when = 1979-05-27
+at = 1979-05-27 07:32:00Z
+list = [1, 2,
+  3, ]   # spread over lines
+mixed = [ "a", 'b', '''c''' ]
+point = { x = 1, y = -2 }
+site."sub domain".name = "x"
+
+[server]
+host = 'localhost'
+port = 8080
+
+[server.limits]
+max = 10
+
+[[item]]
+name = "first"
+
+[[item]]
+name = "second"
+tags = ["x"]
+
+[[item.parts]]
+id = 7
+"""
+    j = try toml.parse(doc)
+    print(json.dump(j))
+    cfg = try toml.decode[Config]("title = \"t\"\ntags = [\"a\", \"b\"]\n[server]\nhost = \"h\"\nport = 80\n")
+    print(cfg.title, cfg.server.host, cfg.server.port, cfg.tags)
+    ml = try toml.parse("a = \"\"\"\nline one \\\n    still one\nline two\"\"\"\nb = '''\nraw \\n kept'''\n")
+    print(ml.get("a").txt_or("?"))
+    print(ml.get("b").txt_or("?"))
+    print(toml_err("a = 1\na = 2"))
+    print(toml_err("[t]\n[t]"))
+    print(toml_err("x = hello"))
+    print(toml_err("x = \"open"))
+    print(toml_err("x = 1 2"))
+    print(toml_err("a = 1\n[a]"))
+
+# expect: 29
+# expect: 255 4660 4660 4000000000 -2 1.5 -0.25 true
+# expect: -1 -128 0
+# expect: -1
+# expect: ab cdef error: can't take 1 bytes at 6: the data has 6
+# expect: false false plain too (0, 0)
+# expect: {"title":"TOML éxample","version":1000,"pi":3.14,"big":255,"on":true,"when":"1979-05-27","at":"1979-05-27 07:32:00Z","list":[1,2,3],"mixed":["a","b","c"],"point":{"x":1,"y":-2},"site":{"sub domain":{"name":"x"}},"server":{"host":"localhost","port":8080,"limits":{"max":10}},"item":[{"name":"first"},{"name":"second","tags":["x"],"parts":[{"id":7}]}]}
+# expect: t h 80 ["a", "b"]
+# expect: line one still one
+# expect: line two
+# expect: raw \n kept
+# expect: error: toml: 'a' is given twice (line 2)
+# expect: error: toml: the table [t] is defined twice (line 2)
+# expect: error: toml: 'hello' isn't a value (strings go in quotes) (line 1)
+# expect: error: toml: unterminated string (line 1)
+# expect: error: toml: expected the end of the line (line 1)
+# expect: error: toml: 'a' is already a value, not a table (line 2)

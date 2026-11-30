@@ -98,7 +98,12 @@ New to Messer? Start with **[Getting started](docs/GETTING_STARTED.md)**.
 - **Batteries included.** `json` (straight into your structs), `csv`, `regex`
   (linear time, no catastrophic patterns), `fs`, `os`, `path`, `args`, `datetime`,
   `random`, `math`, `collections`, `heap`, `log`, `text`, `scan`, `net` (TCP, UDP,
-  TLS), `http` (client and server, HTTPS), `websocket`, `url` and `base64`.
+  TLS), `http` (client and server, HTTPS), `websocket`, `url`, `base64`, `hash`
+  (SHA-2/3, HMAC), `crypto` (password hashing, AES-GCM encryption), `uuid`,
+  `bytes`, `term` (colors, keys) and `toml`.
+- **Projects and packages.** `messer new`, `messer add <git url>` (pinned in
+  `messer.lock`), `messer test` (test functions, each in its own process),
+  `messer fmt`, and stack traces on every panic.
 - **A real editor experience.** The VS Code extension shows types on hover, errors as
   you type, completion, go to definition, an outline and colors by meaning, all
   from the compiler itself.
@@ -269,12 +274,12 @@ standard library. The details are in [How the compiler works](docs/COMPILER.md).
 
 Messer is young: this is version 0.1.1. The whole language described in the
 [cheat sheet](docs/CHEATSHEET.md) works on both backends. Every push runs the
-test suite (216 programs) on Windows, Linux and macOS, with both backends on
+test suite (218 programs) on Windows, Linux and macOS, with both backends on
 Windows, x86-64 Linux and Intel Macs, plus a compiler fuzzer and a check of the
 runtime's regex, JSON and CSV against Python's. What's not there yet:
 
 - the native backend on ARM processors (Apple silicon, ARM Linux), which use the C backend;
-- a package manager: `import name` loads `name.msr` from your program's folder;
+- a central package registry (packages are git repositories for now);
 - the compiler written in Messer itself (planned).
 
 Found a bug or something confusing? [Open an issue](https://github.com/BroJustLeaveMeAlone/messer/issues).

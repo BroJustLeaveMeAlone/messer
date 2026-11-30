@@ -2097,6 +2097,312 @@ MSR_FN msr_txt msr_random_token(int64_t n) {
     msr_free(h);
     return t;
 }
+/* bytes as lowercase hex digits (lib/hash.msr) */
+MSR_FN msr_txt msr_txt_hex(msr_txt s) {
+    if (s.len <= 0) return MSR_LIT("", 0);
+    char *h = msr_alloc((size_t)s.len * 2);
+    for (int64_t i = 0; i < s.len; i++) {
+        unsigned char b = (unsigned char)s.ptr[i];
+        h[2 * i] = "0123456789abcdef"[b >> 4];
+        h[2 * i + 1] = "0123456789abcdef"[b & 15];
+    }
+    msr_txt t = msr_txt_from(h, 2 * (int64_t)s.len);
+    msr_free(h);
+    return t;
+}
+/* CRC-32 (the zip / PNG / Ethernet one) */
+MSR_FN int64_t msr_txt_crc32(msr_txt s) {
+    uint32_t c = 0xFFFFFFFFu;
+    for (int32_t i = 0; i < s.len; i++) {
+        c ^= (unsigned char)s.ptr[i];
+        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return (int64_t)(c ^ 0xFFFFFFFFu);
+}
+/* equal bytes, in a time that doesn't depend on where they differ (secrets) */
+MSR_FN bool msr_txt_same(msr_txt a, msr_txt b) {
+    if (a.len != b.len) return false;
+    unsigned char d = 0;
+    for (int32_t i = 0; i < a.len; i++) d |= (unsigned char)(a.ptr[i] ^ b.ptr[i]);
+    return d == 0;
+}
+
+/* ---- bytes (lib/bytes.msr): numbers as bytes, and back ---- */
+MSR_FN msr_txt msr_bytes_put_int(int64_t v, int64_t size, bool big) {
+    unsigned char b[8];
+    if (size < 1 || size > 8) size = 8;
+    for (int64_t i = 0; i < size; i++) b[big ? size - 1 - i : i] = (unsigned char)((uint64_t)v >> (8 * i));
+    return msr_txt_from((const char *)b, size);
+}
+MSR_FN int64_t msr_bytes_get_int(msr_txt d, int64_t pos, int64_t size, bool big, bool is_signed) {
+    msr_native_failed = false;
+    if (size < 1 || size > 8 || pos < 0 || pos + size > d.len) {
+        msr_native_fail("can't read %" PRId64 " bytes at %" PRId64 ": the data has %d", size, pos, (int)d.len);
+        return 0;
+    }
+    const unsigned char *b = (const unsigned char *)d.ptr + pos;
+    uint64_t v = 0;
+    for (int64_t i = 0; i < size; i++) v |= (uint64_t)b[big ? size - 1 - i : i] << (8 * i);
+    if (is_signed && size < 8 && ((v >> (8 * size - 1)) & 1)) v |= ~0ull << (8 * size);
+    return (int64_t)v;
+}
+MSR_FN msr_txt msr_bytes_put_float(double x, int64_t size, bool big) {
+    uint64_t bits;
+    if (size == 4) {
+        float f = (float)x;
+        uint32_t u;
+        memcpy(&u, &f, 4);
+        bits = u;
+    } else {
+        memcpy(&bits, &x, 8);
+        size = 8;
+    }
+    return msr_bytes_put_int((int64_t)bits, size, big);
+}
+MSR_FN double msr_bytes_get_float(msr_txt d, int64_t pos, int64_t size, bool big) {
+    if (size != 4) size = 8;
+    uint64_t bits = (uint64_t)msr_bytes_get_int(d, pos, size, big, false);
+    if (size == 4) {
+        uint32_t u = (uint32_t)bits;
+        float f;
+        memcpy(&f, &u, 4);
+        return f;
+    }
+    double x;
+    memcpy(&x, &bits, 8);
+    return x;
+}
+
+/* ---- term (lib/term.msr): the terminal ---- */
+#ifdef _WIN32
+typedef struct {
+    short x, y;
+} msr_coord;
+typedef struct {
+    msr_coord size, cursor;
+    unsigned short attrs;
+    short left, top, right, bottom;
+    msr_coord max;
+} msr_csbi;
+__declspec(dllimport) void *__stdcall GetStdHandle(unsigned long);
+__declspec(dllimport) int __stdcall GetConsoleMode(void *, unsigned long *);
+__declspec(dllimport) int __stdcall SetConsoleMode(void *, unsigned long);
+__declspec(dllimport) int __stdcall GetConsoleScreenBufferInfo(void *, msr_csbi *);
+int __cdecl _isatty(int);
+unsigned short __cdecl _getwch(void);
+#else
+#include <sys/ioctl.h>
+#include <termios.h>
+#endif
+/* Is fd (0 stdin, 1 stdout, 2 stderr) a terminal? On Windows an output
+   terminal is also switched to understanding ANSI escapes (colors). */
+MSR_FN bool msr_term_is_tty(int64_t fd) {
+    if (fd < 0 || fd > 2) return false;
+#ifdef _WIN32
+    if (!_isatty((int)fd)) return false;
+    if (fd > 0) {
+        void *h = GetStdHandle(fd == 1 ? (unsigned long)-11 : (unsigned long)-12);
+        unsigned long mode;
+        if (GetConsoleMode(h, &mode)) SetConsoleMode(h, mode | 0x0004 /* ENABLE_VIRTUAL_TERMINAL_PROCESSING */);
+    }
+    return true;
+#else
+    return isatty((int)fd) != 0;
+#endif
+}
+/* s on stdout with no newline, at once (after what print wrote) */
+MSR_FN void msr_term_write(msr_txt s) {
+    if (s.len) fwrite(s.ptr, 1, (size_t)s.len, stdout);
+    fflush(stdout);
+}
+/* the terminal's columns (or rows); 0 when stdout isn't one */
+MSR_FN int64_t msr_term_size(bool rows) {
+#ifdef _WIN32
+    msr_csbi i;
+    if (!GetConsoleScreenBufferInfo(GetStdHandle((unsigned long)-11), &i)) return 0;
+    return rows ? i.bottom - i.top + 1 : i.right - i.left + 1;
+#else
+    struct winsize w;
+    if (ioctl(1, TIOCGWINSZ, &w) != 0) return 0;
+    return rows ? w.ws_row : w.ws_col;
+#endif
+}
+/* One key pressed, without waiting for Enter or showing it: the character
+   typed, or up down left right home end delete page_up page_down enter esc
+   backspace tab, or ctrl+a ... ctrl+z; "" at the end of input. */
+static msr_txt msr_key_name(const char *n) { return msr_txt_from(n, (int64_t)strlen(n)); }
+static msr_txt msr_key_ctrl(int c) {
+    if (c == 9) return msr_key_name("tab");
+    if (c == 13 || c == 10) return msr_key_name("enter");
+    if (c == 8 || c == 127) return msr_key_name("backspace");
+    if (c == 27) return msr_key_name("esc");
+    if (c >= 1 && c <= 26) {
+        char n[8] = "ctrl+a";
+        n[5] = (char)('a' + c - 1);
+        return msr_key_name(n);
+    }
+    return MSR_LIT("", 0);
+}
+MSR_FN msr_txt msr_term_read_key(void) {
+    fflush(stdout);
+#ifdef _WIN32
+    unsigned short c = _getwch();
+    if (c == 0 || c == 0xE0) {
+        unsigned short k = _getwch();
+        const char *n = k == 72 ? "up" : k == 80 ? "down" : k == 75 ? "left" : k == 77 ? "right" : k == 71 ? "home" : k == 79 ? "end"
+                      : k == 83 ? "delete" : k == 73 ? "page_up" : k == 81 ? "page_down" : "";
+        return msr_key_name(n);
+    }
+    if (c < 32 || c == 127) return msr_key_ctrl(c);
+    char u[4];
+    int n = c < 0x80 ? (u[0] = (char)c, 1) : c < 0x800 ? (u[0] = (char)(0xC0 | c >> 6), u[1] = (char)(0x80 | (c & 63)), 2)
+                                                        : (u[0] = (char)(0xE0 | c >> 12), u[1] = (char)(0x80 | ((c >> 6) & 63)), u[2] = (char)(0x80 | (c & 63)), 3);
+    return msr_txt_from(u, n);
+#else
+    struct termios old, raw;
+    bool tty = tcgetattr(0, &old) == 0;
+    if (tty) {
+        raw = old;
+        raw.c_lflag &= ~(tcflag_t)(ICANON | ECHO | ISIG);
+        raw.c_iflag &= ~(tcflag_t)(IXON | ICRNL);
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+        tcsetattr(0, TCSANOW, &raw);
+    }
+    unsigned char b[8];
+    msr_txt r = MSR_LIT("", 0);
+    ssize_t got = read(0, b, 1);
+    if (got == 1 && b[0] == 27 && tty) { /* an escape sequence, or Esc alone */
+        raw.c_cc[VMIN] = 0;
+        raw.c_cc[VTIME] = 1; /* 0.1 s */
+        tcsetattr(0, TCSANOW, &raw);
+        ssize_t m = read(0, b + 1, 4);
+        if (m <= 0) r = msr_key_name("esc");
+        else if (b[1] == '[' || b[1] == 'O') {
+            char k = m >= 2 ? (char)b[2] : 0;
+            const char *n = k == 'A' ? "up" : k == 'B' ? "down" : k == 'C' ? "right" : k == 'D' ? "left" : k == 'H' ? "home" : k == 'F' ? "end"
+                          : k == '3' ? "delete" : k == '5' ? "page_up" : k == '6' ? "page_down" : k == '1' ? "home" : k == '4' ? "end" : "";
+            r = msr_key_name(n);
+        }
+    } else if (got == 1 && (b[0] < 32 || b[0] == 127)) {
+        r = msr_key_ctrl(b[0]);
+    } else if (got == 1) { /* a character: its other bytes too */
+        int more = b[0] >= 0xF0 ? 3 : b[0] >= 0xE0 ? 2 : b[0] >= 0xC0 ? 1 : 0;
+        int n = 1;
+        while (more-- > 0 && read(0, b + n, 1) == 1) n++;
+        r = msr_txt_from((const char *)b, n);
+    }
+    if (tty) tcsetattr(0, TCSANOW, &old);
+    return r;
+#endif
+}
+
+/* ---- hash and crypto (lib/hash.msr, lib/crypto.msr) ----
+   mbedTLS, reached through the TLS library (runtime/messer_tls.c), which is
+   linked into programs that use these and fills msr_crypto_hook in. */
+#if defined(MSR_NET) || defined(MSR_CRYPTO)
+typedef struct msr_crypto_api {
+    int (*digest)(int alg, const unsigned char *d, size_t n, unsigned char *out);
+    int (*hmac)(int alg, const unsigned char *k, size_t kn, const unsigned char *d, size_t n, unsigned char *out);
+    int (*pbkdf2)(int alg, const unsigned char *pw, size_t pn, const unsigned char *salt, size_t sn, unsigned iterations,
+                  unsigned char *out, size_t outn);
+    int (*seal)(const unsigned char *key, const unsigned char *iv, const unsigned char *pt, size_t n, unsigned char *ct_tag);
+    int (*open)(const unsigned char *key, const unsigned char *iv, const unsigned char *ct_tag, size_t n, unsigned char *pt);
+} msr_crypto_api;
+msr_crypto_api *msr_crypto_hook;
+#if !defined(MSR_NET)
+struct msr_tls_api *msr_tls_hook; /* the TLS library fills it in too (unused without the network) */
+#endif
+static bool msr_crypto_ready(void) {
+    if (msr_crypto_hook) return true;
+    msr_native_fail("hashing and encryption aren't available: this program was linked without Messer's crypto library");
+    return false;
+}
+static const char *const msr_crypto_names[] = {"MD5", "SHA-1", "SHA-224", "SHA-256", "SHA-384", "SHA-512", "SHA3-256", "SHA3-512"};
+/* the digest of data (raw bytes); alg: 0 MD5 ... 7 SHA3-512 (msr_crypto_api) */
+MSR_FN msr_txt msr_crypto_digest(int64_t alg, msr_txt d) {
+    msr_native_failed = false;
+    unsigned char out[64];
+    if (!msr_crypto_ready()) return MSR_LIT("", 0);
+    int n = msr_crypto_hook->digest((int)alg, (const unsigned char *)d.ptr, (size_t)d.len, out);
+    if (n < 0) {
+        msr_native_fail("%s isn't available in this build", alg >= 0 && alg < 8 ? msr_crypto_names[alg] : "that hash");
+        return MSR_LIT("", 0);
+    }
+    return msr_txt_from((const char *)out, n);
+}
+MSR_FN msr_txt msr_crypto_hmac(int64_t alg, msr_txt key, msr_txt d) {
+    msr_native_failed = false;
+    unsigned char out[64];
+    if (!msr_crypto_ready()) return MSR_LIT("", 0);
+    int n = msr_crypto_hook->hmac((int)alg, (const unsigned char *)key.ptr, (size_t)key.len, (const unsigned char *)d.ptr, (size_t)d.len, out);
+    if (n < 0) {
+        msr_native_fail("HMAC with %s isn't available in this build", alg >= 0 && alg < 8 ? msr_crypto_names[alg] : "that hash");
+        return MSR_LIT("", 0);
+    }
+    return msr_txt_from((const char *)out, n);
+}
+/* PBKDF2-HMAC: len bytes from a password and a salt */
+MSR_FN msr_txt msr_crypto_pbkdf2(int64_t alg, msr_txt pw, msr_txt salt, int64_t iterations, int64_t len) {
+    msr_native_failed = false;
+    if (!msr_crypto_ready()) return MSR_LIT("", 0);
+    if (iterations < 1 || iterations > 100000000 || len < 1 || len > 1024) {
+        msr_native_fail("PBKDF2 needs 1 to 100 million rounds and 1 to 1024 bytes");
+        return MSR_LIT("", 0);
+    }
+    unsigned char out[1024];
+    if (msr_crypto_hook->pbkdf2((int)alg, (const unsigned char *)pw.ptr, (size_t)pw.len, (const unsigned char *)salt.ptr, (size_t)salt.len,
+                                (unsigned)iterations, out, (size_t)len) != 0) {
+        msr_native_fail("PBKDF2 failed");
+        return MSR_LIT("", 0);
+    }
+    return msr_txt_from((const char *)out, len);
+}
+/* AES-256-GCM with a fresh random nonce: nonce (12 bytes) + ciphertext + tag (16) */
+MSR_FN msr_txt msr_crypto_seal(msr_txt key, msr_txt plain) {
+    msr_native_failed = false;
+    if (!msr_crypto_ready()) return MSR_LIT("", 0);
+    if (key.len != 32) {
+        msr_native_fail("a key is 32 bytes (crypto.new_key() makes one); this one has %d", (int)key.len);
+        return MSR_LIT("", 0);
+    }
+    int64_t n = plain.len;
+    unsigned char *out = msr_alloc((size_t)n + 28);
+    msr_secure_fill(out, 12);
+    if (msr_crypto_hook->seal((const unsigned char *)key.ptr, out, (const unsigned char *)plain.ptr, (size_t)n, out + 12) != 0) {
+        msr_free(out);
+        msr_native_fail("encryption failed");
+        return MSR_LIT("", 0);
+    }
+    msr_txt t = msr_txt_from((const char *)out, n + 28);
+    msr_free(out);
+    return t;
+}
+MSR_FN msr_txt msr_crypto_open(msr_txt key, msr_txt sealed) {
+    msr_native_failed = false;
+    if (!msr_crypto_ready()) return MSR_LIT("", 0);
+    if (key.len != 32) {
+        msr_native_fail("a key is 32 bytes (crypto.new_key() makes one); this one has %d", (int)key.len);
+        return MSR_LIT("", 0);
+    }
+    if (sealed.len < 28) {
+        msr_native_fail("this isn't encrypted data (too short)");
+        return MSR_LIT("", 0);
+    }
+    int64_t n = sealed.len - 28;
+    unsigned char *out = msr_alloc((size_t)n + 1);
+    const unsigned char *s = (const unsigned char *)sealed.ptr;
+    if (msr_crypto_hook->open((const unsigned char *)key.ptr, s, s + 12, (size_t)n, out) != 0) {
+        msr_free(out);
+        msr_native_fail("can't decrypt: the key is wrong, or the data was changed");
+        return MSR_LIT("", 0);
+    }
+    msr_txt t = msr_txt_from((const char *)out, n);
+    msr_free(out);
+    return t;
+}
+#endif
+
 /* lo..hi (both included) from the secure generator, without bias */
 MSR_FN int64_t msr_random_secure_between(int64_t lo, int64_t hi) {
     if (hi < lo) msr_panicf(0, "random range is empty (%" PRId64 " > %" PRId64 ")", lo, hi);

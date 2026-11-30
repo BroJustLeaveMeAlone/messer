@@ -435,7 +435,7 @@ static bool assemble(const char *asm_path, const char *exe_path, bool release, c
         size_t asz;
         char *text = read_file(asm_path, &asz);
         bool threads = text && strstr(text, "; messer: threads") != NULL; /* the program spawns: the threaded runtime */
-        bool net = text && strstr(text, "msrn_lib_net_") != NULL;
+        bool net = text && (strstr(text, "msrn_lib_net_") != NULL || strstr(text, "msrn_lib_crypto_") != NULL);
         shim = compile_shim(text, release, log_path, &ok);
         free(text);
         const char *rt_name =
@@ -521,7 +521,7 @@ static bool compile_c(const char *c_path, const char *exe_path, bool release, co
     argv[n++] = c_path;
     size_t csz;
     char *ctext = read_file(c_path, &csz);
-    bool net = ctext && strstr(ctext, "\n#define MSR_NET 1\n") != NULL;
+    bool net = ctext && (strstr(ctext, "\n#define MSR_NET 1\n") != NULL || strstr(ctext, "\n#define MSR_CRYPTO 1\n") != NULL);
     free(ctext);
     if (net && !add_tls_libs(argv, &n)) return false;
     argv[n++] = "-lm";

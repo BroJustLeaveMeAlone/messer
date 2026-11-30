@@ -1,0 +1,81 @@
+# crypto: passwords and encryption, done the safe way.
+#   import crypto
+#   stored = crypto.hash_password(pw)              # keep this, not the password
+#   ok = crypto.check_password(attempt, stored)
+#   key = crypto.new_key()                         # keep it secret (e.g. in an environment variable)
+#   secret = crypto.encrypt(key, "message")        # text you can store or send
+#   back = try crypto.decrypt(key, secret)         # fails if the key is wrong or secret was changed
+#
+# Encryption is AES-256-GCM (it also detects any change to the data); password
+# hashing is PBKDF2-HMAC-SHA-256 with a random salt and 600,000 rounds.
+import base64
+import random
+import text
+
+extern "msr_crypto_pbkdf2" fn _pbkdf2(alg: int, password: txt, salt: txt, rounds: int, length: int) -> txt
+extern "msr_crypto_seal" fn _seal(key: txt, plain: txt) -> txt
+extern "msr_crypto_open" fn _open(key: txt, sealed: txt) -> txt
+extern "msr_txt_same" fn equal(a: txt, b: txt) -> bool  # same bytes, compared in a time that doesn't give away where they differ
+extern "msr_txt_byte_len" fn _blen(s: txt) -> int
+extern "msr_native_ok" fn _ok() -> bool
+extern "msr_native_error" fn _error() -> txt
+
+const PASSWORD_ROUNDS = 600_000
+const _SHA256 = 3
+
+fn _run(r: txt) -> txt:
+    if not _ok():
+        assert false, _error()
+    return r
+
+fn hash_password(password: txt) -> txt:
+    """A stored form of the password: pbkdf2-sha256$rounds$salt$hash. Slow on purpose (about a third of a second)."""
+    salt = random.secure_bytes(16)
+    h = _run(_pbkdf2(_SHA256, password, salt, PASSWORD_ROUNDS, 32))
+    return "pbkdf2-sha256${PASSWORD_ROUNDS}${base64.encode(salt)}${base64.encode(h)}"
+
+fn check_password(password: txt, stored: txt) -> bool:
+    """Is password the one hash_password turned into stored?"""
+    parts = text.split(stored, "$")
+    if len(parts) != 4 or parts[0] != "pbkdf2-sha256":
+        return false
+    rounds = text.parse_int(parts[1]) except: 0
+    salt = base64.decode(parts[2]) except: ""
+    want = base64.decode(parts[3]) except: ""
+    if rounds < 1 or rounds > 100_000_000 or _blen(want) < 16 or _blen(want) > 64:
+        return false
+    got = _run(_pbkdf2(_SHA256, password, salt, rounds, _blen(want)))
+    return equal(got, want)
+
+fn new_key() -> txt:
+    """A new random 256-bit key, as base64 text (44 characters)."""
+    return base64.encode(random.secure_bytes(32))
+
+fn key_from_password(password: txt, salt: txt) -> txt:
+    """A key made from a password and a salt (store the salt; random.secure_bytes(16) makes a good one)."""
+    return base64.encode(_run(_pbkdf2(_SHA256, password, salt, PASSWORD_ROUNDS, 32)))
+
+fn _key(key: txt) -> txt!:
+    k = base64.decode(key) except: ""
+    if _blen(k) != 32:
+        raise "not a key: use crypto.new_key() (or key_from_password) to make one"
+    return k
+
+fn encrypt(key: txt, plain: txt) -> txt!:
+    """plain, encrypted with key, as base64 text (a new random nonce each time)."""
+    k = try _key(key)
+    sealed = _seal(k, plain)
+    if not _ok():
+        raise _error()
+    return base64.encode(sealed)
+
+fn decrypt(key: txt, secret: txt) -> txt!:
+    """What encrypt(key, ...) made secret from; fails if the key is wrong or secret was changed."""
+    k = try _key(key)
+    raw = base64.decode(secret) except: ""
+    if _blen(raw) < 28:
+        raise "this isn't text that crypto.encrypt made"
+    plain = _open(k, raw)
+    if not _ok():
+        raise _error()
+    return plain
