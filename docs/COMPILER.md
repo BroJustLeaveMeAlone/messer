@@ -1892,6 +1892,22 @@ needs. The loader's `candidate` gives the places a dotted import can be
 modules are compared by absolute path and get a unique C prefix
 (`a__b__`, then `a__b_2__`).
 
+## 8b3. `messer fmt` (`fmt.c`)
+
+`make_atoms` lexes the file and turns tokens into atoms: one per token, but a
+string with its interpolations (from the opening quote, found from the
+token's line and column, to the closing one) is a single atom copied
+verbatim. Each atom knows its block depth (INDENT/DEDENT), whether it starts
+a logical line, the bracket around it (`(` with whether it's a parameter
+list, `[` a list, `i` an index, `{`) and whether it's a prefix operator.
+`format_text` walks the atoms: a new source line gets `4 * depth` spaces
+(continuation lines: the statement's indent plus their old offset), atoms on
+one line get `space(prev, cur)`, comments are found after the last atom of
+their line, and blank lines are capped. `same_program` lexes both texts and
+compares the tokens (NEWLINE/INDENT/DEDENT by kind); a mismatch leaves the
+file unchanged. `make test-fmt` formats `tests/fmt/messy.txt` and the
+expected `tidy.txt` (which must stay as it is).
+
 ## 8c. `messer test` and test functions
 
 `compile_to_c` with `CompileOpts.tests` collects the main file's test

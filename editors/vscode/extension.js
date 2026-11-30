@@ -405,6 +405,29 @@ function runTask(name, args) {
     });
 }
 
+// Format Document: `messer fmt --stdin` (only spacing changes; nothing if the code has errors)
+function formatDocument(doc) {
+    if (!vscode.workspace.isTrusted) return [];
+    return new Promise(resolve => {
+        let out = "", child;
+        try {
+            child = cp.spawn(compiler(), ["fmt", "--stdin"], { cwd: path.dirname(doc.uri.fsPath) });
+        } catch (e) {
+            resolve([]);
+            return;
+        }
+        child.on("error", () => resolve([]));
+        child.stdout.on("data", d => out += d);
+        child.on("close", code => {
+            const text = doc.getText();
+            if (code !== 0 || out === "" || out === text) { resolve([]); return; }
+            const all = new vscode.Range(doc.positionAt(0), doc.positionAt(text.length));
+            resolve([vscode.TextEdit.replace(all, out)]);
+        });
+        child.stdin.end(doc.getText());
+    });
+}
+
 function activate(context) {
     diagnostics = vscode.languages.createDiagnosticCollection("messer");
     const sel = { language: "messer" };
@@ -422,6 +445,7 @@ function activate(context) {
         vscode.languages.registerDocumentSymbolProvider(sel, { provideDocumentSymbols: outline }),
         vscode.languages.registerDocumentSemanticTokensProvider(sel, semantic, legend),
         vscode.languages.registerCompletionItemProvider(sel, { provideCompletionItems: complete }, "."),
+        vscode.languages.registerDocumentFormattingEditProvider(sel, { provideDocumentFormattingEdits: formatDocument }),
         vscode.commands.registerCommand("messer.run", () => runTask("run", f => ["run", f])),
         vscode.commands.registerCommand("messer.runNative", () => runTask("run --native", f => ["run", f, "--native"])),
         vscode.commands.registerCommand("messer.check", () => {

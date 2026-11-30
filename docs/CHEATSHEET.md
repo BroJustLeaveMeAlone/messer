@@ -17,6 +17,7 @@ compiler: when a feature lands, it lands here too.
 | `messer build file.msr -o out` | Choose the output path. |
 | `messer build file.msr --release` | Optimize (`-O3`) and turn off integer-overflow checks. |
 | `messer new name` / `messer init` | Make a project (below, *Projects and packages*); `messer run` / `build` / `test` with no file then use it. |
+| `messer fmt [files or folders]` | One layout for the code: 4-space blocks, spaces around operators and after commas, `f(x=1)`, no trailing spaces. Only spacing changes (never which line code is on), strings and comments stay exactly as written, and a file whose tokens would change is left alone. No files: the whole project. `--check` only reports (exit 1 if a file would change); `--stdout` prints the result. |
 | `messer add <git url>` / `remove` / `update` / `install` | Packages (section 16). |
 | `messer build file.msr --emit-c` | Also keep the generated C (`file.c`), to read or debug. |
 | `messer build file.msr --native` | Generate x86-64 machine code directly (no C compiler step; phase 6, see §20c). |

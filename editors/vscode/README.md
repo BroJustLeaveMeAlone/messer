@@ -25,6 +25,9 @@ Everything comes from the compiler itself (`messer ide`), checked as you type:
   `{interpolation}` and format specs, raw strings, docstrings, numbers, comments.
 - Python-style editing: `#` comments (Ctrl+/), indentation after a line ending
   in `:`, folding by indentation, 4 spaces.
+- **Format Document** (Shift+Alt+F, or on save with `editor.formatOnSave`):
+  `messer fmt`, which only changes spacing and leaves strings and comments
+  as they are.
 - **Messer: Run This File** (Ctrl+F5, or ▷ in the editor title), **Run (native
   backend)**, **Check**, **Explain** (the memory report).
 - Snippets: `main`, `fn`, `struct`, `enum`, `for`, `fore`, `while`, `if`,

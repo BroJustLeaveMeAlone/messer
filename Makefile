@@ -13,7 +13,7 @@ else
     ICON_RES =
 endif
 
-CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/loader.c src/check.c src/consteval.c src/own.c src/hoist.c src/codegen.c src/native.c src/ide.c src/audit.c src/process.c src/pkg.c
+CORE = src/token.c src/lexer.c src/common.c src/ast.c src/parser.c src/loader.c src/check.c src/consteval.c src/own.c src/hoist.c src/codegen.c src/native.c src/ide.c src/audit.c src/process.c src/pkg.c src/fmt.c
 HDR  = $(wildcard src/*.h)
 
 MESSER  = build/messer$(EXE)
@@ -121,10 +121,10 @@ $(TESTS): src/token.c src/lexer.c tests/test_lexer.c $(HDR) | build
 	$(CC) $(CFLAGS) -Isrc -o $@ src/token.c src/lexer.c tests/test_lexer.c
 
 ifeq ($(NATIVE_TESTS),yes)
-test: test-lexer test-programs test-native test-examples test-audit
+test: test-lexer test-programs test-native test-examples test-audit test-fmt
 else
 # ARM: the C backend only (the native one makes x86-64 code)
-test: test-lexer test-programs test-examples-c test-audit
+test: test-lexer test-programs test-examples-c test-audit test-fmt
 endif
 
 test-lexer: $(TESTS)
@@ -135,6 +135,12 @@ test-programs: $(MESSER) $(TLS_LIB)
 
 test-native: $(MESSER) $(NATIVE_RT) $(TLS_LIB)
 	$(MESSER) test tests/programs --native
+
+# messer fmt: a messy file comes out as tests/fmt/tidy.txt, which stays as it is.
+test-fmt: $(MESSER)
+	$(SHELL_MESSER) fmt --stdout tests/fmt/messy.txt > build/fmt1.out
+	$(SHELL_MESSER) fmt --stdout tests/fmt/tidy.txt > build/fmt2.out
+	$(MESSER) run tools/same.msr -- tests/fmt/tidy.txt build/fmt1.out build/fmt2.out
 
 # messer audit on a program with one of everything it reports (exit code 1 is expected).
 test-audit: $(MESSER)

@@ -30,6 +30,7 @@
 #include "parser.h"
 #include "process.h"
 #include "pkg.h"
+#include "fmt.h"
 
 #define MESSER_VERSION "0.1.1"
 
@@ -1386,6 +1387,8 @@ static void usage(FILE *out) {
           "  messer check <file.msr>            report errors without compiling\n"
           "  messer ide <file.msr> [--stdin]    names, types and docs as JSON (for editors; --stdin: unsaved text)\n"
           "  messer audit <file.msr> [--all]    security report: shell commands built from data, unsafe, extern, secrets\n"
+          "  messer fmt [files | dirs] [--check | --stdout]\n"
+          "                                     one layout for the code (no files: the whole project)\n"
           "  messer new <name>                  make a project: messer.toml, main.msr, a module, a test\n"
           "  messer init                        make this folder a project (messer.toml)\n"
           "  messer add <git url> [name] [--tag T | --branch B | --rev R]\n"
@@ -1424,6 +1427,7 @@ int main(int argc, char **argv) {
         puts("messer " MESSER_VERSION);
         return 0;
     }
+    if (!strcmp(cmd, "fmt")) return fmt_cmd(argc - 2, argv + 2);
     if (!strcmp(cmd, "init")) return pkg_cmd_init("", false);
     if (!strcmp(cmd, "install")) return pkg_cmd_install();
     if (!strcmp(cmd, "update")) return pkg_cmd_update(argc > 2 ? argv[2] : NULL);

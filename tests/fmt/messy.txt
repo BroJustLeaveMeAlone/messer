@@ -1,0 +1,45 @@
+# messer fmt's test input (tests/fmt/tidy.txt is what it must become)
+import   math
+from text import pad_left as pad
+
+
+
+struct Point :
+  x : float=0.0     # lined-up comments
+  y : float=0.0     # stay lined up
+
+  fn dist( other : Point ) -> float :
+      dx=self.x-other.x
+      dy = self.y -other.y
+      return math.sqrt(dx*dx+dy*dy)#close
+
+
+fn scale(xs:list[int],by:int=2)->list[int]:
+  return [x*by for x in xs if x>-1]
+
+fn parse(w : txt) -> int! :
+  return int(w)
+
+fn main( ):
+  p=Point(x=1.0,y = 2.0)
+  q = Point( 4.0 , 6.0 )
+  print( p.dist(q) , -p.x , not true )
+  xs=[ 1,2,3 ]
+  print(xs[ 1 : 2 ] , xs[-1] , scale( xs , by = 3 ))
+  d = { "a" : 1 , "b":2 }
+  nums = [parse(w) except:0 for w in ["1","x"]]
+  for i in 0 .. 3 :
+     if i%2==0 and i!=2 :
+          print( "even {i}" ,pad( "{i * 2}" , 4 ) )
+     elif i == 1:
+
+
+          print(  "one"  )
+  total = 0
+  total+=  d["a"]
+  name: txt? = none
+  print(name ?? "nobody", total, nums, """
+    keep   this
+  exactly""")
+  f = fn( x : int ) => x*2
+  print( f( 3 ) )

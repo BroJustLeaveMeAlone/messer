@@ -5,6 +5,13 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- `messer fmt`: one layout for Messer code (4-space blocks, spaces around
+  operators and after commas and colons, `f(x=1)`, comments lined up as
+  they were, no trailing spaces, at most two blank lines). It changes only
+  spacing, keeps strings and comments byte for byte, and checks that the
+  result lexes to the same tokens before writing anything. `--check` for
+  CI, `--stdout` for editors. The repo's own library, examples and tests
+  are formatted with it.
 - Projects and packages: `messer new name` makes a project (`messer.toml`,
   `main.msr`, a module, a test), `messer init` turns a folder into one, and
   `messer run` / `build` / `test` with no file use it. `messer add <git url>`
