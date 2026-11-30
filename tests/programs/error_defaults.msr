@@ -4,9 +4,9 @@ fn f(a: int, b: int = 2, c: int = 3) -> int:
     return a + b + c
 
 print(f())
-print(f(1, d = 4))
-print(f(1, b = 2, b = 3))
-print(f(b = 1, 5))
+print(f(1, d=4))
+print(f(1, b=2, b=3))
+print(f(b=1, 5))
 print(f(1, 2, 3, 4))
 
 fn g(a: int = 1, b: int) -> int:

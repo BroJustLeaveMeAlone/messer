@@ -5,8 +5,8 @@ fn greet(name: txt, greeting: txt = "hello", times: int = 1) -> txt:
 
 print(greet("dana"))
 print(greet("dana", "hi"))
-print(greet("dana", times = 2))
-print(greet(greeting = "yo", name = "amos"))
+print(greet("dana", times=2))
+print(greet(greeting="yo", name="amos"))
 
 # Python's mutable default bug can't happen: the default is new every call
 fn add_item(x: int, into: list[int] = []) -> list[int]:
@@ -24,7 +24,7 @@ struct Counter:
         return n
 
 var c = Counter(0)
-print(c.bump(), c.bump(5), c.bump(by = 10))
+print(c.bump(), c.bump(5), c.bump(by=10))
 
 const LIMIT = 3
 fn tries(n: int = LIMIT * 2) -> int:

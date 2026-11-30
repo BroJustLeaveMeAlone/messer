@@ -14,7 +14,7 @@ fn f(n: int) -> int:
     g = fn() => tag
     print(g())
     return len(keep)
-print(f(3))# expect: ann
+print(f(3))  # expect: ann
 # expect: k3
 # expect: t3
 # expect: 1

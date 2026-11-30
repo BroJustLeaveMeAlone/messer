@@ -14,8 +14,8 @@ struct Outer:
     name: txt
     bit: bool
 
-a = Mixed(true, 5, small = -3, tag = 200)
-var b = Mixed(flag = false, count = 7, ok = false, small = 1, tag = 9)
+a = Mixed(true, 5, small=-3, tag=200)
+var b = Mixed(flag=false, count=7, ok=false, small=1, tag=9)
 print(a)
 print(b, a == b)
 b.count += a.count

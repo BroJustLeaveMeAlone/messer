@@ -36,7 +36,7 @@ const MAX_REDIRECTS = 10
 struct Response:
     status: int                  # 200, 404, ...
     reason: txt = ""             # "OK", "Not Found", ... ("" in a handler's: the usual one)
-    headers: dict[txt, txt] = {} # names in lower case when received; one given twice: the values joined by ", "
+    headers: dict[txt, txt] = {}  # names in lower case when received; one given twice: the values joined by ", "
     body: txt = ""
     url: txt = ""                # where it came from, after any redirects (received only)
 

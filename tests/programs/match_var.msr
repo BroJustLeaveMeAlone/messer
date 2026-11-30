@@ -46,7 +46,7 @@ struct Bag:
             items[i] = "{t}{i}:{it}"
 var bag = Bag(["a", "b"])
 bag.tag_all("#")
-print(bag.items)# expect: {"xs": Value.List(items=[Value.Num(v=0.0), Value.Num(v=1.0), Value.Num(v=2.0), Value.Num(v=3.0), Value.Num(v=4.0)]), "n": Value.Num(v=1.0), "w": Value.Name(s="abc")} [Value.List(items=[Value.Num(v=7.0), Value.Name(s="z")])] [Value.List(items=[Value.Num(v=9.0)])]
+print(bag.items)  # expect: {"xs": Value.List(items=[Value.Num(v=0.0), Value.Num(v=1.0), Value.Num(v=2.0), Value.Num(v=3.0), Value.Num(v=4.0)]), "n": Value.Num(v=1.0), "w": Value.Name(s="abc")} [Value.List(items=[Value.Num(v=7.0), Value.Name(s="z")])] [Value.List(items=[Value.Num(v=9.0)])]
 # expect: small 3
 # expect: failed: negative
 # expect: q missing

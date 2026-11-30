@@ -2,7 +2,7 @@
 #   import time        then  start = time.now() ... time.since(start)
 
 extern "msr_time_now" fn now() -> float          # seconds since 1970-01-01 (UTC), with fractions
-extern "msr_time_sleep" fn sleep(seconds: float) # pause the program
+extern "msr_time_sleep" fn sleep(seconds: float)  # pause the program
 
 # seconds passed since an earlier now()
 fn since(start: float) -> float:
