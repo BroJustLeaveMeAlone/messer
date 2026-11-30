@@ -128,7 +128,18 @@ static void msr_rc_sites_print(void) {
    reports itself as usual and jumps back to the start of the thread, which
    ends. What the thread held is not released: a panic is still a bug. */
 #ifdef MSR_THREADS
-static MSR_TLS void **msr_guard_jb;     /* the thread's start (msr_task_main) */
+/* clang has no __builtin_setjmp for arm64 (macOS): the C library's there. */
+#if defined(__clang__) && defined(__aarch64__)
+#include <setjmp.h>
+typedef jmp_buf msr_jmp_buf;
+#define MSR_SETJMP(b) _setjmp(b)
+#define MSR_LONGJMP(b) _longjmp(b, 1)
+#else
+typedef void *msr_jmp_buf[5];
+#define MSR_SETJMP(b) __builtin_setjmp(b)
+#define MSR_LONGJMP(b) __builtin_longjmp(b, 1)
+#endif
+static MSR_TLS msr_jmp_buf *msr_guard_jb; /* the thread's start (msr_task_main) */
 static MSR_TLS int64_t msr_guard_conn;  /* the connection, 0: not armed */
 static MSR_TLS bool msr_guard_answer;   /* a 500 first (no: just close it) */
 static void (*msr_guard_end)(int64_t conn, bool answer);
@@ -151,7 +162,7 @@ static void msr_panicf(int line, const char *fmt, ...) {
         msr_guard_conn = 0;
         msr_panicked = true;
         msr_guard_end(conn, msr_guard_answer);
-        __builtin_longjmp(msr_guard_jb, 1);
+        MSR_LONGJMP(*msr_guard_jb);
     }
 #endif
     exit(101);
@@ -3645,9 +3656,9 @@ static unsigned long __stdcall msr_task_main(void *p) {
     SetThreadStackGuarantee(&reserve);
     MSR_THREAD_INIT();
     msr_task *volatile t = p;
-    void *jb[5];
-    if (__builtin_setjmp(jb) == 0) {
-        msr_guard_jb = jb;
+    msr_jmp_buf jb;
+    if (MSR_SETJMP(jb) == 0) {
+        msr_guard_jb = &jb;
         t->run(t);
     }
     msr_guard_jb = NULL;
@@ -3668,9 +3679,9 @@ static void msr_task_close(msr_task *t) { CloseHandle(t->thread); }
 static void *msr_task_main(void *p) {
     MSR_THREAD_INIT();
     msr_task *volatile t = p;
-    void *jb[5];
-    if (__builtin_setjmp(jb) == 0) {
-        msr_guard_jb = jb;
+    msr_jmp_buf jb;
+    if (MSR_SETJMP(jb) == 0) {
+        msr_guard_jb = &jb;
         t->run(t);
     }
     msr_guard_jb = NULL;
