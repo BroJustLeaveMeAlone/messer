@@ -1,0 +1,46 @@
+# A file of test functions: messer test runs each test_ function in a
+# process of its own (main doesn't run).
+
+struct Stack:
+    items: list[int]
+
+    fn push(x: int):
+        self.items.append(x)
+
+    fn pop() -> int!:
+        if len(self.items) == 0:
+            raise "empty"
+        return self.items.pop()
+
+fn sum_to(n: int) -> int:
+    var t = 0
+    for i in 1..=n:
+        t += i
+    return t
+
+fn test_sum():
+    assert sum_to(10) == 55
+    assert sum_to(0) == 0
+
+fn test_stack() -> !:
+    var s = Stack([])
+    s.push(1)
+    s.push(2)
+    assert try s.pop() == 2
+    assert len(s.items) == 1
+
+fn test_empty_stack_fails():
+    var s = Stack([])
+    x = s.pop() except: -1
+    assert x == -1
+
+fn test_text():
+    name = "messer"
+    assert name.upper() == "MESSER"
+    assert name != "python"
+
+fn helper_not_a_test(x: int) -> int:
+    return x
+
+fn main():
+    assert false, "main doesn't run under messer test"

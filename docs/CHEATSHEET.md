@@ -1579,12 +1579,25 @@ behind a login should give `origins=["https://your.site"]`.
 | `assertion failed: msg` | `assert` (`assert false, msg` always stops, and ends a path like `return`) |
 | `assertion failed: f isn't written yet (its body is ...)` | calling a stub, `fn f() -> T: ...` |
 | `nan (not a number) can't be converted to i64` | `int(x)` where `x` is NaN |
-| `stack overflow: the recursion is too deep (or never ends)` | runaway recursion (programs get an 8 MB stack) |
+| `stack overflow: the recursion is too deep (or never ends)` | runaway recursion (programs get a 64 MB stack) |
 | `invalid memory access` | a bad pointer inside `unsafe` |
 
-Every panic also prints the file and line: `at program.msr:12` (except stack
-overflows and bad pointers, which are caught as crashes). Whatever the program
-printed before a panic is always kept.
+Every panic also prints where it happened and the calls that led there
+(`at program.msr:12 in parse`, `called from program.msr:30 in main`; only the
+line with `--release`). Whatever the program printed before a panic is always
+kept.
+
+`assert a == b` (also `!=`, `<`, `<=`, `>`, `>=`) without a message says
+the condition and the values of its sides when it fails:
+
+```
+panic: assertion failed: add(2, 2) == 5
+  left:  4
+  at calc_test.msr:9 in test_add
+```
+
+(a side that's a literal isn't repeated; a side that calls something is
+evaluated once, as usual).
 
 **Float division by zero doesn't panic:** `1.0 / 0.0` is `inf`, as in IEEE
 754 (integer division by zero does panic).
@@ -1593,7 +1606,50 @@ printed before a panic is always kept.
 
 ## 19. Testing your programs (`messer test`)
 
-Put expectations in comments; `messer test dir` checks every `.msr` file in `dir`:
+**Test functions.** Write functions named `test_...` that take nothing (and
+return nothing, or `-> !`), and use `assert` in them:
+
+```python
+# calc_test.msr
+from calc import add, safe_div
+
+fn test_add():
+    assert add(2, 2) == 4
+
+fn test_div_by_zero() -> !:
+    x = safe_div(1, 0) except: -1
+    assert x == -1
+```
+
+```
+messer test                    # every test_*.msr / *_test.msr under this folder
+messer test calc_test.msr      # one file
+messer test tests div          # a folder, only tests whose name has "div"
+messer test --native           # with the native backend
+```
+
+Each test runs in a process of its own, so a panic or crash fails that test
+and the others still run. A failing test shows what it printed, the panic or
+error, and the stack trace; an error (`T!`) that gets out of a `-> !` test
+fails it too. `main` and top-level code don't run. The exit code is 1 if any
+test failed.
+
+With a bug in `add`:
+
+```
+FAIL  calc_test.msr: test_add
+    panic:
+      | panic: assertion failed: add(2, 2) == 4
+      |   left:  5
+      |   at calc_test.msr:5 in test_add
+ok    calc_test.msr: test_div_by_zero
+
+1/2 tests passed
+```
+
+**Programs with expected output.** A file without test functions is run as a
+program and checked against comments in it; `messer test dir` checks every
+`.msr` file in `dir`:
 
 | Comment | Meaning |
 |---|---|

@@ -5,6 +5,13 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- `messer test` runs test functions: `fn test_...()` (or `-> !`) in a file,
+  each in a process of its own so a panic fails only that test, with what it
+  printed, the panic and its stack trace shown for a failure. With no folder
+  it finds `test_*.msr` and `*_test.msr` files under the current one; a
+  filter picks tests by name. Files with `# expect:` comments work as before.
+- `assert a == b` (and `!= < <= > >=`) without a message says the condition
+  as written and the value of each side that isn't a literal.
 - Stack traces: a panic shows where it happened and each call that led
   there, with files and function names (`at helper.msr:2 in helper.pick`,
   `called from main.msr:5 in middle`); recursion is folded into one line

@@ -1877,6 +1877,18 @@ The library in `lib/` is ordinary Messer: `math.msr` maps straight onto the C
 math library; `text`, `fs`, `time`, `random` and `sys` wrap the runtime's
 `msr_*` natives and turn their failures into `T!` errors.
 
+## 8c. `messer test` and test functions
+
+`compile_to_c` with `CompileOpts.tests` collects the main file's test
+functions (`is_test_fn`: top level, no parameters, named `test_...`,
+returning nothing or `!`) into `Module.tests`; both backends then make a
+`main` that runs the one `argv[1]` names (`msr_test_is`, otherwise
+`msr_test_missing`, exit 2). `run_test_fns` builds such a file once and runs
+the executable once per test. The parser rewrites `assert l op r` without a
+message (`assert_compare`): `if true:` holding `__assert_left = l` for a side
+that isn't a literal or a plain name or field, then `assert` of the
+comparison with an interpolated message built only when it fails.
+
 ## 9. Tests
 
 ```bash

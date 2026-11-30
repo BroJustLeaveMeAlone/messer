@@ -932,6 +932,9 @@ static Stmt *parse_let(Parser *p, bool is_var) {
 }
 
 /* Statements that fit on one line. */
+static bool is_comparison(TokenKind k);
+static Stmt *assert_compare(Parser *p, Token *t, Expr *call, Expr *cmp, int first, int last);
+
 static Stmt *parse_simple(Parser *p) {
     Token *t = cur(p);
     switch (t->kind) {
@@ -991,9 +994,12 @@ static Stmt *parse_simple(Parser *p) {
             Expr *call = new_expr(p, EX_CALL, t->line, t->col);
             call->as.call.callee = name;
             Arg a = {0};
+            int first = p->pos;
             a.value = parse_expr(p);
             a.line = a.value->line;
             a.col = a.value->col;
+            if (!check(p, TOK_COMMA) && a.value && a.value->kind == EX_BINARY && is_comparison(a.value->as.binary.op))
+                return assert_compare(p, t, call, a.value, first, p->pos - 1);
             vec_push(&call->as.call.args, a);
             if (accept(p, TOK_COMMA)) {
                 Arg m = {0};
@@ -1045,6 +1051,97 @@ static Stmt *parse_simple(Parser *p) {
     s->as.expr.expr = e;
     parse_except(p, s);
     return s;
+}
+
+/* assert left == right (or != < <= > >=) without a message: on failure it
+   says the condition as written and the value of each side that isn't a
+   literal. Written as
+       if true:
+           __assert_left = left      (only a side that calls something:
+           __assert_right = right     evaluated once, before the test)
+           assert __assert_left == __assert_right, "<condition>\n  left:  {...}\n  right: {...}"
+   the message being built only when the assertion fails. */
+static bool is_comparison(TokenKind k) {
+    return k == TOK_EQEQ || k == TOK_BANGEQ || k == TOK_LT || k == TOK_LE || k == TOK_GT || k == TOK_GE;
+}
+static bool assert_literal(const Expr *e) {
+    switch (e->kind) {
+    case EX_INT: case EX_FLOAT: case EX_BOOL: case EX_NONE: case EX_STRING: case EX_INTERP:
+    case EX_LIST: case EX_DICT: case EX_TUPLE: case EX_LAMBDA: case EX_RANGE:
+        return true;
+    case EX_UNARY: return assert_literal(e->as.unary.operand);
+    default: return false;
+    }
+}
+static bool assert_plain(const Expr *e) { /* reading it again gives the same value */
+    if (e->kind == EX_NAME) return true;
+    if (e->kind == EX_FIELD) return assert_plain(e->as.field.object);
+    return false;
+}
+static bool is_string_token(TokenKind k) {
+    return k == TOK_STRING || k == TOK_RAW_STRING || k == TOK_INTERP_START || k == TOK_INTERP_MID || k == TOK_INTERP_END;
+}
+static Stmt *assert_compare(Parser *p, Token *t, Expr *call, Expr *cmp, int first, int last) {
+    /* the condition's source text: from its first token to its last (the
+       quotes of a string at either end included) */
+    const char *b = p->toks[first].start, *e = p->toks[last].start + p->toks[last].length;
+    if (is_string_token(p->toks[first].kind))
+        while (b > p->toks[first].start - 3 && b[-1] != '\n' && *b != '"' && *b != '\'') b--;
+    if (is_string_token(p->toks[last].kind) && (*e == '"' || *e == '\'')) e++;
+    Stmt *blk = new_stmt(p, ST_IF, t->line, t->col);
+    Expr *yes = new_expr(p, EX_BOOL, t->line, t->col);
+    yes->as.bool_lit = true;
+    vec_push(&blk->as.if_.conds, yes);
+    Block body = {0};
+    InterpPart head = {0};
+    head.text = arena_strndup(p->arena, b, (size_t)(e - b));
+    head.len = (int)(e - b);
+    Expr *msg = new_expr(p, EX_INTERP, t->line, t->col);
+    vec_push(&msg->as.interp.parts, head);
+    Expr **sides[2] = {&cmp->as.binary.left, &cmp->as.binary.right};
+    static const char *const vars[2] = {"__assert_left", "__assert_right"}, *const labels[2] = {"\n  left:  ", "\n  right: "};
+    for (int i = 0; i < 2; i++) {
+        Expr *s = *sides[i], *shown;
+        if (!s || assert_literal(s)) continue;
+        if (assert_plain(s)) {
+            shown = clone_expression(p->arena, s);
+        } else {
+            Stmt *as = new_stmt(p, ST_ASSIGN, s->line, s->col);
+            Expr *target = new_expr(p, EX_NAME, s->line, s->col);
+            target->as.name.name = intern_cstr(vars[i]);
+            as->as.assign.target = target;
+            as->as.assign.op = TOK_EQ;
+            as->as.assign.value = s;
+            vec_push(&body, as);
+            Expr *use = new_expr(p, EX_NAME, s->line, s->col);
+            use->as.name.name = target->as.name.name;
+            *sides[i] = use;
+            shown = new_expr(p, EX_NAME, s->line, s->col);
+            shown->as.name.name = target->as.name.name;
+        }
+        InterpPart label = {0}, value = {0};
+        label.text = labels[i];
+        label.len = (int)strlen(labels[i]);
+        value.expr = shown;
+        value.line = s->line;
+        value.col = s->col;
+        vec_push(&msg->as.interp.parts, label);
+        vec_push(&msg->as.interp.parts, value);
+    }
+    Arg c = {0}, m = {0};
+    c.value = cmp;
+    c.line = cmp->line;
+    c.col = cmp->col;
+    m.value = msg;
+    m.line = t->line;
+    m.col = t->col;
+    vec_push(&call->as.call.args, c);
+    vec_push(&call->as.call.args, m);
+    Stmt *as = new_stmt(p, ST_EXPR, t->line, t->col);
+    as->as.expr.expr = call;
+    vec_push(&body, as);
+    vec_push(&blk->as.if_.blocks, body);
+    return blk;
 }
 
 static Stmt *parse_if(Parser *p) {

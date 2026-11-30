@@ -41,6 +41,10 @@ MSRN int msrn_exit(int64_t code) { return msr_rt_exit((int)code); }
 
 MSRN void msrn_panic(const char *msg, int64_t line) { msr_panic(msg, (int)line); }
 
+/* messer test: is argv[1] this test's name; no test by that name */
+MSRN int64_t msrn_test_is(const char *name) { return msr_test_is(name); }
+MSRN void msrn_test_missing(void) { msr_test_missing(); }
+
 /* print and text building: values are appended to one buffer, which is then
    written out (print) or becomes a txt (interpolation, txt(x)). Generated code
    computes every value first, so the buffer is never in use twice. */

@@ -4762,6 +4762,13 @@ MSR_FN msr_txt msr_net_sha1(msr_txt data) {
 }
 #endif /* MSR_NET */
 
+/* messer test: main runs the test function named by argv[1] */
+static __attribute__((unused)) bool msr_test_is(const char *name) { return msr_argc > 1 && !strcmp(msr_argv[1], name); }
+static __attribute__((unused)) void msr_test_missing(void) {
+    fprintf(stderr, "messer: there's no test named '%s' in this program\n", msr_argc > 1 ? msr_argv[1] : "");
+    exit(2);
+}
+
 MSR_FN void msr_rt_init(int argc, char **argv) {
     MSR_EB_INIT();
 #if !defined(_WIN32) && !defined(__APPLE__)

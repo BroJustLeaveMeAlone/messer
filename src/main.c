@@ -157,13 +157,25 @@ static const char *c_compiler(void) {
 /* Compiling                                                           */
 /* ------------------------------------------------------------------ */
 
+typedef Vec(char *) StrList;
+
 typedef struct {
     bool release;
     FILE *diag_out; /* where errors are printed */
     StrBuf *explain; /* --explain report, or NULL */
     bool native;     /* NASM assembly instead of C */
     bool *not_yet;   /* native: set when the program uses something the native backend lacks */
+    StrList *tests;  /* messer test: the main file's test functions are put here (copies of their names), and
+                        main runs the one named by argv[1]; none: an ordinary program */
 } CompileOpts;
+
+/* A test function: fn test_name() (or -> !) at the top level of the main
+   file, taking nothing. */
+static bool is_test_fn(const FnDecl *f) {
+    return f->mod && f->mod->is_root && !f->owner && !f->is_lambda && !f->is_extern && !f->is_script && !f->generic_of &&
+           !f->is_generic && f->params.len == 0 && !strncmp(f->name, "test_", 5) &&
+           (f->ret->kind == TY_VOID || (f->ret->kind == TY_RESULT && f->ret->elem->kind == TY_VOID));
+}
 
 /* A program that couldn't be read: say why, and what probably went wrong
    (a file saved as name.msr.txt by Notepad, another folder, a missing .msr). */
@@ -232,6 +244,11 @@ static char *compile_to_c(const char *path, const CompileOpts *o) {
         cannot_read(o->diag_out, path);
     } else if (loaded && check_module(&m, &arena, &diags)) {
         if (diags.warnings) diags_print(&diags, o->diag_out);
+        for (int i = 0; o->tests && i < m.fns.len; i++)
+            if (is_test_fn(m.fns.items[i])) {
+                vec_push(&m.tests, m.fns.items[i]);
+                vec_push(o->tests, xstrdup(m.fns.items[i]->name));
+            }
         if (o->native && !NATIVE_CPU_OK) {
             fprintf(o->diag_out, "messer: --native makes x86-64 code, and this computer has an ARM processor; build without "
                                  "--native (the usual build already makes ARM code, through C)\n");
@@ -840,7 +857,7 @@ static void cache_prune(void) {
 
 static int cmd_build(const BuildArgs *a, bool run) {
     StrBuf report = {0};
-    CompileOpts co = {a->release, stderr, a->explain ? &report : NULL, a->native, NULL};
+    CompileOpts co = {a->release, stderr, a->explain ? &report : NULL, a->native, NULL, NULL};
     char *c = compile_to_c(a->input, &co);
     if (c && a->explain) fputs(sb_cstr(&report), stdout);
     sb_free(&report);
@@ -931,8 +948,6 @@ done:
 /*   # expect-warning: <text>  compiling must warn with this message    */
 /*   # expect-panic: <text>    the program must panic with this message */
 /* ------------------------------------------------------------------ */
-
-typedef Vec(char *) StrList;
 
 typedef struct {
     StrBuf out;
@@ -1037,7 +1052,7 @@ static char *run_one_test(const char *path, char **got_out, char **want_out, boo
     char *diag_path = temp_path(".diag");
     FILE *df = fopen(diag_path, "wb");
     StrBuf report = {0};
-    CompileOpts co = {false, df ? df : stderr, ex.explain_has.len ? &report : NULL, native, &not_yet};
+    CompileOpts co = {false, df ? df : stderr, ex.explain_has.len ? &report : NULL, native, &not_yet, NULL};
     char *c = compile_to_c(path, &co);
     for (int i = 0; i < ex.explain_has.len && c && !fail; i++)
         if (!strstr(sb_cstr(&report), ex.explain_has.items[i])) {
@@ -1146,29 +1161,177 @@ static char *run_one_test(const char *path, char **got_out, char **want_out, boo
 
 static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
-static int cmd_test(const char *dir, const char *filter, bool native) {
-    DIR *d = opendir(dir);
-    if (!d) {
-        fprintf(stderr, "messer: cannot open directory '%s'\n", dir);
+/* Does the file define a test function (fn test_... at the start of a line)?
+   A quick look before compiling it as a file of tests. */
+static bool has_test_fns(const char *path) {
+    size_t n;
+    char *text = read_file(path, &n);
+    if (!text) return false;
+    bool yes = !strncmp(text, "fn test_", 8) || strstr(text, "\nfn test_");
+    free(text);
+    return yes;
+}
+
+/* A file of test functions: built once, then each test runs in a process of
+   its own (a panic or crash fails that test only). Prints a line per test;
+   returns the failures, or -1 when the file has no test functions after all
+   (an ordinary program). *count: the tests run. */
+static int run_test_fns(const char *path, const char *filter, bool native, int *count) {
+    StrList tests = {0};
+    char *diag_path = temp_path(".diag");
+    FILE *df = fopen(diag_path, "wb");
+    CompileOpts co = {false, df ? df : stderr, NULL, native, NULL, &tests};
+    char *c = compile_to_c(path, &co);
+    if (df) fclose(df);
+    char *diag = read_normalized(diag_path);
+    remove(diag_path);
+    free(diag_path);
+    const char *base = base_name(path);
+    int failed = 0;
+    *count = 0;
+    if (c && !tests.len) {
+        free(c);
+        free(diag);
+        vec_free(&tests);
+        return -1;
+    }
+    if (!c) {
+        *count = 1;
+        printf("FAIL  %s: doesn't compile\n", base);
+        show_text("errors", diag);
+        free(diag);
         return 1;
     }
-    StrList files = {0};
+    free(diag);
+    char *c_path = temp_path(native ? ".asm" : ".c"), *exe = temp_path(EXE_SUFFIX), *log = temp_path(".log");
+    if (!write_file(c_path, c, strlen(c)) || !(native ? assemble(c_path, exe, false, log) : compile_c(c_path, exe, false, log))) {
+        *count = 1;
+        failed = 1;
+        printf("FAIL  %s: %s\n", base, native ? "assembling or linking failed" : "the C compiler failed on the generated code");
+        char *msg = read_normalized(log);
+        show_text("details", msg);
+        free(msg);
+    } else {
+        bool whole_file = !filter || strstr(base, filter); /* a filter that names the file runs all its tests */
+        for (int i = 0; i < tests.len; i++) {
+            const char *name = tests.items[i];
+            if (!whole_file && !strstr(name, filter)) continue;
+            (*count)++;
+            char *out_path = temp_path(".out"), *err_path = temp_path(".err");
+            const char *argv[] = {exe, name, NULL};
+            int code = run_process(argv, out_path, err_path);
+            if (code == 0) {
+                printf("ok    %s: %s\n", base, name);
+            } else {
+                failed++;
+                printf("FAIL  %s: %s%s\n", base, name, code == 102 ? " (memory leak)" : "");
+                char *out = read_normalized(out_path), *err = read_normalized(err_path);
+                if (*out) show_text("output", out);
+                show_text(code == 101 ? "panic" : code == 1 ? "error" : "stderr", err);
+                free(out);
+                free(err);
+            }
+            fflush(stdout);
+            remove(out_path);
+            remove(err_path);
+            free(out_path);
+            free(err_path);
+        }
+    }
+    remove(c_path);
+    remove(exe);
+    remove(log);
+    free(c_path);
+    free(exe);
+    free(log);
+    free(c);
+    for (int i = 0; i < tests.len; i++) free(tests.items[i]);
+    vec_free(&tests);
+    return failed;
+}
+
+/* messer test with no folder: test_*.msr and *_test.msr files anywhere under
+   dir (not in hidden folders or build output). */
+static void find_test_files(const char *dir, StrList *out, int depth) {
+    DIR *d = opendir(dir);
+    if (!d || depth > 20) {
+        if (d) closedir(d);
+        return;
+    }
     struct dirent *ent;
     while ((ent = readdir(d))) {
-        size_t n = strlen(ent->d_name);
-        if (n > 4 && strcmp(ent->d_name + n - 4, ".msr") == 0 && (!filter || strstr(ent->d_name, filter))) {
-            StrBuf sb = {0};
-            sb_printf(&sb, "%s/%s", dir, ent->d_name);
-            vec_push(&files, sb.data);
+        const char *nm = ent->d_name;
+        if (nm[0] == '.' || !strcmp(nm, "build") || !strcmp(nm, "node_modules")) continue;
+        StrBuf sb = {0};
+        sb_printf(&sb, "%s/%s", dir, nm);
+        struct stat st;
+        size_t n = strlen(nm);
+        if (stat(sb.data, &st) == 0 && S_ISDIR(st.st_mode)) {
+            find_test_files(sb.data, out, depth + 1);
+            sb_free(&sb);
+        } else if (n > 4 && !strcmp(nm + n - 4, ".msr") && (!strncmp(nm, "test_", 5) || (n > 9 && !strcmp(nm + n - 9, "_test.msr")))) {
+            vec_push(out, sb.data);
+        } else {
+            sb_free(&sb);
         }
     }
     closedir(d);
+}
+
+/* messer test [folder | file] [filter] [--native]: every .msr file in the
+   folder (or the one file): a file with test functions runs each of them; any
+   other is a program checked against its # expect comments. With no folder:
+   the test files under the current one. */
+static int cmd_test(const char *target, const char *filter, bool native) {
+    StrList files = {0};
+    struct stat tst;
+    if (!target) {
+        find_test_files(".", &files, 0);
+        if (!files.len) {
+            fprintf(stderr, "messer: no test files here (test_*.msr or *_test.msr, with fn test_...() functions); "
+                            "give a folder or a file: messer test tests\n");
+            return 1;
+        }
+    } else if (stat(target, &tst) == 0 && !S_ISDIR(tst.st_mode)) {
+        vec_push(&files, xstrdup(target));
+    } else {
+        DIR *d = opendir(target);
+        if (!d) {
+            fprintf(stderr, "messer: cannot open directory '%s'\n", target);
+            return 1;
+        }
+        struct dirent *ent;
+        while ((ent = readdir(d))) {
+            size_t n = strlen(ent->d_name);
+            if (n > 4 && strcmp(ent->d_name + n - 4, ".msr") == 0) {
+                StrBuf sb = {0};
+                sb_printf(&sb, "%s/%s", target, ent->d_name);
+                if (!filter || strstr(ent->d_name, filter) || has_test_fns(sb.data)) vec_push(&files, sb.data);
+                else sb_free(&sb);
+            }
+        }
+        closedir(d);
+    }
     qsort(files.items, (size_t)files.len, sizeof(char *), cmp_str);
 
     set_env("MESSER_CHECK_LEAKS", "1");
     set_env("MESSER_HASH_SEED", "0"); /* fixed: tests can hold keys that collide on purpose */
-    int failed = 0, skipped = 0;
+    int failed = 0, skipped = 0, total = 0;
     for (int i = 0; i < files.len; i++) {
+        if (has_test_fns(files.items[i])) {
+            int n = 0, f = run_test_fns(files.items[i], filter, native, &n);
+            if (f >= 0) {
+                failed += f;
+                total += n;
+                free(files.items[i]);
+                continue;
+            }
+        }
+        if (filter && !strstr(base_name(files.items[i]), filter)) {
+            free(files.items[i]);
+            continue;
+        }
+        total++;
         char *got = NULL, *want = NULL;
         bool skip = false;
         char *fail = run_one_test(files.items[i], &got, &want, native, &skip);
@@ -1189,8 +1352,8 @@ static int cmd_test(const char *dir, const char *filter, bool native) {
         free(want);
         free(files.items[i]);
     }
-    if (skipped) printf("\n%d/%d tests passed, %d skipped (not supported by the native backend yet)\n", files.len - failed - skipped, files.len - skipped, skipped);
-    else printf("\n%d/%d tests passed\n", files.len - failed, files.len);
+    if (skipped) printf("\n%d/%d tests passed, %d skipped (not supported by the native backend yet)\n", total - failed - skipped, total - skipped, skipped);
+    else printf("\n%d/%d tests passed\n", total - failed, total);
     vec_free(&files);
     return failed ? 1 : 0;
 }
@@ -1217,7 +1380,10 @@ static void usage(FILE *out) {
           "  messer check <file.msr>            report errors without compiling\n"
           "  messer ide <file.msr> [--stdin]    names, types and docs as JSON (for editors; --stdin: unsaved text)\n"
           "  messer audit <file.msr> [--all]    security report: shell commands built from data, unsafe, extern, secrets\n"
-          "  messer test <dir> [filter] [--native]  run test programs (# expect: ...)\n"
+          "  messer test [dir | file] [filter] [--native]\n"
+          "                                     run the test_ functions of test files (each on its own),\n"
+          "                                     and programs with # expect: comments; no dir: the test\n"
+          "                                     files (test_*.msr, *_test.msr) under this folder\n"
           "  messer lex <file.msr>              show tokens\n"
           "  messer parse <file.msr>            show the syntax tree\n"
           "  messer version\n"
@@ -1244,6 +1410,16 @@ int main(int argc, char **argv) {
         puts("messer " MESSER_VERSION);
         return 0;
     }
+    if (!strcmp(cmd, "test")) {
+        bool native = false;
+        const char *target = NULL, *filter = NULL;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--native")) native = true;
+            else if (!target) target = argv[i];
+            else filter = argv[i];
+        }
+        return cmd_test(target, filter, native);
+    }
     if (argc < 3) {
         fprintf(stderr, "messer: '%s' needs a file (try 'messer help')\n", cmd);
         return 1;
@@ -1260,18 +1436,9 @@ int main(int argc, char **argv) {
         }
         return cmd_audit(argv[2], all, release);
     }
-    if (!strcmp(cmd, "test")) {
-        bool native = false;
-        const char *filter = NULL;
-        for (int i = 3; i < argc; i++) {
-            if (!strcmp(argv[i], "--native")) native = true;
-            else filter = argv[i];
-        }
-        return cmd_test(argv[2], filter, native);
-    }
     if (!strcmp(cmd, "explain")) { /* the report alone: no C compiler needed */
         StrBuf report = {0};
-        CompileOpts co = {argc > 3 && !strcmp(argv[3], "--release"), stderr, &report, false, NULL};
+        CompileOpts co = {argc > 3 && !strcmp(argv[3], "--release"), stderr, &report, false, NULL, NULL};
         char *c = compile_to_c(argv[2], &co);
         if (c) fputs(sb_cstr(&report), stdout);
         sb_free(&report);

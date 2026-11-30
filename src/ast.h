@@ -685,6 +685,7 @@ typedef struct {
     Vec(FnDecl *) instances;   /* specialized copies of generic functions (set by the checker) */
     FnDecl *main;   /* `fn main` or the implicit script main; may be NULL */
     bool uses_threads; /* set by the checker: the program spawns (counts become atomic, runtime state per thread) */
+    Vec(FnDecl *) tests; /* messer test: the main file's test_ functions; main then runs the one named by argv[1] */
     Block script;   /* top-level statements */
     int script_line;
 } Module;

@@ -9963,6 +9963,7 @@ static const char *RUNTIME_FNS[] = {
     "msrn_int_from_u64", "msrn_int_from_f64", "msrn_pow_int", "msrn_div_u64", "msrn_u64_to_f64", "msrn_u64_to_f32",
     "msrn_floordiv_f32", "msrn_mod_f32", "msrn_pow_f32", "msrn_list_sum_int", "msrn_list_sum_f32", "msrn_region_begin", "msrn_region_end", "msrn_list_new", "msrn_dict_take_at", "msrn_finish_on",
     "msrn_rbox_new", "msrn_rbox_get", "msrn_rbox_set", "msrn_rbox_free", "msrn_rbox_last","msrn_rbox_take", "msrn_rbox_unshare",
+    "msrn_test_is", "msrn_test_missing",
 };
 
 static void sd_field(N *g, StrBuf *sd, int off, int ek, const char *name) {
@@ -10092,7 +10093,9 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     if (!getenv("MESSER_NO_HOIST")) hoist_module(m, arena); /* loops: unroll tiny ones, hoist and share values */
     own_module(m); /* which parameters functions keep (passed owned) */
     g->threads = m->uses_threads;
-    const char *main_sym = m->main ? fn_symbol(g, m->main) : NULL;
+    const char *main_sym = m->main && !m->tests.len ? fn_symbol(g, m->main) : NULL;
+    const char **test_syms = arena_alloc(arena, sizeof(char *) * (size_t)(m->tests.len + 1)); /* messer test */
+    for (int i = 0; i < m->tests.len; i++) test_syms[i] = fn_symbol(g, m->tests.items[i]);
     for (int i = 0; i < g->fns.len && !g->why; i++) gen_function(g, g->fns.items[i], fn_symbol(g, g->fns.items[i]));
 
     if (g->why) {
@@ -10137,6 +10140,18 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
     sb_puts(&a, "main:\n    push rbp\n    mov rbp, rsp\n    sub rsp, 32\n");
     if (tg != NT_WINDOWS) sb_puts(&a, "    mov ecx, edi\n    mov rdx, rsi\n"); /* argc and argv arrive the System V way */
     sb_printf(&a, "    lea r8, [rel S%d]\n    call msrn_start\n", src);
+    for (int i = 0; i < m->tests.len; i++) { /* messer test: the test named by argv[1] */
+        FnDecl *t = m->tests.items[i];
+        sb_printf(&a, "    lea rcx, [rel S%d]\n    call msrn_test_is\n    test eax, eax\n    jz .t%d\n    call %s\n",
+                  str_index(g, t->name, (int)strlen(t->name)), i, test_syms[i]);
+        if (can_fail(t)) {
+            if (g->threads) sb_printf(&a, "    %s\n    cmp byte [r11], 0\n", err_slot_asm(tg, "r11d", "r11"));
+            else sb_puts(&a, "    cmp byte [rel msrn_failing], 0\n");
+            sb_printf(&a, "    je .tdone\n    call msrn_fail_exit\n");
+        }
+        sb_printf(&a, "    jmp .tdone\n.t%d:\n", i);
+    }
+    if (m->tests.len) sb_puts(&a, "    call msrn_test_missing\n.tdone:\n");
     if (main_sym) sb_printf(&a, "    call %s\n", main_sym);
     if (main_sym && can_fail(m->main)) { /* main() -> !: an error that got out ends the program */
         if (g->threads)

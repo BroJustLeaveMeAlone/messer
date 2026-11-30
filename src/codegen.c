@@ -5609,7 +5609,26 @@ char *codegen_c(Module *m, Arena *arena, const CodegenOptions *opts) {
     g->indent++;
     emit(g, "msr_rt_init(argc, argv);");
     emit(g, "msr_init_consts();");
-    if (m->main && m->main->ret && m->main->ret->kind == TY_RESULT) {
+    if (m->tests.len) { /* messer test: the test named by argv[1] */
+        for (int i = 0; i < m->tests.len; i++) {
+            FnDecl *t = m->tests.items[i];
+            emit(g, "%sif (msr_test_is(%s)) {", i ? "} else " : "", c_string(g, t->name, (int)strlen(t->name)));
+            g->indent++;
+            if (t->ret->kind != TY_RESULT) {
+                emit(g, "%s();", fn_name(g, t));
+            } else if (flagged(t)) {
+                emit(g, "%s();", fn_name(g, t));
+                emit(g, "if (MSR_FAILING()) msr_fail_exit(msr_take_err(), 0);");
+            } else {
+                emit(g, "R_void r = %s();", fn_name(g, t));
+                emit(g, "if (!r.ok) msr_fail_exit(r.err, 0);");
+            }
+            g->indent--;
+        }
+        emit(g, "} else msr_test_missing();");
+        emit(g, "msr_fini_consts();");
+        emit(g, "return msr_rt_exit(0);");
+    } else if (m->main && m->main->ret && m->main->ret->kind == TY_RESULT) {
         if (flagged(m->main)) {
             emit(g, "%s();", fn_name(g, m->main));
             emit(g, "msr_fini_consts();");
