@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Stack traces: a panic shows where it happened and each call that led
+  there, with files and function names (`at helper.msr:2 in helper.pick`,
+  `called from main.msr:5 in middle`); recursion is folded into one line
+  with a count. Both backends; off in `--release`. A panic inside an
+  imported module used to name the main file. Programs get 64 MB of stack
+  (8 MB before) on Windows, Linux and macOS.
 - Release 0.1.1: the hardening and faster builds below, and macOS on Apple
   silicon compiling programs with threads again.
 - Hardening, from a review of the whole project:

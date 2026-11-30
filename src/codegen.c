@@ -66,6 +66,7 @@ typedef struct {
     const char *subst_code;
     Local *fill;            /* [x for i in a..b] of plain values: reserved once, pushes write fill_d[fill_k++] */
     const char *fill_d, *fill_k;
+    bool framed;            /* inside a function with a stack-trace frame: statements record their line */
 } Gen;
 
 typedef struct {
@@ -1842,6 +1843,20 @@ static const char *closure_params(Gen *g, ParamList *ps, bool names) {
 
 /* Generate a lambda as a C function of its own (into g->lambdas), with its
    environment type: Lam<N>_env holds copies of the captured variables. */
+/* A function's stack-trace frame (not with --release): its name and file,
+   linked in as it starts (msr_frame, MSR_FRAME); its statements then record
+   their lines in it. */
+static void emit_frame(Gen *g, FnDecl *fn) {
+    g->framed = false;
+    if (!g->opts->overflow_checks) return;
+    char name[256];
+    fn_trace_name(fn, name, sizeof name);
+    const char *file = fn_trace_file(fn, g->opts->source_name);
+    emit(g, "static const msr_fninfo msr_fi = {%s, %s};", c_string(g, name, (int)strlen(name)), c_string(g, file, (int)strlen(file)));
+    emit(g, "MSR_FRAME(msr_fi);");
+    g->framed = true;
+}
+
 static void gen_lambda_fn(Gen *g, Expr *e) {
     FnDecl *fn = e->as.lambda.fn;
     int id = e->as.lambda.id;
@@ -1884,6 +1899,7 @@ static void gen_lambda_fn(Gen *g, Expr *e) {
     g->indent++;
     if (nc) emit(g, "Lam%d_env *env = (Lam%d_env *)envp;", id, id);
     else emit(g, "(void)envp;");
+    emit_frame(g, fn);
     gen_block_body(g, &fn->body);
     if (fn->ret->kind == TY_RESULT && fn->ret->elem->kind == TY_VOID && !ends_with_jump(&fn->body))
         emit(g, "return (R_void){ .ok = true };"); /* fn(x) => try f(x) with f -> !: it got through */
@@ -3459,6 +3475,7 @@ static void gen_except_stmt(Gen *g, Stmt *s) {
 static void gen_stmt_inner(Gen *g, Stmt *s);
 
 static void gen_stmt(Gen *g, Stmt *s) {
+    if (g->framed && s->line > 0) emit(g, "msr_fr.line = %d;", s->line);
     int fixed = g->fixed_now.len;
     gen_stmt_inner(g, s);
     g->fixed_now.len = fixed;
@@ -3711,6 +3728,7 @@ static void gen_fn(Gen *g, FnDecl *fn) {
     }
     emit(g, "static %s {", fn_signature(g, fn));
     g->indent++;
+    emit_frame(g, fn);
     scope_push(g); /* the body's scope, holding the kept parameters too */
     for (int i = 0; i < fn->params.len; i++) {
         Local *p = fn->params.items[i].local;
@@ -3727,6 +3745,7 @@ static void gen_fn(Gen *g, FnDecl *fn) {
     g->indent--;
     emit(g, "}");
     emit(g, "");
+    g->framed = false;
 }
 
 

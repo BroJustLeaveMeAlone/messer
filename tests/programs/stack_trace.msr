@@ -1,0 +1,27 @@
+# A panic shows where it happened and the calls that led there: methods,
+# recursion folded into one line, a lambda, main.
+# expect-panic: assertion failed: too deep
+# expect-stderr: at stack_trace.msr:14 in Box.check
+# expect-stderr: called from stack_trace.msr:19 in down
+# expect-stderr: called from stack_trace.msr:20 in down
+# expect-stderr: ... the same call 9 more times
+# expect-stderr: called from stack_trace.msr:24 in <lambda>
+# expect-stderr: called from stack_trace.msr:25 in main
+struct Box:
+    n: int
+
+    fn check(k: int) -> int:
+        assert k < self.n, "too deep"
+        return k
+
+fn down(b: Box, k: int) -> int:
+    if k == 0:
+        return b.check(5)
+    return down(b, k - 1) + 1
+
+fn main():
+    print("start")
+    f = fn(x: int) => down(Box(3), x)
+    print(f(10))
+
+# expect: start

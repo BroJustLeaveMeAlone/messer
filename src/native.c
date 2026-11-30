@@ -279,6 +279,12 @@ typedef struct {
     const char *subst_op;
     Stmt *cur;            /* the simple statement (x = e, var x = e) being generated, else NULL: floats that die in it can be worked on in place */
     Vec(struct NCoal) coal; /* the scan: x = v op y, x a new float (Home.co if v dies there) */
+    /* stack traces (not with --release): the function's frame {up, info,
+       line} at [rbp-tr_off], an inlined call's at [rbp-tri_off] (0: none);
+       the infos FI<n>: dq name, file */
+    int tr_off, tri_off;
+    StrBuf fis;
+    int nfi;
 } N;
 
 /* ------------------------------------------------------------------ */
@@ -8382,6 +8388,8 @@ static void gen_except(N *g, Stmt *s) {
 /* Temporaries made by a statement are released when it ends. */
 static void gen_stmt(N *g, Stmt *s) {
     if (g->why) return;
+    int fr = g->inl_fn ? g->tri_off : g->tr_off;
+    if (fr && s->line > 0) emit(g, "mov qword [rbp-%d], %d", fr - 16, s->line);
     Stmt *cur = g->cur;
     g->cur = NULL;
     if (s->except) {
@@ -8966,6 +8974,21 @@ static void gen_inline(N *g, Expr *e, FnDecl *fn, Expr **args, Type **types, boo
     gen_inline_body(g, fn, out);
 }
 
+/* Stack traces: fn's name and file for its frames (FI<n>), and the
+   innermost frame set to the address in reg (clobbers r11 with threads). */
+static int trace_info(N *g, FnDecl *fn) {
+    char name[256];
+    fn_trace_name(fn, name, sizeof name);
+    const char *file = fn_trace_file(fn, g->o->source_name);
+    const char *kept = F(g, "%s", name); /* the string table keeps the pointer */
+    sb_printf(&g->fis, "FI%d: dq S%d, S%d\n", g->nfi, str_index(g, kept, (int)strlen(kept)), str_index(g, file, (int)strlen(file)));
+    return g->nfi++;
+}
+static void put_top(N *g, StrBuf *o, const char *reg) {
+    if (g->threads) sb_printf(o, "    %s\n    mov qword [r11+24], %s\n", err_slot_asm(g->o->target, "r11d", "r11"), reg);
+    else sb_printf(o, "    mov qword [rel msrn_top], %s\n", reg);
+}
+
 /* (out is set only now: an argument may itself be an inlined call) */
 static void gen_inline_body(N *g, FnDecl *fn, TV out) {
     FnDecl *saved = g->inl_fn;
@@ -8977,8 +9000,20 @@ static void gen_inline_body(N *g, FnDecl *fn, TV out) {
     g->inl_fn = fn;
     g->inl_end = new_label(g);
     g->inl_tt = g->tt;
+    if (g->tri_off) { /* an inlined call has a frame too (r10 and r11: nothing waits in them at a call) */
+        emit(g, "lea r10, [rbp-%d]", g->tr_off);
+        emit(g, "mov qword [rbp-%d], r10", g->tri_off);
+        emit(g, "lea r10, [rel FI%d]", trace_info(g, fn));
+        emit(g, "mov qword [rbp-%d], r10", g->tri_off - 8);
+        emit(g, "lea r10, [rbp-%d]", g->tri_off);
+        put_top(g, &g->body, "r10");
+    }
     gen_block(g, &fn->body);
     put_label(g, g->inl_end);
+    if (g->tri_off) { /* back to the caller's frame (the result is in rax / xmm0) */
+        emit(g, "lea r10, [rbp-%d]", g->tr_off);
+        put_top(g, &g->body, "r10");
+    }
     g->cur = cur;
     g->inl_fn = saved;
     g->inl_end = saved_end;
@@ -9778,6 +9813,11 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     bool ret_txt = mkind(ret_of(fn)) != MK_NONE;
     if (ret_txt) g->out_off = off += 8;
     g->save_off = off += 16;
+    g->tr_off = g->tri_off = 0;
+    if (g->o->overflow_checks) {
+        g->tr_off = off += 24;
+        if (g->inl.len) g->tri_off = off += 24;
+    }
     g->stk_base = off;
     off += own_stack_layout(fn, stack_size);
     g->locals_top = off;
@@ -9862,6 +9902,14 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
     sb_printf(o, "    sub rsp, %d\n", frame);
     for (int p = 4096; p < frame; p += 4096) sb_printf(o, "    mov qword [rbp-%d], 0\n", p); /* touch each page in order */
     put_saves(g, o, 0, true);
+    if (g->tr_off) { /* the frame, linked in (rax and r11 only: the arguments and r10 are still to be read) */
+        int fi = trace_info(g, fn);
+        if (g->threads) sb_printf(o, "    %s\n    mov rax, qword [r11+24]\n", err_slot_asm(g->o->target, "r11d", "r11"));
+        else sb_puts(o, "    mov rax, qword [rel msrn_top]\n");
+        sb_printf(o, "    mov qword [rbp-%d], rax\n    lea rax, [rel FI%d]\n    mov qword [rbp-%d], rax\n    mov qword [rbp-%d], 0\n"
+                     "    lea rax, [rbp-%d]\n    %s\n",
+                  g->tr_off, fi, g->tr_off - 8, g->tr_off - 16, g->tr_off, g->threads ? "mov qword [r11+24], rax" : "mov qword [rel msrn_top], rax");
+    }
     sb_puts(o, sb_cstr(&body));
     sb_free(&body);
     sb_printf(o, "L%d:\n", g->ret_label);
@@ -9879,6 +9927,10 @@ static void gen_function(N *g, FnDecl *fn, const char *sym) {
         sb_printf(o, "    mov r11, qword [rbp-%d]\n", vp[i]);
         if (h->isf) sb_printf(o, "    movsd xmm5, %s\n    movsd qword [r11], xmm5\n", home_op(g, h));
         else sb_printf(o, "    mov rcx, %s\n    mov qword [r11], rcx\n", home_op(g, h));
+    }
+    if (g->tr_off) { /* unlinked: the caller's again (r10 and r11 only: rax and xmm0 hold the result) */
+        sb_printf(o, "    mov r10, qword [rbp-%d]\n", g->tr_off);
+        put_top(g, o, "r10");
     }
     put_saves(g, o, 0, false);
     sb_puts(o, "    leave\n    ret\n");
@@ -10080,6 +10132,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         sb_printf(&a, "extern %s\n", RUNTIME_FNS[i]);
     }
     for (int i = 0; i < g->externs.len; i++) sb_printf(&a, "extern %s\n", g->externs.items[i]);
+    if (g->nfi && !g->threads) sb_puts(&a, "extern msrn_top\n");
     sb_puts(&a, "global main\n\nsection .text\n\n");
     sb_puts(&a, "main:\n    push rbp\n    mov rbp, rsp\n    sub rsp, 32\n");
     if (tg != NT_WINDOWS) sb_puts(&a, "    mov ecx, edi\n    mov rdx, rsi\n"); /* argc and argv arrive the System V way */
@@ -10257,8 +10310,9 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
         for (int k = 0; k < g->strs.items[i].n; k++) sb_printf(&a, "%d,", (unsigned char)g->strs.items[i].s[k]);
         sb_puts(&a, "0\n");
     }
-    if (sd.len || g->fvs.len || g->vts.len || rbz_size) { /* last: the masks above must stay 16-byte aligned for SSE */
+    if (sd.len || g->fvs.len || g->vts.len || rbz_size || g->fis.len) { /* last: the masks above must stay 16-byte aligned for SSE */
         sb_puts(&a, "align 8\n");
+        sb_puts(&a, sb_cstr(&g->fis)); /* stack traces: each function's name and file */
         if (rbz_size) sb_printf(&a, "RBZ: times %d db 0\n", rbz_size); /* none, for a match name of an empty boxed field */
         sb_puts(&a, sb_cstr(&sd));
         sb_puts(&a, sb_cstr(&g->vts)); /* vtables: method addresses */
@@ -10267,6 +10321,7 @@ char *codegen_native(Module *m, Arena *arena, const NativeOptions *opts, char **
                       has_sink(g->fns.items[g->fvs.items[i]]) ? F(g, "FT%d", g->fvs.items[i]) : fn_symbol(g, g->fns.items[g->fvs.items[i]]));
     }
     sb_free(&sd);
+    sb_free(&g->fis);
     if (g->kls.len) { /* written to: their counts change */
         sb_puts(&a, tg == NT_WINDOWS ? "\nsection .data data align=8\n" : "\nsection .data\nalign 8\n");
         sb_puts(&a, sb_cstr(&g->kls));

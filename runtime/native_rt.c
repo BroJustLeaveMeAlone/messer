@@ -24,6 +24,9 @@ static void msrn_threads_start(void);
 #define MSR_MT_LINK /* msr_mt: the generated code checks it before counting atomically */
 #endif
 #define MSR_NET /* the networking functions (lib/net.msr) */
+struct msr_frame;
+static struct msr_frame *msrn_trace_top(void); /* the generated code links the frames (native.c) */
+#define MSR_TRACE_TOP() msrn_trace_top()
 #include "messer_rt.h"
 
 MSRN void msrn_start(int argc, char **argv, const char *source) {
@@ -150,6 +153,7 @@ MSRN void msrn_assert_fail(const T *msg, int64_t line) {
 typedef struct {
     unsigned char failing, pad[7];
     T err;
+    msr_frame *top; /* offset 24: the innermost function's frame (stack traces) */
 } msrn_errblock;
 #define msrn_failing (msrn_eb.failing)
 #define msrn_err (msrn_eb.err)
@@ -185,9 +189,12 @@ static void msrn_tls_new(void) {
     msrn_eb_off = (int64_t)((uintptr_t)&msrn_eb - tp);
 }
 #endif
+static msr_frame *msrn_trace_top(void) { return msrn_eb.top; }
 #else
 T msrn_err;
 unsigned char msrn_failing;
+msr_frame *msrn_top; /* the innermost function's frame (stack traces) */
+static msr_frame *msrn_trace_top(void) { return msrn_top; }
 #endif
 
 /* except e: the error moves into e (e's old value is released) */

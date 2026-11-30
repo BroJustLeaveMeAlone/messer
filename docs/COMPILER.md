@@ -1811,7 +1811,23 @@ symbol entry:
 - Crashes: `msr_install_crash_handler` (a vectored exception handler with a
   reserved stack on Windows, `sigaltstack` + `SIGSEGV`/`SIGBUS` elsewhere)
   turns a stack overflow or a bad pointer into a panic that first flushes
-  stdout. Programs are linked with an 8 MB stack on Windows.
+  stdout. The main thread gets 64 MB of stack: a linker option on Windows
+  and macOS, a raised `RLIMIT_STACK` on Linux (`msr_rt_init`; Linux grows
+  the main stack up to the limit in force when it grows).
+- Stack traces (decision 189): unless built with `--release`, every Messer
+  function and lambda keeps a frame `msr_frame {up, fn, line}` in its own
+  stack memory, `fn` pointing at a constant `{name, file}`. The C backend
+  declares it first in the function (`MSR_FRAME`), linked into the thread's
+  error block (`msr_errblk.top`) and unlinked by a `cleanup` attribute
+  however the function returns; each statement stores its line
+  (`msr_fr.line = N;`). The native backend does the same in the prologue and
+  at the function's one exit (`tr_off`, the native error block's word at
+  24 or `msrn_top`), and gives an inlined call a frame of its own
+  (`tri_off`). `msr_panicf` and `msr_crash` walk the chain
+  (`msr_print_trace`): where it happened, then `called from` each caller; a
+  call repeated in place (recursion) prints once with a count, and past 30
+  callers only the outermost is shown. A thread's chain starts at the
+  function it runs.
 - Measuring reference counting: compiled with `-DMSR_COUNT_RC` (keep the C
   with `--emit-c` and compile it by hand), a program counts every change of a
   reference count (`MSR_RC_TICK`, in the txt, list, dict and closure retain

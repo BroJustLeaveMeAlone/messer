@@ -144,6 +144,21 @@ static MSR_TLS int64_t msr_guard_conn;  /* the connection, 0: not armed */
 static MSR_TLS bool msr_guard_answer;   /* a 500 first (no: just close it) */
 static void (*msr_guard_end)(int64_t conn, bool answer);
 #endif
+/* Stack traces. Unless built with --release, every Messer function puts a
+   frame in its own stack memory as it starts: the frame it was called from,
+   its name and file, and the line it's at (set before each statement). The
+   innermost is in the thread's error block (or the native runtime's); a
+   panic walks them: where it happened, then each call that led there. */
+typedef struct msr_fninfo {
+    const char *name, *file;
+} msr_fninfo;
+typedef struct msr_frame {
+    struct msr_frame *up;
+    const msr_fninfo *fn;
+    int64_t line;
+} msr_frame;
+static void msr_print_trace(int line);
+
 static void msr_panicf(int line, const char *fmt, ...) MSR_NORETURN __attribute__((unused, format(printf, 2, 3)));
 static void msr_panicf(int line, const char *fmt, ...) {
     va_list ap;
@@ -152,8 +167,8 @@ static void msr_panicf(int line, const char *fmt, ...) {
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
     va_end(ap);
-    if (line > 0) fprintf(stderr, "\n  at %s:%d\n", MSR_SOURCE_FILE, line);
-    else fputs("\n", stderr); /* from library code: no line of the program to point at */
+    fputs("\n", stderr);
+    msr_print_trace(line);
 #ifdef MSR_THREADS
     if (msr_guard_jb && msr_guard_conn && msr_guard_end) {
         fputs(msr_guard_answer ? "  (in a request: it got a 500; the server goes on)\n" : "  (in a connection: it was closed; the server goes on)\n", stderr);
@@ -456,6 +471,7 @@ static inline __attribute__((unused)) msr_txt msr_txt_make(const char *p, int64_
 typedef struct {
     int64_t failing;
     msr_txt err;
+    msr_frame *top; /* the innermost function's frame (stack traces) */
 } msr_errblk;
 #if !defined(MSR_THREADS) || defined(MSR_THREAD_INIT)
 static msr_errblk msr_eb;
@@ -499,6 +515,52 @@ static inline msr_txt msr_take_err(void) {
     msr_errblk *b = MSR_EB();
     b->failing = 0;
     return b->err;
+}
+
+/* The frames of a stack trace (see msr_frame). The C backend links them
+   through its error block; the native runtime brings its own top. */
+#ifndef MSR_TRACE_TOP
+#define MSR_TRACE_TOP() (MSR_EB()->top)
+static inline void msr_frame_pop(msr_frame *f) { MSR_EB()->top = f->up; }
+/* first in a function: its frame, unlinked again however the function ends */
+#define MSR_FRAME(info) \
+    msr_frame msr_fr __attribute__((cleanup(msr_frame_pop))) = {MSR_EB()->top, &(info), 0}; \
+    MSR_EB()->top = &msr_fr
+#endif
+static bool msr_same_call(const msr_frame *a, const msr_frame *b) {
+    return a->line == b->line && (a->fn == b->fn || (!strcmp(a->fn->name, b->fn->name) && !strcmp(a->fn->file, b->fn->file)));
+}
+static void msr_trace_line(const char *how, const msr_frame *f, int64_t line) {
+    fprintf(stderr, "  %s %s:%lld in %s\n", how, f->fn->file, (long long)line, f->fn->name);
+}
+/* where a panic happened (line: 0 when the runtime has no line to give, the
+   frame's own then), and the calls that led there: a call repeated in place
+   (recursion) is shown once with a count, and very long chains are cut */
+static void msr_print_trace(int line) {
+    msr_frame *f = MSR_TRACE_TOP();
+    if (!f) { /* --release, or before the program started */
+        if (line > 0) fprintf(stderr, "  at %s:%d\n", MSR_SOURCE_FILE, line);
+        return;
+    }
+    msr_trace_line("at", f, line > 0 ? line : f->line);
+    long shown = 0, hidden = 0;
+    for (msr_frame *c = f->up; c;) {
+        msr_frame *n = c->up;
+        long same = 0;
+        while (n && msr_same_call(n, c)) {
+            same++;
+            n = n->up;
+        }
+        if (shown < 30 || !n) {
+            if (hidden) fprintf(stderr, "  ... %ld more calls\n", hidden);
+            hidden = 0;
+            msr_trace_line("called from", c, c->line);
+            if (same) fprintf(stderr, "  ... the same call %ld more time%s\n", same, same == 1 ? "" : "s");
+            shown++;
+        } else hidden += 1 + same;
+        c = n;
+    }
+    fflush(stderr);
 }
 
 MSR_FN void msr_txt_retain(msr_txt s) {
@@ -3099,6 +3161,9 @@ MSR_FN int64_t msr_time_offset(double t) {
 
 #include <sys/stat.h>
 #include <dirent.h>
+#if !defined(_WIN32) && !defined(__APPLE__)
+#include <sys/resource.h> /* the stack limit (msr_rt_init) */
+#endif
 #ifdef _WIN32
 #include <direct.h>
 #endif
@@ -3520,6 +3585,7 @@ static void msr_crash(const char *what) {
     fputs("panic: ", stderr);
     fputs(what, stderr);
     fputs("\n", stderr);
+    msr_print_trace(0);
     fflush(stderr);
     _exit(101);
 }
@@ -4698,6 +4764,18 @@ MSR_FN msr_txt msr_net_sha1(msr_txt data) {
 
 MSR_FN void msr_rt_init(int argc, char **argv) {
     MSR_EB_INIT();
+#if !defined(_WIN32) && !defined(__APPLE__)
+    { /* 64 MB of stack for deep recursion, as on Windows and macOS (where the
+         linker sets it): Linux grows the main stack up to the limit at the
+         time it grows, so raising it now is enough */
+        struct rlimit rl;
+        const rlim_t want = (rlim_t)64 << 20;
+        if (!getrlimit(RLIMIT_STACK, &rl) && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < want) {
+            rl.rlim_cur = rl.rlim_max == RLIM_INFINITY || rl.rlim_max >= want ? want : rl.rlim_max;
+            setrlimit(RLIMIT_STACK, &rl);
+        }
+    }
+#endif
     msr_argc = argc;
     msr_argv = argv;
 #ifdef MSR_THREADS

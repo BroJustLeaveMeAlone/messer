@@ -702,6 +702,25 @@ static inline bool field_boxed(const Expr *e) {
     return false;
 }
 
+/* A function as a stack trace names it: main, Player.move, helper.pick,
+   <lambda>, <top level>; and its file's name (root: the name the program
+   was given as). */
+static inline void fn_trace_name(const FnDecl *fn, char *buf, size_t n) {
+    const FnDecl *f = fn->generic_of ? fn->generic_of : fn;
+    if (f->is_lambda) snprintf(buf, n, "<lambda>");
+    else if (f->is_script) snprintf(buf, n, "<top level>");
+    else if (f->owner) snprintf(buf, n, "%s.%s", f->owner->generic_of ? f->owner->generic_of->name : f->owner->name, f->name);
+    else if (f->mod && !f->mod->is_root) snprintf(buf, n, "%s.%s", f->mod->name, f->name);
+    else snprintf(buf, n, "%s", f->name);
+}
+static inline const char *fn_trace_file(const FnDecl *fn, const char *root_name) {
+    if (!fn->mod || fn->mod->is_root || !fn->mod->src || !fn->mod->src->path) return root_name;
+    const char *p = fn->mod->src->path, *b = p;
+    for (; *p; p++)
+        if (*p == '/' || *p == '\\') b = p + 1;
+    return b;
+}
+
 /* Deep copies (for specializing generic functions). */
 Block clone_block(Arena *a, const Block *b);
 Expr *clone_expression(Arena *a, const Expr *e);

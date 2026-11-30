@@ -261,6 +261,15 @@ static char *compile_to_c(const char *path, const CompileOpts *o) {
     return c;
 }
 
+/* The main thread's stack: 64 MB, for deep recursion (only what's used is
+   memory; stack-trace frames make each call a little bigger). Linux has no
+   linker option for it: the runtime raises the limit (msr_rt_init). */
+#ifdef _WIN32
+#define MAIN_STACK "-Wl,--stack,67108864"
+#elif defined(__APPLE__)
+#define MAIN_STACK "-Wl,-stack_size,0x4000000"
+#endif
+
 /* Hardening for every program built: stack canaries and checked libc calls
    catch memory bugs in C code (the runtime, extern functions, unsafe: blocks)
    before they can be exploited; address randomization and non-executable
@@ -450,8 +459,10 @@ static bool assemble(const char *asm_path, const char *exe_path, bool release, c
             }
             largv[ln++] = "-lm";
 #ifdef _WIN32
-            largv[ln++] = "-Wl,--stack,8388608";
-#elif !defined(__APPLE__)
+            largv[ln++] = MAIN_STACK;
+#elif defined(__APPLE__)
+            largv[ln++] = MAIN_STACK;
+#else
             if (threads) largv[ln++] = "-pthread";
 #endif
             for (int i = 0; harden_link[i]; i++) largv[ln++] = harden_link[i];
@@ -472,10 +483,10 @@ static bool assemble(const char *asm_path, const char *exe_path, bool release, c
 
 /* C file -> executable. Returns true on success. */
 static bool compile_c(const char *c_path, const char *exe_path, bool release, const char *log_path) {
-#ifdef _WIN32
-    const char *stack = "-Wl,--stack,8388608"; /* 8 MB, like Linux, for deep recursion */
+#if defined(_WIN32) || defined(__APPLE__)
+    const char *stack = MAIN_STACK;
 #else
-    const char *stack = "-lm";
+    const char *stack = "-lm"; /* Linux: the runtime raises the stack limit as it starts */
 #endif
     const char *argv[64];
     int n = 0;

@@ -40,13 +40,27 @@ compiler: when a feature lands, it lands here too.
 | `MESSER_NO_SOA` / `MESSER_SOA_ALL` | If set when compiling, lists of structs keep the ordinary layout / use struct-of-arrays whenever possible (for comparing; output never changes). |
 | `MESSER_HASH_SEED` | Fixes the secret seed of dict hashing (a number), for reproducible debugging. Normally it's random per run. `messer test` sets it to 0. Output never depends on it. |
 
+**Stack traces.** A panic shows where it happened and how the program got
+there (in `--release` builds only the line):
+
+```
+panic: index 7 is out of range (length 3)
+  at helper.msr:2 in helper.pick
+  called from main.msr:5 in middle
+  called from main.msr:9 in main
+```
+
+A recursive call repeated in place is shown once, with `... the same call N
+more times`. Programs get 64 MB of stack, so recursion can go hundreds of
+thousands of calls deep.
+
 **Exit codes of a compiled program**
 
 | Code | Meaning |
 |---|---|
 | `0` | Finished normally (or the value returned by `fn main() -> int`). |
 | `1` | An error (`T!`) reached the top of the program unhandled. Prints `error: ...`. |
-| `101` | A panic: a bug like an out-of-range index or overflow. Prints `panic: ...` and the source line. |
+| `101` | A panic: a bug like an out-of-range index or overflow. Prints `panic: ...`, where it happened and the calls that led there (below). |
 | `102` | Leak check failed (only with `MESSER_CHECK_LEAKS`). |
 
 ---
