@@ -1,0 +1,9 @@
+fn f():
+    with arena:
+        pass
+    with open(f):
+        pass
+    unsafe:
+        pass
+    unsafe
+        pass

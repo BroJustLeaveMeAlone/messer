@@ -1,0 +1,10 @@
+enum E:
+    A
+    B(x: int, y: txt)
+    C()
+    D(x)
+    fn m():
+        pass
+    42
+    pass
+enum F

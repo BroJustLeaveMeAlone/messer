@@ -1,0 +1,1672 @@
+# The parser (port of src/parser.c): recursive descent, with precedence
+# climbing for expressions, over the whole token list of a file.
+#
+# Error recovery as in C: the first error in a statement is reported, later
+# ones in it are not ("panic mode"), and parsing goes on at the next line; a
+# statement that opens a block skips the whole block.
+
+import token
+import lexer
+import diag
+import ast
+
+extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
+extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
+extern "msr_c_strtod" fn strtod(s: txt) -> float
+
+const PREC_NONE = 0
+const PREC_OR = 1
+const PREC_AND = 2
+const PREC_NOT = 3
+const PREC_COMPARE = 4
+const PREC_RANGE = 5
+const PREC_COALESCE = 6
+const PREC_BITOR = 7
+const PREC_BITXOR = 8
+const PREC_BITAND = 9
+const PREC_SHIFT = 10
+const PREC_ADD = 11
+const PREC_MUL = 12
+const PREC_UNARY = 13
+const PREC_POWER = 14
+
+
+fn infix_prec(k: int) -> int:
+    if k == token.OR:
+        return PREC_OR
+    if k == token.AND:
+        return PREC_AND
+    if k == token.EQEQ or k == token.BANGEQ or k == token.LT or k == token.LE or k == token.GT or k == token.GE or k == token.IN:
+        return PREC_COMPARE
+    if k == token.DOTDOT or k == token.DOTDOTEQ:
+        return PREC_RANGE
+    if k == token.QQ:
+        return PREC_COALESCE
+    if k == token.PIPE:
+        return PREC_BITOR
+    if k == token.CARET:
+        return PREC_BITXOR
+    if k == token.AMP:
+        return PREC_BITAND
+    if k == token.SHL or k == token.SHR:
+        return PREC_SHIFT
+    if k == token.PLUS or k == token.MINUS or k == token.PLUS_WRAP or k == token.MINUS_WRAP:
+        return PREC_ADD
+    if k == token.STAR_WRAP or k == token.STAR or k == token.SLASH or k == token.SLASHSLASH or k == token.PERCENT:
+        return PREC_MUL
+    if k == token.STARSTAR:
+        return PREC_POWER
+    return PREC_NONE
+
+
+fn is_compare(k: int) -> bool:
+    return infix_prec(k) == PREC_COMPARE
+
+
+fn is_assign_op(k: int) -> bool:
+    return k == token.EQ or k == token.PLUS_EQ or k == token.MINUS_EQ or k == token.STAR_EQ or k == token.SLASH_EQ or k == token.SLASHSLASH_EQ or k == token.PERCENT_EQ or k == token.AMP_EQ or k == token.PIPE_EQ or k == token.CARET_EQ or k == token.SHL_EQ or k == token.SHR_EQ
+
+
+fn is_comparison(k: int) -> bool:
+    return k == token.EQEQ or k == token.BANGEQ or k == token.LT or k == token.LE or k == token.GT or k == token.GE
+
+
+fn is_string_token(k: int) -> bool:
+    return k == token.STRING or k == token.RAW_STRING or k == token.INTERP_START or k == token.INTERP_MID or k == token.INTERP_END
+
+
+fn is_place(k: int) -> bool:
+    return k == ast.EX_NAME or k == ast.EX_FIELD or k == ast.EX_INDEX
+
+
+fn hex_value(h: int) -> int:
+    if h >= 48 and h <= 57:
+        return h - 48
+    if h >= 97 and h <= 102:
+        return h - 87
+    if h >= 65 and h <= 70:
+        return h - 55
+    return 0
+
+
+struct Parser:
+    tree: ast.Tree
+    diags: diag.Diags
+    toks: list[token.Token]
+    text: txt
+    bytes: list[int]
+    mod: int
+    count: int = 0
+    pos: int = 0
+    panicking: bool = false
+    fn_depth: int = 0
+    block_ended: bool = false  # a match value's cases just ended the statement's line
+    nest: int = 0              # > 0 inside brackets, arguments, a lambda body or a return value: `except` there belongs to the expression
+    last_ellipsis: int = -1    # the latest `...` statement
+
+    # ---- tokens ----
+
+    fn cur() -> token.Token:
+        return toks[pos]
+
+    fn peek(n: int) -> token.Token:
+        i = pos + n
+        return toks[i if i < count else count - 1]
+
+    fn prev() -> token.Token:
+        return toks[pos - 1]
+
+    fn check(k: int) -> bool:
+        return toks[pos].kind == k
+
+    fn advance() -> token.Token:
+        tk = toks[pos]
+        if tk.kind != token.EOF:
+            pos += 1
+        return tk
+
+    fn accept(k: int) -> bool:
+        if toks[pos].kind != k:
+            return false
+        advance()
+        return true
+
+    fn byte_at(i: int) -> int:
+        """The source byte at i (0 past either end, like C's terminator)."""
+        return bytes[i] if i >= 0 and i < len(bytes) else 0
+
+    fn text_of(tk: token.Token) -> txt:
+        return bytes_of(text, tk.start, tk.start + tk.length)
+
+    fn shown(tk: token.Token) -> txt:
+        """The token's text as C's %.*s prints it (up to a NUL byte)."""
+        return ast.cut_nul(text_of(tk))
+
+    fn describe(tk: token.Token) -> txt:
+        k = tk.kind
+        if k == token.EOF:
+            return "end of file"
+        if k == token.NEWLINE:
+            return "end of line"
+        if k == token.INDENT:
+            return "an indented block"
+        if k == token.DEDENT:
+            return "end of block"
+        if k == token.IDENT:
+            return "name '{shown(tk)}'"
+        if k == token.INT or k == token.FLOAT:
+            return "number {shown(tk)}"
+        if k == token.STRING or k == token.RAW_STRING or k == token.INTERP_START:
+            return "a string"
+        return "'{shown(tk)}'"
+
+    fn error_at(line: int, col: int, msg: txt):
+        if panicking:
+            return
+        panicking = true
+        diags.error(line, col, msg)
+
+    fn error_tok(tk: token.Token, msg: txt):
+        error_at(tk.line, tk.col, msg)
+
+    fn expect(k: int, what: txt) -> bool:
+        """Takes a token of kind k (then prev() is it), or reports what was wanted."""
+        if check(k):
+            advance()
+            return true
+        error_tok(cur(), "expected {what}, found {describe(cur())}")
+        return false
+
+    fn skip_block():
+        var depth = 0
+        while true:
+            if check(token.INDENT):
+                depth += 1
+            elif check(token.DEDENT):
+                depth -= 1
+            advance()
+            if not (depth > 0 and not check(token.EOF)):
+                break
+
+    fn sync():
+        """Skip to the start of the next statement (and over a block it opened)."""
+        while not check(token.NEWLINE) and not check(token.EOF) and not check(token.DEDENT) and not check(token.INDENT):
+            advance()
+        accept(token.NEWLINE)
+        if check(token.INDENT):
+            skip_block()
+        panicking = false
+
+    # ---- nodes ----
+
+    fn node(kind: int, line: int, col: int) -> int:
+        return tree.add_expr(ast.Expr(kind, line, col))
+
+    fn stmt_node(kind: int, line: int, col: int) -> int:
+        return tree.add_stmt(ast.Stmt(kind, line, col))
+
+    # ---- literals ----
+
+    fn parse_int_text(start: int, n: int) -> (int, bool):
+        var base = 10
+        var i = 0
+        if n > 2 and bytes[start] == 48:
+            c = bytes[start + 1]
+            if c == 120 or c == 88:
+                base = 16
+                i = 2
+            elif c == 98 or c == 66:
+                base = 2
+                i = 2
+            elif c == 111 or c == 79:
+                base = 8
+                i = 2
+        var v = 0
+        var overflow = false
+        while i < n:
+            c = bytes[start + i]
+            i += 1
+            if c == 95:
+                continue
+            var dg = 99
+            if c >= 48 and c <= 57:
+                dg = c - 48
+            elif c >= 97 and c <= 102:
+                dg = c - 87
+            elif c >= 65 and c <= 70:
+                dg = c - 55
+            if dg >= base:
+                break
+            if ast.ult(ast.udiv(-1 -% dg, base), v):
+                overflow = true
+            v = v *% base +% dg
+        return (v, overflow)
+
+    fn decode_string(start: int, n: int) -> txt:
+        """Escapes and {{ }} decoded (the lexer has already checked them)."""
+        var out = ""
+        var seg = start
+        var i = 0
+        while i < n:
+            c = bytes[start + i]
+            if (c == 123 or c == 125) and i + 1 < n and bytes[start + i + 1] == c:
+                out += bytes_of(text, seg, start + i + 1)
+                i += 2
+                seg = start + i
+                continue
+            if c == 92 and i + 1 < n:
+                out += bytes_of(text, seg, start + i)
+                i += 1
+                e = bytes[start + i]
+                if e == 110:
+                    out += "\n"
+                elif e == 116:
+                    out += "\t"
+                elif e == 114:
+                    out += "\r"
+                elif e == 48:
+                    out += chr(0)
+                elif e == 10:
+                    pass
+                elif e == 13:
+                    if i + 1 < n and bytes[start + i + 1] == 10:
+                        i += 1
+                elif e == 117:
+                    var cp = 0
+                    var j = i + 1
+                    if j < n and bytes[start + j] == 123:
+                        j += 1
+                        while j < n and bytes[start + j] != 125:
+                            cp = (cp * 16 + hex_value(bytes[start + j])) & 0xFFFFFFFF
+                            j += 1
+                        i = j
+                    if cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
+                        cp = 0xFFFD
+                    out += chr(cp)
+                else:
+                    out += bytes_of(text, start + i, start + i + 1)
+                i += 1
+                seg = start + i
+                continue
+            i += 1
+        return out + bytes_of(text, seg, start + n)
+
+    # ---- types ----
+
+    fn parse_type() -> int:
+        tk = cur()
+        if accept(token.BANG):
+            return tree.add_type(ast.TypeExpr(ast.TE_RESULT, tk.line, tk.col))
+        if accept(token.AMP):
+            inner = parse_type()
+            return tree.add_type(ast.TypeExpr(ast.TE_REF, tk.line, tk.col, inner=inner))
+        var te = -1
+        if accept(token.FN):
+            var args: list[int] = []
+            if not expect(token.LPAREN, "'(' after fn"):
+                return tree.add_type(ast.TypeExpr(ast.TE_FN, tk.line, tk.col))
+            if not check(token.RPAREN):
+                while true:
+                    args.append(parse_type())
+                    if not accept(token.COMMA):
+                        break
+            expect(token.RPAREN, "')'")
+            var inner = -1
+            if accept(token.ARROW):
+                inner = parse_type()
+            te = tree.add_type(ast.TypeExpr(ast.TE_FN, tk.line, tk.col, args=args, inner=inner))
+        elif accept(token.LPAREN):
+            var args: list[int] = []
+            while true:
+                if check(token.RPAREN):
+                    break
+                args.append(parse_type())
+                if not accept(token.COMMA):
+                    break
+            expect(token.RPAREN, "')' to close the tuple type")
+            if len(args) < 2:
+                error_tok(tk, "a tuple type needs at least two types, e.g. (int, txt)")
+            te = tree.add_type(ast.TypeExpr(ast.TE_TUPLE, tk.line, tk.col, args=args))
+        else:
+            ok = expect(token.IDENT, "a type")
+            var name = text_of(prev()) if ok else "?"
+            var qualifier = ""
+            if ok and check(token.DOT):
+                advance()
+                if expect(token.IDENT, "a type name after '.'"):
+                    qualifier = name
+                    name = text_of(prev())
+            var args: list[int] = []
+            if ok and accept(token.LBRACKET):
+                while true:
+                    args.append(parse_type())
+                    if not accept(token.COMMA):
+                        break
+                expect(token.RBRACKET, "']'")
+            te = tree.add_type(ast.TypeExpr(ast.TE_NAME, tk.line, tk.col, name=name, qualifier=qualifier, args=args))
+        while true:
+            q = cur()
+            var k = 0
+            if q.kind == token.QUESTION:
+                k = ast.TE_OPTIONAL
+            elif q.kind == token.BANG:
+                k = ast.TE_RESULT
+            else:
+                break
+            advance()
+            te = tree.add_type(ast.TypeExpr(k, q.line, q.col, inner=te))
+        return te
+
+    # ---- expressions ----
+
+    fn error_expr(tk: token.Token) -> int:
+        error_tok(tk, "expected an expression, found {describe(tk)}")
+        return node(ast.EX_NONE, tk.line, tk.col)
+
+    fn parse_args() -> list[int]:
+        """A call's arguments (the '(' already taken)."""
+        var out: list[int] = []
+        if not check(token.RPAREN):
+            while true:
+                if check(token.RPAREN):
+                    break
+                tk = cur()
+                var name = ""
+                if tk.kind == token.IDENT and peek(1).kind == token.EQ:
+                    name = text_of(tk)
+                    advance()
+                    advance()
+                v = parse_inner()
+                out.append(tree.add_arg(ast.Arg(name, v, tk.line, tk.col)))
+                if not accept(token.COMMA):
+                    break
+        expect(token.RPAREN, "')' to close the call")
+        return out
+
+    fn parse_interp() -> int:
+        st = advance()
+        var parts: list[int] = []
+        parts.append(tree.add_part(ast.Part(text=decode_string(st.start, st.length), line=st.line, col=st.col)))
+        while true:
+            c = cur()
+            pe = parse_expr()
+            var spec = ""
+            var has_spec = false
+            if check(token.FORMAT_SPEC):
+                spec = text_of(advance())
+                has_spec = true
+            parts.append(tree.add_part(ast.Part(expr=pe, spec=spec, has_spec=has_spec, line=c.line, col=c.col)))
+            tk = cur()
+            if tk.kind == token.INTERP_MID or tk.kind == token.INTERP_END:
+                advance()
+                parts.append(tree.add_part(ast.Part(text=decode_string(tk.start, tk.length), line=tk.line, col=tk.col)))
+                if tk.kind == token.INTERP_END:
+                    break
+            else:
+                error_tok(tk, "expected '}' to close the {{...} in the string, found {describe(tk)}")
+                break
+        return tree.add_expr(ast.Expr(ast.EX_INTERP, st.line, st.col, items=parts))
+
+    fn parse_comp_clauses() -> list[int]:
+        """for x in xs [if c] [for ...] after a comprehension's element."""
+        var out: list[int] = []
+        while check(token.FOR) or (len(out) > 0 and check(token.IF)):
+            tk = advance()
+            var cl = ast.Clause(line=tk.line, col=tk.col)
+            if tk.kind == token.IF:
+                cl.is_if = true
+                cl.expr = parse_binary(PREC_OR)
+            else:
+                parens = check(token.LPAREN) and peek(1).kind == token.IDENT and peek(2).kind == token.COMMA
+                if parens:
+                    advance()
+                if not expect(token.IDENT, "a loop variable name"):
+                    return out
+                nm = prev()
+                cl.name = text_of(nm)
+                cl.line = nm.line
+                cl.col = nm.col
+                if check(token.COMMA):
+                    cl.vars.append(cl.name)
+                    while accept(token.COMMA):
+                        if not expect(token.IDENT, "a loop variable name"):
+                            return out
+                        cl.vars.append(text_of(prev()))
+                if parens and not expect(token.RPAREN, "')' after the loop variables"):
+                    return out
+                if not expect(token.IN, "'in'"):
+                    return out
+                cl.expr = parse_binary(PREC_OR)
+            out.append(tree.add_clause(cl))
+        return out
+
+    fn parse_primary() -> int:
+        tk = cur()
+        k = tk.kind
+        if k == token.INT:
+            advance()
+            v, overflow = parse_int_text(tk.start, tk.length)
+            e = tree.add_expr(ast.Expr(ast.EX_INT, tk.line, tk.col, ival=v))
+            if overflow:
+                error_tok(tk, "integer literal is too large (max is 18446744073709551615)")
+            return e
+        if k == token.FLOAT:
+            advance()
+            var s = text_of(tk).replace("_", "")
+            if byte_len(s) > 127:
+                s = bytes_of(s, 0, 127)
+            return tree.add_expr(ast.Expr(ast.EX_FLOAT, tk.line, tk.col, fval=strtod(s)))
+        if k == token.STRING:
+            advance()
+            return tree.add_expr(ast.Expr(ast.EX_STRING, tk.line, tk.col, s=decode_string(tk.start, tk.length)))
+        if k == token.RAW_STRING:
+            advance()
+            return tree.add_expr(ast.Expr(ast.EX_STRING, tk.line, tk.col, s=text_of(tk).replace("\r", "")))
+        if k == token.INTERP_START:
+            return parse_interp()
+        if k == token.TRUE or k == token.FALSE:
+            advance()
+            return tree.add_expr(ast.Expr(ast.EX_BOOL, tk.line, tk.col, flag=k == token.TRUE))
+        if k == token.NONE:
+            advance()
+            return node(ast.EX_NONE, tk.line, tk.col)
+        if k == token.IDENT:
+            advance()
+            nk = cur().kind
+            c0 = bytes[tk.start]
+            if (nk == token.STRING or nk == token.INTERP_START) and byte_at(tk.start + tk.length) == 34 and tk.length == 1 and (c0 == 102 or c0 == 114 or c0 == 98):
+                if c0 == 102:
+                    error_tok(tk, "every Messer string is an f-string already: drop the f (\"x={{x}\")")
+                else:
+                    error_tok(tk, "Messer has no {chr(c0)}\"...\" strings: write \"...\" (escape with \\)")
+                return parse_primary()
+            name = text_of(tk)
+            e = tree.add_expr(ast.Expr(ast.EX_NAME, tk.line, tk.col, s=name))
+            if name == "channel" and check(token.LBRACKET):
+                # channel[T](): the brackets hold a type when a call follows them
+                var j = 0
+                var depth = 0
+                while true:
+                    pk = peek(j).kind
+                    if pk == token.EOF or pk == token.NEWLINE:
+                        break
+                    if pk == token.LBRACKET:
+                        depth += 1
+                    if pk == token.RBRACKET:
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    j += 1
+                if peek(j).kind == token.RBRACKET and peek(j + 1).kind == token.LPAREN:
+                    advance()
+                    te = parse_type()
+                    expect(token.RBRACKET, "']' after the channel's element type")
+                    ok = expect(token.LPAREN, "'(' (channel[T]() makes a channel)")
+                    lp = prev() if ok else tk
+                    var args: list[int] = []
+                    if ok:
+                        args = parse_args()
+                    return tree.add_expr(ast.Expr(ast.EX_CALL, lp.line, lp.col, a=e, te=te, items=args))
+            return e
+        if k == token.LPAREN:
+            advance()
+            var e = parse_inner()
+            if check(token.COMMA):
+                var items = [e]
+                while accept(token.COMMA):
+                    if check(token.RPAREN):
+                        break
+                    items.append(parse_inner())
+                e = tree.add_expr(ast.Expr(ast.EX_TUPLE, tk.line, tk.col, items=items))
+            expect(token.RPAREN, "')'")
+            return e
+        if k == token.LBRACKET:
+            advance()
+            var items: list[int] = []
+            if not check(token.RBRACKET):
+                first = parse_inner()
+                if check(token.FOR):
+                    cls = parse_comp_clauses()
+                    e = tree.add_expr(ast.Expr(ast.EX_COMP, tk.line, tk.col, b=first, items=cls))
+                    expect(token.RBRACKET, "']' to close the list comprehension")
+                    return e
+                items.append(first)
+                while accept(token.COMMA):
+                    if check(token.RBRACKET):
+                        break
+                    items.append(parse_inner())
+            expect(token.RBRACKET, "']' to close the list")
+            return tree.add_expr(ast.Expr(ast.EX_LIST, tk.line, tk.col, items=items))
+        if k == token.LBRACE:
+            advance()
+            var keys: list[int] = []
+            var values: list[int] = []
+            if not check(token.RBRACE):
+                # the first entry is read once: {k: v for ...} or a dict literal
+                k1 = parse_expr()
+                expect(token.COLON, "':' between key and value")
+                v1 = parse_expr()
+                if check(token.FOR):
+                    cls = parse_comp_clauses()
+                    e = tree.add_expr(ast.Expr(ast.EX_COMP, tk.line, tk.col, a=k1, b=v1, flag=true, items=cls))
+                    expect(token.RBRACE, "'}' to close the dict comprehension")
+                    return e
+                keys.append(k1)
+                values.append(v1)
+                while accept(token.COMMA):
+                    if check(token.RBRACE):
+                        break
+                    keys.append(parse_expr())
+                    expect(token.COLON, "':' between key and value")
+                    values.append(parse_expr())
+            expect(token.RBRACE, "'}' to close the dict")
+            return tree.add_expr(ast.Expr(ast.EX_DICT, tk.line, tk.col, items=keys, items2=values))
+        if k == token.MATCH:
+            return parse_match_value()
+        if k == token.FN:
+            advance()
+            var params: list[int] = []
+            if not expect(token.LPAREN, "'(' after fn"):
+                return tree.add_expr(ast.Expr(ast.EX_LAMBDA, tk.line, tk.col))
+            if not check(token.RPAREN):
+                while true:
+                    if not expect(token.IDENT, "a parameter name"):
+                        return tree.add_expr(ast.Expr(ast.EX_LAMBDA, tk.line, tk.col, items=params))
+                    n = prev()
+                    var prm = ast.Param(text_of(n), n.line, n.col)
+                    if accept(token.COLON):
+                        prm.te = parse_type()
+                    params.append(tree.add_param(prm))
+                    if not accept(token.COMMA):
+                        break
+            expect(token.RPAREN, "')' after the parameters")
+            if not expect(token.FAT_ARROW, "'=>' and an expression (a lambda is fn(x) => expression)"):
+                return tree.add_expr(ast.Expr(ast.EX_LAMBDA, tk.line, tk.col, items=params))
+            body = parse_inner()
+            return tree.add_expr(ast.Expr(ast.EX_LAMBDA, tk.line, tk.col, items=params, a=body))
+        return error_expr(tk)
+
+    fn parse_postfix(first: int) -> int:
+        var e = first
+        while true:
+            if block_ended:
+                return e
+            tk = cur()
+            if tk.kind == token.LPAREN:
+                advance()
+                args = parse_args()
+                e = tree.add_expr(ast.Expr(ast.EX_CALL, tk.line, tk.col, a=e, items=args))
+            elif tk.kind == token.DOT or tk.kind == token.QDOT:
+                advance()
+                c = cur()
+                if c.kind != token.IDENT and c.length > 0:
+                    c0 = bytes[c.start]
+                    if (c0 >= 97 and c0 <= 122) or c0 == 95:
+                        error_tok(c, "'{shown(c)}' is a reserved word in Messer, so it can't name a field or method; pick another name")
+                        return e
+                if not expect(token.IDENT, "a field or method name after '.'"):
+                    return e
+                nm = prev()
+                kind = ast.EX_FIELD if tk.kind == token.DOT else ast.EX_SAFE_FIELD
+                e = tree.add_expr(ast.Expr(kind, nm.line, nm.col, a=e, s=text_of(nm)))
+            elif tk.kind == token.LBRACKET:
+                advance()
+                if check(token.COLON):
+                    error_tok(cur(), "slices are written with ..: xs[..3], xs[2..], xs[a..b]; for a reversed copy: var r = xs, then r.reverse()")
+                    return e
+                var index = -1
+                if check(token.DOTDOT) or check(token.DOTDOTEQ):
+                    op = advance()
+                    hi = -1 if check(token.RBRACKET) else parse_expr()
+                    index = tree.add_expr(ast.Expr(ast.EX_RANGE, op.line, op.col, b=hi, flag=op.kind == token.DOTDOTEQ))
+                else:
+                    index = parse_inner()
+                    if check(token.COMMA):
+                        # Pair[int, txt](...): type arguments, as a list
+                        var items = [index]
+                        while accept(token.COMMA):
+                            items.append(parse_inner())
+                        ie = tree.exprs[index]
+                        index = tree.add_expr(ast.Expr(ast.EX_LIST, ie.line, ie.col, items=items))
+                    if check(token.COLON):
+                        error_tok(cur(), "slices are written with ..: xs[a..b] (the end not included), xs[..3], xs[2..]")
+                        return e
+                expect(token.RBRACKET, "']'")
+                e = tree.add_expr(ast.Expr(ast.EX_INDEX, tk.line, tk.col, a=e, b=index))
+            else:
+                return e
+
+    fn parse_prefix() -> int:
+        tk = cur()
+        k = tk.kind
+        if k == token.NOT:
+            advance()
+            operand = parse_binary(PREC_COMPARE)
+            return tree.add_expr(ast.Expr(ast.EX_UNARY, tk.line, tk.col, op=token.NOT, a=operand))
+        if k == token.MINUS or k == token.PLUS or k == token.TILDE:
+            advance()
+            operand = parse_binary(PREC_UNARY)
+            return tree.add_expr(ast.Expr(ast.EX_UNARY, tk.line, tk.col, op=k, a=operand))
+        if k == token.SPAWN:
+            advance()
+            call = parse_binary(PREC_UNARY)
+            return tree.add_expr(ast.Expr(ast.EX_SPAWN, tk.line, tk.col, a=call))
+        if k == token.TRY:
+            advance()
+            if check(token.COLON):
+                error_tok(tk, "Messer has no try: blocks; handle the call that can fail where it is: value = f() except e: fallback, or try f() to pass the error up")
+                return error_expr(cur())
+            operand = parse_binary(PREC_UNARY)
+            return tree.add_expr(ast.Expr(ast.EX_TRY, tk.line, tk.col, a=operand))
+        if k == token.BANG:
+            error_tok(tk, "use 'not' for logical negation")
+            advance()
+            return parse_binary(PREC_COMPARE)
+        if k == token.AMP:
+            error_tok(tk, "'&' borrows are written in types only, e.g. fn f(x: &list[int])")
+            advance()
+            return parse_binary(PREC_UNARY)
+        return parse_postfix(parse_primary())
+
+    fn parse_binary(min_prec: int) -> int:
+        var left = parse_prefix()
+        while true:
+            if block_ended:
+                return left
+            op = cur()
+            if op.kind == token.IDENT and text_of(op) == "is":
+                error_tok(op, "compare with == and != (x == none, x != none); Messer has no 'is'")
+                return left
+            if op.kind == token.NOT and peek(1).kind == token.IN:
+                # a not in b  ==  not (a in b)
+                if PREC_COMPARE < min_prec:
+                    return left
+                advance()
+                advance()
+                right = parse_binary(PREC_COMPARE + 1)
+                bn = tree.add_expr(ast.Expr(ast.EX_BINARY, op.line, op.col, op=token.IN, a=left, b=right))
+                left = tree.add_expr(ast.Expr(ast.EX_UNARY, op.line, op.col, op=token.NOT, a=bn))
+                continue
+            prec = infix_prec(op.kind)
+            if prec == PREC_NONE or prec < min_prec:
+                return left
+            advance()
+            if op.kind == token.DOTDOT or op.kind == token.DOTDOTEQ:
+                hi = -1 if check(token.RBRACKET) else parse_binary(prec + 1)
+                left = tree.add_expr(ast.Expr(ast.EX_RANGE, op.line, op.col, a=left, b=hi, flag=op.kind == token.DOTDOTEQ))
+                continue
+            var right = -1
+            if op.kind == token.STARSTAR:
+                right = parse_binary(PREC_UNARY)
+            elif op.kind == token.QQ:
+                right = parse_binary(prec)
+            else:
+                right = parse_binary(prec + 1)
+            var opk = op.kind
+            var wrap = false
+            if opk == token.PLUS_WRAP or opk == token.MINUS_WRAP or opk == token.STAR_WRAP:
+                opk = token.PLUS if opk == token.PLUS_WRAP else token.MINUS if opk == token.MINUS_WRAP else token.STAR
+                wrap = true
+            left = tree.add_expr(ast.Expr(ast.EX_BINARY, op.line, op.col, op=opk, a=left, b=right, flag=wrap))
+            if is_compare(op.kind) and is_compare(cur().kind):
+                error_tok(cur(), "chained comparisons like a < b < c aren't supported; write a < b and b < c")
+
+    fn parse_value() -> int:
+        """An expression, or several separated by commas (a tuple without parentheses)."""
+        e = parse_expr()
+        if block_ended or not check(token.COMMA):
+            return e
+        var items = [e]
+        while accept(token.COMMA):
+            items.append(parse_expr())
+        ee = tree.exprs[e]
+        return tree.add_expr(ast.Expr(ast.EX_TUPLE, ee.line, ee.col, items=items))
+
+    fn parse_except_expr(value: int) -> int:
+        """value except e: fallback, inside an expression."""
+        tk = advance()
+        var name = ""
+        if check(token.IDENT) and peek(1).kind == token.COLON:
+            name = text_of(advance())
+        if not expect(token.COLON, "':' after except (value except e: fallback)"):
+            return value
+        fallback = parse_expr()
+        fe = tree.exprs[fallback]
+        s = tree.add_stmt(ast.Stmt(ast.ST_EXPR, fe.line, fe.col, a=fallback))
+        body = tree.new_block()
+        tree.blocks[body].append(s)
+        x = tree.add_except(ast.Except(name, tk.line, tk.col, body))
+        return tree.add_expr(ast.Expr(ast.EX_COMP, tk.line, tk.col, value=true, b=value, exc=x))
+
+    fn parse_expr() -> int:
+        var e = parse_binary(PREC_OR)
+        if block_ended:
+            return e
+        if check(token.IF):
+            tk = advance()
+            cond = parse_binary(PREC_OR)
+            var els = -1
+            if expect(token.ELSE, "'else' in 'a if condition else b'"):
+                els = parse_expr()
+            else:
+                els = node(ast.EX_NONE, tk.line, tk.col)
+            e = tree.add_expr(ast.Expr(ast.EX_COND, tk.line, tk.col, a=cond, b=e, c=els))
+        if nest > 0 and check(token.EXCEPT):
+            e = parse_except_expr(e)
+        return e
+
+    fn parse_inner() -> int:
+        """An expression where `except` belongs to it rather than to the statement."""
+        nest += 1
+        e = parse_expr()
+        nest -= 1
+        return e
+
+    # ---- statements ----
+
+    fn parse_block(out: int):
+        if accept(token.NEWLINE):
+            if not expect(token.INDENT, "an indented block"):
+                return
+            while not check(token.DEDENT) and not check(token.EOF):
+                parse_statement(out)
+            accept(token.DEDENT)
+            return
+        # `if x: return 1`: one simple statement on the same line
+        tk = cur()
+        if tk.kind == token.IF or tk.kind == token.WHILE or tk.kind == token.FOR:
+            error_tok(tk, "put '{shown(tk)}' on its own line, in an indented block")
+            return
+        parse_statement(out)
+
+    fn parse_except(s: int):
+        """except e: / except: after a statement whose value can fail."""
+        if not check(token.EXCEPT):
+            return
+        tk = advance()
+        var name = ""
+        if check(token.IDENT):
+            name = text_of(advance())
+        if not expect(token.COLON, "':' after except"):
+            return
+        body = tree.new_block()
+        tree.stmts[s].exc = tree.add_except(ast.Except(name, tk.line, tk.col, body))
+        parse_block(body)
+
+    fn parse_unpack(is_var: bool) -> int:
+        """a, b = value   /   var a, b = value"""
+        st = cur()
+        if is_var:
+            advance()
+        parens = accept(token.LPAREN)
+        var names: list[txt] = []
+        var cols: list[int] = []
+        while true:
+            if not expect(token.IDENT, "a name to unpack into"):
+                return -1
+            n = prev()
+            names.append(text_of(n))
+            cols.append(n.col)
+            if not accept(token.COMMA):
+                break
+        if parens and not expect(token.RPAREN, "')' after the names"):
+            return -1
+        if not expect(token.EQ, "'=' after the names"):
+            return -1
+        v = parse_value()
+        return tree.add_stmt(ast.Stmt(ast.ST_UNPACK, st.line, st.col, is_var=is_var, names=names, cols=cols, a=v))
+
+    fn parse_let(is_var: bool) -> int:
+        st = cur()
+        if is_var and peek(1).kind == token.IDENT and peek(2).kind == token.COMMA:
+            return parse_unpack(true)
+        if is_var:
+            advance()
+        if not expect(token.IDENT, "a variable name"):
+            return -1
+        nm = prev()
+        name = text_of(nm)
+        var te = -1
+        if accept(token.COLON):
+            te = parse_type()
+        if not accept(token.EQ):
+            error_tok(cur(), "'{name}' needs an initial value: write {name} = ...")
+            return -1
+        init = parse_value()
+        s = tree.add_stmt(ast.Stmt(ast.ST_LET, st.line, st.col, name=name, name_line=nm.line, name_col=nm.col, is_var=is_var, te=te, a=init))
+        parse_except(s)
+        return s
+
+    fn parse_simple() -> int:
+        """Statements that fit on one line."""
+        tk = cur()
+        k = tk.kind
+        if k == token.PASS:
+            advance()
+            s = stmt_node(ast.ST_PASS, tk.line, tk.col)
+            if tk.length == 3:
+                last_ellipsis = s
+            return s
+        if k == token.BREAK:
+            advance()
+            return stmt_node(ast.ST_BREAK, tk.line, tk.col)
+        if k == token.CONTINUE:
+            advance()
+            return stmt_node(ast.ST_CONTINUE, tk.line, tk.col)
+        if k == token.RETURN:
+            advance()
+            var v = -1
+            if not check(token.NEWLINE):
+                nest += 1
+                v = parse_value()
+                nest -= 1
+            return tree.add_stmt(ast.Stmt(ast.ST_RETURN, tk.line, tk.col, a=v))
+        if k == token.VAR:
+            return parse_let(true)
+        if k == token.RAISE:
+            advance()
+            v = parse_expr()
+            return tree.add_stmt(ast.Stmt(ast.ST_RAISE, tk.line, tk.col, a=v))
+        if k == token.LPAREN:
+            # (a, b) = ...
+            if peek(1).kind == token.IDENT and peek(2).kind == token.COMMA:
+                var j = 1
+                while peek(j).kind == token.IDENT and peek(j + 1).kind == token.COMMA:
+                    j += 2
+                if peek(j).kind == token.IDENT and peek(j + 1).kind == token.RPAREN and peek(j + 2).kind == token.EQ:
+                    return parse_unpack(false)
+        elif k == token.IDENT:
+            if peek(1).kind == token.COLON:
+                return parse_let(false)
+            if peek(1).kind == token.COMMA:
+                var j = 0
+                while peek(j).kind == token.IDENT and peek(j + 1).kind == token.COMMA:
+                    j += 2
+                if peek(j).kind == token.IDENT and (peek(j + 1).kind == token.EQ or peek(j + 1).kind == token.NEWLINE):
+                    return parse_unpack(false)
+            nk = peek(1).kind
+            if text_of(tk) == "assert" and nk != token.LPAREN and nk != token.NEWLINE and nk != token.DOT and nk != token.LBRACKET and not is_assign_op(nk) and infix_prec(nk) == PREC_NONE:
+                # assert cond   /   assert cond, "message": the call assert(cond, "message")
+                advance()
+                callee = tree.add_expr(ast.Expr(ast.EX_NAME, tk.line, tk.col, s="assert"))
+                first = pos
+                v = parse_expr()
+                ve = tree.exprs[v]
+                if not check(token.COMMA) and ve.kind == ast.EX_BINARY and is_comparison(ve.op):
+                    return assert_compare(tk, callee, v, first, pos - 1)
+                var args = [tree.add_arg(ast.Arg(value=v, line=ve.line, col=ve.col))]
+                if accept(token.COMMA):
+                    m = parse_expr()
+                    me = tree.exprs[m]
+                    args.append(tree.add_arg(ast.Arg(value=m, line=me.line, col=me.col)))
+                call = tree.add_expr(ast.Expr(ast.EX_CALL, tk.line, tk.col, a=callee, items=args))
+                return tree.add_stmt(ast.Stmt(ast.ST_EXPR, tk.line, tk.col, a=call))
+
+        e = parse_expr()
+        ee = tree.exprs[e]
+        if check(token.COMMA) and is_place(ee.kind):
+            # h[p], h[i] = h[i], h[p]: places to unpack into
+            var targets = [e]
+            while accept(token.COMMA):
+                x = parse_expr()
+                xe = tree.exprs[x]
+                if not is_place(xe.kind):
+                    error_at(xe.line, xe.col, "can't assign to this; each target must be a name, a field or an element")
+                targets.append(x)
+            if not expect(token.EQ, "'=' after the targets"):
+                return -1
+            v = parse_value()
+            return tree.add_stmt(ast.Stmt(ast.ST_UNPACK, ee.line, ee.col, items=targets, a=v))
+        op = cur()
+        if is_assign_op(op.kind):
+            advance()
+            if not is_place(ee.kind):
+                error_at(ee.line, ee.col, "can't assign to this; the left side must be a name or a field")
+            if op.kind != token.EQ:
+                nest += 1
+            v = parse_value()
+            if op.kind != token.EQ:
+                nest -= 1
+            s = tree.add_stmt(ast.Stmt(ast.ST_ASSIGN, ee.line, ee.col, a=e, op=op.kind, b=v))
+            parse_except(s)
+            return s
+        s = tree.add_stmt(ast.Stmt(ast.ST_EXPR, ee.line, ee.col, a=e))
+        parse_except(s)
+        return s
+
+    fn assert_literal(e: int) -> bool:
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_UNARY:
+            return assert_literal(x.a)
+        return k == ast.EX_INT or k == ast.EX_FLOAT or k == ast.EX_BOOL or k == ast.EX_NONE or k == ast.EX_STRING or k == ast.EX_INTERP or k == ast.EX_LIST or k == ast.EX_DICT or k == ast.EX_TUPLE or k == ast.EX_LAMBDA or k == ast.EX_RANGE
+
+    fn assert_plain(e: int) -> bool:
+        """Reading it again gives the same value."""
+        x = tree.exprs[e]
+        if x.kind == ast.EX_NAME:
+            return true
+        if x.kind == ast.EX_FIELD:
+            return assert_plain(x.a)
+        return false
+
+    fn clone_plain(e: int) -> int:
+        """A copy of a name or a field chain."""
+        var x = tree.exprs[e]
+        if x.kind == ast.EX_FIELD:
+            x.a = clone_plain(x.a)
+        return tree.add_expr(x)
+
+    fn assert_compare(tk: token.Token, callee: int, cmp: int, first: int, last: int) -> int:
+        """assert left == right (or != < <= > >=) without a message: on failure it
+        says the condition as written and the value of each side that isn't a
+        literal. Written as
+            if true:
+                __assert_left = left      (only a side that calls something)
+                __assert_right = right
+                assert __assert_left == __assert_right, "<condition>\\n  left: ..."
+        """
+        ft = toks[first]
+        lt = toks[last]
+        var bpos = ft.start
+        var epos = lt.start + lt.length
+        if is_string_token(ft.kind):
+            while bpos > ft.start - 3 and byte_at(bpos - 1) != 10 and byte_at(bpos) != 34 and byte_at(bpos) != 39:
+                bpos -= 1
+        if is_string_token(lt.kind) and (byte_at(epos) == 34 or byte_at(epos) == 39):
+            epos += 1
+        body = tree.new_block()
+        var parts = [tree.add_part(ast.Part(text=bytes_of(text, bpos, epos)))]
+        names = ["__assert_left", "__assert_right"]
+        labels = ["\n  left:  ", "\n  right: "]
+        for i in 0..2:
+            ce = tree.exprs[cmp]
+            side = ce.a if i == 0 else ce.b
+            if side < 0 or assert_literal(side):
+                continue
+            se = tree.exprs[side]
+            var shown_e = -1
+            if assert_plain(side):
+                shown_e = clone_plain(side)
+            else:
+                target = tree.add_expr(ast.Expr(ast.EX_NAME, se.line, se.col, s=names[i]))
+                asn = tree.add_stmt(ast.Stmt(ast.ST_ASSIGN, se.line, se.col, a=target, op=token.EQ, b=side))
+                tree.blocks[body].append(asn)
+                use = tree.add_expr(ast.Expr(ast.EX_NAME, se.line, se.col, s=names[i]))
+                if i == 0:
+                    tree.exprs[cmp].a = use
+                else:
+                    tree.exprs[cmp].b = use
+                shown_e = tree.add_expr(ast.Expr(ast.EX_NAME, se.line, se.col, s=names[i]))
+            parts.append(tree.add_part(ast.Part(text=labels[i])))
+            parts.append(tree.add_part(ast.Part(expr=shown_e, line=se.line, col=se.col)))
+        msg = tree.add_expr(ast.Expr(ast.EX_INTERP, tk.line, tk.col, items=parts))
+        ce = tree.exprs[cmp]
+        args = [tree.add_arg(ast.Arg(value=cmp, line=ce.line, col=ce.col)), tree.add_arg(ast.Arg(value=msg, line=tk.line, col=tk.col))]
+        call = tree.add_expr(ast.Expr(ast.EX_CALL, tk.line, tk.col, a=callee, items=args))
+        tree.blocks[body].append(tree.add_stmt(ast.Stmt(ast.ST_EXPR, tk.line, tk.col, a=call)))
+        yes = tree.add_expr(ast.Expr(ast.EX_BOOL, tk.line, tk.col, flag=true))
+        return tree.add_stmt(ast.Stmt(ast.ST_IF, tk.line, tk.col, items=[yes], blocks=[body]))
+
+    fn parse_if() -> int:
+        tk = advance()
+        var conds: list[int] = []
+        var blks: list[int] = []
+        while true:
+            conds.append(parse_expr())
+            if not expect(token.COLON, "':' after the condition"):
+                return -1
+            bk = tree.new_block()
+            parse_block(bk)
+            blks.append(bk)
+            if not accept(token.ELIF):
+                break
+        var has_else = false
+        var els = -1
+        if accept(token.ELSE):
+            if not expect(token.COLON, "':' after else"):
+                return -1
+            has_else = true
+            els = tree.new_block()
+            parse_block(els)
+        return tree.add_stmt(ast.Stmt(ast.ST_IF, tk.line, tk.col, items=conds, blocks=blks, flag=has_else, body=els))
+
+    fn parse_while() -> int:
+        tk = advance()
+        cond = parse_expr()
+        if not expect(token.COLON, "':' after the condition"):
+            return -1
+        body = tree.new_block()
+        parse_block(body)
+        return tree.add_stmt(ast.Stmt(ast.ST_WHILE, tk.line, tk.col, a=cond, body=body))
+
+    fn parse_for() -> int:
+        tk = advance()
+        parens = check(token.LPAREN) and peek(1).kind == token.IDENT and peek(2).kind == token.COMMA
+        if parens:
+            advance()
+        if not expect(token.IDENT, "a loop variable name"):
+            return -1
+        nm = prev()
+        var vars: list[txt] = []
+        if check(token.COMMA):
+            vars.append(text_of(nm))
+            while accept(token.COMMA):
+                if not expect(token.IDENT, "a loop variable name"):
+                    return -1
+                vars.append(text_of(prev()))
+        if parens and not expect(token.RPAREN, "')' after the loop variables"):
+            return -1
+        if not expect(token.IN, "'in'"):
+            return -1
+        it = parse_expr()
+        if not expect(token.COLON, "':'"):
+            return -1
+        body = tree.new_block()
+        parse_block(body)
+        return tree.add_stmt(ast.Stmt(ast.ST_FOR, tk.line, tk.col, name=text_of(nm), name_line=nm.line, name_col=nm.col, names=vars, a=it, body=body))
+
+    fn parse_pattern() -> int:
+        """_   Circle(r, _)   Shape.Circle(r)   Empty   42   -1   "quit"   true"""
+        tk = cur()
+        if tk.kind == token.IDENT:
+            advance()
+            name = text_of(tk)
+            if name == "_":
+                return tree.add_pattern(ast.Pattern(ast.PAT_WILD, tk.line, tk.col))
+            var pat = ast.Pattern(ast.PAT_VARIANT, tk.line, tk.col, variant=name)
+            if accept(token.DOT):
+                if not expect(token.IDENT, "a variant name"):
+                    return -1
+                pat.qualifier = name
+                pat.variant = text_of(prev())
+            if accept(token.LPAREN):
+                pat.has_parens = true
+                if not check(token.RPAREN):
+                    while true:
+                        is_var = accept(token.VAR)
+                        if not expect(token.IDENT, "a name for the variant's value (or _)"):
+                            return -1
+                        pat.binds.append(text_of(prev()))
+                        pat.var_binds.append(is_var)
+                        if not accept(token.COMMA):
+                            break
+                if not expect(token.RPAREN, "')' to close the pattern"):
+                    return -1
+            return tree.add_pattern(pat)
+        k = tk.kind
+        if k == token.INT or k == token.FLOAT or k == token.STRING or k == token.RAW_STRING or k == token.TRUE or k == token.FALSE or k == token.MINUS:
+            lit = parse_prefix()
+            return tree.add_pattern(ast.Pattern(ast.PAT_LITERAL, tk.line, tk.col, literal=lit))
+        error_tok(tk, "expected a pattern (a variant like Circle(r), a literal like 42, or _), found {describe(tk)}")
+        return -1
+
+    fn parse_match_value() -> int:
+        """x = match c: with a value for each case."""
+        tk = cur()
+        saved = nest
+        nest = 0
+        m = parse_match_cases(true)
+        nest = saved
+        block_ended = true
+        return tree.add_expr(ast.Expr(ast.EX_COMP, tk.line, tk.col, value=true, match_stmt=m))
+
+    fn parse_match_cases(values: bool) -> int:
+        tk = advance()
+        subject = parse_expr()
+        if not expect(token.COLON, "':' after the value to match"):
+            return -1
+        what = "a new line after 'match ...:' (a match that gives a value ends its line)" if values else "a new line after 'match ...:'"
+        if not expect(token.NEWLINE, what):
+            return -1
+        if not expect(token.INDENT, "indented cases"):
+            return -1
+        var arms: list[int] = []
+        while not check(token.DEDENT) and not check(token.EOF):
+            panicking = false
+            st = pos
+            c = cur()
+            var pats: list[int] = []
+            body = tree.new_block()
+            var ok = true
+            while true:
+                pi = parse_pattern()
+                if pi < 0:
+                    ok = false
+                    break
+                pats.append(pi)
+                if not accept(token.PIPE):
+                    break
+            if ok and expect(token.COLON, "':' after the pattern"):
+                if values:
+                    vt = cur()
+                    var v = -1
+                    if vt.kind == token.RAISE:
+                        advance()
+                        val = parse_expr()
+                        v = tree.add_stmt(ast.Stmt(ast.ST_RAISE, vt.line, vt.col, a=val))
+                    else:
+                        nest += 1
+                        x = parse_expr()
+                        nest -= 1
+                        xe = tree.exprs[x]
+                        v = tree.add_stmt(ast.Stmt(ast.ST_EXPR, xe.line, xe.col, a=x))
+                    tree.blocks[body].append(v)
+                    if vt.kind == token.NEWLINE:
+                        diags.note(vt.line, vt.col, "in a match that gives a value, each case is one value on the same line: Red: 1")
+                    elif not panicking and expect(token.NEWLINE, "end of line after the case's value"):
+                        arms.append(tree.add_arm(ast.Arm(pats, body, c.line, c.col)))
+                else:
+                    parse_block(body)
+                    arms.append(tree.add_arm(ast.Arm(pats, body, c.line, c.col)))
+            if panicking:
+                sync()
+            if pos == st:
+                advance()
+        accept(token.DEDENT)
+        return tree.add_stmt(ast.Stmt(ast.ST_MATCH, tk.line, tk.col, a=subject, items=arms))
+
+    fn parse_statement(out: int):
+        panicking = false
+        block_ended = false
+        st = pos
+        tk = cur()
+        k = tk.kind
+        var s = -1
+        if k == token.IF:
+            s = parse_if()
+        elif k == token.WHILE:
+            s = parse_while()
+        elif k == token.FOR:
+            s = parse_for()
+        elif k == token.MATCH:
+            s = parse_match_cases(false)
+        elif k == token.WITH:
+            advance()
+            what = cur()
+            if what.kind != token.IDENT or text_of(what) != "arena":
+                error_tok(what, "only 'with arena:' is supported (other with-blocks come later)")
+            else:
+                advance()
+                if expect(token.COLON, "':' after 'with arena'"):
+                    body = tree.new_block()
+                    s = tree.add_stmt(ast.Stmt(ast.ST_ARENA, tk.line, tk.col, body=body))
+                    parse_block(body)
+        elif k == token.UNSAFE:
+            advance()
+            if expect(token.COLON, "':' after 'unsafe'"):
+                body = tree.new_block()
+                s = tree.add_stmt(ast.Stmt(ast.ST_UNSAFE, tk.line, tk.col, body=body))
+                parse_block(body)
+        elif k == token.DEFER:
+            advance()
+            body = tree.new_block()
+            s = tree.add_stmt(ast.Stmt(ast.ST_DEFER, tk.line, tk.col, body=body))
+            if accept(token.COLON):
+                parse_block(body)
+            else:
+                inner = parse_simple()
+                if inner >= 0:
+                    tree.blocks[body].append(inner)
+                if not panicking:
+                    expect(token.NEWLINE, "end of line")
+        elif k == token.FN:
+            error_tok(tk, "functions can't be declared inside functions; use a lambda (name = fn(x) => ...) or a top-level function")
+        elif k == token.STRUCT or k == token.CONST or k == token.IMPORT or k == token.FROM or k == token.ENUM or k == token.INTERFACE or k == token.AT:
+            error_tok(tk, "'{shown(tk)}' must be at the top level of the file, not inside a block")
+        elif k == token.INDENT:
+            error_tok(tk, "unexpected indentation")
+            skip_block()
+            panicking = false
+            return
+        elif k == token.EXCEPT:
+            error_tok(tk, "except goes right after the call that can fail: value = f() except e: fallback (Messer has no try: blocks)")
+        else:
+            var done = false
+            if k == token.IDENT and peek(1).kind == token.IDENT:
+                # class A: / def f(): / txt line = input()
+                w = text_of(tk)
+                n1 = peek(1)
+                if w == "class":
+                    error_tok(tk, "Messer has struct, not class: struct {shown(n1)}: with fields, then methods (fn ...) inside")
+                    done = true
+                elif w == "def":
+                    error_tok(tk, "functions start with fn: fn {shown(n1)}(...):")
+                    done = true
+                else:
+                    after = peek(2).kind
+                    if after == token.EQ or after == token.NEWLINE or after == token.EOF:
+                        n = shown(n1)
+                        error_tok(tk, "Messer puts the type after the name, and it's usually inferred: write {n} = ... (or {n}: {w} = ...)")
+                        done = true
+            if not done and k == token.IDENT and peek(1).kind == token.LBRACKET:
+                # list[int] xs = []
+                var j = 1
+                var depth = 0
+                while true:
+                    kk = peek(j).kind
+                    if kk == token.LBRACKET:
+                        depth += 1
+                    elif kk == token.RBRACKET:
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    elif kk == token.NEWLINE or kk == token.EOF:
+                        j = 0
+                        break
+                    j += 1
+                if j > 0 and peek(j + 1).kind == token.IDENT and peek(j + 2).kind == token.EQ:
+                    n = shown(peek(j + 1))
+                    close = peek(j)
+                    typ = ast.cut_nul(bytes_of(text, tk.start, close.start + close.length))
+                    error_tok(tk, "Messer puts the type after the name: write {n}: {typ} = ...")
+                    done = true
+            if not done:
+                block_ended = false
+                s = parse_simple()
+                if s >= 0 and tree.stmts[s].exc >= 0:
+                    pass  # the except block already ended the line
+                elif block_ended:
+                    block_ended = false  # x = match c: and its cases
+                else:
+                    if s >= 0 and not panicking and not check(token.NEWLINE):
+                        error_tok(cur(), "expected end of line, found {describe(cur())}")
+                    if not panicking:
+                        accept(token.NEWLINE)
+        if s >= 0:
+            tree.blocks[out].append(s)
+        if panicking:
+            sync()
+        if pos == st:
+            advance()  # always make progress
+
+    # ---- declarations ----
+
+    fn parse_fn(owner: int, header_only: bool) -> int:
+        advance()
+        if not expect(token.IDENT, "a function name"):
+            return -1
+        nm = prev()
+        var f = ast.Fn(text_of(nm), nm.line, nm.col, mod=mod, owner=owner)
+        if accept(token.LBRACKET):
+            # fn decode[T](...): type parameters, given at each call
+            while true:
+                if not expect(token.IDENT, "a type parameter name, as in fn first[T](xs: list[T]) -> T"):
+                    return -1
+                f.type_params.append(text_of(prev()))
+                if not accept(token.COMMA):
+                    break
+            if not expect(token.RBRACKET, "']' after the type parameters"):
+                return -1
+        if not expect(token.LPAREN, "'(' after the function name"):
+            return -1
+        if not check(token.RPAREN):
+            while true:
+                if check(token.RPAREN):
+                    break
+                is_var = accept(token.VAR)
+                if not expect(token.IDENT, "a parameter name"):
+                    return -1
+                pn = prev()
+                pname = text_of(pn)
+                if pname == "self":
+                    error_tok(pn, "'self' is implicit in methods; leave it out of the parameter list")
+                    return -1
+                var prm = ast.Param(pname, pn.line, pn.col, is_var=is_var)
+                if accept(token.COLON):
+                    prm.te = parse_type()
+                if accept(token.EQ):
+                    prm.default = parse_expr()
+                f.params.append(tree.add_param(prm))
+                if not accept(token.COMMA):
+                    break
+        if not expect(token.RPAREN, "')' after the parameters"):
+            return -1
+        if accept(token.ARROW):
+            rt = cur()
+            if rt.kind == token.NONE or (rt.kind == token.IDENT and (text_of(rt) == "None" or text_of(rt) == "void")):
+                error_tok(rt, "a function that returns nothing has no '->': write fn {f.name}(...):  (one that may return nothing returns T?, as in -> txt?, and says return none)")
+                return -1
+            f.ret = parse_type()
+        if header_only:
+            # interface methods and extern functions: a signature, no body
+            if check(token.COLON):
+                error_tok(cur(), "interface methods have no body; end the line after the signature")
+                return -1
+            expect(token.NEWLINE, "end of line after the method signature")
+            return tree.add_fn(f)
+        if not expect(token.COLON, "':' to start the function body"):
+            return -1
+        body = tree.new_block()
+        f.body = body
+        fn_depth += 1
+        parse_block(body)
+        fn_depth -= 1
+        bl = tree.blocks[body]
+        if f.ret >= 0 and len(bl) == 1 and bl[0] == last_ellipsis:
+            # fn f() -> int: ...   a stub: calling it stops the program
+            dots = tree.stmts[bl[0]]
+            callee = tree.add_expr(ast.Expr(ast.EX_NAME, dots.line, dots.col, s="assert"))
+            cond = tree.add_expr(ast.Expr(ast.EX_BOOL, dots.line, dots.col, flag=false))
+            msg = tree.add_expr(ast.Expr(ast.EX_STRING, dots.line, dots.col, s="{f.name} isn't written yet (its body is ...)"))
+            args = [tree.add_arg(ast.Arg(value=cond, line=dots.line, col=dots.col)), tree.add_arg(ast.Arg(value=msg, line=dots.line, col=dots.col))]
+            call = tree.add_expr(ast.Expr(ast.EX_CALL, dots.line, dots.col, a=callee, items=args))
+            tree.blocks[body][0] = tree.add_stmt(ast.Stmt(ast.ST_EXPR, dots.line, dots.col, a=call))
+        first = tree.blocks[body]
+        if len(first) > 0:
+            s0 = tree.stmts[first[0]]
+            if s0.kind == ast.ST_EXPR and s0.a >= 0 and tree.exprs[s0.a].kind == ast.EX_STRING:
+                f.doc = tree.exprs[s0.a].s
+                f.has_doc = true
+        return tree.add_fn(f)
+
+    fn parse_decorators() -> list[txt]:
+        var out: list[txt] = []
+        while check(token.AT):
+            advance()
+            if not expect(token.IDENT, "a decorator name after '@'"):
+                return out
+            out.append(text_of(prev()))
+            if not expect(token.NEWLINE, "end of line after the decorator"):
+                return out
+        return out
+
+    fn parse_struct():
+        advance()
+        if not expect(token.IDENT, "a struct name"):
+            return
+        nm = prev()
+        var sd = ast.StructDecl(text_of(nm), nm.line, nm.col, mod=mod)
+        index = len(tree.structs)  # where it will go: its methods' owner
+        if accept(token.LBRACKET):
+            # struct Heap[T]: generic, made per use
+            while true:
+                if not expect(token.IDENT, "a type parameter name, as in struct Box[T]:"):
+                    return
+                sd.type_params.append(text_of(prev()))
+                if not accept(token.COMMA):
+                    break
+            if not expect(token.RBRACKET, "']' after the type parameters"):
+                return
+        if not expect(token.COLON, "':' after the struct name"):
+            return
+        if not expect(token.NEWLINE, "a new line after 'struct ...:'"):
+            return
+        if not expect(token.INDENT, "indented fields and methods"):
+            return
+        while not check(token.DEDENT) and not check(token.EOF):
+            panicking = false
+            st = pos
+            tk = cur()
+            k = tk.kind
+            if k == token.FN or k == token.AT:
+                decos = parse_decorators()
+                if not panicking and check(token.FN):
+                    m = parse_fn(index, false)
+                    if m >= 0:
+                        tree.fn_decls[m].decorators = decos
+                        sd.methods.append(m)
+                elif not panicking:
+                    error_tok(cur(), "expected 'fn' after decorators")
+            elif k == token.PASS:
+                advance()
+                expect(token.NEWLINE, "end of line")
+            elif (k == token.STRING or k == token.RAW_STRING) and not sd.has_doc and len(sd.fields) == 0 and len(sd.methods) == 0:
+                dd = parse_expr()  # """docstring"""
+                if tree.exprs[dd].kind == ast.EX_STRING:
+                    sd.doc = tree.exprs[dd].s
+                    sd.has_doc = true
+                expect(token.NEWLINE, "end of line after the docstring")
+            elif k == token.IDENT:
+                advance()
+                var f = ast.Field(text_of(tk), tk.line, tk.col)
+                if expect(token.COLON, "':' and a type after the field name"):
+                    f.te = parse_type()
+                    if accept(token.EQ):
+                        f.default = parse_expr()
+                    if expect(token.NEWLINE, "end of line after the field"):
+                        sd.fields.append(f)
+            else:
+                error_tok(tk, "expected a field (name: type) or a method (fn ...) in struct {sd.name}, found {describe(tk)}")
+            if panicking:
+                sync()
+            if pos == st:
+                advance()
+        accept(token.DEDENT)
+        tree.structs.append(sd)
+
+    fn parse_interface():
+        advance()
+        if not expect(token.IDENT, "an interface name"):
+            return
+        nm = prev()
+        var it = ast.IfaceDecl(text_of(nm), nm.line, nm.col, mod=mod)
+        if not expect(token.COLON, "':' after the interface name"):
+            return
+        if not expect(token.NEWLINE, "a new line after 'interface ...:'"):
+            return
+        if not expect(token.INDENT, "indented method signatures"):
+            return
+        while not check(token.DEDENT) and not check(token.EOF):
+            panicking = false
+            st = pos
+            tk = cur()
+            if tk.kind == token.FN:
+                m = parse_fn(-1, true)
+                if m >= 0:
+                    it.methods.append(m)
+            elif tk.kind == token.PASS:
+                advance()
+                expect(token.NEWLINE, "end of line")
+            else:
+                error_tok(tk, "expected a method signature (fn name(...) -> type) in interface {it.name}, found {describe(tk)}")
+            if panicking:
+                sync()
+            if pos == st:
+                advance()
+        accept(token.DEDENT)
+        tree.ifaces.append(it)
+
+    fn parse_enum():
+        advance()
+        if not expect(token.IDENT, "an enum name"):
+            return
+        nm = prev()
+        var ed = ast.EnumDecl(text_of(nm), nm.line, nm.col, mod=mod)
+        if not expect(token.COLON, "':' after the enum name"):
+            return
+        if not expect(token.NEWLINE, "a new line after 'enum ...:'"):
+            return
+        if not expect(token.INDENT, "indented variants"):
+            return
+        while not check(token.DEDENT) and not check(token.EOF):
+            panicking = false
+            st = pos
+            tk = cur()
+            if tk.kind == token.IDENT:
+                advance()
+                var v = ast.Variant(text_of(tk), tk.line, tk.col)
+                opened = accept(token.LPAREN)
+                if opened and not check(token.RPAREN):
+                    while true:
+                        if not expect(token.IDENT, "a field name"):
+                            break
+                        fnm = prev()
+                        var f = ast.Field(text_of(fnm), fnm.line, fnm.col)
+                        if not expect(token.COLON, "':' and a type, e.g. Circle(r: float)"):
+                            break
+                        f.te = parse_type()
+                        v.fields.append(f)
+                        if not accept(token.COMMA):
+                            break
+                    expect(token.RPAREN, "')'")
+                elif check(token.RPAREN):
+                    advance()
+                if not panicking and expect(token.NEWLINE, "end of line after the variant"):
+                    ed.variants.append(v)
+            elif tk.kind == token.PASS:
+                advance()
+                expect(token.NEWLINE, "end of line")
+            elif tk.kind == token.FN:
+                error_tok(tk, "enums can't have methods yet; write a function that takes the enum and uses match")
+            else:
+                error_tok(tk, "expected a variant (e.g. Circle(r: float) or Empty) in enum {ed.name}, found {describe(tk)}")
+            if panicking:
+                sync()
+            if pos == st:
+                advance()
+        accept(token.DEDENT)
+        tree.enums.append(ed)
+
+    fn parse_import():
+        """import geometry [as geo]   /   from geometry import Circle, area as surface"""
+        tk = advance()
+        var im = ast.Import(line=tk.line, col=tk.col, is_from=tk.kind == token.FROM)
+        if not expect(token.IDENT, "a module name"):
+            return
+        var path = text_of(prev())
+        var last = path
+        while accept(token.DOT):
+            if not expect(token.IDENT, "a module name after '.' (import folder.module)"):
+                return
+            last = text_of(prev())
+            path += "." + last
+        im.module = path
+        im.alias = last
+        if im.is_from:
+            if not expect(token.IMPORT, "'import' after 'from <module>'"):
+                return
+            if accept(token.STAR):
+                im.star = true
+            else:
+                while true:
+                    if not expect(token.IDENT, "a name to import"):
+                        return
+                    n = prev()
+                    im.names.append(text_of(n))
+                    im.name_cols.append(n.col)
+                    var local = text_of(n)
+                    if accept(token.AS):
+                        if not expect(token.IDENT, "a name after 'as'"):
+                            return
+                        local = text_of(prev())
+                    im.locals.append(local)
+                    if not accept(token.COMMA):
+                        break
+        elif accept(token.AS):
+            if not expect(token.IDENT, "a name after 'as'"):
+                return
+            im.alias = text_of(prev())
+        if not expect(token.NEWLINE, "end of line after the import"):
+            return
+        tree.modules[mod].imports.append(im)
+
+    fn parse_const():
+        advance()
+        if not expect(token.IDENT, "a constant name"):
+            return
+        nm = prev()
+        var c = ast.ConstDecl(text_of(nm), nm.line, nm.col, mod=mod)
+        if accept(token.COLON):
+            c.ann = parse_type()
+        if not expect(token.EQ, "'=' and a value"):
+            return
+        c.value = parse_expr()
+        if not expect(token.NEWLINE, "end of line"):
+            return
+        tree.consts.append(c)
+
+    fn parse_file():
+        is_root = tree.modules[mod].is_root
+        var explicit_main = -1
+        script = tree.new_block()
+        var script_line = 0
+        while not check(token.EOF):
+            panicking = false
+            st = pos
+            tk = cur()
+            k = tk.kind
+            if k == token.FN or k == token.AT:
+                decos = parse_decorators()
+                if not panicking:
+                    if not check(token.FN):
+                        error_tok(cur(), "expected 'fn' after decorators")
+                    else:
+                        f = parse_fn(-1, false)
+                        if f >= 0:
+                            tree.fn_decls[f].decorators = decos
+                            tree.fns.append(f)
+                            if tree.fn_decls[f].name == "main" and is_root:
+                                explicit_main = f
+            elif k == token.EXTERN:
+                # extern fn sqrt(x: float) -> float   /   extern "c_name" fn ...
+                advance()
+                var c_name = ""
+                var has_c_name = false
+                if check(token.STRING):
+                    c_name = text_of(advance())
+                    has_c_name = true
+                if not check(token.FN):
+                    error_tok(cur(), "expected 'fn' after extern")
+                else:
+                    f = parse_fn(-1, true)
+                    if f >= 0:
+                        tree.fn_decls[f].is_extern = true
+                        tree.fn_decls[f].c_name = c_name if has_c_name else tree.fn_decls[f].name
+                        tree.fns.append(f)
+            elif k == token.STRUCT:
+                parse_struct()
+            elif k == token.CONST:
+                parse_const()
+            elif k == token.IMPORT or k == token.FROM:
+                parse_import()
+            elif k == token.ENUM:
+                parse_enum()
+            elif k == token.INTERFACE:
+                parse_interface()
+            elif k == token.INDENT:
+                error_tok(tk, "unexpected indentation")
+                skip_block()
+                panicking = false
+            elif (k == token.STRING or k == token.RAW_STRING) and pos + 1 < count and (toks[pos + 1].kind == token.NEWLINE or toks[pos + 1].kind == token.EOF):
+                # a string on its own line at the top: the file's docstring (or a comment)
+                advance()
+                advance()
+            elif not is_root:
+                error_tok(tk, "an imported module can only declare things (fn, struct, enum, interface, const); put this code in a function")
+            else:
+                if len(tree.blocks[script]) == 0:
+                    script_line = tk.line
+                parse_statement(script)
+            if panicking:
+                sync()
+            if pos == st:
+                advance()
+        has_script = len(tree.blocks[script]) > 0
+        if explicit_main >= 0 and has_script:
+            diags.error(script_line, 1, "top-level statements can't be mixed with 'fn main'; move them into main")
+        if explicit_main >= 0:
+            tree.main = explicit_main
+        elif has_script:
+            tree.main = tree.add_fn(ast.Fn("main", script_line, 1, mod=mod, is_script=true, body=script))
+            tree.script = script
+            tree.script_line = script_line
+
+
+fn parse_module(var tree: ast.Tree, var diags: diag.Diags, src: diag.Source, mod: int):
+    """Lex the whole file (its errors first, in order), then parse it into tree."""
+    var L = lexer.new(src.text, src.b)
+    var toks: list[token.Token] = []
+    while true:
+        tk = L.next()
+        toks.append(tk)
+        if tk.kind == token.EOF:
+            break
+    for e in L.errors:
+        diags.error(e.line, e.col, e.msg)
+    var p = Parser(tree, diags, toks, src.text, src.b, mod, count=len(toks))
+    tree = ast.Tree()
+    diags = diag.Diags()
+    p.parse_file()
+    tree = p.tree
+    diags = p.diags

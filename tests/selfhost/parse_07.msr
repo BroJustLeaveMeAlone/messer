@@ -1,0 +1,3 @@
+x = [y for (k, v) in d if k > 1 for z in w]
+y = [a for in b]
+z = [a for x b]

@@ -280,7 +280,7 @@ runtime's regex, JSON and CSV against Python's. What's not there yet:
 
 - the native backend on ARM processors (Apple silicon, ARM Linux), which use the C backend;
 - a central package registry (packages are git repositories for now);
-- the compiler written in Messer itself (started: the lexer is done, see `compiler/`).
+- the compiler written in Messer itself (started: the lexer and the parser are done, see `compiler/`).
 
 Found a bug or something confusing? [Open an issue](https://github.com/BroJustLeaveMeAlone/messer/issues).
 

@@ -1,0 +1,9 @@
+@deco
+@other
+fn f():
+    pass
+@deco
+x = 1
+@
+fn g():
+    pass

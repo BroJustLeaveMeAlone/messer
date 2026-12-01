@@ -1,0 +1,5 @@
+fn f() -> int:
+    match x:
+        A: return 1
+        B:
+            return 2

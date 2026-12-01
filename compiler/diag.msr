@@ -109,7 +109,10 @@ fn source_line(s: Source, line: int, col: int) -> txt:
     var eol = p
     while eol < n and s.b[eol] != 10 and s.b[eol] != 13:
         eol += 1
-    var out = "    " + bytes_of(s.text, p, eol) + "\n    "
+    var shown = p  # C prints the line with %.*s: it stops at a NUL byte
+    while shown < eol and s.b[shown] != 0:
+        shown += 1
+    var out = "    " + bytes_of(s.text, p, shown) + "\n    "
     var i = 0
     while i < col - 1 and p + i < eol:
         out += "\t" if s.b[p + i] == 9 else " "

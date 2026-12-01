@@ -1,0 +1,12 @@
+struct S[T]:
+    """doc"""
+    a: int = 1
+    b: txt
+    @d
+    fn m() -> int:
+        return a
+    pass
+    c
+    42
+    @d
+    x = 1

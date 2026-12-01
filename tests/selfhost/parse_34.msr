@@ -1,0 +1,11 @@
+fn f():
+    while a:
+        pass
+    while b
+        pass
+    for (i, x) in enumerate(xs):
+        pass
+    for a, b in c:
+        pass
+    for x xs:
+        pass

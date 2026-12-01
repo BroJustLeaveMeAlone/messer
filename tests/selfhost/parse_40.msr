@@ -1,0 +1,6 @@
+fn f():
+    fn g():
+        pass
+    struct S:
+        pass
+    import os

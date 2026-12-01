@@ -1,0 +1,6 @@
+struct S
+    a: int
+struct T:
+    a int
+struct U: a: int
+struct

@@ -1,0 +1,5 @@
+fn f():
+    defer close(x)
+    defer:
+        a()
+    defer close(x) y

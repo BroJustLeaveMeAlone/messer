@@ -1,0 +1,10 @@
+fn f(x)
+    pass
+fn g(self, a):
+    pass
+fn h() -> None:
+    pass
+fn i() -> void:
+    pass
+fn j() -> none:
+    pass

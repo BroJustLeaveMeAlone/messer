@@ -4211,6 +4211,59 @@ MSR_FN msr_txt msr_os_cwd(void) {
     return msr_txt_from(buf, (int64_t)strlen(buf));
 }
 
+/* For the compiler written in Messer (compiler/), which must do what the C
+   compiler does: a path made absolute (as given when it can't be), the
+   running program's own path, C's strtod and %.*g. */
+#ifdef _WIN32
+__declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void *, char *, unsigned long);
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+MSR_FN msr_txt msr_os_abs(msr_txt path) {
+    if (path.len && memchr(path.ptr, 0, (size_t)path.len)) return msr_txt_from(path.ptr, path.len);
+    char *p = msr_cstr(path), buf[4096];
+#ifdef _WIN32
+    char *r = _fullpath(buf, p, sizeof buf);
+    if (r)
+        for (char *c = buf; *c; c++)
+            if (*c == '/') *c = '\\';
+#else
+    char *r = realpath(p, buf);
+#endif
+    msr_free(p);
+    if (!r) return msr_txt_from(path.ptr, path.len);
+    return msr_txt_from(buf, (int64_t)strlen(buf));
+}
+
+MSR_FN msr_txt msr_os_exe(void) {
+    char exe[4096];
+#ifdef _WIN32
+    unsigned long n = GetModuleFileNameA(NULL, exe, sizeof exe);
+    if (n == 0 || n >= sizeof exe) return MSR_LIT("", 0);
+#elif defined(__APPLE__)
+    uint32_t size = sizeof exe;
+    if (_NSGetExecutablePath(exe, &size) != 0) return MSR_LIT("", 0);
+#else
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (n <= 0) return MSR_LIT("", 0);
+    exe[n] = '\0';
+#endif
+    return msr_txt_from(exe, (int64_t)strlen(exe));
+}
+
+MSR_FN double msr_c_strtod(msr_txt s) {
+    char *p = msr_cstr(s);
+    double v = strtod(p, NULL);
+    msr_free(p);
+    return v;
+}
+
+MSR_FN msr_txt msr_c_fmt_g(double v, int64_t prec) {
+    char buf[64];
+    snprintf(buf, sizeof buf, "%.*g", (int)(prec < 0 ? 0 : prec > 40 ? 40 : prec), v);
+    return msr_txt_from(buf, (int64_t)strlen(buf));
+}
+
 MSR_FN void msr_os_chdir(msr_txt path) {
     msr_native_failed = false;
     MSR_NUL_PATH(path, );

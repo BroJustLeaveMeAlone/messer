@@ -15,6 +15,14 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   backends and on Linux. Errors print exactly as the C compiler prints them.
 - `make test` runs `test-selfhost`: it builds `build/messerc` and compares
   the two compilers with `tools/selfhost.msr`.
+- Stage 2, the parser and the loader (`compiler/ast.msr`, `parser.msr`,
+  `loader.msr`): `messerc parse file.msr` prints the same tree as
+  `messer parse`, imports included, with the same errors, on every `.msr`
+  file in the repository, 68 broken inputs in `tests/selfhost/` that reach
+  every parser error, and 3,000 programs damaged token by token; with both
+  backends and on Linux. The tree is kept in flat lists linked by index.
+- The runtime has `msr_c_strtod`, `msr_c_fmt_g`, `msr_os_abs` and
+  `msr_os_exe` for the compiler in Messer (decision 195).
 
 ## Phase 6 (in progress)
 

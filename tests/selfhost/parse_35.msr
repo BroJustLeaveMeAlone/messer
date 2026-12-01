@@ -1,0 +1,12 @@
+fn f():
+    match s:
+        Circle(r) | Square(var w, _):
+            pass
+        Shape.Empty:
+            pass
+        42 | -1 | "q" | true | 1.5:
+            pass
+        _:
+            pass
+        +:
+            pass

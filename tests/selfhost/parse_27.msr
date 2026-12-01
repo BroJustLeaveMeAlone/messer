@@ -1,0 +1,3 @@
+fn f():
+    if a: return 1
+    if b: if c: pass

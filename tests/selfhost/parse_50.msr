@@ -1,0 +1,6 @@
+interface I:
+    fn f() -> int
+    fn g(x: txt):
+    pass
+    x
+interface J

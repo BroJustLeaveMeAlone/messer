@@ -1,0 +1,7 @@
+assert x
+assert x, "m"
+assert a == b
+assert f(a) != g(b)
+assert "s" == t
+assert x.y < 3
+assert -1 >= z

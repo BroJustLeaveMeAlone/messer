@@ -1,0 +1,5 @@
+"""docstring"""
+r"raw docstring"
+fn main():
+    pass
+x = 1

@@ -1,0 +1,7 @@
+fn f():
+    x = g() except e:
+        log(e)
+        0
+    y = h() except:
+        pass
+    z = k() except e

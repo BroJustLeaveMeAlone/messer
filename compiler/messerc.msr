@@ -2,12 +2,16 @@
 #
 #   messer build compiler/messerc.msr
 #   messerc lex file.msr      the tokens, as `messer lex` shows them
+#   messerc parse file.msr    the syntax tree, as `messer parse` shows it
 
 import fs
+import os
 import sys
 import token
 import lexer
 import diag
+import ast
+import loader
 
 extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
 
@@ -76,8 +80,56 @@ fn text_join(parts: list[txt]) -> txt:
     return out
 
 
+fn cannot_read(path: txt) -> txt:
+    """Why path couldn't be read, as `messer` says it."""
+    if os.is_dir(path):
+        return "messer: '{path}' is a folder; give the .msr file in it, e.g. messer run {path}/main.msr\n"
+    if fs.exists(path):
+        return "messer: cannot read '{path}' (is another program holding it, or is it not allowed to be read?)\n"
+    cwd = os.cwd()
+    absolute = path.starts_with("/") or path.starts_with("\\") or (len(path) > 1 and path[1] == ":")
+    var out = ""
+    if absolute or cwd == "":
+        out = "messer: there's no file '{path}'\n"
+    else:
+        out = "messer: there's no file '{path}' in {cwd}\n"
+    alt = path + ".txt"
+    if fs.exists(alt):
+        rename = "ren" if os.name() == "windows" else "mv"
+        out += "  but there is '{alt}': it was saved with .txt added (Notepad does that, and Windows hides it).\n"
+        out += "  Rename it:  {rename} \"{alt}\" \"{path}\"\n"
+        out += "  (in Notepad, save with 'Save as type' set to 'All files')\n"
+    elif not path.ends_with(".msr"):
+        alt2 = path + ".msr"
+        if fs.exists(alt2):
+            out += "  but there is '{alt2}': messer run {alt2}\n"
+        else:
+            out += "  Messer programs end in .msr: messer run hello.msr\n"
+    else:
+        out += "  Go to the folder that holds it first (cd), or give its whole path, e.g.\n"
+        if os.name() == "windows":
+            out += "  messer run C:\\Users\\you\\Documents\\{path}\n"
+        else:
+            out += "  messer run ~/code/{path}\n"
+    return out
+
+
+fn cmd_parse(path: txt) -> int:
+    L, ok = loader.load_program(path)
+    if len(L.tree.modules) == 0:
+        diag.eprint(cannot_read(path))
+        return 1
+    out = ast.dump(L.tree)
+    n = diag.byte_len(out)
+    if n > 0:
+        print(bytes_of(out, 0, n - 1))
+    if not ok or L.diags.warnings > 0:
+        diag.eprint(L.diags.render())
+    return 0 if ok else 1
+
+
 fn usage() -> int:
-    diag.eprint("usage: messerc lex <file.msr>\n")
+    diag.eprint("usage: messerc lex|parse <file.msr>\n")
     return 2
 
 
@@ -87,4 +139,6 @@ fn main() -> int:
         return usage()
     if args[0] == "lex":
         return cmd_lex(args[1])
+    if args[0] == "parse":
+        return cmd_parse(args[1])
     return usage()

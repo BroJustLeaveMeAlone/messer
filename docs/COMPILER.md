@@ -1942,7 +1942,10 @@ repository (decision 194, DESIGN.md §9.8).
 | `token.msr` | `token.h` | token kinds (the same numbers), their names, the keywords, `Token` (kind, byte offset, length, line, column) |
 | `diag.msr` | `common.c` (diagnostics) | `Source` (path, text, its bytes), `Diags` with `error` / `note` / `warning` and `render()`, which sorts and prints like `diags_print`, source line and caret included |
 | `lexer.msr` | `lexer.c` | `Lexer.next()`, the same state machine: indentation stack, bracket and interpolation stacks, the same error messages (cut at 159 bytes like the C buffer) |
-| `messerc.msr` | `main.c` | the driver: `messerc lex file.msr` prints like `messer lex` |
+| `ast.msr` | `ast.h`, `ast.c` | the tree: one list per kind of node (`exprs`, `stmts`, `types`, `blocks`...), nodes pointing at each other by index (-1 for none); `dump()` prints it like `ast_dump` |
+| `parser.msr` | `parser.c` | `parse_module`: the same recursive descent, precedence climbing, panic-mode recovery and messages, the same rewrites (`assert a == b`, `fn f() -> T: ...`) |
+| `loader.msr` | `loader.c` | `load_program`: the main file and its imports, the same search order, cycle and missing-module errors, and module prefixes |
+| `messerc.msr` | `main.c` | the driver: `messerc lex` and `messerc parse` print like `messer lex` and `messer parse` |
 
 - The source is a `list[int]` of its bytes, read once; positions are byte
   offsets, so columns and token text match the C lexer on any UTF-8 input.
@@ -1951,8 +1954,14 @@ repository (decision 194, DESIGN.md §9.8).
   every `.msr` file and compares stdout, stderr and the exit code.
   `make test-selfhost` runs it for `lex`; `tests/selfhost/lex_*.msr` are
   broken inputs that go through every lexer error.
-- Each new stage adds its command to `messerc` (next: `parse`, compared with
-  `messer parse`) and to `test-selfhost`.
+- A node's fields depend on its kind (`Expr.a`, `b`, `c`, `items`...); the
+  comment on each struct in `ast.msr` says which is which.
+- What the C compiler takes from C, the Messer one takes from the runtime:
+  `msr_c_strtod` and `msr_c_fmt_g` (`%.*g`) for float literals,
+  `msr_os_abs` (`_fullpath` / `realpath`) and `msr_os_exe` for the loader.
+- Each new stage adds its command to `messerc` (next: `check`, compared with
+  `messer check`) and to `test-selfhost`; `tests/selfhost/parse_*.msr` go
+  through the parser's error paths.
 
 ## 9. Tests
 

@@ -1,0 +1,8 @@
+fn first[T](xs: list[T]) -> T:
+    return xs[0]
+fn bad[](x):
+    pass
+fn k() -> int: ...
+fn l() -> int:
+    """doc"""
+    return 1

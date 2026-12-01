@@ -1,0 +1,8 @@
+fn f():
+    return
+    return 1, 2
+    raise "bad"
+    break
+    continue
+    pass
+    ...

@@ -1,0 +1,4 @@
+x = fn(a, b: int) => a + b
+y = fn() => 1
+z = fn(a) a
+q = fn a

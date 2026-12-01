@@ -1,0 +1,5 @@
+extern fn sqrt(x: float) -> float
+extern "c_name" fn g()
+extern x
+extern fn h():
+    pass

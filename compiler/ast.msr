@@ -1,0 +1,784 @@
+# The syntax tree (port of src/ast.h), kept in flat lists: every node lives
+# in a list of the Tree and points at others by index (-1: none). The
+# parser builds it; the later stages will add their own lists beside these.
+#
+# dump() prints it as `messer parse` does (ast_dump in src/ast.c).
+
+import token
+
+extern "msr_c_fmt_g" fn fmt_g(v: float, prec: int) -> txt
+extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
+extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
+extern "msr_bytes_get_int" fn _get(data: txt, pos: int, size: int, big: bool, signed: bool) -> int
+
+# expression kinds (ExprKind)
+const EX_INT = 0
+const EX_FLOAT = 1
+const EX_BOOL = 2
+const EX_NONE = 3
+const EX_STRING = 4
+const EX_INTERP = 5
+const EX_NAME = 6
+const EX_UNARY = 7
+const EX_BINARY = 8
+const EX_COND = 9
+const EX_CALL = 10
+const EX_FIELD = 11
+const EX_SAFE_FIELD = 12
+const EX_INDEX = 13
+const EX_RANGE = 14
+const EX_LIST = 15
+const EX_DICT = 16
+const EX_TRY = 17
+const EX_BOX = 18
+const EX_SPAWN = 19
+const EX_COMP = 20
+const EX_TUPLE = 21
+const EX_LAMBDA = 22
+
+# statement kinds (StmtKind)
+const ST_EXPR = 0
+const ST_LET = 1
+const ST_ASSIGN = 2
+const ST_IF = 3
+const ST_WHILE = 4
+const ST_FOR = 5
+const ST_BREAK = 6
+const ST_CONTINUE = 7
+const ST_RETURN = 8
+const ST_PASS = 9
+const ST_MATCH = 10
+const ST_RAISE = 11
+const ST_COMP_PUSH = 12
+const ST_UNPACK = 13
+const ST_DEFER = 14
+const ST_ARENA = 15
+const ST_UNSAFE = 16
+
+# type syntax kinds (TypeExprKind)
+const TE_NAME = 0
+const TE_OPTIONAL = 1
+const TE_RESULT = 2
+const TE_REF = 3
+const TE_TUPLE = 4
+const TE_FN = 5
+
+# pattern kinds
+const PAT_WILD = 0
+const PAT_VARIANT = 1
+const PAT_LITERAL = 2
+
+
+struct TypeExpr:
+    kind: int
+    line: int
+    col: int
+    name: txt = ""         # TE_NAME
+    qualifier: txt = ""    # TE_NAME: geometry in geometry.Circle ("" for none)
+    args: list[int] = []   # TE_NAME generic arguments, TE_TUPLE types, TE_FN parameters
+    inner: int = -1        # TE_OPTIONAL / TE_RESULT / TE_REF; TE_FN result
+
+
+struct Expr:
+    """What a, b, c and items hold depends on the kind:
+    UNARY op a / BINARY op a b, flag = wrap / COND a = cond, b = then, c = else
+    CALL a = callee, items = args, te = channel[T]'s type / FIELD, SAFE_FIELD a, s = name
+    INDEX a b / RANGE a = lo, b = hi, flag = inclusive / LIST, TUPLE items
+    DICT items = keys, items2 = values / TRY, SPAWN, BOX a / LAMBDA items = params, a = body
+    COMP a = key, b = elem, items = clauses, flag = dict, value = a value with except
+    or match (exc, match_stmt) / INTERP items = parts / NAME, STRING s / INT ival / FLOAT fval
+    / BOOL flag."""
+    kind: int
+    line: int
+    col: int
+    op: int = 0
+    a: int = -1
+    b: int = -1
+    c: int = -1
+    flag: bool = false
+    value: bool = false
+    ival: int = 0          # the literal's 64 bits (an unsigned number)
+    fval: float = 0.0
+    s: txt = ""
+    items: list[int] = []
+    items2: list[int] = []
+    te: int = -1
+    exc: int = -1          # COMP: its except clause
+    match_stmt: int = -1   # COMP: its match statement
+
+
+struct Part:
+    """A piece of an interpolated string: text, or an expression and its spec."""
+    text: txt = ""
+    expr: int = -1         # -1: a text part
+    spec: txt = ""
+    has_spec: bool = false
+    line: int = 0
+    col: int = 0
+
+
+struct Arg:
+    name: txt = ""         # keyword argument name ("" for none)
+    value: int = -1
+    line: int = 0
+    col: int = 0
+
+
+struct Param:
+    name: txt
+    line: int
+    col: int
+    te: int = -1
+    is_var: bool = false
+    default: int = -1
+
+
+struct Clause:
+    """One `for x in xs` or `if cond` of a comprehension."""
+    is_if: bool = false
+    name: txt = ""     # for: the loop variable
+    vars: list[txt] = []
+    line: int = 0
+    col: int = 0
+    expr: int = -1
+
+
+struct Stmt:
+    """EXPR a / LET name, te = annotation, a = init, is_var / ASSIGN a = target, op, b = value
+    IF items = conditions, blocks, body = else block, flag = has else / WHILE a, body
+    FOR name = variable, names (for a, b in), a = iterable, body / RETURN, RAISE a
+    MATCH a = subject, items = arms / UNPACK names, cols, is_var, items = targets, a = value
+    DEFER, ARENA, UNSAFE body. exc: an except clause after the statement."""
+    kind: int
+    line: int
+    col: int
+    exc: int = -1
+    a: int = -1
+    b: int = -1
+    op: int = 0
+    name: txt = ""
+    name_line: int = 0
+    name_col: int = 0
+    is_var: bool = false
+    flag: bool = false
+    te: int = -1
+    items: list[int] = []
+    blocks: list[int] = []
+    body: int = -1
+    names: list[txt] = []
+    cols: list[int] = []
+
+
+struct Pattern:
+    kind: int
+    line: int
+    col: int
+    qualifier: txt = ""
+    variant: txt = ""
+    binds: list[txt] = []
+    var_binds: list[bool] = []
+    has_parens: bool = false
+    literal: int = -1
+
+
+struct Arm:
+    patterns: list[int] = []
+    body: int = -1
+    line: int = 0
+    col: int = 0
+
+
+struct Except:
+    name: txt = ""         # "" for none
+    line: int = 0
+    col: int = 0
+    body: int = -1
+
+
+struct Fn:
+    name: txt
+    line: int
+    col: int
+    mod: int = -1
+    params: list[int] = []
+    ret: int = -1          # its result type (-1: returns nothing)
+    body: int = -1
+    owner: int = -1        # methods: the struct
+    is_script: bool = false
+    is_extern: bool = false
+    c_name: txt = ""
+    doc: txt = ""
+    has_doc: bool = false
+    type_params: list[txt] = []
+    decorators: list[txt] = []
+
+
+struct Field:
+    name: txt
+    line: int
+    col: int
+    te: int = -1
+    default: int = -1
+
+
+struct StructDecl:
+    name: txt
+    line: int
+    col: int
+    mod: int = -1
+    fields: list[Field] = []
+    methods: list[int] = []
+    type_params: list[txt] = []
+    doc: txt = ""
+    has_doc: bool = false
+
+
+struct Variant:
+    name: txt
+    line: int
+    col: int
+    fields: list[Field] = []
+
+
+struct EnumDecl:
+    name: txt
+    line: int
+    col: int
+    mod: int = -1
+    variants: list[Variant] = []
+
+
+struct IfaceDecl:
+    name: txt
+    line: int
+    col: int
+    mod: int = -1
+    methods: list[int] = []
+
+
+struct ConstDecl:
+    name: txt
+    line: int
+    col: int
+    mod: int = -1
+    ann: int = -1
+    value: int = -1
+
+
+struct Import:
+    module: txt = ""
+    alias: txt = ""
+    line: int = 0
+    col: int = 0
+    is_from: bool = false
+    star: bool = false
+    names: list[txt] = []
+    locals: list[txt] = []
+    name_cols: list[int] = []
+    target: int = -1       # the module it loaded
+
+
+struct ModuleInfo:
+    name: txt
+    prefix: txt
+    src: int               # its Source in the Diags
+    imports: list[Import] = []
+    is_root: bool = false
+    is_std: bool = false
+
+
+struct Tree:
+    """The whole program: every module's declarations, in loading order."""
+    exprs: list[Expr] = []
+    stmts: list[Stmt] = []
+    types: list[TypeExpr] = []
+    parts: list[Part] = []
+    args: list[Arg] = []
+    params: list[Param] = []
+    clauses: list[Clause] = []
+    patterns: list[Pattern] = []
+    arms: list[Arm] = []
+    excepts: list[Except] = []
+    blocks: list[list[int]] = []
+    fn_decls: list[Fn] = []
+    fns: list[int] = []
+    structs: list[StructDecl] = []
+    consts: list[ConstDecl] = []
+    enums: list[EnumDecl] = []
+    ifaces: list[IfaceDecl] = []
+    modules: list[ModuleInfo] = []
+    main: int = -1
+    script: int = -1
+    script_line: int = 0
+
+    fn add_expr(e: Expr) -> int:
+        exprs.append(e)
+        return len(exprs) - 1
+
+    fn add_stmt(s: Stmt) -> int:
+        stmts.append(s)
+        return len(stmts) - 1
+
+    fn add_type(t: TypeExpr) -> int:
+        types.append(t)
+        return len(types) - 1
+
+    fn add_part(p: Part) -> int:
+        parts.append(p)
+        return len(parts) - 1
+
+    fn add_arg(a: Arg) -> int:
+        args.append(a)
+        return len(args) - 1
+
+    fn add_param(p: Param) -> int:
+        params.append(p)
+        return len(params) - 1
+
+    fn add_clause(c: Clause) -> int:
+        clauses.append(c)
+        return len(clauses) - 1
+
+    fn add_pattern(p: Pattern) -> int:
+        patterns.append(p)
+        return len(patterns) - 1
+
+    fn add_arm(a: Arm) -> int:
+        arms.append(a)
+        return len(arms) - 1
+
+    fn add_except(x: Except) -> int:
+        excepts.append(x)
+        return len(excepts) - 1
+
+    fn add_fn(f: Fn) -> int:
+        fn_decls.append(f)
+        return len(fn_decls) - 1
+
+    fn new_block() -> int:
+        blocks.append([])
+        return len(blocks) - 1
+
+
+# ---- unsigned 64-bit helpers (int literals are u64 in the C compiler) ----
+
+const MIN_INT = -9223372036854775807 - 1
+
+
+fn lsr1(a: int) -> int:
+    """a >> 1 as an unsigned number."""
+    return (a >> 1) & 0x7FFFFFFFFFFFFFFF
+
+
+fn ult(a: int, b: int) -> bool:
+    """a < b, both read as unsigned."""
+    return (a ^ MIN_INT) < (b ^ MIN_INT)
+
+
+fn udiv(a: int, b: int) -> int:
+    """a / b, a read as unsigned (b small and positive)."""
+    if a >= 0:
+        return a // b
+    var q = (lsr1(a) // b) * 2
+    r = a -% q *% b
+    if not ult(r, b):
+        q += 1
+    return q
+
+
+fn utxt(v: int) -> txt:
+    """%llu"""
+    if v >= 0:
+        return txt(v)
+    q = udiv(v, 10)
+    return txt(q) + txt(v -% q *% 10)
+
+
+# ---- the dump (ast_dump) ----
+
+fn cut_nul(s: txt) -> txt:
+    """What C's %s prints of s: up to its first NUL byte."""
+    n = byte_len(s)
+    for i in 0..n:
+        if _get(s, i, 1, false, false) == 0:
+            return bytes_of(s, 0, i)
+    return s
+
+
+fn hex2(c: int) -> txt:
+    digits = "0123456789abcdef"
+    return digits[c // 16] + digits[c % 16]
+
+
+fn dump_bytes(s: txt) -> txt:
+    var out = "\""
+    n = byte_len(s)
+    var last = 0
+    for i in 0..n:
+        c = _get(s, i, 1, false, false)
+        var esc = ""
+        if c == 10:
+            esc = "\\n"
+        elif c == 9:
+            esc = "\\t"
+        elif c == 34:
+            esc = "\\\""
+        elif c == 92:
+            esc = "\\\\"
+        elif c < 32:
+            esc = "\\x" + hex2(c)
+        else:
+            continue
+        out += bytes_of(s, last, i) + esc
+        last = i + 1
+    return out + bytes_of(s, last, n) + "\""
+
+
+struct Dumper:
+    t: Tree
+    out: txt = ""
+
+    fn indent(depth: int):
+        out += "  " * depth
+
+    fn type(i: int):
+        if i < 0:
+            out += "_"
+            return
+        te = t.types[i]
+        k = te.kind
+        if k == TE_NAME:
+            out += te.name
+            if len(te.args) > 0:
+                out += "["
+                type_list(te.args)
+                out += "]"
+        elif k == TE_OPTIONAL:
+            type(te.inner)
+            out += "?"
+        elif k == TE_RESULT:
+            if te.inner >= 0:
+                type(te.inner)
+            out += "!"
+        elif k == TE_REF:
+            out += "&"
+            type(te.inner)
+        elif k == TE_FN:
+            out += "fn("
+            type_list(te.args)
+            out += ")"
+            if te.inner >= 0:
+                out += " -> "
+                type(te.inner)
+        else:
+            out += "("
+            type_list(te.args)
+            out += ")"
+
+    fn type_list(xs: list[int]):
+        for j in 0..len(xs):
+            if j > 0:
+                out += ", "
+            type(xs[j])
+
+    fn expr(i: int):
+        if i < 0:
+            out += "_"
+            return
+        e = t.exprs[i]
+        k = e.kind
+        if k == EX_INT:
+            out += utxt(e.ival)
+        elif k == EX_FLOAT:
+            out += fmt_g(e.fval, 6)
+        elif k == EX_BOOL:
+            out += "true" if e.flag else "false"
+        elif k == EX_NONE:
+            out += "none"
+        elif k == EX_STRING:
+            out += dump_bytes(e.s)
+        elif k == EX_INTERP:
+            out += "(interp"
+            for pi in e.items:
+                p = t.parts[pi]
+                out += " "
+                if p.expr >= 0:
+                    out += "{"
+                    expr(p.expr)
+                    if p.has_spec:
+                        out += ":" + cut_nul(p.spec)
+                    out += "}"
+                else:
+                    out += dump_bytes(p.text)
+            out += ")"
+        elif k == EX_NAME:
+            out += e.s
+        elif k == EX_UNARY:
+            out += "(" + token.name(e.op) + " "
+            expr(e.a)
+            out += ")"
+        elif k == EX_BINARY:
+            wrap = "_WRAP" if e.flag else ""
+            out += "(" + token.name(e.op) + wrap + " "
+            expr(e.a)
+            out += " "
+            expr(e.b)
+            out += ")"
+        elif k == EX_COND:
+            out += "(if "
+            expr(e.a)
+            out += " "
+            expr(e.b)
+            out += " "
+            expr(e.c)
+            out += ")"
+        elif k == EX_CALL:
+            out += "(call "
+            expr(e.a)
+            for ai in e.items:
+                a = t.args[ai]
+                out += " "
+                if a.name != "":
+                    out += a.name + "="
+                expr(a.value)
+            out += ")"
+        elif k == EX_FIELD or k == EX_SAFE_FIELD:
+            out += "(. " if k == EX_FIELD else "(?. "
+            expr(e.a)
+            out += " " + e.s + ")"
+        elif k == EX_INDEX:
+            out += "(index "
+            expr(e.a)
+            out += " "
+            expr(e.b)
+            out += ")"
+        elif k == EX_RANGE:
+            out += "(..= " if e.flag else "(.. "
+            expr(e.a)
+            out += " "
+            expr(e.b)
+            out += ")"
+        elif k == EX_TUPLE or k == EX_LIST:
+            out += "(list" if k == EX_LIST else "(tuple"
+            for x in e.items:
+                out += " "
+                expr(x)
+            out += ")"
+        elif k == EX_DICT:
+            out += "(dict"
+            for j in 0..len(e.items):
+                out += " "
+                expr(e.items[j])
+                out += ":"
+                expr(e.items2[j])
+            out += ")"
+        elif k == EX_COMP:
+            if e.match_stmt >= 0:
+                out += "(match-value)"
+                return
+            out += "(except " if e.value else "(dict-comp " if e.flag else "(list-comp "
+            if e.a >= 0:
+                expr(e.a)
+                out += ":"
+            expr(e.b)
+            for ci in e.items:
+                cl = t.clauses[ci]
+                if cl.is_if:
+                    out += " if "
+                else:
+                    out += " for " + cl.name + " in "
+                expr(cl.expr)
+            out += ")"
+        elif k == EX_LAMBDA:
+            out += "(lambda ("
+            for j in 0..len(e.items):
+                if j > 0:
+                    out += " "
+                out += t.params[e.items[j]].name
+            out += ") "
+            expr(e.a)
+            out += ")"
+        elif k == EX_BOX:
+            out += "(box "
+            expr(e.a)
+            out += ")"
+        elif k == EX_TRY:
+            out += "(try "
+            expr(e.a)
+            out += ")"
+        elif k == EX_SPAWN:
+            out += "(spawn "
+            expr(e.a)
+            out += ")"
+
+    fn block(b: int, depth: int):
+        if b < 0:
+            return
+        for s in t.blocks[b]:
+            stmt(s, depth)
+
+    fn stmt(i: int, depth: int):
+        indent(depth)
+        s = t.stmts[i]
+        k = s.kind
+        if k == ST_EXPR:
+            expr(s.a)
+            out += "\n"
+        elif k == ST_LET:
+            word = "var" if s.is_var else "let"
+            out += "(" + word + " " + s.name + " "
+            type(s.te)
+            out += " "
+            expr(s.a)
+            out += ")\n"
+        elif k == ST_ASSIGN:
+            op = "=" if s.op == token.EQ else token.name(s.op)
+            out += "(" + op + " "
+            expr(s.a)
+            out += " "
+            expr(s.b)
+            out += ")\n"
+        elif k == ST_IF:
+            out += "(if\n"
+            for j in 0..len(s.items):
+                indent(depth + 1)
+                expr(s.items[j])
+                out += "\n"
+                block(s.blocks[j], depth + 2)
+            if s.flag:
+                indent(depth + 1)
+                out += "else\n"
+                block(s.body, depth + 2)
+            indent(depth)
+            out += ")\n"
+        elif k == ST_WHILE:
+            out += "(while "
+            expr(s.a)
+            out += "\n"
+            block(s.body, depth + 1)
+            indent(depth)
+            out += ")\n"
+        elif k == ST_FOR:
+            out += "(for " + s.name + " "
+            expr(s.a)
+            out += "\n"
+            block(s.body, depth + 1)
+            indent(depth)
+            out += ")\n"
+        elif k == ST_BREAK:
+            out += "(break)\n"
+        elif k == ST_CONTINUE:
+            out += "(continue)\n"
+        elif k == ST_PASS:
+            out += "(pass)\n"
+        elif k == ST_RETURN:
+            out += "(return "
+            expr(s.a)
+            out += ")\n"
+        elif k == ST_COMP_PUSH:
+            out += "(push)\n"
+        elif k == ST_ARENA or k == ST_UNSAFE or k == ST_DEFER:
+            out += "(arena\n" if k == ST_ARENA else "(unsafe\n" if k == ST_UNSAFE else "(defer\n"
+            block(s.body, depth + 1)
+            indent(depth)
+            out += ")\n"
+        elif k == ST_UNPACK:
+            out += "(unpack var" if s.is_var else "(unpack"
+            for n in s.names:
+                out += " " + n
+            out += " "
+            expr(s.a)
+            out += ")\n"
+        elif k == ST_RAISE:
+            out += "(raise "
+            expr(s.a)
+            out += ")\n"
+        elif k == ST_MATCH:
+            out += "(match "
+            expr(s.a)
+            out += "\n"
+            for ai in s.items:
+                arm = t.arms[ai]
+                indent(depth + 1)
+                for j in 0..len(arm.patterns):
+                    p = t.patterns[arm.patterns[j]]
+                    if j > 0:
+                        out += " | "
+                    if p.kind == PAT_WILD:
+                        out += "_"
+                    elif p.kind == PAT_LITERAL:
+                        expr(p.literal)
+                    else:
+                        if p.qualifier != "":
+                            out += p.qualifier + "."
+                        out += p.variant
+                        if p.has_parens:
+                            out += "("
+                            for bi in 0..len(p.binds):
+                                if bi > 0:
+                                    out += ", "
+                                out += p.binds[bi]
+                            out += ")"
+                out += ":\n"
+                block(arm.body, depth + 2)
+            indent(depth)
+            out += ")\n"
+
+    fn function(fi: int, depth: int):
+        f = t.fn_decls[fi]
+        indent(depth)
+        out += "(fn " + f.name + " ("
+        for j in 0..len(f.params):
+            p = t.params[f.params[j]]
+            if j > 0:
+                out += " "
+            if p.is_var:
+                out += "var "
+            out += p.name + ":"
+            type(p.te)
+        out += ") -> "
+        type(f.ret)
+        out += "\n"
+        block(f.body, depth + 1)
+        indent(depth)
+        out += ")\n"
+
+    fn all():
+        for c in t.consts:
+            out += "(const " + c.name + " "
+            type(c.ann)
+            out += " "
+            expr(c.value)
+            out += ")\n"
+        for en in t.enums:
+            out += "(enum " + en.name + "\n"
+            for v in en.variants:
+                out += "  (" + v.name
+                for f in v.fields:
+                    out += " " + f.name + ":"
+                    type(f.te)
+                out += ")\n"
+            out += ")\n"
+        for sd in t.structs:
+            out += "(struct " + sd.name + "\n"
+            for f in sd.fields:
+                out += "  (field " + f.name + " "
+                type(f.te)
+                out += " "
+                expr(f.default)
+                out += ")\n"
+            for m in sd.methods:
+                function(m, 1)
+            out += ")\n"
+        for fi in t.fns:
+            function(fi, 0)
+        if t.main >= 0 and t.fn_decls[t.main].is_script:
+            out += "(script\n"
+            block(t.fn_decls[t.main].body, 1)
+            out += ")\n"
+
+
+fn dump(t: Tree) -> txt:
+    var d = Dumper(t)
+    d.all()
+    return d.out

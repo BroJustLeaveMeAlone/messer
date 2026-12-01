@@ -1,0 +1,220 @@
+# Loading a program: the main file and every module it imports (port of
+# src/loader.c). `import geometry` in dir/main.msr is looked for next to the
+# importing file, in its project's root (the nearest folder above with a
+# messer.toml), in the program's packages (.messer/packages/), then in the
+# standard library. Each file is parsed once; all declarations go into one
+# Tree, and import cycles are reported with the whole chain.
+
+import fs
+import os
+import sys
+import ast
+import diag
+import parser
+
+extern "msr_os_abs" fn abs_path(p: txt) -> txt
+extern "msr_os_exe" fn exe_path() -> txt
+extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
+extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
+extern "msr_bytes_get_int" fn _get(data: txt, pos: int, size: int, big: bool, signed: bool) -> int
+
+
+fn byte(s: txt, i: int) -> int:
+    return _get(s, i, 1, false, false)
+
+
+fn is_sep(c: int) -> bool:
+    return c == 47 or c == 92
+
+
+fn last_sep(s: txt) -> int:
+    """Where the last / or \\ is, or -1."""
+    var at = -1
+    for i in 0..byte_len(s):
+        if is_sep(byte(s, i)):
+            at = i
+    return at
+
+
+fn dir_of(path: txt) -> txt:
+    # dir/sub/main.msr -> dir/sub/ ; main.msr -> (nothing)
+    at = last_sep(path)
+    return bytes_of(path, 0, at + 1) if at >= 0 else ""
+
+
+fn module_name_of(path: txt) -> txt:
+    # dir/main.msr -> main
+    base = bytes_of(path, last_sep(path) + 1, byte_len(path))
+    var dot = -1
+    for i in 0..byte_len(base):
+        if byte(base, i) == 46:
+            dot = i
+    return bytes_of(base, 0, dot) if dot >= 0 else base
+
+
+fn project_root(dir: txt) -> txt:
+    """The nearest folder at or above dir holding a messer.toml, with a
+    separator at the end; "" if there's none."""
+    var cur = abs_path(dir if dir != "" else ".")
+    while true:
+        var n = byte_len(cur)
+        while n > 1 and is_sep(byte(cur, n - 1)):
+            n -= 1
+        cur = bytes_of(cur, 0, n)
+        if fs.exists(cur + "/messer.toml"):
+            return cur + "/"
+        slash = last_sep(cur)
+        if slash <= 0 or (slash == 2 and byte(cur, 1) == 58):
+            return ""
+        cur = bytes_of(cur, 0, slash)
+
+
+fn find_lib_dir() -> txt:
+    """The standard library: $MESSER_LIB, or lib/ next to the compiler (or one
+    level up, as in this repository: build/messer + lib/). "" if not found."""
+    var exe = exe_path()
+    if exe == "":
+        exe = sys.program()
+    at = last_sep(exe)
+    dir = bytes_of(exe, 0, at) if at >= 0 else "."
+    env = sys.env("MESSER_LIB")
+    if env:
+        if env != "":
+            return env
+    for form in ["/lib", "/../lib", "/../share/messer/lib"]:
+        path = dir + form
+        if fs.exists(path + "/math.msr"):
+            return path
+    return ""
+
+
+struct Loader:
+    tree: ast.Tree = ast.Tree()
+    diags: diag.Diags = diag.Diags()
+    lib_dir: txt = ""
+    packages: txt = ""         # the program's project's .messer/packages/ folder, or ""
+    stack: list[int] = []      # modules being loaded right now (for cycles)
+    abs: list[txt] = []        # each loaded module's absolute path
+    order: int = 0
+
+    fn candidate(dir: txt, module: txt, from_step: int) -> (txt, int):
+        """Where import `module` from a file in dir could be: the next place
+        after step from_step, and the step after it ("" when nowhere's left)."""
+        rel = module.replace(".", "/")
+        var step = from_step
+        while step < 4:
+            s = step
+            step += 1
+            if s == 0:
+                return (dir + rel + ".msr", step)
+            if s == 1:
+                root = project_root(dir)
+                if root != "":
+                    return (root + rel + ".msr", step)
+            elif s == 2 and packages != "":
+                var dot = -1
+                for i in 0..byte_len(module):
+                    if dot < 0 and byte(module, i) == 46:
+                        dot = i
+                first = bytes_of(module, 0, dot) if dot >= 0 else module
+                pkg = packages + first + "/"
+                if dot >= 0:
+                    return (pkg + bytes_of(rel, dot + 1, byte_len(rel)) + ".msr", step)
+                return (pkg + first + ".msr", step)
+            elif s == 3 and lib_dir != "":
+                return (lib_dir + "/" + rel + ".msr", step)
+        return ("", step)
+
+    fn load(path: txt, name: txt, is_root: bool) -> int:
+        a = abs_path(path)
+        for i in 0..len(tree.modules):
+            if abs[i] == a:
+                return i
+        text = fs.read(path) except e:
+            return -1
+        src = diag.source(path, text, order)
+        order += 1
+        diags.sources.append(src)
+        si = len(diags.sources) - 1
+        var prefix = ""
+        if not is_root:
+            # C names: game.physics -> game__physics__; two modules of one name get a number
+            base = name.replace(".", "__")
+            prefix = base + "__"
+            var k = 2
+            while true:
+                var taken = false
+                for m in tree.modules:
+                    if m.prefix == prefix:
+                        taken = true
+                if not taken:
+                    break
+                prefix = "{base}_{k}__"
+                k += 1
+        tree.modules.append(ast.ModuleInfo(name, prefix, si, is_root=is_root))
+        mi = len(tree.modules) - 1
+        abs.append(a)
+        diags.cur = si
+        parser.parse_module(tree, diags, src, mi)
+
+        stack.append(mi)
+        dir = dir_of(path)
+        for i in 0..len(tree.modules[mi].imports):
+            im = tree.modules[mi].imports[i]
+            var child = ""
+            var looked = ""
+            var seen: list[txt] = []
+            var step = 0
+            while true:
+                c, next = candidate(dir, im.module, step)
+                step = next
+                if c == "":
+                    break
+                ca = abs_path(c)
+                if ca in seen:
+                    continue
+                seen.append(ca)
+                looked += (", " if looked != "" else "") + c
+                if fs.exists(c):
+                    child = c
+                    break
+            if child == "":
+                diags.cur = si
+                diags.error(im.line, im.col, "can't find module '{im.module}' (looked for {looked})")
+                continue
+            child_abs = abs_path(child)
+            var in_stack = -1
+            for k in 0..len(stack):
+                if abs[stack[k]] == child_abs:
+                    in_stack = k
+            diags.cur = si
+            if in_stack >= 0:
+                var chain = ""
+                for k in in_stack..len(stack):
+                    chain += tree.modules[stack[k]].name + " -> "
+                chain += im.module
+                diags.error(im.line, im.col, "import cycle: {chain}")
+                diags.note(im.line, im.col, "move what both modules need into a third module that both import")
+                continue
+            if im.module == tree.modules[mi].name and is_root:
+                diags.error(im.line, im.col, "a module can't import itself")
+                continue
+            target = load(child, im.module, false)
+            tree.modules[mi].imports[i].target = target
+            if target >= 0 and lib_dir != "" and child.starts_with(lib_dir):
+                tree.modules[target].is_std = true
+            diags.cur = si
+            if target < 0:
+                diags.error(im.line, im.col, "can't read module '{im.module}' ({child})")
+        stack.pop()
+        return mi
+
+
+fn load_program(path: txt) -> (Loader, bool):
+    """The program at path and everything it imports; true if there were no errors."""
+    var L = Loader(lib_dir=find_lib_dir())
+    proj = project_root(dir_of(path))
+    if proj != "":
+        L.packages = proj + ".messer/packages/"
+    root = L.load(path, module_name_of(path), true)
+    return (L, root >= 0 and L.diags.errors == 0)

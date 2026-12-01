@@ -1,0 +1,6 @@
+fn f():
+    match s
+        _:
+            pass
+    match t:
+    pass

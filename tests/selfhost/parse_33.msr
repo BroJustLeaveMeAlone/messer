@@ -1,0 +1,9 @@
+fn f():
+    if a:
+        pass
+    elif b:
+        pass
+    else:
+        pass
+    if c
+        pass

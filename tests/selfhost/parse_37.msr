@@ -1,0 +1,7 @@
+x = match c:
+    Red: 1
+    Blue: raise "no"
+    Green:
+        2
+    _: 3 4
+y = 2

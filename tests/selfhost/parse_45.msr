@@ -1,0 +1,2 @@
+fn f(a: int = 1, var b: list[int], c = 2,):
+    pass

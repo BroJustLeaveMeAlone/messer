@@ -1657,6 +1657,10 @@ MSRN void msrn_lib_os_mkdir(const T *path) { msr_os_mkdir(*path); }
 MSRN void msrn_lib_os_rmdir(const T *path) { msr_os_rmdir(*path); }
 MSRN void msrn_lib_os_rename(const T *from, const T *to) { msr_os_rename(*from, *to); }
 TXT_OUT(os_cwd, (T *out)) { put_t(out, msr_os_cwd()); }
+TXT_OUT(os_abs, (T *out, const T *path)) { put_t(out, msr_os_abs(*path)); }
+TXT_OUT(os_exe, (T *out)) { put_t(out, msr_os_exe()); }
+MSRN double msrn_lib_c_strtod(const T *s) { return msr_c_strtod(*s); }
+TXT_OUT(c_fmt_g, (T *out, double v, int64_t prec)) { put_t(out, msr_c_fmt_g(v, prec)); }
 MSRN void msrn_lib_os_chdir(const T *path) { msr_os_chdir(*path); }
 MSRN int64_t msrn_lib_os_run(const T *cmd) { return msr_os_run(*cmd); }
 TXT_OUT(os_output, (T *out, const T *cmd)) { put_t(out, msr_os_output(*cmd)); }

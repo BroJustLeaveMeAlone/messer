@@ -1,0 +1,4 @@
+fn f():
+    var x
+    y: int
+    z: list[int] = []

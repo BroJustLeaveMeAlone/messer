@@ -1,0 +1,2 @@
+fn f(x: list[int, txt]?!, y: &dict[txt, int], z: fn(int, txt) -> bool!, w: (int, txt)?) -> !:
+    pass
