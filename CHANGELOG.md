@@ -23,6 +23,16 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   backends and on Linux. The tree is kept in flat lists linked by index.
 - The runtime has `msr_c_strtod`, `msr_c_fmt_g`, `msr_os_abs` and
   `msr_os_exe` for the compiler in Messer (decision 195).
+- Stage 3, the checker (`compiler/types.msr`, `check.msr`, `consteval.msr`):
+  name resolution, types, the rewrites (comprehensions, `sorted`, narrowing
+  optionals, `[x] * n`...), generic functions and structs, mutability and
+  region analysis, lost-change warnings and constant folding.
+  `messerc check file.msr --dump` prints the same checked tree and the same
+  errors and warnings as `messer check --dump` on every `.msr` file in the
+  repository and on 3,000 programs mutated to break their types, with both
+  backends and on Linux.
+- `messer check file.msr --dump` prints the checked tree: each expression
+  with its type, each constant with its computed value.
 
 ## Phase 6 (in progress)
 

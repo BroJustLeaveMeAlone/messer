@@ -430,7 +430,7 @@ Every phase produces a working language.
 | **5** ✅ | Loops checked once + SIMD through the C compiler ✅, field reordering ✅, automatic SoA layout ✅ | | C |
 | **6** 🚧 | Native backend: the whole language ✅ (every test program, example and library module, same output as the C backend), ownership inference ✅, optimizer passes ✅ (loop versioning, regions per iteration, unrolling, hoisting, inlining), 0.96× C on the benchmarks; left: struct-of-arrays lists natively, ARM (x86-64 Windows, Linux and macOS done) | Same ownership pass as the C backend; reference counting only for what is really shared | NASM x86-64 |
 | **6b** 🚧 | Libraries and tooling: `os`, `path`, `json`, `csv`, `datetime`, `collections`, `heap`, `log`, `scan` ✅; VS Code extension with hover types, errors as you type, go to definition ✅ (`messer ide`); next: `regex`, command-line arguments, HTTP | | |
-| **7** 🚧 | Self-hosting: the compiler written in Messer (`compiler/`), stage by stage against the C compiler's output (§9.8); lexer ✅, parser ✅ | | C, then native |
+| **7** 🚧 | Self-hosting: the compiler written in Messer (`compiler/`), stage by stage against the C compiler's output (§9.8); lexer ✅, parser ✅, checker ✅ | | C, then native |
 
 ### 9.1 Phase 1: what was built (2026-11-13)
 
@@ -845,7 +845,7 @@ sources).
 |---|---|---|
 | Lexer | `messer lex`: every token, position and error | ✅ |
 | Parser (and the loader) | `messer parse`: the tree printout | ✅ |
-| Checker | the same errors, and the checked tree | |
+| Checker (and constant folding) | `messer check --dump`: the errors, and the checked tree with every expression's type and each constant's value | ✅ |
 | Ownership, constants | the C they lead to | |
 | C backend | the generated C, byte for byte | |
 | Driver | builds every test program the same way | |
@@ -857,6 +857,10 @@ sources).
 - **The loader comes with the parser.** `messer parse` prints every module
   a program imports, so the parser stage ports the loader too: the same
   search order, the same error messages, the same paths in them.
+- **A dump to compare against.** `messer check` alone says little on a
+  correct file, so `messer check --dump` prints the tree after checking:
+  every rewrite the checker made, every expression's type, every
+  constant's computed value. The Messer checker must print the same.
 - **What the C library does, the runtime does.** A few things the C compiler
   gets from C (`strtod`, `%g`, absolute paths, the compiler's own path) are
   runtime functions the Messer compiler calls, so the results can't drift

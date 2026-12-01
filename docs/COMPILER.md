@@ -1945,7 +1945,10 @@ repository (decision 194, DESIGN.md §9.8).
 | `ast.msr` | `ast.h`, `ast.c` | the tree: one list per kind of node (`exprs`, `stmts`, `types`, `blocks`...), nodes pointing at each other by index (-1 for none); `dump()` prints it like `ast_dump` |
 | `parser.msr` | `parser.c` | `parse_module`: the same recursive descent, precedence climbing, panic-mode recovery and messages, the same rewrites (`assert a == b`, `fn f() -> T: ...`) |
 | `loader.msr` | `loader.c` | `load_program`: the main file and its imports, the same search order, cycle and missing-module errors, and module prefixes |
-| `messerc.msr` | `main.c` | the driver: `messerc lex` and `messerc parse` print like `messer lex` and `messer parse` |
+| `types.msr` | `check.c` (types) | the type table (`Tree.tys`, the built-in types at fixed places, each made type made once), the type predicates, the built-in names, format specs |
+| `check.msr` | `check.c` | `check`: the six passes, every error message, every rewrite; the checker's annotations live in the same node lists (`Expr.type`, `Expr.ref`, `Stmt.local`...) and locals in `Tree.locals` |
+| `consteval.msr` | `consteval.c` | runs constants at compile time (128-bit arithmetic for the overflow checks, as C's `__int128`), keeps the value in `ConstDecl.folded` |
+| `messerc.msr` | `main.c` | the driver: `messerc lex`, `parse` and `check [--dump]` print like `messer lex`, `parse` and `check [--dump]` |
 
 - The source is a `list[int]` of its bytes, read once; positions are byte
   offsets, so columns and token text match the C lexer on any UTF-8 input.
@@ -1959,9 +1962,13 @@ repository (decision 194, DESIGN.md §9.8).
 - What the C compiler takes from C, the Messer one takes from the runtime:
   `msr_c_strtod` and `msr_c_fmt_g` (`%.*g`) for float literals,
   `msr_os_abs` (`_fullpath` / `realpath`) and `msr_os_exe` for the loader.
-- Each new stage adds its command to `messerc` (next: `check`, compared with
-  `messer check`) and to `test-selfhost`; `tests/selfhost/parse_*.msr` go
-  through the parser's error paths.
+- `messer check file.msr --dump` prints the tree after checking, each
+  expression followed by `:its type` and each constant by `= its value`: the
+  checker stage is compared with it, so a rewrite or an inferred type that
+  differs shows up even when both compilers find no errors.
+- Each new stage adds its command to `messerc` (next: the ownership pass and
+  the C backend, compared by the C they generate) and to `test-selfhost`;
+  `tests/selfhost/parse_*.msr` go through the parser's error paths.
 
 ## 9. Tests
 

@@ -729,5 +729,8 @@ TypeExpr *clone_type(Arena *a, const TypeExpr *t);
 
 /* Print the tree as indented S-expressions (for `messer parse`). */
 void ast_dump(const Module *m, FILE *out);
+/* The same after checking, each expression followed by :its type (messer
+   check --dump: what the compiler written in Messer is compared with). */
+void ast_dump_typed(const Module *m, FILE *out);
 
 #endif

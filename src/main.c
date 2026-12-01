@@ -600,7 +600,7 @@ static int cmd_lex(const char *path) {
     return rc;
 }
 
-static int cmd_parse(const char *path, bool check_only) {
+static int cmd_parse(const char *path, bool check_only, bool dump) {
     Diags diags = {0};
     Arena arena = {0};
     Module m;
@@ -610,8 +610,10 @@ static int cmd_parse(const char *path, bool check_only) {
         return 1;
     }
     if (check_only) {
+        bool checked = ok;
         if (ok) ok = check_module(&m, &arena, &diags);
-        if (ok) printf("%s: no errors\n", path);
+        if (dump && checked) ast_dump_typed(&m, stdout); /* --dump: the checked tree, even with errors */
+        else if (ok) printf("%s: no errors\n", path);
     } else {
         ast_dump(&m, stdout);
     }
@@ -1405,6 +1407,7 @@ static void usage(FILE *out) {
           "      --explain      report memory and performance decisions\n"
           "  messer explain <file.msr>          only the --explain report\n"
           "  messer check <file.msr>            report errors without compiling\n"
+           "  messer check <file.msr> --dump     the checked tree, with each expression's type\n"
           "  messer ide <file.msr> [--stdin]    names, types and docs as JSON (for editors; --stdin: unsaved text)\n"
           "  messer audit <file.msr> [--all]    security report: shell commands built from data, unsafe, extern, secrets\n"
           "  messer fmt [files | dirs] [--check | --stdout]\n"
@@ -1494,8 +1497,11 @@ int main(int argc, char **argv) {
         return 1;
     }
     if (!strcmp(cmd, "lex")) return cmd_lex(argv[2]);
-    if (!strcmp(cmd, "parse")) return cmd_parse(argv[2], false);
-    if (!strcmp(cmd, "check")) return cmd_parse(argv[2], true);
+    if (!strcmp(cmd, "parse")) return cmd_parse(argv[2], false, false);
+    if (!strcmp(cmd, "check")) { /* --dump before or after the file */
+        bool first = argc > 3 && !strcmp(argv[2], "--dump");
+        return cmd_parse(first ? argv[3] : argv[2], true, first || (argc > 3 && !strcmp(argv[3], "--dump")));
+    }
     if (!strcmp(cmd, "ide")) return cmd_ide(argv[2], argc > 3 && !strcmp(argv[3], "--stdin"));
     if (!strcmp(cmd, "audit")) {
         bool all = false, release = false;

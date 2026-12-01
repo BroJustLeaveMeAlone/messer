@@ -68,6 +68,180 @@ const PAT_WILD = 0
 const PAT_VARIANT = 1
 const PAT_LITERAL = 2
 
+# semantic type kinds (TypeKind)
+const TY_ERROR = 0
+const TY_VOID = 1
+const TY_BOOL = 2
+const TY_INT = 3
+const TY_FLOAT = 4
+const TY_TXT = 5
+const TY_STRUCT = 6
+const TY_LIST = 7
+const TY_ENUM = 8
+const TY_OPTIONAL = 9
+const TY_RESULT = 10
+const TY_ERRVAL = 11
+const TY_DICT = 12
+const TY_INTERFACE = 13
+const TY_TUPLE = 14
+const TY_FN = 15
+const TY_PTR = 16
+const TY_TASK = 17
+const TY_CHAN = 18
+
+# what a name refers to (RefKind)
+const REF_NONE = 0
+const REF_LOCAL = 1
+const REF_SELF = 2
+const REF_FIELD = 3
+const REF_CONST = 4
+const REF_FN = 5
+const REF_METHOD = 6
+const REF_STRUCT = 7
+const REF_BUILTIN = 8
+const REF_TYPE = 9
+const REF_ENUM = 10
+const REF_MODULE = 11
+
+# what a call calls (CallKind)
+const CALL_FN = 0
+const CALL_METHOD = 1
+const CALL_CONSTRUCT = 2
+const CALL_BUILTIN = 3
+const CALL_CONVERT = 4
+const CALL_VARIANT = 5
+const CALL_IFACE = 6
+const CALL_VALUE = 7
+
+# built-in functions and methods (Builtin)
+const BI_NONE = 0
+const BI_PRINT = 1
+const BI_WAIT = 2
+const BI_DONE = 3
+const BI_CHAN_NEW = 4
+const BI_SEND = 5
+const BI_RECV = 6
+const BI_CLOSE = 7
+const BI_LEN = 8
+const BI_ABS = 9
+const BI_MIN = 10
+const BI_MAX = 11
+const BI_ASSERT = 12
+const BI_INPUT = 13
+const BI_ORD = 14
+const BI_CHR = 15
+const BI_UPPER = 16
+const BI_LOWER = 17
+const BI_TRIM = 18
+const BI_CONTAINS = 19
+const BI_STARTS_WITH = 20
+const BI_ENDS_WITH = 21
+const BI_REPLACE = 22
+const BI_REPEAT = 23
+const BI_SUM = 24
+const BI_APPEND = 25
+const BI_POP = 26
+const BI_INSERT = 27
+const BI_CLEAR = 28
+const BI_REVERSE = 29
+const BI_SORT = 30
+const BI_GET = 31
+const BI_KEYS = 32
+const BI_VALUES = 33
+const BI_REMOVE = 34
+const BI_ITEMS = 35
+const BI_ENUMERATE = 36
+const BI_ZIP = 37
+const BI_MAP = 38
+const BI_FILTER = 39
+const BI_ANY = 40
+const BI_ALL = 41
+const BI_ALLOC = 42
+const BI_FREE = 43
+
+# for loops (iter_kind)
+const FOR_RANGE = 0
+const FOR_LIST = 1
+const FOR_TXT = 2
+const FOR_DICT = 3
+
+# Local.why (own.c, --explain)
+const WHY_NONE = 0
+const WHY_LAMBDA_DEFER = 1
+const WHY_SOURCE_WRITTEN = 2
+const WHY_SOURCE_MOVED = 3
+const WHY_KEPT_USE = 4
+const WHY_CAPTURED = 5
+const WHY_IN_DEFER = 6
+
+# the built-in types' places in Tree.tys
+const T_ERROR = 0
+const T_VOID = 1
+const T_BOOL = 2
+const T_TXT = 3
+const T_I8 = 4
+const T_I16 = 5
+const T_I32 = 6
+const T_I64 = 7
+const T_U8 = 8
+const T_U16 = 9
+const T_U32 = 10
+const T_U64 = 11
+const T_F32 = 12
+const T_F64 = 13
+const T_ERRVAL = 14
+
+
+struct Type:
+    """A semantic type. Every one is made once (list[int] is one entry), so
+    two types are the same exactly when their indices are."""
+    kind: int
+    name: txt
+    bits: int = 0          # TY_INT / TY_FLOAT
+    signed: bool = false   # TY_INT
+    decl: int = -1         # TY_STRUCT: the StructDecl
+    elem: int = -1         # list element, T of T?, T!, ptr, task, channel; dict value; fn result
+    enum_decl: int = -1    # TY_ENUM
+    key: int = -1          # TY_DICT
+    iface: int = -1        # TY_INTERFACE
+    elems: list[int] = []  # TY_TUPLE elements, TY_FN parameters
+
+
+fn builtin_types() -> list[Type]:
+    return [Type(TY_ERROR, "<error>"), Type(TY_VOID, "none"), Type(TY_BOOL, "bool"), Type(TY_TXT, "txt"),
+        Type(TY_INT, "i8", bits=8, signed=true), Type(TY_INT, "i16", bits=16, signed=true),
+        Type(TY_INT, "i32", bits=32, signed=true), Type(TY_INT, "int", bits=64, signed=true),
+        Type(TY_INT, "u8", bits=8), Type(TY_INT, "u16", bits=16), Type(TY_INT, "u32", bits=32),
+        Type(TY_INT, "u64", bits=64), Type(TY_FLOAT, "f32", bits=32, signed=true),
+        Type(TY_FLOAT, "float", bits=64, signed=true), Type(TY_ERRVAL, "Error")]
+
+
+struct Local:
+    """A variable, parameter or loop variable."""
+    name: txt
+    line: int
+    col: int
+    type: int = -1
+    is_var: bool = false
+    is_param: bool = false
+    by_ref: bool = false
+    narrowed_from: int = -1
+    id: int = 0
+    movable: bool = false
+    no_move: bool = false
+    decl_loops: int = 0
+    last_loops: int = 0
+    last_stmt_uses: int = 0
+    last_use: int = -1
+    last_stmt: int = -1
+    borrowed: bool = false
+    sink: bool = false
+    take: bool = false
+    reads_only: bool = false
+    why: int = 0
+    why_name: txt = ""
+    why_line: int = 0
+
 
 struct TypeExpr:
     kind: int
@@ -77,6 +251,7 @@ struct TypeExpr:
     qualifier: txt = ""    # TE_NAME: geometry in geometry.Circle ("" for none)
     args: list[int] = []   # TE_NAME generic arguments, TE_TUPLE types, TE_FN parameters
     inner: int = -1        # TE_OPTIONAL / TE_RESULT / TE_REF; TE_FN result
+    resolved: int = -1     # made by the checker: the type itself, no name to look up
 
 
 struct Expr:
@@ -105,6 +280,35 @@ struct Expr:
     te: int = -1
     exc: int = -1          # COMP: its except clause
     match_stmt: int = -1   # COMP: its match statement
+    # set by the checker (and later passes)
+    type: int = -1
+    stack: bool = false
+    take: bool = false
+    slot: int = 0
+    module: int = -1       # NAME: the module it's looked up in (geometry.area)
+    ref: int = 0           # NAME: REF_*
+    local: int = -1        # NAME: the local; COMP: the result
+    func: int = -1         # NAME, CALL: the function; LAMBDA: the lambda as a function
+    strukt: int = -1       # NAME, CALL
+    cnst: int = -1         # NAME
+    field: int = 0         # NAME (REF_FIELD), FIELD: the field's index
+    builtin: int = 0       # NAME, CALL: BI_*
+    conv: int = -1         # NAME (REF_TYPE), CALL (CALL_CONVERT): the type
+    overwritten_next: bool = false
+    path_last: bool = false
+    operand_type: int = -1  # BINARY
+    call_kind: int = 0     # CALL: CALL_*
+    receiver: int = -1     # CALL
+    field_values: list[int] = []  # CALL_CONSTRUCT: one per field, -1 = the default
+    has_var_arg: bool = false
+    desc: bool = false
+    enum_decl: int = -1    # CALL_VARIANT
+    variant: int = 0
+    variant_of: int = -1   # FIELD: Color.Red, a variant without data
+    id: int = 0            # SPAWN, LAMBDA
+    captures: list[int] = []      # LAMBDA: outside locals it copies
+    result_name: txt = ""  # COMP
+    loop: int = -1         # COMP: the block that builds the result
 
 
 struct Part:
@@ -122,6 +326,7 @@ struct Arg:
     value: int = -1
     line: int = 0
     col: int = 0
+    is_default: bool = false
 
 
 struct Param:
@@ -131,6 +336,7 @@ struct Param:
     te: int = -1
     is_var: bool = false
     default: int = -1
+    local: int = -1
 
 
 struct Clause:
@@ -167,6 +373,28 @@ struct Stmt:
     body: int = -1
     names: list[txt] = []
     cols: list[int] = []
+    # set by the checker (and later passes)
+    region: bool = false
+    narrow_done: bool = false
+    local: int = -1        # LET, FOR: the local; COMP_PUSH: the target
+    declares: int = -1     # ASSIGN: x = e that introduces x
+    operand_type: int = -1  # ASSIGN with a compound operator
+    narrowed: list[int] = []      # IF: per condition, the unwrapped local or -1
+    synthetic: bool = false
+    iter_kind: int = 0     # FOR
+    lo: int = -1
+    hi: int = -1
+    step: int = -1
+    inclusive: bool = false
+    borrow_iter: bool = false
+    index_name: txt = ""
+    index: int = -1
+    exhaustive: bool = false      # MATCH
+    by_ref: bool = false
+    in_place: bool = false
+    set: bool = false             # COMP_PUSH
+    locals: list[int] = []        # UNPACK
+    declares_each: list[bool] = []
 
 
 struct Pattern:
@@ -179,6 +407,8 @@ struct Pattern:
     var_binds: list[bool] = []
     has_parens: bool = false
     literal: int = -1
+    variant_index: int = 0
+    bind_locals: list[int] = []
 
 
 struct Arm:
@@ -193,6 +423,8 @@ struct Except:
     line: int = 0
     col: int = 0
     body: int = -1
+    local: int = -1
+    value: int = -1
 
 
 struct Fn:
@@ -211,6 +443,20 @@ struct Fn:
     has_doc: bool = false
     type_params: list[txt] = []
     decorators: list[txt] = []
+    # set by the checker
+    is_lambda: bool = false
+    tbindings: list[int] = []
+    is_generic: bool = false
+    generic_of: int = -1
+    instances: list[int] = []
+    infer_ret: bool = false
+    instance_id: int = 0
+    rt: int = -1           # the result type
+    writes_self: bool = false
+    is_mutating: bool = false
+    self_calls: list[int] = []
+    as_value: bool = false
+    local_count: int = 0
 
 
 struct Field:
@@ -219,6 +465,8 @@ struct Field:
     col: int
     te: int = -1
     default: int = -1
+    type: int = -1
+    boxed: bool = false
 
 
 struct StructDecl:
@@ -231,6 +479,14 @@ struct StructDecl:
     type_params: list[txt] = []
     doc: txt = ""
     has_doc: bool = false
+    type: int = -1
+    is_managed: bool = false
+    visit: int = 0
+    generic_of: int = -1
+    bindings: list[int] = []
+    instance_id: int = 0
+    instances: list[int] = []
+    stage: int = 0
 
 
 struct Variant:
@@ -246,6 +502,9 @@ struct EnumDecl:
     col: int
     mod: int = -1
     variants: list[Variant] = []
+    type: int = -1
+    is_managed: bool = false
+    visit: int = 0
 
 
 struct IfaceDecl:
@@ -254,6 +513,7 @@ struct IfaceDecl:
     col: int
     mod: int = -1
     methods: list[int] = []
+    type: int = -1
 
 
 struct ConstDecl:
@@ -263,6 +523,9 @@ struct ConstDecl:
     mod: int = -1
     ann: int = -1
     value: int = -1
+    type: int = -1
+    visit: int = 0
+    folded: int = -1
 
 
 struct Import:
@@ -310,6 +573,25 @@ struct Tree:
     main: int = -1
     script: int = -1
     script_line: int = 0
+    # set by the checker
+    tys: list[Type] = builtin_types()
+    locals: list[Local] = []
+    struct_order: list[int] = []  # the program's structs (instances, no generic patterns), once checked
+    instances: list[int] = []     # specialized copies of generic functions
+    uses_threads: bool = false
+    tests: list[int] = []
+    list_types: list[int] = []    # each kind of made type, in the order made
+    option_types: list[int] = []
+    result_types: list[int] = []
+    ptr_types: list[int] = []
+    task_types: list[int] = []
+    chan_types: list[int] = []
+    dict_types: list[int] = []
+    tuple_types: list[int] = []
+    fn_types: list[int] = []
+    fn_values: list[int] = []
+    iface_impls: list[(int, int)] = []
+    made: dict[txt, int] = {}     # a made type's key ("L3" for list[txt]...) -> its index
 
     fn add_expr(e: Expr) -> int:
         exprs.append(e)
@@ -357,6 +639,154 @@ struct Tree:
 
     fn new_block() -> int:
         blocks.append([])
+        return len(blocks) - 1
+
+    # ---- deep copies (ast.c): generic functions are copied per use ----
+
+    fn clone_type(t: int) -> int:
+        if t < 0:
+            return -1
+        var c = types[t]
+        var targs: list[int] = []
+        for x in c.args:
+            targs.append(clone_type(x))
+        c.args = targs
+        c.inner = clone_type(c.inner)
+        return add_type(c)
+
+    fn clone_list(xs: list[int]) -> list[int]:
+        var out: list[int] = []
+        for x in xs:
+            out.append(clone_expr(x))
+        return out
+
+    fn clone_except(x: int) -> int:
+        if x < 0:
+            return -1
+        var c = excepts[x]
+        c.local = -1
+        c.value = -1
+        c.body = clone_block(c.body)
+        return add_except(c)
+
+    fn clone_expr(e: int) -> int:
+        if e < 0:
+            return -1
+        var c = exprs[e]
+        c.type = -1
+        k = c.kind
+        if k == EX_INTERP:
+            var ps: list[int] = []
+            for pi in c.items:
+                var p = parts[pi]
+                p.expr = clone_expr(p.expr)
+                ps.append(add_part(p))
+            c.items = ps
+        elif k == EX_UNARY or k == EX_FIELD or k == EX_SAFE_FIELD or k == EX_TRY or k == EX_SPAWN or k == EX_BOX:
+            c.a = clone_expr(c.a)
+        elif k == EX_BINARY or k == EX_INDEX or k == EX_RANGE:
+            c.a = clone_expr(c.a)
+            c.b = clone_expr(c.b)
+        elif k == EX_COND:
+            c.a = clone_expr(c.a)
+            c.b = clone_expr(c.b)
+            c.c = clone_expr(c.c)
+        elif k == EX_CALL:
+            c.a = clone_expr(c.a)
+            var as_: list[int] = []
+            for ai in c.items:
+                var ar = args[ai]
+                ar.value = clone_expr(ar.value)
+                as_.append(add_arg(ar))
+            c.items = as_
+        elif k == EX_TUPLE or k == EX_LIST:
+            c.items = clone_list(c.items)
+        elif k == EX_LAMBDA:
+            var ps: list[int] = []
+            for pi in c.items:
+                var p = params[pi]
+                p.te = clone_type(p.te)
+                p.local = -1
+                ps.append(add_param(p))
+            c.items = ps
+            c.a = clone_expr(c.a)
+            c.func = -1
+            c.captures = []
+        elif k == EX_DICT:
+            c.items = clone_list(c.items)
+            c.items2 = clone_list(c.items2)
+        elif k == EX_COMP:
+            c.a = clone_expr(c.a)
+            c.b = clone_expr(c.b)
+            var cs: list[int] = []
+            for ci in c.items:
+                var cl = clauses[ci]
+                cl.expr = clone_expr(cl.expr)
+                cs.append(add_clause(cl))
+            c.items = cs
+            if c.match_stmt >= 0:
+                c.match_stmt = clone_stmt(c.match_stmt)
+            c.exc = clone_except(c.exc)
+            c.loop = -1
+            c.local = -1
+        return add_expr(c)
+
+    fn clone_stmt(s: int) -> int:
+        var c = stmts[s]
+        c.exc = clone_except(c.exc)
+        k = c.kind
+        if k == ST_EXPR or k == ST_RETURN or k == ST_RAISE:
+            c.a = clone_expr(c.a)
+        elif k == ST_LET:
+            c.te = clone_type(c.te)
+            c.a = clone_expr(c.a)
+            c.local = -1
+        elif k == ST_ASSIGN:
+            c.a = clone_expr(c.a)
+            c.b = clone_expr(c.b)
+            c.declares = -1
+        elif k == ST_IF:
+            c.items = clone_list(c.items)
+            var bs: list[int] = []
+            for b in c.blocks:
+                bs.append(clone_block(b))
+            c.blocks = bs
+            c.body = clone_block(c.body)
+            c.narrowed = []
+        elif k == ST_WHILE or k == ST_FOR:
+            c.a = clone_expr(c.a)
+            c.body = clone_block(c.body)
+        elif k == ST_DEFER or k == ST_ARENA or k == ST_UNSAFE:
+            c.body = clone_block(c.body)
+        elif k == ST_UNPACK:
+            c.a = clone_expr(c.a)
+            c.items = clone_list(c.items)
+            c.locals = []
+            c.declares_each = []
+        elif k == ST_MATCH:
+            c.a = clone_expr(c.a)
+            var ams: list[int] = []
+            for ai in c.items:
+                var arm = arms[ai]
+                var pats: list[int] = []
+                for pi in arm.patterns:
+                    var pt = patterns[pi]
+                    pt.literal = clone_expr(pt.literal)
+                    pt.bind_locals = []
+                    pats.append(add_pattern(pt))
+                arm.patterns = pats
+                arm.body = clone_block(arm.body)
+                ams.append(add_arm(arm))
+            c.items = ams
+        return add_stmt(c)
+
+    fn clone_block(b: int) -> int:
+        if b < 0:
+            return -1
+        var out: list[int] = []
+        for s in blocks[b]:
+            out.append(clone_stmt(s))
+        blocks.append(out)
         return len(blocks) - 1
 
 
@@ -437,6 +867,7 @@ fn dump_bytes(s: txt) -> txt:
 struct Dumper:
     t: Tree
     out: txt = ""
+    typed: bool = false    # each expression followed by :its type (messer check --dump)
 
     fn indent(depth: int):
         out += "  " * depth
@@ -485,6 +916,11 @@ struct Dumper:
         if i < 0:
             out += "_"
             return
+        expr_kind(i)
+        if typed and t.exprs[i].type >= 0:
+            out += ":" + t.tys[t.exprs[i].type].name
+
+    fn expr_kind(i: int):
         e = t.exprs[i]
         k = e.kind
         if k == EX_INT:
@@ -749,6 +1185,9 @@ struct Dumper:
             type(c.ann)
             out += " "
             expr(c.value)
+            if typed and c.folded >= 0:  # the value computed at compile time
+                out += " = "
+                expr(c.folded)
             out += ")\n"
         for en in t.enums:
             out += "(enum " + en.name + "\n"
@@ -759,7 +1198,8 @@ struct Dumper:
                     type(f.te)
                 out += ")\n"
             out += ")\n"
-        for sd in t.structs:
+        for si in (t.struct_order if typed else [i for i in 0..len(t.structs)]):
+            sd = t.structs[si]
             out += "(struct " + sd.name + "\n"
             for f in sd.fields:
                 out += "  (field " + f.name + " "
@@ -780,5 +1220,12 @@ struct Dumper:
 
 fn dump(t: Tree) -> txt:
     var d = Dumper(t)
+    d.all()
+    return d.out
+
+
+fn dump_typed(t: Tree) -> txt:
+    """The tree after checking, each expression followed by :its type."""
+    var d = Dumper(t, typed=true)
     d.all()
     return d.out

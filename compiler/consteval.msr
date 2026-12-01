@@ -1,0 +1,1184 @@
+# Compile-time evaluation of constants (port of src/consteval.c).
+#
+# `const X = ...` may call ordinary Messer functions, loop, build lists and
+# use comprehensions: after type checking, this small interpreter runs each
+# constant's expression and keeps the result as an expression of literals
+# (ConstDecl.folded). It follows the runtime's rules exactly (checked integer
+# arithmetic, Python-style // and %); anything else is a compile error that
+# says what couldn't run, and so are panics and runaway loops.
+
+import token
+import diag
+import ast
+import types
+
+extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
+extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
+extern "msr_bytes_get_int" fn _get(data: txt, pos: int, size: int, big: bool, signed: bool) -> int
+extern "msr_c_fmt_g" fn fmt_g(v: float, prec: int) -> txt
+extern fn floor(x: float) -> float
+extern fn fmod(x: float, y: float) -> float
+extern fn pow(x: float, y: float) -> float
+extern fn fabs(x: float) -> float
+extern fn trunc(x: float) -> float
+extern fn copysign(x: float, y: float) -> float
+
+const MAX_STEPS = 50000000
+const MAX_DEPTH = 1000
+const MIN64 = -9223372036854775807 - 1
+
+const V_VOID = 0
+const V_INT = 1
+const V_FLOAT = 2
+const V_BOOL = 3
+const V_TXT = 4
+const V_LIST = 5
+
+const X_NORMAL = 0
+const X_BREAK = 1
+const X_CONTINUE = 2
+const X_RETURN = 3
+const X_FAIL = 4
+
+
+# ---- 128-bit integers (C's __int128): wide enough for any 64-bit + - * ----
+
+struct I128:
+    hi: int
+    lo: int
+
+
+fn i_of(x: int) -> I128:
+    return I128(-1 if x < 0 else 0, x)
+
+
+fn u_of(x: int) -> I128:
+    return I128(0, x)
+
+
+fn i_add(a: I128, b: I128) -> I128:
+    lo = a.lo +% b.lo
+    carry = 1 if ast.ult(lo, a.lo) else 0
+    return I128(a.hi +% b.hi +% carry, lo)
+
+
+fn i_neg(a: I128) -> I128:
+    return i_add(I128(~a.hi, ~a.lo), I128(0, 1))
+
+
+fn i_sub(a: I128, b: I128) -> I128:
+    return i_add(a, i_neg(b))
+
+
+fn i_lt(a: I128, b: I128) -> bool:
+    if a.hi != b.hi:
+        return a.hi < b.hi
+    return ast.ult(a.lo, b.lo)
+
+
+fn i_eq(a: I128, b: I128) -> bool:
+    return a.hi == b.hi and a.lo == b.lo
+
+
+fn i_neg_p(a: I128) -> bool:
+    return a.hi < 0
+
+
+fn umul(a: int, b: int) -> I128:
+    """a * b, both unsigned 64-bit, as 128 bits."""
+    m = 0xFFFFFFFF
+    a0 = a & m
+    a1 = (a >> 32) & m
+    b0 = b & m
+    b1 = (b >> 32) & m
+    p00 = a0 *% b0
+    p01 = a0 *% b1
+    p10 = a1 *% b0
+    p11 = a1 *% b1
+    mid = ((p00 >> 32) & m) +% (p01 & m) +% (p10 & m)
+    lo = (p00 & m) | (mid << 32)
+    hi = p11 +% ((p01 >> 32) & m) +% ((p10 >> 32) & m) +% ((mid >> 32) & m)
+    return I128(hi, lo)
+
+
+fn i_mul(a: I128, b: I128) -> I128:
+    """a * b where both fit in 64 bits (signed or unsigned)."""
+    na = i_neg_p(a)
+    nb = i_neg_p(b)
+    ma = i_neg(a) if na else a
+    mb = i_neg(b) if nb else b
+    p = umul(ma.lo, mb.lo)
+    return i_neg(p) if na != nb else p
+
+
+fn i_pow2(n: int) -> I128:
+    """2 ** n, n from 0 to 127."""
+    if n < 63:
+        return I128(0, 1 << n)
+    if n == 63:
+        return I128(0, MIN64)
+    if n < 127:
+        return I128(1 << (n - 64), 0)
+    return I128(MIN64, 0)
+
+
+fn udivmod(a: int, b: int) -> (int, int):
+    """a / b and a % b, both unsigned 64-bit (b != 0)."""
+    if a >= 0 and b > 0:
+        return (a // b, a % b)
+    var q = 0
+    var r = 0
+    var i = 63
+    while i >= 0:
+        r = (r << 1) | ((a >> i) & 1)
+        q = q << 1
+        if not ast.ult(r, b) or r < 0:
+            r = r -% b
+            q = q | 1
+        i -= 1
+    return (q, r)
+
+
+fn u_to_float(u: int) -> float:
+    """(double) of an unsigned 64-bit number, rounded as C rounds it."""
+    if u >= 0:
+        return float(u)
+    h = ((u >> 1) & 0x7FFFFFFFFFFFFFFF) | (u & 1)
+    return float(h) * 2.0
+
+
+fn f_to_i64(f: float) -> int:
+    """(int64_t) of a float, as x86 truncates it (out of range: the minimum)."""
+    if f != f or f >= 9223372036854775808.0 or f < -9223372036854775808.0:
+        return MIN64
+    return int(f)
+
+
+fn f_to_u64(f: float) -> int:
+    """(uint64_t) of a float from 0 up to 2**64."""
+    if f >= 9223372036854775808.0:
+        return int(f - 9223372036854775808.0) +% MIN64
+    return f_to_i64(f)
+
+
+# ---- values ----
+
+struct Value:
+    k: int = V_VOID
+    t: int = ast.T_VOID
+    u: int = 0             # integers: the bits, sign-extended for signed types
+    f: float = 0.0
+    b: bool = false
+    s: txt = ""
+    l: int = -1            # lists: their place in Eval.lists
+
+
+struct Done:
+    cd: int
+    v: Value
+
+
+struct Eval:
+    tree: ast.Tree
+    frame: list[(int, Value)] = []
+    lists: list[list[Value]] = []
+    ret: Value = Value()
+    steps: int = 0
+    values: int = 0        # list elements made so far: compile-time code can't eat all memory
+    depth: int = 0
+    error: txt = ""
+    failed: bool = false
+    error_line: int = 0
+    error_fn: int = -1
+    done: list[Done] = []
+    running: list[int] = []
+
+    fn v_bool(b: bool) -> Value:
+        return Value(V_BOOL, ast.T_BOOL, b=b)
+
+    fn v_txt(s: txt) -> Value:
+        return Value(V_TXT, ast.T_TXT, s=s)
+
+    fn wrap(u: int, t: int) -> int:
+        """Truncate to the type's width (C conversion rules)."""
+        bits = tree.tys[t].bits
+        if bits >= 64:
+            return u
+        mask = (1 << bits) - 1
+        var r = u & mask
+        if tree.tys[t].signed and ((r >> (bits - 1)) & 1) == 1:
+            r = r | ~mask
+        return r
+
+    fn v_int(u: int, t: int) -> Value:
+        return Value(V_INT, t, u=wrap(u, t))
+
+    fn v_float(f: float, t: int) -> Value:
+        return Value(V_FLOAT, t, f=float(f32(f)) if tree.tys[t].bits == 32 else f)
+
+    fn v_list(t: int) -> Value:
+        lists.append([])
+        return Value(V_LIST, t, l=len(lists) - 1)
+
+    fn fail(line: int, msg: txt) -> int:
+        if not failed:
+            failed = true
+            error = msg
+            error_line = line
+        return X_FAIL
+
+    fn failv(line: int, msg: txt) -> Value:
+        fail(line, msg)
+        return Value()
+
+    fn list_push(l: int, x: Value):
+        if failed:
+            return
+        values += 1
+        if values > 20000000:
+            fail(error_line, "more than 20 million values (too big to build at compile time)")
+            return
+        lists[l].append(x)
+
+    fn copy(v: Value) -> Value:
+        """Lists are values: storing one stores a copy."""
+        if v.k != V_LIST:
+            return v
+        r = v_list(v.t)
+        for i in 0..len(lists[v.l]):
+            list_push(r.l, copy(lists[v.l][i]))
+        return r
+
+    fn slot(l: int) -> int:
+        var i = len(frame) - 1
+        while i >= 0:
+            lo, v = frame[i]
+            if lo == l:
+                return i
+            i -= 1
+        return -1
+
+    fn set_local(l: int, v: Value):
+        i = slot(l)
+        if i >= 0:
+            frame[i] = (l, v)
+            return
+        frame.append((l, v))
+
+    fn local_value(i: int) -> Value:
+        l, v = frame[i]
+        return v
+
+    # ---- arithmetic (the runtime's rules) ----
+
+    fn big(v: Value) -> I128:
+        return i_of(v.u) if tree.tys[v.t].signed else u_of(v.u)
+
+    fn fit(r: I128, t: int, line: int, sym: txt) -> Value:
+        """An integer result that must fit in t, or an overflow panic."""
+        ty = tree.tys[t]
+        var lo = I128(0, 0)
+        var hi = I128(0, 0)
+        if ty.signed:
+            lo = i_neg(i_pow2(ty.bits - 1))
+            hi = i_sub(i_pow2(ty.bits - 1), I128(0, 1))
+        else:
+            hi = I128(0, -1) if ty.bits >= 64 else i_sub(i_pow2(ty.bits), I128(0, 1))
+        if i_lt(r, lo) or i_lt(hi, r):
+            fail(line, "integer overflow in {sym}")
+            return Value()
+        return v_int(r.lo, t)
+
+    fn mul(a: Value, b: Value, t: int, line: int) -> Value:
+        if not tree.tys[t].signed and a.u != 0:
+            q, r = udivmod(-1, a.u)
+            if ast.ult(q, b.u):
+                fail(line, "integer overflow in *")
+                return Value()
+        return fit(i_mul(big(a), big(b)), t, line, "*")
+
+    fn convert_implicit(v: Value, t: int) -> Value:
+        """v as type t, the way an implicit C cast converts it."""
+        if t < 0 or v.t == t or v.k == V_TXT or v.k == V_LIST or v.k == V_BOOL or v.k == V_VOID:
+            if t >= 0 and (v.k == V_TXT or v.k == V_LIST):
+                var r = v
+                r.t = t
+                return r
+            return v
+        ty = tree.tys[t]
+        if ty.kind == ast.TY_FLOAT:
+            if v.k == V_INT:
+                return v_float(float(v.u) if tree.tys[v.t].signed else u_to_float(v.u), t)
+            return v_float(v.f, t)
+        if ty.kind == ast.TY_INT:
+            if v.k == V_INT:
+                return v_int(v.u, t)
+            return v_int(f_to_i64(v.f), t)
+        return v
+
+    fn txt_cmp(a: Value, b: Value) -> int:
+        na = byte_len(a.s)
+        nb = byte_len(b.s)
+        n = min(na, nb)
+        for i in 0..n:
+            x = _get(a.s, i, 1, false, false)
+            y = _get(b.s, i, 1, false, false)
+            if x != y:
+                return -1 if x < y else 1
+        return -1 if na < nb else 1 if na > nb else 0
+
+    fn equal(a: Value, b: Value) -> bool:
+        if a.k == V_INT:
+            return a.u == b.u
+        if a.k == V_FLOAT:
+            return a.f == b.f
+        if a.k == V_BOOL:
+            return a.b == b.b
+        if a.k == V_TXT:
+            return txt_cmp(a, b) == 0
+        if a.k == V_LIST:
+            if len(lists[a.l]) != len(lists[b.l]):
+                return false
+            for i in 0..len(lists[a.l]):
+                if not equal(lists[a.l][i], lists[b.l][i]):
+                    return false
+            return true
+        return true
+
+    fn binary(op: int, a0: Value, b0: Value, ot: int, rt: int, line: int) -> Value:
+        if op == token.IN:
+            if b0.k == V_TXT:
+                na = byte_len(a0.s)
+                nb = byte_len(b0.s)
+                if na == 0:
+                    return v_bool(true)
+                var i = 0
+                while i + na <= nb:
+                    if bytes_of(b0.s, i, i + na) == a0.s:
+                        return v_bool(true)
+                    i += 1
+                return v_bool(false)
+            if b0.k == V_LIST:
+                x = convert_implicit(a0, tree.tys[b0.t].elem)
+                for it in lists[b0.l]:
+                    if equal(it, x):
+                        return v_bool(true)
+                return v_bool(false)
+            return failv(line, "'in' on this type")
+        bt = b0.t if op == token.SHL or op == token.SHR else ot
+        a = convert_implicit(a0, ot)
+        b = convert_implicit(b0, bt)
+        if op == token.EQEQ:
+            return v_bool(equal(a, b))
+        if op == token.BANGEQ:
+            return v_bool(not equal(a, b))
+        ok = tree.tys[ot].kind
+        if ok == ast.TY_TXT:
+            if op == token.PLUS:
+                return v_txt(a.s + b.s)
+            c = txt_cmp(a, b)
+            if op == token.LT:
+                return v_bool(c < 0)
+            if op == token.LE:
+                return v_bool(c <= 0)
+            if op == token.GT:
+                return v_bool(c > 0)
+            if op == token.GE:
+                return v_bool(c >= 0)
+            return failv(line, "this operator on txt")
+        if ok == ast.TY_LIST:
+            if op != token.PLUS:
+                return failv(line, "this operator on lists")
+            r = copy(a)
+            for i in 0..len(lists[b.l]):
+                list_push(r.l, copy(lists[b.l][i]))
+            return r
+        if ok == ast.TY_FLOAT:
+            x = a.f
+            y = b.f
+            if op == token.PLUS:
+                return v_float(x + y, ot)
+            if op == token.MINUS:
+                return v_float(x - y, ot)
+            if op == token.STAR:
+                return v_float(x * y, ot)
+            if op == token.SLASH:
+                return v_float(x / y, ot)
+            if op == token.SLASHSLASH:
+                return v_float(floor(x / y), ot)
+            if op == token.PERCENT:
+                var r = fmod(x, y)
+                if r != 0.0 and ((r < 0.0) != (y < 0.0)):
+                    r += y
+                return v_float(r, ot)
+            if op == token.STARSTAR:
+                return v_float(pow(x, y), ot)
+            if op == token.LT:
+                return v_bool(x < y)
+            if op == token.LE:
+                return v_bool(x <= y)
+            if op == token.GT:
+                return v_bool(x > y)
+            if op == token.GE:
+                return v_bool(x >= y)
+            return failv(line, "this operator on floats")
+        if ok == ast.TY_BOOL:
+            return failv(line, "this operator on bools")
+        # integers
+        ty = tree.tys[ot]
+        x = big(a)
+        y = big(b)
+        if op == token.PLUS:
+            return fit(i_add(x, y), ot, line, "+")
+        if op == token.MINUS:
+            return fit(i_sub(x, y), ot, line, "-")
+        if op == token.STAR:
+            return mul(a, b, ot, line)
+        zero = I128(0, 0)
+        if op == token.SLASH:
+            if i_eq(y, zero):
+                return failv(line, "division by zero")
+            fx = float(a.u) if ty.signed else u_to_float(a.u)
+            fy = float(b.u) if ty.signed else u_to_float(b.u)
+            return v_float(fx / fy, rt if rt >= 0 and tree.tys[rt].kind == ast.TY_FLOAT else ast.T_F64)
+        if op == token.SLASHSLASH or op == token.PERCENT:
+            if i_eq(y, zero):
+                return failv(line, "division by zero" if op == token.SLASHSLASH else "modulo by zero")
+            var q = I128(0, 0)
+            var r = I128(0, 0)
+            if ty.signed:
+                if a.u == MIN64 and b.u == -1:
+                    q = i_pow2(63)  # (doesn't fit: an overflow)
+                    r = zero
+                else:
+                    q = i_of(a.u // b.u)  # floor, as C's q-- does
+                    r = i_of(a.u % b.u)   # with the divisor's sign, as C's r += y does
+            else:
+                qq, rr = udivmod(a.u, b.u)
+                q = u_of(qq)
+                r = u_of(rr)
+            if op == token.SLASHSLASH:
+                return fit(q, ot, line, "//")
+            return v_int(r.lo, ot)
+        if op == token.STARSTAR:
+            if i_neg_p(y):
+                return failv(line, "negative exponent in ** on integers; use floats")
+            var r = v_int(1, ot)
+            var base = a
+            var e = y.lo
+            while e != 0:
+                if (e & 1) == 1:
+                    r = mul(r, base, ot, line)
+                    if failed:
+                        return Value()
+                e = (e >> 1) & 0x7FFFFFFFFFFFFFFF
+                if e != 0:
+                    base = mul(base, base, ot, line)
+                    if failed:
+                        return Value()
+            return r
+        if op == token.AMP:
+            return v_int(a.u & b.u, ot)
+        if op == token.PIPE:
+            return v_int(a.u | b.u, ot)
+        if op == token.CARET:
+            return v_int(a.u ^ b.u, ot)
+        if op == token.SHL or op == token.SHR:
+            if i_neg_p(y) or not i_lt(y, I128(0, ty.bits)):
+                return failv(line, "shift amount out of range")
+            n = y.lo
+            if op == token.SHL:
+                return v_int(a.u << n, ot)
+            if ty.signed:
+                return v_int(a.u >> n, ot)
+            return v_int((a.u >> n) & ~(-1 << (64 - n)) if n > 0 else a.u, ot)
+        if op == token.LT:
+            return v_bool(i_lt(x, y))
+        if op == token.LE:
+            return v_bool(not i_lt(y, x))
+        if op == token.GT:
+            return v_bool(i_lt(y, x))
+        if op == token.GE:
+            return v_bool(not i_lt(x, y))
+        return failv(line, "this operator")
+
+    # ---- expressions ----
+
+    fn append_text(sb: txt, v: Value, line: int) -> (bool, txt):
+        if v.k == V_INT:
+            return (true, sb + (txt(v.u) if tree.tys[v.t].signed else ast.utxt(v.u)))
+        if v.k == V_BOOL:
+            return (true, sb + ("true" if v.b else "false"))
+        if v.k == V_TXT:
+            return (true, sb + v.s)
+        fail(line, "turning a float into text" if v.k == V_FLOAT else "turning this value into text")
+        return (false, sb)
+
+    fn place(e: int) -> (int, int):
+        """A place that can be assigned: (frame slot, -1) for a variable, or
+        (list, index) for an element of a list in one; (-1, -1) on failure."""
+        x = tree.exprs[e]
+        if x.kind == ast.EX_NAME and x.ref == ast.REF_LOCAL:
+            s = slot(x.local)
+            if s < 0:
+                fail(x.line, "a variable used before it has a value")
+                return (-1, -1)
+            return (s, -1)
+        if x.kind == ast.EX_INDEX and tree.tys[tree.exprs[x.a].type].kind == ast.TY_LIST and tree.exprs[x.b].kind != ast.EX_RANGE:
+            ps, pi = place(x.a)
+            if ps < 0:
+                return (-1, -1)
+            base = place_value(ps, pi)
+            i = eval(x.b)
+            if failed:
+                return (-1, -1)
+            n = len(lists[base.l])
+            var ix = i.u if tree.tys[i.t].signed else i.u
+            if ix < 0:
+                ix += n
+            if ix < 0 or ix >= n:
+                fail(x.line, "index out of range")
+                return (-1, -1)
+            return (base.l, ix)
+        fail(x.line, "assigning to this")
+        return (-1, -1)
+
+    fn place_value(ps: int, pi: int) -> Value:
+        if pi < 0:
+            return local_value(ps)
+        return lists[ps][pi]
+
+    fn place_set(ps: int, pi: int, v: Value):
+        if pi < 0:
+            l, old = frame[ps]
+            frame[ps] = (l, v)
+        else:
+            lists[ps][pi] = v
+
+    fn call_fn(f: int, e: int) -> Value:
+        fd = tree.fn_decls[f]
+        x = tree.exprs[e]
+        if fd.is_extern:
+            return failv(x.line, "calling the C function '{fd.name}'")
+        if fd.owner >= 0:
+            return failv(x.line, "calling methods")
+        if depth >= MAX_DEPTH:
+            return failv(x.line, "recursion deeper than 1000 calls")
+        n = len(x.items)
+        if n != len(fd.params):
+            return failv(x.line, "default or keyword arguments")
+        var nf: list[(int, Value)] = []
+        for i in 0..n:
+            l = tree.params[fd.params[i]].local
+            if tree.locals[l].by_ref:
+                return failv(x.line, "var parameters and struct parameters")
+            v = eval(tree.args[x.items[i]].value)
+            if failed:
+                return Value()
+            nf.append((l, convert_implicit(v, tree.locals[l].type)))
+        saved = frame
+        frame = nf
+        depth += 1
+        ret = Value()
+        xr = exec_block(fd.body)
+        depth -= 1
+        frame = saved
+        if xr == X_FAIL:
+            if error_fn < 0:
+                error_fn = f
+            return Value()
+        if xr != X_RETURN and tree.tys[fd.rt].kind != ast.TY_VOID:
+            return failv(x.line, "a function that ends without returning")
+        r = ret
+        ret = Value()
+        return convert_implicit(r, fd.rt)
+
+    fn utf8_count(s: txt) -> int:
+        var c = 0
+        for i in 0..byte_len(s):
+            if (_get(s, i, 1, false, false) & 0xC0) != 0x80:
+                c += 1
+        return c
+
+    fn call_builtin(e: int) -> Value:
+        x = tree.exprs[e]
+        n = len(x.items)
+        recv = x.receiver
+        a0 = tree.args[x.items[0]].value if n > 0 else -1
+        line = x.line
+        b = x.builtin
+        if b == ast.BI_LEN:
+            v = eval(a0)
+            if failed:
+                return Value()
+            if v.k == V_LIST:
+                return v_int(len(lists[v.l]), ast.T_I64)
+            if v.k == V_TXT:
+                return v_int(utf8_count(v.s), ast.T_I64)
+            return failv(line, "len() of this type")
+        if b == ast.BI_ABS:
+            v = convert_implicit(eval(a0), x.type)
+            if failed:
+                return Value()
+            if v.k == V_FLOAT:
+                return v_float(fabs(v.f), v.t)
+            if tree.tys[v.t].signed and v.u < 0:
+                return fit(i_neg(big(v)), v.t, line, "-")
+            return v
+        if b == ast.BI_MIN or b == ast.BI_MAX:
+            if n != 2:
+                return failv(line, "min/max with this many arguments")
+            a = convert_implicit(eval(a0), x.type)
+            if failed:
+                return Value()
+            bv = convert_implicit(eval(tree.args[x.items[1]].value), x.type)
+            if failed:
+                return Value()
+            lt = binary(token.LT, a, bv, x.type, -1, line)
+            if b == ast.BI_MIN:
+                return a if lt.b else bv
+            gt = binary(token.GT, a, bv, x.type, -1, line)
+            return a if gt.b else bv
+        if b == ast.BI_SUM:
+            l = eval(a0)
+            if failed:
+                return Value()
+            t = x.type
+            var acc = v_float(0.0, t) if tree.tys[t].kind == ast.TY_FLOAT else v_int(0, t)
+            for i in 0..len(lists[l.l]):
+                acc = binary(token.PLUS, acc, lists[l.l][i], t, t, line)
+                if failed:
+                    return Value()
+            return acc
+        if b == ast.BI_APPEND:
+            ps, pi = place(recv)
+            if failed:
+                return Value()
+            v = eval(a0)
+            if failed:
+                return Value()
+            lv = place_value(ps, pi)
+            list_push(lv.l, copy(convert_implicit(v, tree.tys[tree.exprs[recv].type].elem)))
+            return Value()
+        if b == ast.BI_CONTAINS:
+            s = eval(recv)
+            if failed:
+                return Value()
+            v = eval(a0)
+            if failed:
+                return Value()
+            return binary(token.IN, v, s, -1, -1, line)
+        if b == ast.BI_REPEAT:
+            s = eval(recv)
+            if failed:
+                return Value()
+            k = eval(a0)
+            if failed:
+                return Value()
+            var times = k.u
+            if times < 0:
+                times = 0
+            if byte_len(s.s) * times > 100000000:
+                return failv(line, "a text over 100 MB")
+            return v_txt(s.s * times)
+        if b == ast.BI_ORD:  # the runtime's rules, as a constant
+            s = eval(a0)
+            if failed:
+                return Value()
+            ns = byte_len(s.s)
+            var m = 0
+            if ns > 0:
+                p0 = _get(s.s, 0, 1, false, false)
+                m = 1 if p0 < 0x80 else 4 if p0 >= 0xF0 else 3 if p0 >= 0xE0 else 2 if p0 >= 0xC0 else 1
+            if m == 0 or m != ns:
+                return failv(line, "ord() needs one character")
+            p0 = _get(s.s, 0, 1, false, false)
+            var c = p0 if m == 1 else p0 & (0x7F >> m)
+            for i in 1..m:
+                c = ((c << 6) | (_get(s.s, i, 1, false, false) & 0x3F)) & 0xFFFFFFFF
+            return v_int(c, ast.T_I64)
+        if b == ast.BI_CHR:
+            k = eval(a0)
+            if failed:
+                return Value()
+            cp = k.u
+            if cp < 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
+                return failv(line, "chr() needs a code point from 0 to 1114111 (not 55296-57343)")
+            return v_txt(chr(cp))
+        if b == ast.BI_ASSERT:  # as at run time; a stub's body (fn f() -> T: ...) is assert false, "..."
+            c = eval(a0)
+            if failed:
+                return Value()
+            if c.k == V_BOOL and c.b:
+                return Value()
+            var msg = "assertion failed"
+            if n > 1:
+                t = eval(tree.args[x.items[1]].value)
+                if failed:
+                    return Value()
+                if t.k == V_TXT:
+                    msg = "assertion failed: " + t.s
+            return failv(line, msg)
+        if b == ast.BI_PRINT:
+            return failv(line, "print() (constants can't have side effects)")
+        if b == ast.BI_INPUT:
+            return failv(line, "input() (constants can't read input)")
+        return failv(line, "this built-in function")
+
+    fn call_convert(e: int) -> Value:
+        x = tree.exprs[e]
+        to = x.conv
+        tt = tree.tys[to]
+        v = eval(tree.args[x.items[0]].value)
+        if failed:
+            return Value()
+        if tt.kind == ast.TY_TXT:
+            ok, s = append_text("", v, x.line)
+            if not ok:
+                return Value()
+            return v_txt(s)
+        if tt.kind == ast.TY_FLOAT:
+            if v.k == V_BOOL:
+                return v_float(1.0 if v.b else 0.0, to)
+            return convert_implicit(v, to)
+        if tt.kind == ast.TY_INT:
+            if v.k == V_BOOL:
+                return v_int(1 if v.b else 0, to)
+            if v.k == V_FLOAT:
+                t = trunc(v.f)
+                lo = -(2.0 ** float(tt.bits - 1)) if tt.signed else 0.0
+                hi = 2.0 ** float(tt.bits - 1) if tt.signed else 2.0 ** float(tt.bits)
+                if not (t >= lo and t < hi):
+                    return failv(x.line, "{fmt_g(v.f, 6)} doesn't fit in {tt.name}")
+                return v_int(f_to_i64(t) if tt.signed else f_to_u64(t), to)
+            if v.k == V_INT:
+                r = fit(big(v), to, x.line, "conversion")
+                if failed:
+                    shown = txt(v.u) if tree.tys[v.t].signed else ast.utxt(v.u)
+                    error = "{shown} doesn't fit in {tt.name}"
+                return r
+        return failv(x.line, "converting to {tt.name}")
+
+    fn eval(e: int) -> Value:
+        if failed:
+            return Value()
+        x = tree.exprs[e]
+        steps += 1
+        if steps > MAX_STEPS:
+            return failv(x.line, "more than 50 million steps (an endless loop?)")
+        k = x.kind
+        if k == ast.EX_INT:
+            if tree.tys[x.type].kind == ast.TY_FLOAT:
+                return v_float(u_to_float(x.ival), x.type)
+            return v_int(x.ival, x.type)
+        if k == ast.EX_FLOAT:
+            return v_float(x.fval, x.type)
+        if k == ast.EX_BOOL:
+            return v_bool(x.flag)
+        if k == ast.EX_STRING:
+            return v_txt(x.s)
+        if k == ast.EX_INTERP:
+            var sb = ""
+            for pi in x.items:
+                p = tree.parts[pi]
+                if p.expr < 0:
+                    sb += p.text
+                    continue
+                if p.has_spec:
+                    return failv(p.line, "format specs like {{x:.2}")
+                v = eval(p.expr)
+                if failed:
+                    return Value()
+                ok, s2 = append_text(sb, v, p.line)
+                if not ok:
+                    return Value()
+                sb = s2
+            return v_txt(sb)
+        if k == ast.EX_NAME:
+            if x.ref == ast.REF_LOCAL:
+                s = slot(x.local)
+                if s < 0:
+                    return failv(x.line, "a variable used before it has a value")
+                return local_value(s)
+            if x.ref == ast.REF_CONST:
+                return eval_const(x.cnst)
+            return failv(x.line, "using '{x.s}' here")
+        if k == ast.EX_UNARY:
+            v0 = eval(x.a)
+            if failed:
+                return Value()
+            v = convert_implicit(v0, x.type)
+            if x.op == token.MINUS:
+                if v.k == V_FLOAT:
+                    return v_float(-v.f, v.t)
+                return fit(i_neg(big(v)), v.t, x.line, "-")
+            if x.op == token.PLUS:
+                return v
+            if x.op == token.NOT:
+                return v_bool(not v.b)
+            if x.op == token.TILDE:
+                return v_int(~v.u, v.t)
+            return failv(x.line, "this operator")
+        if k == ast.EX_BINARY:
+            op = x.op
+            if op == token.AND or op == token.OR:
+                a = eval(x.a)
+                if failed:
+                    return Value()
+                if (not a.b) if op == token.AND else a.b:
+                    return a
+                return eval(x.b)
+            if op == token.QQ:
+                return failv(x.line, "optionals")
+            a = eval(x.a)
+            if failed:
+                return Value()
+            b = eval(x.b)
+            if failed:
+                return Value()
+            ot = x.operand_type
+            if x.flag and ot >= 0 and tree.tys[ot].kind == ast.TY_INT:  # +% -% *%: two's complement
+                p = convert_implicit(a, ot)
+                q = convert_implicit(b, ot)
+                r = p.u +% q.u if op == token.PLUS else p.u -% q.u if op == token.MINUS else p.u *% q.u
+                return v_int(r, ot)
+            return binary(op, a, b, ot, x.type, x.line)
+        if k == ast.EX_COND:
+            c = eval(x.a)
+            if failed:
+                return Value()
+            return convert_implicit(eval(x.b if c.b else x.c), x.type)
+        if k == ast.EX_CALL:
+            if x.call_kind == ast.CALL_FN:
+                return call_fn(x.func, e)
+            if x.call_kind == ast.CALL_BUILTIN:
+                return call_builtin(e)
+            if x.call_kind == ast.CALL_CONVERT:
+                return call_convert(e)
+            return failv(x.line, "this kind of call")
+        if k == ast.EX_INDEX:
+            if tree.exprs[x.b].kind == ast.EX_RANGE:
+                return failv(x.line, "slices")
+            o = eval(x.a)
+            if failed:
+                return Value()
+            if o.k != V_LIST:
+                return failv(x.line, "indexing this type")
+            i = eval(x.b)
+            if failed:
+                return Value()
+            n = len(lists[o.l])
+            var ix = i.u
+            if ix < 0:
+                ix += n
+            if ix < 0 or ix >= n:
+                return failv(x.line, "index out of range")
+            return lists[o.l][ix]
+        if k == ast.EX_LIST:
+            r = v_list(x.type)
+            for it in x.items:
+                v = eval(it)
+                if failed:
+                    return Value()
+                list_push(r.l, copy(convert_implicit(v, tree.tys[x.type].elem)))
+            return r
+        if k == ast.EX_COMP:
+            if x.value:
+                return failv(x.line, "except")
+            if x.flag:
+                return failv(x.line, "dict comprehensions")
+            set_local(x.local, v_list(x.type))
+            if exec_block(x.loop) == X_FAIL:
+                return Value()
+            return local_value(slot(x.local))
+        return failv(x.line, "this kind of expression")
+
+    # ---- statements ----
+
+    fn exec(si: int) -> int:
+        if failed:
+            return X_FAIL
+        s = tree.stmts[si]
+        if s.exc >= 0:
+            return fail(s.line, "except")
+        k = s.kind
+        if k == ast.ST_PASS:
+            return X_NORMAL
+        if k == ast.ST_EXPR:
+            eval(s.a)
+            return X_FAIL if failed else X_NORMAL
+        if k == ast.ST_LET:
+            v = eval(s.a)
+            if failed:
+                return X_FAIL
+            set_local(s.local, copy(convert_implicit(v, tree.locals[s.local].type)))
+            return X_NORMAL
+        if k == ast.ST_ASSIGN:
+            t = s.a
+            var v = eval(s.b)
+            if failed:
+                return X_FAIL
+            if s.declares >= 0:
+                set_local(s.declares, copy(convert_implicit(v, tree.locals[s.declares].type)))
+                return X_NORMAL
+            ps, pi = place(t)
+            if ps < 0:
+                return X_FAIL
+            if s.op != token.EQ:
+                bin = compound_bin(s.op)
+                v = binary(bin, place_value(ps, pi), v, s.operand_type, tree.exprs[t].type, s.line)
+                if failed:
+                    return X_FAIL
+            place_set(ps, pi, copy(convert_implicit(v, tree.exprs[t].type)))
+            return X_NORMAL
+        if k == ast.ST_IF:
+            for i in 0..len(s.items):
+                if i < len(s.narrowed) and s.narrowed[i] >= 0:
+                    return fail(s.line, "optionals")
+                c = eval(s.items[i])
+                if failed:
+                    return X_FAIL
+                if c.b:
+                    return exec_block(s.blocks[i])
+            return exec_block(s.body) if s.flag else X_NORMAL
+        if k == ast.ST_WHILE:
+            while true:
+                c = eval(s.a)
+                if failed:
+                    return X_FAIL
+                if not c.b:
+                    return X_NORMAL
+                xr = exec_block(s.body)
+                if xr == X_BREAK:
+                    return X_NORMAL
+                if xr == X_RETURN or xr == X_FAIL:
+                    return xr
+        if k == ast.ST_FOR:
+            return exec_for(si)
+        if k == ast.ST_BREAK:
+            return X_BREAK
+        if k == ast.ST_CONTINUE:
+            return X_CONTINUE
+        if k == ast.ST_RETURN:
+            if s.a >= 0:
+                ret = eval(s.a)
+                if failed:
+                    return X_FAIL
+            else:
+                ret = Value()
+            return X_RETURN
+        if k == ast.ST_COMP_PUSH:
+            if s.a >= 0:
+                return fail(s.line, "dict comprehensions")
+            v = eval(s.b)
+            if failed:
+                return X_FAIL
+            r = local_value(slot(s.local))
+            list_push(r.l, copy(convert_implicit(v, tree.tys[tree.locals[s.local].type].elem)))
+            return X_NORMAL
+        if k == ast.ST_ARENA:
+            return exec_block(s.body)
+        if k == ast.ST_MATCH:
+            return fail(s.line, "match")
+        if k == ast.ST_RAISE:
+            return fail(s.line, "raise")
+        if k == ast.ST_UNPACK:
+            return fail(s.line, "unpacking")
+        if k == ast.ST_DEFER:
+            return fail(s.line, "defer")
+        if k == ast.ST_UNSAFE:
+            return fail(s.line, "unsafe blocks")
+        return fail(s.line, "this statement")
+
+    fn exec_for(si: int) -> int:
+        s = tree.stmts[si]
+        l = s.local
+        if len(s.names) > 0:
+            return fail(s.line, "for with several variables")
+        if s.iter_kind == ast.FOR_RANGE:
+            t = tree.locals[l].type
+            ty = tree.tys[t]
+            lo = convert_implicit(eval(s.lo), t)
+            if failed:
+                return X_FAIL
+            hi = convert_implicit(eval(s.hi), t)
+            if failed:
+                return X_FAIL
+            var step = v_int(1, t)
+            if s.step >= 0:
+                step = convert_implicit(eval(s.step), t)
+                if failed:
+                    return X_FAIL
+                if step.u == 0:
+                    return fail(s.line, "range step can't be 0")
+            up = not ty.signed or step.u > 0
+            var i = big(lo)
+            h = big(hi)
+            st = big(step)
+            var tmax = I128(0, 0)
+            var tmin = I128(0, 0)
+            if ty.signed:
+                tmax = i_sub(i_pow2(ty.bits - 1), I128(0, 1))
+                tmin = i_neg(i_pow2(ty.bits - 1))
+            else:
+                tmax = I128(0, -1) if ty.bits >= 64 else i_sub(i_pow2(ty.bits), I128(0, 1))
+            while true:
+                var go = false
+                if up:
+                    go = not i_lt(h, i) if s.inclusive else i_lt(i, h)
+                else:
+                    go = not i_lt(i, h) if s.inclusive else i_lt(h, i)
+                if not go:
+                    return X_NORMAL
+                steps += 1
+                if steps > MAX_STEPS:
+                    return fail(s.line, "more than 50 million steps (an endless loop?)")
+                set_local(l, v_int(i.lo, t))
+                xr = exec_block(s.body)
+                if xr == X_BREAK:
+                    return X_NORMAL
+                if xr == X_RETURN or xr == X_FAIL:
+                    return xr
+                i = i_add(i, st)
+                if i_lt(tmax, i) or i_lt(i, tmin):
+                    return X_NORMAL  # stops at the type's limits, like the C loop
+        it = eval(s.a)
+        if failed:
+            return X_FAIL
+        if s.iter_kind == ast.FOR_LIST and it.k == V_LIST:
+            xs = copy(it).l  # the loop holds its own copy
+            for i in 0..len(lists[xs]):
+                set_local(l, lists[xs][i])
+                xr = exec_block(s.body)
+                if xr == X_BREAK:
+                    return X_NORMAL
+                if xr == X_RETURN or xr == X_FAIL:
+                    return xr
+            return X_NORMAL
+        if s.iter_kind == ast.FOR_TXT and it.k == V_TXT:
+            n = byte_len(it.s)
+            var i = 0
+            while i < n:
+                var j = i + 1
+                while j < n and (_get(it.s, j, 1, false, false) & 0xC0) == 0x80:
+                    j += 1
+                set_local(l, v_txt(bytes_of(it.s, i, j)))
+                xr = exec_block(s.body)
+                if xr == X_BREAK:
+                    return X_NORMAL
+                if xr == X_RETURN or xr == X_FAIL:
+                    return xr
+                i = j
+            return X_NORMAL
+        return fail(s.line, "looping over this")
+
+    fn exec_block(b: int) -> int:
+        if b < 0:
+            return X_NORMAL
+        for si in tree.blocks[b]:
+            xr = exec(si)
+            if xr != X_NORMAL:
+                return xr
+        return X_NORMAL
+
+    # ---- constants ----
+
+    fn eval_const(cd: int) -> Value:
+        for d in done:
+            if d.cd == cd:
+                return d.v
+        if cd in running:
+            return failv(tree.consts[cd].line, "it depends on itself (through a function)")
+        running.append(cd)
+        saved = frame
+        frame = []  # a constant's comprehension variables are its own
+        v = convert_implicit(eval(tree.consts[cd].value), tree.consts[cd].type)
+        frame = saved
+        running.pop()
+        if not failed:
+            done.append(Done(cd, v))
+        return v
+
+    # ---- turning values back into expressions ----
+
+    fn to_expr(v: Value, t: int, line: int, col: int) -> int:
+        if v.k == V_INT:
+            neg = tree.tys[t].signed and v.u < 0
+            e = tree.add_expr(ast.Expr(ast.EX_INT, line, col, type=t, ival=0 -% v.u if neg else v.u))
+            if not neg:
+                return e
+            return tree.add_expr(ast.Expr(ast.EX_UNARY, line, col, type=t, op=token.MINUS, a=e))
+        if v.k == V_FLOAT:
+            e = tree.add_expr(ast.Expr(ast.EX_FLOAT, line, col, type=t, fval=fabs(v.f)))
+            if copysign(1.0, v.f) > 0.0:
+                return e
+            return tree.add_expr(ast.Expr(ast.EX_UNARY, line, col, type=t, op=token.MINUS, a=e))
+        if v.k == V_BOOL:
+            return tree.add_expr(ast.Expr(ast.EX_BOOL, line, col, type=t, flag=v.b))
+        if v.k == V_TXT:
+            return tree.add_expr(ast.Expr(ast.EX_STRING, line, col, type=t, s=v.s))
+        if v.k == V_LIST:
+            var items: list[int] = []
+            for it in lists[v.l]:
+                items.append(to_expr(it, tree.tys[t].elem, line, col))
+            return tree.add_expr(ast.Expr(ast.EX_LIST, line, col, type=t, items=items))
+        return -1
+
+
+fn compound_bin(op: int) -> int:
+    if op == token.PLUS_EQ:
+        return token.PLUS
+    if op == token.MINUS_EQ:
+        return token.MINUS
+    if op == token.STAR_EQ:
+        return token.STAR
+    if op == token.SLASH_EQ:
+        return token.SLASH
+    if op == token.SLASHSLASH_EQ:
+        return token.SLASHSLASH
+    if op == token.PERCENT_EQ:
+        return token.PERCENT
+    if op == token.AMP_EQ:
+        return token.AMP
+    if op == token.PIPE_EQ:
+        return token.PIPE
+    if op == token.CARET_EQ:
+        return token.CARET
+    if op == token.SHL_EQ:
+        return token.SHL
+    return token.SHR
+
+
+fn eval_consts(var tree: ast.Tree, var diags: diag.Diags) -> bool:
+    """Run every constant's expression at compile time and keep the result in
+    ConstDecl.folded. Reports an error for each one that can't be computed."""
+    var ok = true
+    var done: list[Done] = []
+    var lists: list[list[Value]] = []  # one store: finished constants' lists are reused
+    for i in 0..len(tree.consts):
+        var ev = Eval(tree, done=done, lists=lists)
+        tree = ast.Tree()
+        v = ev.eval_const(i)
+        tree = ev.tree
+        done = ev.done
+        lists = ev.lists
+        cd = tree.consts[i]
+        diags.cur = tree.modules[cd.mod].src
+        if ev.failed:
+            if ev.error_fn >= 0 and tree.fn_decls[ev.error_fn].mod >= 0:
+                f = tree.fn_decls[ev.error_fn]
+                path = diags.sources[tree.modules[f.mod].src].path
+                diags.error(cd.line, cd.col, "constant '{cd.name}' can't be computed at compile time: {ev.error} (in {f.name}, {path} line {ev.error_line})")
+            elif ev.error_line > 0 and ev.error_line != cd.line:
+                diags.error(cd.line, cd.col, "constant '{cd.name}' can't be computed at compile time: {ev.error} (line {ev.error_line})")
+            else:
+                diags.error(cd.line, cd.col, "constant '{cd.name}' can't be computed at compile time: {ev.error}")
+            ok = false
+            continue
+        var ev2 = Eval(tree, lists=lists)
+        tree = ast.Tree()
+        folded = ev2.to_expr(v, cd.type, cd.line, cd.col)
+        tree = ev2.tree
+        lists = ev2.lists
+        tree.consts[i].folded = folded
+    return ok

@@ -1,0 +1,339 @@
+# Semantic types (the first part of src/check.c): every type is made once,
+# so two are the same when their indices in Tree.tys are; the predicates the
+# checker and the backends ask about them; the built-in names.
+
+import ast
+
+extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
+extern "msr_bytes_get_int" fn _get(data: txt, pos: int, size: int, big: bool, signed: bool) -> int
+
+
+fn kind(tr: ast.Tree, t: int) -> int:
+    return tr.tys[t].kind
+
+
+fn name(tr: ast.Tree, t: int) -> txt:
+    return tr.tys[t].name
+
+
+fn is_int(tr: ast.Tree, t: int) -> bool:
+    return tr.tys[t].kind == ast.TY_INT
+
+
+fn is_float(tr: ast.Tree, t: int) -> bool:
+    return tr.tys[t].kind == ast.TY_FLOAT
+
+
+fn is_numeric(tr: ast.Tree, t: int) -> bool:
+    k = tr.tys[t].kind
+    return k == ast.TY_INT or k == ast.TY_FLOAT
+
+
+fn is_error(tr: ast.Tree, t: int) -> bool:
+    return tr.tys[t].kind == ast.TY_ERROR
+
+
+fn is_managed(tr: ast.Tree, t: int) -> bool:
+    """Needs retain/release: txt, lists, and values holding them."""
+    ty = tr.tys[t]
+    k = ty.kind
+    if k == ast.TY_TXT or k == ast.TY_LIST or k == ast.TY_RESULT or k == ast.TY_ERRVAL or k == ast.TY_DICT:
+        return true
+    if k == ast.TY_INTERFACE or k == ast.TY_FN or k == ast.TY_TASK or k == ast.TY_CHAN:
+        return true
+    if k == ast.TY_STRUCT:
+        return tr.structs[ty.decl].is_managed
+    if k == ast.TY_ENUM:
+        return tr.enums[ty.enum_decl].is_managed
+    if k == ast.TY_OPTIONAL:
+        return is_managed(tr, ty.elem)
+    if k == ast.TY_TUPLE:
+        for e in ty.elems:
+            if is_managed(tr, e):
+                return true
+    return false
+
+
+struct Visiting:
+    """The structs and enums being looked at (recursion through them: assume yes)."""
+    structs: list[int] = []
+    enums: list[int] = []
+
+
+fn fields_comparable(tr: ast.Tree, fields: list[ast.Field], var v: Visiting) -> bool:
+    for f in fields:
+        if not comparable_in(tr, f.type, v):
+            return false
+    return true
+
+
+fn comparable_in(tr: ast.Tree, t: int, var v: Visiting) -> bool:
+    ty = tr.tys[t]
+    k = ty.kind
+    if k == ast.TY_BOOL or k == ast.TY_INT or k == ast.TY_FLOAT or k == ast.TY_TXT or k == ast.TY_ERROR or k == ast.TY_ERRVAL or k == ast.TY_PTR:
+        return true
+    if k == ast.TY_LIST or k == ast.TY_OPTIONAL or k == ast.TY_DICT:
+        return comparable_in(tr, ty.elem, v)
+    if k == ast.TY_TUPLE:
+        for e in ty.elems:
+            if not comparable_in(tr, e, v):
+                return false
+        return true
+    if k == ast.TY_STRUCT:
+        if ty.decl in v.structs:
+            return true
+        v.structs.append(ty.decl)
+        ok = fields_comparable(tr, tr.structs[ty.decl].fields, v)
+        v.structs.pop()
+        return ok
+    if k == ast.TY_ENUM:
+        if ty.enum_decl in v.enums:
+            return true
+        v.enums.append(ty.enum_decl)
+        var ok = true
+        for vr in tr.enums[ty.enum_decl].variants:
+            if ok:
+                ok = fields_comparable(tr, vr.fields, v)
+        v.enums.pop()
+        return ok
+    return false
+
+
+fn is_comparable(tr: ast.Tree, t: int) -> bool:
+    """Supports == and !=."""
+    var v = Visiting()
+    return comparable_in(tr, t, v)
+
+
+fn is_orderable(tr: ast.Tree, t: int) -> bool:
+    """Supports < and sorting."""
+    k = tr.tys[t].kind
+    return k == ast.TY_INT or k == ast.TY_FLOAT or k == ast.TY_TXT or k == ast.TY_ERROR
+
+
+fn is_hashable(tr: ast.Tree, t: int) -> bool:
+    k = tr.tys[t].kind
+    return k == ast.TY_INT or k == ast.TY_TXT or k == ast.TY_BOOL or k == ast.TY_ERROR
+
+
+fn ptr_nested(tr: ast.Tree, t: int) -> bool:
+    """A raw pointer inside a list, dict, optional, result, tuple or function type."""
+    ty = tr.tys[t]
+    k = ty.kind
+    if k == ast.TY_LIST or k == ast.TY_OPTIONAL or k == ast.TY_RESULT:
+        return tr.tys[ty.elem].kind == ast.TY_PTR or ptr_nested(tr, ty.elem)
+    if k == ast.TY_DICT:
+        return tr.tys[ty.key].kind == ast.TY_PTR or tr.tys[ty.elem].kind == ast.TY_PTR or ptr_nested(tr, ty.key) or ptr_nested(tr, ty.elem)
+    if k == ast.TY_TUPLE or k == ast.TY_FN:
+        for e in ty.elems:
+            if tr.tys[e].kind == ast.TY_PTR or ptr_nested(tr, e):
+                return true
+        return k == ast.TY_FN and ty.elem >= 0 and (tr.tys[ty.elem].kind == ast.TY_PTR or ptr_nested(tr, ty.elem))
+    return false
+
+
+# ---- made types (each made once) ----
+
+fn made(var tr: ast.Tree, key: txt, t: ast.Type) -> int:
+    """The type for key, made from t the first time."""
+    if key in tr.made:
+        return tr.made[key]
+    tr.tys.append(t)
+    i = len(tr.tys) - 1
+    tr.made[key] = i
+    k = t.kind
+    if k == ast.TY_LIST:
+        tr.list_types.append(i)
+    elif k == ast.TY_OPTIONAL:
+        tr.option_types.append(i)
+    elif k == ast.TY_RESULT:
+        tr.result_types.append(i)
+    elif k == ast.TY_PTR:
+        tr.ptr_types.append(i)
+    elif k == ast.TY_TASK:
+        tr.task_types.append(i)
+    elif k == ast.TY_CHAN:
+        tr.chan_types.append(i)
+    elif k == ast.TY_DICT:
+        tr.dict_types.append(i)
+    elif k == ast.TY_TUPLE:
+        tr.tuple_types.append(i)
+    elif k == ast.TY_FN:
+        tr.fn_types.append(i)
+    return i
+
+
+fn list_of(var tr: ast.Tree, elem: int) -> int:
+    key = "L{elem}"
+    if key in tr.made:
+        return tr.made[key]
+    t = ast.Type(ast.TY_LIST, "list[" + tr.tys[elem].name + "]", elem=elem)
+    return made(tr, key, t)
+
+
+fn option_of(var tr: ast.Tree, inner: int) -> int:
+    key = "O{inner}"
+    if key in tr.made:
+        return tr.made[key]
+    t = ast.Type(ast.TY_OPTIONAL, tr.tys[inner].name + "?", elem=inner)
+    return made(tr, key, t)
+
+
+fn result_of(var tr: ast.Tree, inner: int) -> int:
+    key = "R{inner}"
+    if key in tr.made:
+        return tr.made[key]
+    shown = "" if tr.tys[inner].kind == ast.TY_VOID else tr.tys[inner].name
+    return made(tr, key, ast.Type(ast.TY_RESULT, shown + "!", elem=inner))
+
+
+fn ptr_of(var tr: ast.Tree, elem: int) -> int:
+    key = "P{elem}"
+    if key in tr.made:
+        return tr.made[key]
+    t = ast.Type(ast.TY_PTR, "ptr[" + tr.tys[elem].name + "]", elem=elem)
+    return made(tr, key, t)
+
+
+fn task_of(var tr: ast.Tree, result: int) -> int:
+    key = "K{result}"
+    if key in tr.made:
+        return tr.made[key]
+    shown = "" if tr.tys[result].kind == ast.TY_VOID else tr.tys[result].name
+    return made(tr, key, ast.Type(ast.TY_TASK, "task[" + shown + "]", elem=result))
+
+
+fn chan_of(var tr: ast.Tree, elem: int) -> int:
+    key = "C{elem}"
+    if key in tr.made:
+        return tr.made[key]
+    t = ast.Type(ast.TY_CHAN, "channel[" + tr.tys[elem].name + "]", elem=elem)
+    return made(tr, key, t)
+
+
+fn dict_of(var tr: ast.Tree, k: int, v: int) -> int:
+    key = "D{k},{v}"
+    if key in tr.made:
+        return tr.made[key]
+    t = ast.Type(ast.TY_DICT, "dict[" + tr.tys[k].name + ", " + tr.tys[v].name + "]", key=k, elem=v)
+    return made(tr, key, t)
+
+
+fn tuple_of(var tr: ast.Tree, elems: list[int]) -> int:
+    var key = "T"
+    var shown = "("
+    for i in 0..len(elems):
+        if i > 0:
+            key += ","
+            shown += ", "
+        key += txt(elems[i])
+        shown += tr.tys[elems[i]].name
+    if key in tr.made:
+        return tr.made[key]
+    return made(tr, key, ast.Type(ast.TY_TUPLE, shown + ")", elems=elems))
+
+
+fn tuple2(var tr: ast.Tree, a: int, b: int) -> int:
+    return tuple_of(tr, [a, b])
+
+
+fn fn_type_of(var tr: ast.Tree, params: list[int], ret: int) -> int:
+    var key = "F"
+    var shown = "fn("
+    for i in 0..len(params):
+        if i > 0:
+            key += ","
+            shown += ", "
+        key += txt(params[i])
+        shown += tr.tys[params[i]].name
+    key += ">" + txt(ret)
+    if key in tr.made:
+        return tr.made[key]
+    shown += ")"
+    if tr.tys[ret].kind != ast.TY_VOID:
+        shown += " -> " + tr.tys[ret].name
+    return made(tr, key, ast.Type(ast.TY_FN, shown, elems=params, elem=ret))
+
+
+fn record_impl(var tr: ast.Tree, s: int, f: int):
+    """A (struct, interface) pair the program converts between."""
+    for p in tr.iface_impls:
+        a, b = p
+        if a == s and b == f:
+            return
+    tr.iface_impls.append((s, f))
+
+
+# ---- built-in names ----
+
+const TYPE_NAMES = ["int", "float", "bool", "txt", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "Error"]
+const TYPE_IDS = [ast.T_I64, ast.T_F64, ast.T_BOOL, ast.T_TXT, ast.T_I8, ast.T_I16, ast.T_I32, ast.T_I64, ast.T_U8, ast.T_U16, ast.T_U32, ast.T_U64, ast.T_F32, ast.T_F64, ast.T_ERRVAL]
+
+const BUILTIN_NAMES = ["print", "len", "abs", "min", "max", "assert", "input", "sum", "enumerate", "zip", "free", "ord", "chr"]
+const BUILTIN_IDS = [ast.BI_PRINT, ast.BI_LEN, ast.BI_ABS, ast.BI_MIN, ast.BI_MAX, ast.BI_ASSERT, ast.BI_INPUT, ast.BI_SUM, ast.BI_ENUMERATE, ast.BI_ZIP, ast.BI_FREE, ast.BI_ORD, ast.BI_CHR]
+
+const LIST_METHODS = ["append", "pop", "insert", "clear", "reverse", "sort", "contains", "map", "filter", "any", "all"]
+const LIST_METHOD_IDS = [ast.BI_APPEND, ast.BI_POP, ast.BI_INSERT, ast.BI_CLEAR, ast.BI_REVERSE, ast.BI_SORT, ast.BI_CONTAINS, ast.BI_MAP, ast.BI_FILTER, ast.BI_ANY, ast.BI_ALL]
+const LIST_METHOD_MUT = [true, true, true, true, true, true, false, false, false, false, false]
+
+const DICT_METHODS = ["get", "keys", "values", "remove", "clear", "contains", "items"]
+const DICT_METHOD_IDS = [ast.BI_GET, ast.BI_KEYS, ast.BI_VALUES, ast.BI_REMOVE, ast.BI_CLEAR, ast.BI_CONTAINS, ast.BI_ITEMS]
+const DICT_METHOD_MUT = [false, false, false, true, true, false, false]
+
+const TXT_METHODS = ["upper", "lower", "trim", "contains", "starts_with", "ends_with", "replace", "repeat"]
+const TXT_METHOD_IDS = [ast.BI_UPPER, ast.BI_LOWER, ast.BI_TRIM, ast.BI_CONTAINS, ast.BI_STARTS_WITH, ast.BI_ENDS_WITH, ast.BI_REPLACE, ast.BI_REPEAT]
+
+
+fn index_of(names: list[txt], s: txt) -> int:
+    for i in 0..len(names):
+        if names[i] == s:
+            return i
+    return -1
+
+
+# ---- format specs ----
+
+struct FormatSpec:
+    # {x:>8.2}: align '>', width 8, precision 2
+    ok: bool = false
+    align: int = 0         # 0, '<', '>' or '^' (the byte)
+    zero: bool = false
+    width: int = 0
+    precision: int = -1
+
+
+fn parse_format_spec(spec: txt) -> FormatSpec:
+    """ok is false if the spec is malformed. (C reads up to a NUL byte.)"""
+    var n = byte_len(spec)
+    for i in 0..n:
+        if _get(spec, i, 1, false, false) == 0:
+            n = i
+            break
+    var f = FormatSpec()
+    var i = 0
+    c = fn(k: int) => _get(spec, k, 1, false, false) if k < n else 0
+    if c(i) == 60 or c(i) == 62 or c(i) == 94:
+        f.align = c(i)
+        i += 1
+    if c(i) == 48:
+        f.zero = true
+        i += 1
+    while c(i) >= 48 and c(i) <= 57:
+        f.width = f.width * 10 + c(i) - 48
+        i += 1
+        if f.width > 1000:
+            return f
+    if c(i) == 46:
+        i += 1
+        if not (c(i) >= 48 and c(i) <= 57):
+            return f
+        f.precision = 0
+        while c(i) >= 48 and c(i) <= 57:
+            f.precision = f.precision * 10 + c(i) - 48
+            i += 1
+            if f.precision > 100:
+                return f
+    if (c(i) == 102 or c(i) == 100) and i + 1 == n:
+        i += 1
+    f.ok = i == n
+    return f

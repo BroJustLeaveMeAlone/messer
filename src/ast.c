@@ -278,12 +278,19 @@ static void dump_type(const TypeExpr *t, FILE *out) {
 }
 
 static void dump_expr(const Expr *e, FILE *out);
+static void dump_expr_kind(const Expr *e, FILE *out);
+static bool dump_types; /* ast_dump_typed */
 
 static void dump_expr(const Expr *e, FILE *out) {
     if (!e) {
         fputs("_", out);
         return;
     }
+    dump_expr_kind(e, out);
+    if (dump_types && e->type) fprintf(out, ":%s", e->type->name);
+}
+
+static void dump_expr_kind(const Expr *e, FILE *out) {
     switch (e->kind) {
     case EX_INT: fprintf(out, "%llu", (unsigned long long)e->as.int_lit.value); break;
     case EX_FLOAT: fprintf(out, "%g", e->as.float_lit.value); break;
@@ -570,6 +577,12 @@ static void dump_fn(const FnDecl *fn, FILE *out, int depth) {
     fputs(")\n", out);
 }
 
+void ast_dump_typed(const Module *m, FILE *out) {
+    dump_types = true;
+    ast_dump(m, out);
+    dump_types = false;
+}
+
 void ast_dump(const Module *m, FILE *out) {
     for (int i = 0; i < m->consts.len; i++) {
         const ConstDecl *c = m->consts.items[i];
@@ -577,6 +590,10 @@ void ast_dump(const Module *m, FILE *out) {
         dump_type(c->ann, out);
         fputc(' ', out);
         dump_expr(c->value, out);
+        if (dump_types && c->folded) { /* the value computed at compile time */
+            fputs(" = ", out);
+            dump_expr(c->folded, out);
+        }
         fputs(")\n", out);
     }
     for (int i = 0; i < m->enums.len; i++) {
