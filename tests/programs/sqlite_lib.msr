@@ -1,0 +1,77 @@
+# sqlite: tables, ? values of every kind, queries into rows and structs,
+# transactions, and the errors that must be errors.
+import sqlite
+
+struct Person:
+    name: txt
+    age: int
+
+fn count(db: sqlite.Db) -> int!:
+    r = try db.one("SELECT count(*) AS n FROM people", [])
+    if r != none:
+        return r.integer("n")
+    return -1
+
+fn exec_err(db: sqlite.Db, sql: txt) -> txt:
+    db.exec(sql) except e:
+        return "error: {e}"
+    return "ok"
+
+fn run_err(db: sqlite.Db, sql: txt, params: list[sqlite.Value]) -> txt:
+    n = db.run(sql, params) except e:
+        return "error: {e}"
+    return "ok {n}"
+
+fn main() -> !:
+    db = try sqlite.open(":memory:")
+    try db.exec("CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER, score REAL, photo BLOB); CREATE INDEX by_age ON people(age)")
+    for (name, age) in [("Ann", 31), ("Bo", 25), ("Cy", 40)]:
+        try db.run("INSERT INTO people (name, age, score) VALUES (?, ?, ?)", [sqlite.text(name), sqlite.integer(age), sqlite.real(float(age) / 10.0)])
+    print(db.last_id())
+    print(try db.run("UPDATE people SET age = age + 1 WHERE age > ?", [sqlite.integer(30)]))
+    rows = try db.query("SELECT name, age, score FROM people ORDER BY age", [])
+    for r in rows:
+        print(r.text("name"), r.integer("age"), r.real("score"), r.text("age"))
+    try db.run("INSERT INTO people (name, photo) VALUES (?, ?)", [sqlite.text("Dee"), sqlite.blob("\u{0}\u{1}bytes")])
+    d = try db.one("SELECT name, age, photo FROM people WHERE name = ?", [sqlite.text("Dee")])
+    if d != none:
+        print(d.text("name"), d.is_null("age"), d.blob("photo") == "\u{0}\u{1}bytes", d.get("nope"))
+    print(try db.one("SELECT name FROM people WHERE name = ?", [sqlite.text("Nobody")]) == none)
+    people = try sqlite.query_as[Person](db, "SELECT name, age FROM people WHERE age IS NOT NULL ORDER BY name", [])
+    print(people)
+    tricky = "Robert'); DROP TABLE people;--"
+    try db.run("INSERT INTO people (name, age) VALUES (?, ?)", [sqlite.text(tricky), sqlite.integer(9)])
+    print(try count(db))
+
+    try db.begin()
+    try db.run("DELETE FROM people", [])
+    try db.rollback()
+    print(try count(db))
+
+    print(exec_err(db, "SELEKT 1"))
+    print(run_err(db, "SELECT ?", []))
+    print(run_err(db, "SELECT 1; SELECT 2", []))
+    print(run_err(db, "INSERT INTO people (name) VALUES (?)", [sqlite.null()]))
+    print(db.query("SELECT * FROM nowhere", []) except e: [])
+    db.close()
+    db.close()
+    print(db.query("SELECT 1", []) except e: [])
+    print(sqlite.open("/no/such/folder/x.db") except e: sqlite.Db(-1))
+
+# expect: 3
+# expect: 2
+# expect: Bo 25 2.5 25
+# expect: Ann 32 3.1 32
+# expect: Cy 41 4.0 41
+# expect: Dee true true Value.Null
+# expect: true
+# expect: [Person(name="Ann", age=32), Person(name="Bo", age=25), Person(name="Cy", age=41)]
+# expect: 5
+# expect: 5
+# expect: error: near "SELEKT": syntax error
+# expect: error: the SQL has 1 ? value, and 0 were given
+# expect: error: only one SQL statement at a time (several, without ? values, go through db.exec)
+# expect: error: NOT NULL constraint failed: people.name
+# expect: []
+# expect: []
+# expect: Db(_h=-1)

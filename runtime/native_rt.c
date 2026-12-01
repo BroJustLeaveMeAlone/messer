@@ -25,6 +25,8 @@ static void msrn_threads_start(void);
 #endif
 #define MSR_NET /* the networking functions (lib/net.msr) */
 #define MSR_CRYPTO /* hash and crypto (lib/hash.msr, lib/crypto.msr) */
+#define MSR_SQLITE /* sqlite (lib/sqlite.msr) */
+#define MSR_ZIP /* compression (lib/gzip.msr, lib/zip.msr) */
 struct msr_frame;
 static struct msr_frame *msrn_trace_top(void); /* the generated code links the frames (native.c) */
 #define MSR_TRACE_TOP() msrn_trace_top()
@@ -1593,6 +1595,30 @@ TXT_OUT(term_read_key, (T *out)) { put_t(out, msr_term_read_key()); }
 MSRN int64_t msrn_lib_txt_crc32(const T *s) { return msr_txt_crc32(*s); }
 MSRN bool msrn_lib_txt_same(const T *a, const T *b) { return msr_txt_same(*a, *b); }
 TXT_OUT(crypto_digest, (T *out, int64_t alg, const T *d)) { put_t(out, msr_crypto_digest(alg, *d)); }
+TXT_OUT(z_inflate, (T *out, const T *d, int64_t start, int64_t limit)) { put_t(out, msr_z_inflate(*d, start, limit)); }
+TXT_OUT(z_deflate, (T *out, const T *d, int64_t level)) { put_t(out, msr_z_deflate(*d, level)); }
+MSRN int64_t msrn_lib_z_used_bytes(void) { return msr_z_used_bytes(); }
+MSRN int64_t msrn_lib_z_adler32(const T *s) { return msr_z_adler32(*s); }
+MSRN int64_t msrn_lib_sqlite_open(const T *path) { return msr_sqlite_open(*path); }
+MSRN void msrn_lib_sqlite_close(int64_t h) { msr_sqlite_close(h); }
+MSRN void msrn_lib_sqlite_exec(int64_t h, const T *sql) { msr_sqlite_exec(h, *sql); }
+MSRN int64_t msrn_lib_sqlite_prepare(int64_t h, const T *sql) { return msr_sqlite_prepare(h, *sql); }
+MSRN void msrn_lib_sqlite_bind_null(int64_t st, int64_t i) { msr_sqlite_bind_null(st, i); }
+MSRN void msrn_lib_sqlite_bind_int(int64_t st, int64_t i, int64_t v) { msr_sqlite_bind_int(st, i, v); }
+MSRN void msrn_lib_sqlite_bind_float(int64_t st, int64_t i, double v) { msr_sqlite_bind_float(st, i, v); }
+MSRN void msrn_lib_sqlite_bind_text(int64_t st, int64_t i, const T *v) { msr_sqlite_bind_text(st, i, *v); }
+MSRN void msrn_lib_sqlite_bind_blob(int64_t st, int64_t i, const T *v) { msr_sqlite_bind_blob(st, i, *v); }
+MSRN int64_t msrn_lib_sqlite_bind_count(int64_t st) { return msr_sqlite_bind_count(st); }
+MSRN bool msrn_lib_sqlite_step(int64_t st) { return msr_sqlite_step(st); }
+MSRN int64_t msrn_lib_sqlite_columns(int64_t st) { return msr_sqlite_columns(st); }
+TXT_OUT(sqlite_column_name, (T *out, int64_t st, int64_t i)) { put_t(out, msr_sqlite_column_name(st, i)); }
+MSRN int64_t msrn_lib_sqlite_column_type(int64_t st, int64_t i) { return msr_sqlite_column_type(st, i); }
+MSRN int64_t msrn_lib_sqlite_column_int(int64_t st, int64_t i) { return msr_sqlite_column_int(st, i); }
+MSRN double msrn_lib_sqlite_column_float(int64_t st, int64_t i) { return msr_sqlite_column_float(st, i); }
+TXT_OUT(sqlite_column_bytes, (T *out, int64_t st, int64_t i)) { put_t(out, msr_sqlite_column_bytes(st, i)); }
+MSRN void msrn_lib_sqlite_finalize(int64_t st) { msr_sqlite_finalize(st); }
+MSRN int64_t msrn_lib_sqlite_last_id(int64_t h) { return msr_sqlite_last_id(h); }
+MSRN int64_t msrn_lib_sqlite_changes(int64_t h) { return msr_sqlite_changes(h); }
 TXT_OUT(crypto_hmac, (T *out, int64_t alg, const T *k, const T *d)) { put_t(out, msr_crypto_hmac(alg, *k, *d)); }
 TXT_OUT(crypto_pbkdf2, (T *out, int64_t alg, const T *pw, const T *salt, int64_t it, int64_t len)) {
     put_t(out, msr_crypto_pbkdf2(alg, *pw, *salt, it, len));

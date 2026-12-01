@@ -1,0 +1,96 @@
+# gzip: compress and decompress data (gzip files: .gz, HTTP's
+# Content-Encoding: gzip), and the raw DEFLATE and zlib formats.
+#   import gzip
+#   small = gzip.compress(data)                  # level 1 (fast) .. 9 (smallest), default 6
+#   back = try gzip.decompress(small)
+#
+# decompress stops at max_size bytes (default 1 GB), so a small file that
+# unpacks to something enormous (a "zip bomb") fails instead of filling memory.
+import bytes
+import hash
+
+extern "msr_z_deflate" fn _deflate(data: txt, level: int) -> txt
+extern "msr_z_inflate" fn _inflate(data: txt, start: int, limit: int) -> txt
+extern "msr_z_used_bytes" fn _used() -> int
+extern "msr_z_adler32" fn adler32(data: txt) -> int  # the zlib format's checksum
+extern "msr_txt_byte_len" fn _blen(s: txt) -> int
+extern "msr_native_ok" fn _ok() -> bool
+extern "msr_native_error" fn _error() -> txt
+
+const GB = 1 << 30
+
+fn compress(data: txt, level: int = 6) -> txt:
+    """data as a gzip file's bytes."""
+    head = bytes.byte(0x1F) + bytes.byte(0x8B) + bytes.byte(8) + bytes.byte(0) + bytes.u32_le(0) + bytes.byte(0) + bytes.byte(255)
+    return head + _deflate(data, level) + bytes.u32_le(hash.crc32(data)) + bytes.u32_le(_blen(data) & 0xFFFFFFFF)
+
+fn decompress(data: txt, max_size: int = GB) -> txt!:
+    """What a gzip file's bytes hold (several members one after another are joined)."""
+    var out = ""
+    var pos = 0
+    n = _blen(data)
+    while pos < n:
+        var r = bytes.Reader(data, pos)
+        if (r.byte() except: 0) != 0x1F or (r.byte() except: 0) != 0x8B:
+            if pos > 0:
+                break  # padding after the last member
+            raise "this isn't gzip data"
+        if (try r.byte()) != 8:
+            raise "gzip data compressed some other way than DEFLATE"
+        flags = try r.byte()
+        try r.take(6)  # time, extra flags, system
+        if flags & 4 != 0:
+            extra = try r.u16_le()
+            try r.take(extra)
+        if flags & 8 != 0:  # the file's name: up to a zero byte
+            while (try r.byte()) != 0:
+                pass
+        if flags & 16 != 0:  # a comment
+            while (try r.byte()) != 0:
+                pass
+        if flags & 2 != 0:
+            try r.take(2)
+        part = _inflate(data, r.pos, max_size - _blen(out))
+        if not _ok():
+            raise _error()
+        var t = bytes.Reader(data, _used())
+        crc = t.u32_le() except: -1
+        size = t.u32_le() except: -1
+        if crc != hash.crc32(part):
+            raise "the gzip data is damaged (its checksum doesn't match)"
+        if size != _blen(part) & 0xFFFFFFFF:
+            raise "the gzip data is damaged (its length doesn't match)"
+        out += part
+        pos = t.pos
+    return out
+
+fn deflate(data: txt, level: int = 6) -> txt:
+    """Raw DEFLATE (no header): zip entries, PNG data inside zlib..."""
+    return _deflate(data, level)
+
+fn inflate(data: txt, max_size: int = GB) -> txt!:
+    """What raw DEFLATE data holds."""
+    out = _inflate(data, 0, max_size)
+    if not _ok():
+        raise _error()
+    return out
+
+fn zlib_compress(data: txt, level: int = 6) -> txt:
+    """The zlib format (a 2-byte header, DEFLATE, an Adler-32 check)."""
+    return bytes.byte(0x78) + bytes.byte(0x9C) + _deflate(data, level) + bytes.u32_be(adler32(data))
+
+fn zlib_decompress(data: txt, max_size: int = GB) -> txt!:
+    var r = bytes.Reader(data)
+    cmf = r.byte() except: 0
+    flg = r.byte() except: 0
+    if cmf & 15 != 8 or (cmf * 256 + flg) % 31 != 0:
+        raise "this isn't zlib data"
+    if flg & 32 != 0:
+        raise "zlib data with a preset dictionary isn't supported"
+    out = _inflate(data, 2, max_size)
+    if not _ok():
+        raise _error()
+    var t = bytes.Reader(data, _used())
+    if (t.u32_be() except: -1) != adler32(out):
+        raise "the zlib data is damaged (its checksum doesn't match)"
+    return out

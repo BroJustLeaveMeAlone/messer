@@ -74,7 +74,20 @@ else
 TLS_ARCH = -fPIE
 endif
 
-all: $(MESSER) $(NATIVE_RT) $(TLS_LIB)
+# SQLite (lib/sqlite.msr): the official amalgamation (runtime/vendor/sqlite,
+# public domain) and its glue, linked only into programs that use sqlite.
+SQL_DIR = runtime/vendor/sqlite
+SQL_CFLAGS = -std=gnu11 -O2 -w $(RT_HARDEN) $(TLS_ARCH) -I$(SQL_DIR) -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION \
+	-DSQLITE_DQS=0 -DSQLITE_DEFAULT_FOREIGN_KEYS=1 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS
+SQL_LIB = build/sqlite3.o build/messer_sqlite.o
+
+all: $(MESSER) $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB)
+
+build/sqlite3.o: $(SQL_DIR)/sqlite3.c | build
+	$(CC) $(SQL_CFLAGS) -c -o $@ $(SQL_DIR)/sqlite3.c
+
+build/messer_sqlite.o: runtime/messer_sqlite.c $(SQL_DIR)/sqlite3.h | build
+	$(CC) $(SQL_CFLAGS) -c -o $@ runtime/messer_sqlite.c
 
 build/tls_%.o: $(TLS_DIR)/library/%.c runtime/messer_tls_config.h runtime/messer_tls_pre.h | build
 	$(CC) $(TLS_CFLAGS) -c -o $@ $<
@@ -130,10 +143,10 @@ endif
 test-lexer: $(TESTS)
 	$(TESTS)
 
-test-programs: $(MESSER) $(TLS_LIB)
+test-programs: $(MESSER) $(TLS_LIB) $(SQL_LIB)
 	$(MESSER) test tests/programs
 
-test-native: $(MESSER) $(NATIVE_RT) $(TLS_LIB)
+test-native: $(MESSER) $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB)
 	$(MESSER) test tests/programs --native
 
 # messer fmt: a messy file comes out as tests/fmt/tidy.txt, which stays as it is.
@@ -165,11 +178,11 @@ test-examples-c: $(MESSER)
 # Linux and macOS: make install [PREFIX=/usr/local]
 #   $(PREFIX)/bin/messer and the standard library in $(PREFIX)/share/messer/lib
 PREFIX ?= /usr/local
-install: $(MESSER) $(NATIVE_RT) $(TLS_LIB)
+install: $(MESSER) $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB)
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/messer/lib
 	install -m 755 $(MESSER) $(DESTDIR)$(PREFIX)/bin/messer
 	install -m 644 lib/*.msr $(DESTDIR)$(PREFIX)/share/messer/lib/
-	for o in $(NATIVE_RT) $(TLS_LIB); do install -m 644 $$o $(DESTDIR)$(PREFIX)/share/messer/; done
+	for o in $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB); do install -m 644 $$o $(DESTDIR)$(PREFIX)/share/messer/; done
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/messer

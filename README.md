@@ -100,7 +100,7 @@ New to Messer? Start with **[Getting started](docs/GETTING_STARTED.md)**.
   `random`, `math`, `collections`, `heap`, `log`, `text`, `scan`, `net` (TCP, UDP,
   TLS), `http` (client and server, HTTPS), `websocket`, `url`, `base64`, `hash`
   (SHA-2/3, HMAC), `crypto` (password hashing, AES-GCM encryption), `uuid`,
-  `bytes`, `term` (colors, keys) and `toml`.
+  `bytes`, `term` (colors, keys), `toml`, `sqlite`, `gzip` and `zip`.
 - **Projects and packages.** `messer new`, `messer add <git url>` (pinned in
   `messer.lock`), `messer test` (test functions, each in its own process),
   `messer fmt`, and stack traces on every panic.
@@ -274,7 +274,7 @@ standard library. The details are in [How the compiler works](docs/COMPILER.md).
 
 Messer is young: this is version 0.1.1. The whole language described in the
 [cheat sheet](docs/CHEATSHEET.md) works on both backends. Every push runs the
-test suite (218 programs) on Windows, Linux and macOS, with both backends on
+test suite (220 programs) on Windows, Linux and macOS, with both backends on
 Windows, x86-64 Linux and Intel Macs, plus a compiler fuzzer and a check of the
 runtime's regex, JSON and CSV against Python's. What's not there yet:
 

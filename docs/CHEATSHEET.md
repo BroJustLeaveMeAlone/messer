@@ -1673,6 +1673,61 @@ rest = try r.take(r.left())
 | `clear()`, `move_to(col, row)`, `hide_cursor()`, `show_cursor()` | screen control |
 | `is_terminal()`, `input_is_terminal()`, `colors()` | what the program is connected to |
 
+### `sqlite` (a database in one file)
+
+```msr
+db = try sqlite.open("app.db")                     # ":memory:" for one in memory
+try db.exec("CREATE TABLE IF NOT EXISTS people (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)")
+try db.run("INSERT INTO people (name, age) VALUES (?, ?)", [sqlite.text("Ann"), sqlite.integer(31)])
+for row in try db.query("SELECT name, age FROM people WHERE age > ?", [sqlite.integer(30)]):
+    print(row.text("name"), row.integer("age"))
+people = try sqlite.query_as[Person](db, "SELECT name, age FROM people", [])
+db.close()
+```
+
+| Name | Result |
+|---|---|
+| `open(path)` | `Db!`; the file is made if missing |
+| `db.exec(sql)` | `!`: SQL without values, one statement or several |
+| `db.run(sql, values)` | `int!`: one statement with its `?` values; the rows it changed |
+| `db.query(sql, values)` / `db.one(sql, values)` | `list[Row]!` / `Row?!` |
+| `sqlite.query_as[T](db, sql, values)` | `list[T]!`: each column fills the field of its name |
+| `db.last_id()`, `db.begin()`, `db.commit()`, `db.rollback()`, `db.close()` | |
+| `sqlite.integer(n)` `real(x)` `text(s)` `blob(bytes)` `null()` | the values for `?` (a `sqlite.Value`) |
+| `row.integer(col)` `real` `text` `blob` `is_null` `get` | a column of a row, by name |
+
+Values always go in through `?`, never pasted into the SQL text: that's what
+keeps SQL injection out, and `messer audit` reports SQL built from data.
+SQLite 3.54 is built into Messer and linked only into programs that use it.
+
+### `gzip` (compression)
+
+| Name | Result |
+|---|---|
+| `compress(data, level=6)` | the bytes of a `.gz` file (level 1 fast ... 9 smallest) |
+| `decompress(data, max_size=1 GB)` | `txt!`; fails past `max_size`, so a "zip bomb" can't fill memory |
+| `deflate` / `inflate`, `zlib_compress` / `zlib_decompress` | raw DEFLATE and the zlib format |
+| `adler32(data)` | the zlib checksum (`hash.crc32` is gzip's) |
+
+### `zip` (archives)
+
+```msr
+try zip.write("notes.zip", [zip.File("a.txt", "hello"), zip.File("docs/b.md", "# b")])
+for f in try zip.read("notes.zip"):
+    print(f.name, text.byte_len(f.data))
+try zip.extract("notes.zip", "out")
+```
+
+| Name | Result |
+|---|---|
+| `pack(files, level=6)` / `unpack(data)` | archive bytes from `list[zip.File]` and back (each file stored or compressed, whichever is smaller) |
+| `read(path)` / `write(path, files)` / `names(data)` | the same with files |
+| `extract(path, folder)` | every file written under `folder`; a name that would land outside it (`../`, an absolute path) fails before anything is written |
+
+The compression is Messer's own DEFLATE, read and written the same way as
+zlib and every zip tool (tested both ways against Python's `zlib`, `gzip` and
+`zipfile`). Archives over 4 GB (ZIP64) and encrypted entries aren't supported.
+
 ### `toml` (config files)
 
 ```msr

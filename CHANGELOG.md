@@ -20,6 +20,14 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
     single keys (arrows, Enter, Ctrl+letter), cursor control.
   - `toml`: TOML 1.0 into `json.Json`, or straight into a struct with
     `toml.decode[T]`.
+  - `sqlite`: SQLite 3.54 (vendored, public domain, linked only when used):
+    `?` values of every kind, rows by column name, `query_as[T]` into
+    structs, transactions. `messer audit` reports SQL built from data.
+  - `gzip` and `zip`: Messer's own DEFLATE (inflate of any stream; deflate
+    with hash chains and per-block Huffman codes, within 1% of zlib on a test
+    set), gzip / zlib / raw formats, zip archives in memory or as files, a
+    size limit against zip bombs, and `zip.extract` that refuses names
+    leaving its folder.
 - `messer fmt`: one layout for Messer code (4-space blocks, spaces around
   operators and after commas and colons, `f(x=1)`, comments lined up as
   they were, no trailing spaces, at most two blank lines). It changes only

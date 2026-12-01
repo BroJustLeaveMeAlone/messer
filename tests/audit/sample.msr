@@ -6,6 +6,7 @@ import os
 import path
 import random
 import regex
+import sqlite
 import sys
 import websocket
 
@@ -18,7 +19,7 @@ fn main():
     name = sys.args()[0] if len(sys.args()) > 0 else "x.png"
     os.run("convert {name} out.png")                  # high: shell command from data
     os.run("git status")                              # info: a fixed command
-    code = os.run_args(["convert", name, "out.png"]) # fine: no shell
+    code = os.run_args(["convert", name, "out.png"])  # fine: no shell
     fs.write(name + ".bak", "data") except: pass      # info: path from data
     print(regex.test(name, "abc"), code, c_abs(-3))   # info: pattern from data
     var password = "hunter2"                          # medium: secret in a name
@@ -40,3 +41,8 @@ fn chat(socket: websocket.WebSocket, req: http.Request) -> !:
 
 fn handle(req: http.Request) -> http.Response!:
     return websocket.upgrade(req, chat)                 # info: no origins
+
+fn find(db: sqlite.Db, name: txt) -> !:
+    rows = try db.query("SELECT * FROM people WHERE name = '{name}'", [])   # high: SQL built from data
+    safe = try db.query("SELECT * FROM people WHERE name = ?", [sqlite.text(name)])
+    print(len(rows), len(safe))

@@ -8,6 +8,7 @@
  *
  *   high    os.run / os.output with a command built from data: text with
  *           ; & | ` $( in it runs more commands (use os.run_args)
+ *   high    sqlite SQL built from data (SQL injection: use ? values)
  *   medium  unsafe: blocks (raw memory, no checks); extern C functions;
  *           secrets written into the source (API keys, private keys,
  *           passwords assigned to names like password / token / api_key)
@@ -142,6 +143,13 @@ static void check_call(Audit *A, Expr *e) {
             report(A, e->line, e->col, "info", "origin",
                    "a WebSocket server without origins=[...]: a browser lets any web page open one to it (with the visitor's cookies); list the pages of yours that may");
     }
+    /* SQL text built from data (SQL injection): db.exec / run / query / one, and sqlite.query_as's SQL */
+    Expr *sql = !strcmp(mod, "sqlite") && f->owner && (!strcmp(fn, "exec") || !strcmp(fn, "run") || !strcmp(fn, "query") || !strcmp(fn, "one")) ? a0
+              : !strcmp(mod, "sqlite") && !f->owner && !strcmp(fn, "query_as") && e->as.call.args.len >= 2 ? e->as.call.args.items[1].value
+                                                                                                      : NULL;
+    if (sql && !fixed_text(sql))
+        report(A, e->line, e->col, "high", "sql",
+               "SQL built from data: a ' in it can change the statement (SQL injection). Put values in with ? and the list: db.run(\"... WHERE name = ?\", [sqlite.text(name)])");
     if (!strcmp(mod, "regex") && strcmp(fn, "check") && strcmp(fn, "escape") && a0 && !fixed_text(a0))
         report(A, e->line, e->col, "info", "regex", "a pattern built from data: an invalid one stops the program; check it first with regex.check (searches are never slow)");
     /* the network: certificate checks turned off, and servers */

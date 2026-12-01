@@ -1,0 +1,144 @@
+# zip: zip archives, made and read in memory, or as files.
+#   import zip
+#   try zip.write("notes.zip", [zip.File("a.txt", "hello"), zip.File("docs/b.md", "# b")])
+#   for f in try zip.read("notes.zip"):
+#       print(f.name, text.byte_len(f.data))
+#   try zip.extract("notes.zip", "out")          # every file, kept inside "out"
+#
+# Entries are stored or DEFLATE-compressed (what every zip tool reads and
+# writes); archives over 4 GB (ZIP64) and encrypted entries aren't supported.
+import bytes
+import fs
+import gzip
+import hash
+import os
+import path
+
+extern "msr_z_deflate" fn _deflate(data: txt, level: int) -> txt
+extern "msr_z_inflate" fn _inflate(data: txt, start: int, limit: int) -> txt
+extern "msr_txt_byte_len" fn _blen(s: txt) -> int
+extern "msr_txt_bytes" fn _bytes(s: txt, a: int, b: int) -> txt
+extern "msr_native_ok" fn _ok() -> bool
+extern "msr_native_error" fn _error() -> txt
+
+const GB = 1 << 30
+
+# One file in an archive: its path inside it ("docs/b.md") and its bytes.
+struct File:
+    name: txt
+    data: txt
+
+fn pack(files: list[File], level: int = 6) -> txt:
+    """The archive's bytes."""
+    var out = ""
+    var central = ""
+    for f in files:
+        size = _blen(f.data)
+        crc = hash.crc32(f.data)
+        var packed = _deflate(f.data, level)
+        var method = 8
+        if _blen(packed) >= size:  # not smaller: kept as it is
+            packed = f.data
+            method = 0
+        offset = _blen(out)
+        common = bytes.u16_le(20) + bytes.u16_le(0x0800) + bytes.u16_le(method) + bytes.u16_le(0) + bytes.u16_le(0x21)
+        sizes = bytes.u32_le(crc) + bytes.u32_le(_blen(packed)) + bytes.u32_le(size) + bytes.u16_le(_blen(f.name))
+        out += bytes.u32_le(0x04034B50) + common + sizes + bytes.u16_le(0) + f.name + packed
+        central += bytes.u32_le(0x02014B50) + bytes.u16_le(20) + common + sizes + bytes.u16_le(0) + bytes.u16_le(0) + bytes.u16_le(0) + bytes.u16_le(0) + bytes.u32_le(0) + bytes.u32_le(offset) + f.name
+    n = len(files)
+    end = bytes.u32_le(0x06054B50) + bytes.u16_le(0) + bytes.u16_le(0) + bytes.u16_le(n) + bytes.u16_le(n) + bytes.u32_le(_blen(central)) + bytes.u32_le(_blen(out)) + bytes.u16_le(0)
+    return out + central + end
+
+fn unpack(data: txt, max_size: int = GB) -> list[File]!:
+    """The files in an archive's bytes (folders' own entries left out); max_size bounds what they unpack to in all."""
+    n = _blen(data)
+    var e = n - 22  # the end record: the last 22 bytes, unless there's a comment after it
+    while e >= 0 and e >= n - 22 - 65535:
+        var r0 = bytes.Reader(data, e)
+        if (r0.u32_le() except: 0) == 0x06054B50:
+            break
+        e -= 1
+    if e < 0 or e < n - 22 - 65535:
+        raise "this isn't a zip archive"
+    var r = bytes.Reader(data, e + 10)
+    count = try r.u16_le()
+    try r.u32_le()
+    var c = try r.u32_le()
+    var files: list[File] = []
+    var total = 0
+    for k in 0..count:
+        var h = bytes.Reader(data, c)
+        if (try h.u32_le()) != 0x02014B50:
+            raise "the zip archive is damaged (its list of files)"
+        try h.take(4)
+        flags = try h.u16_le()
+        method = try h.u16_le()
+        try h.take(4)
+        crc = try h.u32_le()
+        csize = try h.u32_le()
+        usize = try h.u32_le()
+        name_len = try h.u16_le()
+        extra_len = try h.u16_le()
+        comment_len = try h.u16_le()
+        try h.take(8)
+        offset = try h.u32_le()
+        name = try h.take(name_len)
+        c = h.pos + extra_len + comment_len
+        if csize == 0xFFFFFFFF or usize == 0xFFFFFFFF or offset == 0xFFFFFFFF:
+            raise "{name}: archives over 4 GB (ZIP64) aren't supported"
+        if flags & 1 != 0:
+            raise "{name} is encrypted"
+        var l = bytes.Reader(data, offset)
+        if (try l.u32_le()) != 0x04034B50:
+            raise "the zip archive is damaged ({name})"
+        try l.take(22)
+        lname = try l.u16_le()
+        lextra = try l.u16_le()
+        start = l.pos + lname + lextra
+        if start + csize > n:
+            raise "the zip archive is cut short ({name})"
+        if name.ends_with("/"):  # a folder
+            continue
+        var body = ""
+        if method == 0:
+            body = _bytes(data, start, start + csize)
+        elif method == 8:
+            body = _inflate(_bytes(data, start, start + csize), 0, max_size - total)
+            if not _ok():
+                raise "{name}: {_error()}"
+        else:
+            raise "{name} is compressed a way this reader doesn't know (method {method})"
+        if hash.crc32(body) != crc or _blen(body) != usize:
+            raise "{name} is damaged (its checksum doesn't match)"
+        total += usize
+        files.append(File(name, body))
+    return files
+
+fn names(data: txt) -> list[txt]!:
+    """The paths of the files in an archive's bytes."""
+    fs_ = try unpack(data)
+    return [f.name for f in fs_]
+
+fn read(archive: txt, max_size: int = GB) -> list[File]!:
+    """The files in the archive at this path."""
+    data = try fs.read(archive)
+    return try unpack(data, max_size)
+
+fn write(archive: txt, files: list[File], level: int = 6) -> !:
+    """Make (or replace) the archive at this path."""
+    try fs.write(archive, pack(files, level))
+
+fn extract(archive: txt, folder: txt, max_size: int = GB) -> !:
+    """Every file of the archive at this path, written under folder (made if needed). A name that would land
+    outside folder (../, an absolute path) fails instead ("zip slip")."""
+    files = try read(archive, max_size)
+    var dests: list[txt] = []
+    for f in files:  # every name checked before anything is written
+        dests.append(try path.safe_join(folder, f.name))
+    for i in 0..len(files):
+        f = files[i]
+        dest = dests[i]
+        parent = path.parent(dest)
+        if parent != "" and not os.is_dir(parent):
+            try os.make_dirs(parent)
+        try fs.write(dest, f.data)

@@ -1,0 +1,234 @@
+# sqlite: a whole database in one file (SQLite 3).
+#   import sqlite
+#   db = try sqlite.open("app.db")                    # ":memory:" for one that only lives in memory
+#   try db.exec("CREATE TABLE IF NOT EXISTS people (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)")
+#   try db.run("INSERT INTO people (name, age) VALUES (?, ?)", [sqlite.text("Ann"), sqlite.integer(31)])
+#   for row in try db.query("SELECT name, age FROM people WHERE age > ?", [sqlite.integer(30)]):
+#       print(row.text("name"), row.integer("age"))
+#   people = try sqlite.query_as[Person](db, "SELECT name, age FROM people", [])
+#   db.close()
+#
+# Values go in through ? and the list, never by pasting them into the SQL
+# text: that's what keeps SQL injection out.
+import json
+
+extern "msr_sqlite_open" fn _open(path: txt) -> int
+extern "msr_sqlite_close" fn _close(h: int)
+extern "msr_sqlite_exec" fn _exec(h: int, sql: txt)
+extern "msr_sqlite_prepare" fn _prepare(h: int, sql: txt) -> int
+extern "msr_sqlite_bind_null" fn _bind_null(st: int, i: int)
+extern "msr_sqlite_bind_int" fn _bind_int(st: int, i: int, v: int)
+extern "msr_sqlite_bind_float" fn _bind_float(st: int, i: int, v: float)
+extern "msr_sqlite_bind_text" fn _bind_text(st: int, i: int, v: txt)
+extern "msr_sqlite_bind_blob" fn _bind_blob(st: int, i: int, v: txt)
+extern "msr_sqlite_bind_count" fn _bind_count(st: int) -> int
+extern "msr_sqlite_step" fn _step(st: int) -> bool
+extern "msr_sqlite_columns" fn _columns(st: int) -> int
+extern "msr_sqlite_column_name" fn _column_name(st: int, i: int) -> txt
+extern "msr_sqlite_column_type" fn _column_type(st: int, i: int) -> int
+extern "msr_sqlite_column_int" fn _column_int(st: int, i: int) -> int
+extern "msr_sqlite_column_float" fn _column_float(st: int, i: int) -> float
+extern "msr_sqlite_column_bytes" fn _column_bytes(st: int, i: int) -> txt
+extern "msr_sqlite_finalize" fn _finalize(st: int)
+extern "msr_sqlite_last_id" fn _last_id(h: int) -> int
+extern "msr_sqlite_changes" fn _changes(h: int) -> int
+extern "msr_native_ok" fn _ok() -> bool
+extern "msr_native_error" fn _error() -> txt
+
+# One value in the database: SQLite's five kinds.
+enum Value:
+    Null
+    Integer(v: int)
+    Real(v: float)
+    Text(v: txt)
+    Blob(v: txt)
+
+fn null() -> Value:
+    return Value.Null
+
+fn integer(v: int) -> Value:
+    return Value.Integer(v)
+
+fn real(v: float) -> Value:
+    return Value.Real(v)
+
+fn text(v: txt) -> Value:
+    return Value.Text(v)
+
+fn blob(v: txt) -> Value:
+    """Bytes kept as they are (images, files, hashes)."""
+    return Value.Blob(v)
+
+# One row of a query's result: its columns' names and values.
+struct Row:
+    names: list[txt]
+    values: list[Value]
+
+    fn index(name: txt) -> int:
+        """The column's position, or -1."""
+        for i in 0..len(names):
+            if names[i] == name:
+                return i
+        return -1
+
+    fn get(name: txt) -> Value:
+        """The column's value (Null when there's no such column)."""
+        i = index(name)
+        if i < 0:
+            return Value.Null
+        return values[i]
+
+    fn integer(name: txt) -> int:
+        """The column as an int (a real is rounded toward zero; anything else is 0)."""
+        match get(name):
+            Integer(v): return v
+            Real(v): return int(v)
+            _: return 0
+
+    fn real(name: txt) -> float:
+        match get(name):
+            Real(v): return v
+            Integer(v): return float(v)
+            _: return 0.0
+
+    fn text(name: txt) -> txt:
+        """The column as text ("" for null)."""
+        match get(name):
+            Text(v): return v
+            Blob(v): return v
+            Integer(v): return "{v}"
+            Real(v): return "{v}"
+            Null: return ""
+
+    fn blob(name: txt) -> txt:
+        return text(name)
+
+    fn is_null(name: txt) -> bool:
+        match get(name):
+            Null: return true
+            _: return false
+
+    fn to_json() -> json.Json:
+        """The row as a json object, a key per column."""
+        var o = json.object()
+        for i in 0..len(names):
+            match values[i]:
+                Null: o.set(names[i], json.null())
+                Integer(v): o.set(names[i], json.of_int(v))
+                Real(v): o.set(names[i], json.of_num(v))
+                Text(v): o.set(names[i], json.of_txt(v))
+                Blob(v): o.set(names[i], json.of_txt(v))
+        return o
+
+# An open database (from sqlite.open).
+struct Db:
+    _h: int
+
+    fn exec(sql: txt) -> !:
+        """Run SQL with no ? values: one statement or several (CREATE TABLE ...; CREATE INDEX ...)."""
+        _exec(_h, sql)
+        if not _ok():
+            raise _error()
+
+    fn run(sql: txt, params: list[Value]) -> int!:
+        """Run one statement (INSERT, UPDATE, DELETE...) with its ? values; the rows it changed."""
+        st = try _start(_h, sql, params)
+        _step(st)
+        failed = not _ok()
+        msg = _error() if failed else ""
+        _finalize(st)
+        if failed:
+            raise msg
+        return _changes(_h)
+
+    fn query(sql: txt, params: list[Value]) -> list[Row]!:
+        """The rows a SELECT gives."""
+        st = try _start(_h, sql, params)
+        var rows: list[Row] = []
+        var names: list[txt] = []
+        n = _columns(st)
+        for i in 0..n:
+            names.append(_column_name(st, i))
+        while _step(st):
+            var values: list[Value] = []
+            for i in 0..n:
+                kind = _column_type(st, i)
+                if kind == 1:
+                    values.append(Value.Integer(_column_int(st, i)))
+                elif kind == 2:
+                    values.append(Value.Real(_column_float(st, i)))
+                elif kind == 3:
+                    values.append(Value.Text(_column_bytes(st, i)))
+                elif kind == 4:
+                    values.append(Value.Blob(_column_bytes(st, i)))
+                else:
+                    values.append(Value.Null)
+            rows.append(Row(names, values))
+        failed = not _ok()
+        msg = _error() if failed else ""
+        _finalize(st)
+        if failed:
+            raise msg
+        return rows
+
+    fn one(sql: txt, params: list[Value]) -> Row?!:
+        """The first row a SELECT gives, or none."""
+        rows = try query(sql, params)
+        if len(rows) == 0:
+            return none
+        return rows[0]
+
+    fn last_id() -> int:
+        """The id (rowid) of the last row inserted."""
+        return _last_id(_h)
+
+    fn begin() -> !:
+        """Start a transaction: what follows happens all at once at commit(), or not at all."""
+        try exec("BEGIN")
+
+    fn commit() -> !:
+        try exec("COMMIT")
+
+    fn rollback() -> !:
+        try exec("ROLLBACK")
+
+    fn close():
+        """Close the database (closing twice is fine)."""
+        _close(_h)
+
+fn open(path: txt) -> Db!:
+    """Open (or create) the database file at path; ":memory:" for one in memory."""
+    h = _open(path)
+    if not _ok():
+        raise _error()
+    return Db(h)
+
+fn query_as[T](db: Db, sql: txt, params: list[Value]) -> list[T]!:
+    """The rows as T structs: each column fills the field of its name (json.decode's rules)."""
+    rows = try db.query(sql, params)
+    var out: list[T] = []
+    for r in rows:
+        out.append(try json.decode[T](r.to_json()))
+    return out
+
+# a prepared statement with its ? values bound
+fn _start(h: int, sql: txt, params: list[Value]) -> int!:
+    st = _prepare(h, sql)
+    if not _ok():
+        raise _error()
+    want = _bind_count(st)
+    if want != len(params):
+        _finalize(st)
+        raise "the SQL has {want} ? value{"" if want == 1 else "s"}, and {len(params)} {"was" if len(params) == 1 else "were"} given"
+    for i in 0..len(params):
+        match params[i]:
+            Null: _bind_null(st, i + 1)
+            Integer(v): _bind_int(st, i + 1, v)
+            Real(v): _bind_float(st, i + 1, v)
+            Text(v): _bind_text(st, i + 1, v)
+            Blob(v): _bind_blob(st, i + 1, v)
+        if not _ok():
+            msg = _error()
+            _finalize(st)
+            raise msg
+    return st

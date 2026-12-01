@@ -3229,7 +3229,8 @@ static bool lib_fn(const char *c) {
         "msr_term_read_key", "msr_term_write"};
     for (size_t i = 0; i < sizeof names / sizeof *names; i++)
         if (!strcmp(c, names[i])) return true;
-    return !strncmp(c, "msr_net_", 8) || !strncmp(c, "msr_crypto_", 11); /* every msr_net_ / msr_crypto_ function has its msrn_lib_ wrapper */
+    return !strncmp(c, "msr_net_", 8) || !strncmp(c, "msr_crypto_", 11) || !strncmp(c, "msr_sqlite_", 11) ||
+           !strncmp(c, "msr_z_", 6); /* each has its msrn_lib_ wrapper */
 }
 
 /* A call of a Messer or extern function. A txt result comes back in a new

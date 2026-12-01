@@ -1,17 +1,18 @@
-tests/audit/sample.msr:12:7: medium [secret]: 'API_TOKEN' holds text written into the source; read secrets from the environment (sys.env) or a file kept out of version control
-tests/audit/sample.msr:13:13: medium [secret]: this text looks like an AWS access key; secrets in source code end up in version control and in the program
-tests/audit/sample.msr:15:17: medium [extern]: extern function 'c_abs' calls C (abs): its memory safety is up to the C code
-tests/audit/sample.msr:19:11: high [shell]: a shell command built from data: text with ; & | ` $( in it runs more commands. Pass the program and its arguments separately with os.run_args([...]) / os.output_args([...])
-tests/audit/sample.msr:20:11: info [shell]: runs a fixed shell command
-tests/audit/sample.msr:22:13: info [path]: a file changed at a path built from data: make sure it can't point outside where it should ("..", absolute paths)
-tests/audit/sample.msr:23:21: info [regex]: a pattern built from data: an invalid one stops the program; check it first with regex.check (searches are never slow)
-tests/audit/sample.msr:24:5: medium [secret]: 'password' holds text written into the source; read secrets from the environment (sys.env) or a file kept out of version control
-tests/audit/sample.msr:25:5: medium [unsafe]: an unsafe: block: raw memory with no bounds or overflow checks; a mistake here can corrupt memory like in C
-tests/audit/sample.msr:29:20: high [tls]: verify=false: the server's certificate isn't checked, so anyone between the two computers can read and change everything. Trust a specific certificate with ca_file= instead
-tests/audit/sample.msr:31:19: info [listen]: listens on the network: anyone who can reach this port can connect (host="127.0.0.1" keeps it to this computer)
-tests/audit/sample.msr:33:19: info [path]: a file read at a path built from data: a request's path or a name from a user can reach any file ("..", absolute paths); build it with path.safe_join(folder, name)
-tests/audit/sample.msr:33:29: info [path]: path.join(folder, x) with x from data: an absolute x replaces the folder and ".." leaves it; path.safe_join(folder, x) refuses both
-tests/audit/sample.msr:34:16: medium [program]: the program to run comes from data: whoever controls it chooses what runs. Name the program in the source: os.run_args(["git", ...])
-tests/audit/sample.msr:35:37: high [random]: 'session_token' looks like a secret, but random.between is guessable (its numbers follow from a few seen ones); use random.token, random.secure_bytes or random.secure_between
-tests/audit/sample.msr:42:29: info [origin]: a WebSocket server without origins=[...]: a browser lets any web page open one to it (with the visitor's cookies); list the pages of yours that may
-audit: 3 high, 6 medium, 7 info
+tests/audit/sample.msr:13:7: medium [secret]: 'API_TOKEN' holds text written into the source; read secrets from the environment (sys.env) or a file kept out of version control
+tests/audit/sample.msr:14:13: medium [secret]: this text looks like an AWS access key; secrets in source code end up in version control and in the program
+tests/audit/sample.msr:16:17: medium [extern]: extern function 'c_abs' calls C (abs): its memory safety is up to the C code
+tests/audit/sample.msr:20:11: high [shell]: a shell command built from data: text with ; & | ` $( in it runs more commands. Pass the program and its arguments separately with os.run_args([...]) / os.output_args([...])
+tests/audit/sample.msr:21:11: info [shell]: runs a fixed shell command
+tests/audit/sample.msr:23:13: info [path]: a file changed at a path built from data: make sure it can't point outside where it should ("..", absolute paths)
+tests/audit/sample.msr:24:21: info [regex]: a pattern built from data: an invalid one stops the program; check it first with regex.check (searches are never slow)
+tests/audit/sample.msr:25:5: medium [secret]: 'password' holds text written into the source; read secrets from the environment (sys.env) or a file kept out of version control
+tests/audit/sample.msr:26:5: medium [unsafe]: an unsafe: block: raw memory with no bounds or overflow checks; a mistake here can corrupt memory like in C
+tests/audit/sample.msr:30:20: high [tls]: verify=false: the server's certificate isn't checked, so anyone between the two computers can read and change everything. Trust a specific certificate with ca_file= instead
+tests/audit/sample.msr:32:19: info [listen]: listens on the network: anyone who can reach this port can connect (host="127.0.0.1" keeps it to this computer)
+tests/audit/sample.msr:34:19: info [path]: a file read at a path built from data: a request's path or a name from a user can reach any file ("..", absolute paths); build it with path.safe_join(folder, name)
+tests/audit/sample.msr:34:29: info [path]: path.join(folder, x) with x from data: an absolute x replaces the folder and ".." leaves it; path.safe_join(folder, x) refuses both
+tests/audit/sample.msr:35:16: medium [program]: the program to run comes from data: whoever controls it chooses what runs. Name the program in the source: os.run_args(["git", ...])
+tests/audit/sample.msr:36:37: high [random]: 'session_token' looks like a secret, but random.between is guessable (its numbers follow from a few seen ones); use random.token, random.secure_bytes or random.secure_between
+tests/audit/sample.msr:43:29: info [origin]: a WebSocket server without origins=[...]: a browser lets any web page open one to it (with the visitor's cookies); list the pages of yours that may
+tests/audit/sample.msr:46:24: high [sql]: SQL built from data: a ' in it can change the statement (SQL injection). Put values in with ? and the list: db.run("... WHERE name = ?", [sqlite.text(name)])
+audit: 4 high, 6 medium, 7 info

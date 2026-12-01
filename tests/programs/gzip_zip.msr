@@ -1,0 +1,61 @@
+﻿# gzip and zip: round trips at every level, data made by Python's gzip,
+# zlib and zipfile, damaged data, the size limit, and "zip slip".
+import base64
+import gzip
+import zip
+import text
+import random
+
+const PY_GZ = "H4sIAAAAAAACCstIzcnJV8hAIsvzi3JSdBTSivJzFQoqSzLy8wCNaCZBJAAAAA=="
+const PY_ZLIB = "eJyryslMUihOrCxWyMhUqCKDAwAIRRcr"
+const PY_ZIP = "UEsDBBQAAAAIAMA4gV2u2Uo7EAAAAG4AAAAFAAAAYS50eHRLyywqLlFIy8xJBRI0ZwIAUEsDBBQAAAAIAMA4gV1pER+2CAAAAAYAAAAJAAAAc3ViL2IudHh0K05Nzs9LAQBQSwMEFAAAAAgAwDiBXbxbEcoTAAAAEQAAAAsAAAAuLi9ldmlsLnR4dCvOyC/NSVHIyy9RSC1OTixIBQBQSwECFAAUAAAACADAOIFdrtlKOxAAAABuAAAABQAAAAAAAAAAAAAAgAEAAAAAYS50eHRQSwECFAAUAAAACADAOIFdaREftggAAAAGAAAACQAAAAAAAAAAAAAAgAEzAAAAc3ViL2IudHh0UEsBAhQAFAAAAAgAwDiBXbxbEcoTAAAAEQAAAAsAAAAAAAAAAAAAAIABYgAAAC4uL2V2aWwudHh0UEsFBgAAAAADAAMAowAAAJ4AAAAAAA=="
+
+fn main() -> !:
+    print(try gzip.decompress(try base64.decode(PY_GZ)))
+    print((try gzip.zlib_decompress(try base64.decode(PY_ZLIB))).trim())
+    for f in try zip.unpack(try base64.decode(PY_ZIP)):
+        print(f.name, f.data.trim())
+
+    var samples = ["", "a", "hello hello hello hello", "the quick brown fox ".repeat(500), random.secure_bytes(5000)]
+    var mixed = ""
+    for i in 0..3000:
+        mixed += "{i * i % 97} "
+    samples.append(mixed)
+    var ok = true
+    for s in samples:
+        for level in [0, 1, 6, 9]:
+            ok = ok and (try gzip.decompress(gzip.compress(s, level))) == s
+            ok = ok and (try gzip.inflate(gzip.deflate(s, level))) == s
+            ok = ok and (try gzip.zlib_decompress(gzip.zlib_compress(s, level))) == s
+    print("round trips:", ok)
+    big = "the quick brown fox ".repeat(500)
+    print(text.byte_len(gzip.compress(big)) < 200)
+
+    archive = zip.pack([zip.File("x.txt", "x" + "y".repeat(1000)), zip.File("dir/z.bin", random.secure_bytes(100)), zip.File("empty", "")])
+    back = try zip.unpack(archive)
+    print(len(back), back[0].name, text.byte_len(back[0].data), back[2].name, back[2].data == "", try zip.names(archive))
+
+    print(gzip.decompress("nope") except e: "error: {e}")
+    var damaged = gzip.compress(big)
+    damaged = damaged[0..30] + "Z" + damaged[31..len(damaged)]
+    print(gzip.decompress(damaged) except e: "error: {e}")
+    print(gzip.decompress(gzip.compress(big), 100) except e: "error: {e}")
+    print(gzip.inflate("\u{7}garbage") except e: "error: {e}")
+    print(zip.unpack("not a zip at all") except e: [])
+    zip.extract("no_such_archive.zip", "out") except e:
+        print("error")
+
+# expect: hello hello hello world, from python
+# expect: zlib says hi zlib says hi zlib says hi zlib says hi zlib says hi
+# expect: a.txt first file first file first file first file first file first file first file first file first file first file
+# expect: sub/b.txt second
+# expect: ../evil.txt should not escape
+# expect: round trips: true
+# expect: true
+# expect: 3 x.txt 1001 empty true ["x.txt", "dir/z.bin", "empty"]
+# expect: error: this isn't gzip data
+# expect: error: this isn't valid compressed data
+# expect: error: the data unpacks to more than 100 bytes (raise the limit if that's expected)
+# expect: error: this isn't valid compressed data
+# expect: []
+# expect: error

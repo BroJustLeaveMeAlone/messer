@@ -35,6 +35,7 @@ messer audit app.msr --all    # also the informational ones
 | high | `os.run` / `os.output` with a command built from data | `os.run_args(["prog", arg, ...])` / `os.output_args([...])`: no shell, every argument passed as it is |
 | high | `random.between` and friends for something named like a secret (`token`, `password`, `key`...) | `random.token()`, `random.secure_bytes(n)`, `random.secure_between(lo, hi)`: the system's secure generator |
 | high | `verify=false` on a TLS connection | trust a specific certificate with `ca_file=` |
+| high | SQL text built from data in `db.exec` / `run` / `query` / `one` / `sqlite.query_as` (SQL injection) | `?` in the SQL and the values in the list: `db.run("... WHERE name = ?", [sqlite.text(name)])` |
 | medium | `os.run_args` whose program (the first item) comes from data | name the program in the source |
 | medium | `unsafe:` blocks | raw memory without checks: keep them small |
 | medium | your own `extern` functions | C code: its memory safety is up to it |
@@ -46,7 +47,10 @@ messer audit app.msr --all    # also the informational ones
 The libraries also guard the usual mistakes themselves: `http.serve` refuses
 ambiguous requests (request smuggling), gives slow clients a deadline and
 answers 500 when a handler panics; file functions refuse paths with a NUL
-byte; `os.run_args` refuses arguments a `.bat` file would run as commands.
+byte; `os.run_args` refuses arguments a `.bat` file would run as commands;
+`zip.extract` refuses names that would land outside its folder ("zip slip"),
+and `gzip` / `zip` stop at a size limit (1 GB unless given) instead of
+unpacking a "zip bomb".
 
 ## The compiler
 

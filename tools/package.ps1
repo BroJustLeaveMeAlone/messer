@@ -25,6 +25,7 @@ New-Item -ItemType Directory -Force "$out\bin", "$out\lib", "$out\docs", "$out\e
 Copy-Item build\messer.exe "$out\bin\"
 Copy-Item build\native_rt*.o "$out\bin\"
 Copy-Item build\messer_tls.o, build\libmesser_mbedtls.a "$out\bin\"  # TLS, for programs that use the network
+Copy-Item build\sqlite3.o, build\messer_sqlite.o "$out\bin\"  # SQLite, for programs that use sqlite
 Copy-Item $toolchain "$out\toolchain" -Recurse
 # only what the repository holds (not local scratch files next to the examples)
 foreach ($f in git ls-files examples lib docs) {
@@ -38,6 +39,7 @@ Copy-Item tools\install\install.ps1, tools\install\uninstall.ps1 "$out\"
 foreach ($f in "README.md", "CHANGELOG.md", "SECURITY.md", "LICENSE") { Copy-Item $f "$out\" }
 New-Item -ItemType Directory -Force "$out\licenses" | Out-Null
 Copy-Item runtime\vendor\mbedtls\LICENSE "$out\licenses\mbedtls.txt"  # inside every program that uses the network
+Copy-Item runtime\vendor\sqlite\README.md "$out\licenses\sqlite.txt"  # SQLite is in the public domain
 
 @"
 Messer $version for Windows (x64)

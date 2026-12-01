@@ -2110,13 +2110,20 @@ MSR_FN msr_txt msr_txt_hex(msr_txt s) {
     msr_free(h);
     return t;
 }
-/* CRC-32 (the zip / PNG / Ethernet one) */
+/* CRC-32 (the zip / gzip / PNG one), a byte at a time from a table */
 MSR_FN int64_t msr_txt_crc32(msr_txt s) {
-    uint32_t c = 0xFFFFFFFFu;
-    for (int32_t i = 0; i < s.len; i++) {
-        c ^= (unsigned char)s.ptr[i];
-        for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    static uint32_t table[256];
+    static int ready; /* (the same table every time: a race only fills it twice) */
+    if (!ready) {
+        for (uint32_t i = 0; i < 256; i++) {
+            uint32_t c = i;
+            for (int k = 0; k < 8; k++) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+            table[i] = c;
+        }
+        ready = 1;
     }
+    uint32_t c = 0xFFFFFFFFu;
+    for (int32_t i = 0; i < s.len; i++) c = table[(c ^ (unsigned char)s.ptr[i]) & 0xFF] ^ (c >> 8);
     return (int64_t)(c ^ 0xFFFFFFFFu);
 }
 /* equal bytes, in a time that doesn't depend on where they differ (secrets) */
@@ -2296,6 +2303,620 @@ MSR_FN msr_txt msr_term_read_key(void) {
     return r;
 #endif
 }
+
+/* ---- compression (lib/gzip.msr, lib/zip.msr): DEFLATE, RFC 1951 ----
+   Written for Messer: inflate reads any DEFLATE stream (stored, fixed and
+   dynamic Huffman blocks); deflate finds repeats with hash chains (lazy
+   matching, one step) and writes each block whichever way is smallest:
+   its own Huffman codes, the fixed ones, or stored. Compiled into programs
+   that use these modules (MSR_ZIP). */
+#ifdef MSR_ZIP
+static MSR_TLS int64_t msr_z_used; /* inflate: the input bytes the stream took */
+
+/* ---- inflate ---- */
+typedef struct {
+    const uint8_t *in;
+    int64_t n, pos;
+    uint32_t bitbuf;
+    int bitcnt;
+    uint8_t *out;
+    int64_t olen, ocap, limit;
+    int err; /* 0, or why it stopped */
+} msr_zi;
+enum { MSR_ZE_EOF = 1, MSR_ZE_BAD, MSR_ZE_LIMIT };
+typedef struct {
+    short count[16];
+    short symbol[320];
+} msr_zhuff;
+
+static int msr_zi_bits(msr_zi *z, int need) {
+    uint32_t v = z->bitbuf;
+    while (z->bitcnt < need) {
+        if (z->pos >= z->n) {
+            z->err = MSR_ZE_EOF;
+            return 0;
+        }
+        v |= (uint32_t)z->in[z->pos++] << z->bitcnt;
+        z->bitcnt += 8;
+    }
+    z->bitbuf = v >> need;
+    z->bitcnt -= need;
+    return (int)(v & ((1u << need) - 1));
+}
+/* canonical Huffman decoding, a bit at a time */
+static int msr_zi_decode(msr_zi *z, const msr_zhuff *h) {
+    int code = 0, first = 0, index = 0;
+    for (int len = 1; len <= 15; len++) {
+        code |= msr_zi_bits(z, 1);
+        if (z->err) return -1;
+        int count = h->count[len];
+        if (code - count < first) return h->symbol[index + (code - first)];
+        index += count;
+        first += count;
+        first <<= 1;
+        code <<= 1;
+    }
+    z->err = MSR_ZE_BAD;
+    return -1;
+}
+/* the decoding table for n code lengths; < 0: over-subscribed, > 0: incomplete */
+static int msr_zi_build(msr_zhuff *h, const short *length, int n) {
+    short offs[16];
+    for (int len = 0; len < 16; len++) h->count[len] = 0;
+    for (int s = 0; s < n; s++) h->count[length[s]]++;
+    if (h->count[0] == n) return 0;
+    int left = 1;
+    for (int len = 1; len < 16; len++) {
+        left <<= 1;
+        left -= h->count[len];
+        if (left < 0) return left;
+    }
+    offs[1] = 0;
+    for (int len = 1; len < 15; len++) offs[len + 1] = (short)(offs[len] + h->count[len]);
+    for (int s = 0; s < n; s++)
+        if (length[s]) h->symbol[offs[length[s]]++] = (short)s;
+    return left;
+}
+static void msr_zi_put(msr_zi *z, uint8_t b) {
+    if (z->olen >= z->limit) {
+        z->err = MSR_ZE_LIMIT;
+        return;
+    }
+    if (z->olen == z->ocap) {
+        int64_t cap = z->ocap ? z->ocap * 2 : 4096;
+        if (cap > z->limit) cap = z->limit;
+        z->out = msr_realloc(z->out, (size_t)cap);
+        z->ocap = cap;
+    }
+    z->out[z->olen++] = b;
+}
+static const short msr_z_lbase[29] = {3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
+static const short msr_z_lext[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
+static const short msr_z_dbase[30] = {1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+static const short msr_z_dext[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+
+static void msr_zi_codes(msr_zi *z, const msr_zhuff *lc, const msr_zhuff *dc) {
+    for (;;) {
+        int sym = msr_zi_decode(z, lc);
+        if (z->err) return;
+        if (sym < 256) {
+            msr_zi_put(z, (uint8_t)sym);
+            if (z->err) return;
+        } else if (sym == 256) {
+            return;
+        } else {
+            sym -= 257;
+            if (sym >= 29) {
+                z->err = MSR_ZE_BAD;
+                return;
+            }
+            int len = msr_z_lbase[sym] + msr_zi_bits(z, msr_z_lext[sym]);
+            int ds = msr_zi_decode(z, dc);
+            if (z->err) return;
+            if (ds >= 30) {
+                z->err = MSR_ZE_BAD;
+                return;
+            }
+            int64_t dist = msr_z_dbase[ds] + msr_zi_bits(z, msr_z_dext[ds]);
+            if (z->err) return;
+            if (dist > z->olen) {
+                z->err = MSR_ZE_BAD;
+                return;
+            }
+            for (int i = 0; i < len; i++) {
+                msr_zi_put(z, z->out[z->olen - dist]);
+                if (z->err) return;
+            }
+        }
+    }
+}
+static void msr_zi_dynamic(msr_zi *z) {
+    static const short order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+    short lengths[320];
+    msr_zhuff lc, dc;
+    int nlen = msr_zi_bits(z, 5) + 257, ndist = msr_zi_bits(z, 5) + 1, ncode = msr_zi_bits(z, 4) + 4;
+    if (z->err) return;
+    if (nlen > 286 || ndist > 30) {
+        z->err = MSR_ZE_BAD;
+        return;
+    }
+    int i = 0;
+    for (; i < ncode; i++) lengths[order[i]] = (short)msr_zi_bits(z, 3);
+    for (; i < 19; i++) lengths[order[i]] = 0;
+    if (z->err) return;
+    if (msr_zi_build(&lc, lengths, 19) != 0) {
+        z->err = MSR_ZE_BAD;
+        return;
+    }
+    for (i = 0; i < nlen + ndist;) {
+        int sym = msr_zi_decode(z, &lc);
+        if (z->err) return;
+        if (sym < 16) {
+            lengths[i++] = (short)sym;
+            continue;
+        }
+        short len = 0;
+        int rep;
+        if (sym == 16) {
+            if (i == 0) {
+                z->err = MSR_ZE_BAD;
+                return;
+            }
+            len = lengths[i - 1];
+            rep = 3 + msr_zi_bits(z, 2);
+        } else if (sym == 17) {
+            rep = 3 + msr_zi_bits(z, 3);
+        } else {
+            rep = 11 + msr_zi_bits(z, 7);
+        }
+        if (z->err) return;
+        if (i + rep > nlen + ndist) {
+            z->err = MSR_ZE_BAD;
+            return;
+        }
+        while (rep--) lengths[i++] = len;
+    }
+    if (lengths[256] == 0) { /* no end-of-block code */
+        z->err = MSR_ZE_BAD;
+        return;
+    }
+    int e = msr_zi_build(&lc, lengths, nlen);
+    if (e < 0 || (e > 0 && nlen - lc.count[0] != 1)) {
+        z->err = MSR_ZE_BAD;
+        return;
+    }
+    e = msr_zi_build(&dc, lengths + nlen, ndist);
+    if (e < 0 || (e > 0 && ndist - dc.count[0] != 1)) {
+        z->err = MSR_ZE_BAD;
+        return;
+    }
+    msr_zi_codes(z, &lc, &dc);
+}
+static void msr_zi_fixed(msr_zi *z) {
+    static msr_zhuff lc, dc;
+    static int built; /* (the same tables every time: a race only writes them twice) */
+    if (!built) {
+        short l[320];
+        int s = 0;
+        for (; s < 144; s++) l[s] = 8;
+        for (; s < 256; s++) l[s] = 9;
+        for (; s < 280; s++) l[s] = 7;
+        for (; s < 288; s++) l[s] = 8;
+        msr_zi_build(&lc, l, 288);
+        for (s = 0; s < 30; s++) l[s] = 5;
+        msr_zi_build(&dc, l, 30);
+        built = 1;
+    }
+    msr_zi_codes(z, &lc, &dc);
+}
+/* The DEFLATE stream at data[start..]: what it unpacks to (at most limit
+   bytes). msr_z_used is set to the bytes the stream took. Fails on bad data. */
+MSR_FN msr_txt msr_z_inflate(msr_txt data, int64_t start, int64_t limit) {
+    msr_native_failed = false;
+    msr_z_used = 0;
+    if (start < 0 || start > data.len) start = data.len;
+    msr_zi z = {(const uint8_t *)data.ptr + start, data.len - start, 0, 0, 0, NULL, 0, 0, limit > 0 ? limit : 1, 0};
+    int last = 0;
+    while (!last && !z.err) {
+        last = msr_zi_bits(&z, 1);
+        int type = msr_zi_bits(&z, 2);
+        if (z.err) break;
+        if (type == 0) { /* stored */
+            z.bitbuf = 0;
+            z.bitcnt = 0;
+            if (z.pos + 4 > z.n) {
+                z.err = MSR_ZE_EOF;
+                break;
+            }
+            unsigned len = z.in[z.pos] | (unsigned)z.in[z.pos + 1] << 8, nlen = z.in[z.pos + 2] | (unsigned)z.in[z.pos + 3] << 8;
+            z.pos += 4;
+            if (len != (~nlen & 0xFFFF)) {
+                z.err = MSR_ZE_BAD;
+                break;
+            }
+            if (z.pos + len > z.n) {
+                z.err = MSR_ZE_EOF;
+                break;
+            }
+            for (unsigned k = 0; k < len && !z.err; k++) msr_zi_put(&z, z.in[z.pos + k]);
+            z.pos += len;
+        } else if (type == 1) {
+            msr_zi_fixed(&z);
+        } else if (type == 2) {
+            msr_zi_dynamic(&z);
+        } else {
+            z.err = MSR_ZE_BAD;
+        }
+    }
+    if (z.err) {
+        msr_free(z.out);
+        msr_native_fail(z.err == MSR_ZE_LIMIT ? "the data unpacks to more than %" PRId64 " bytes (raise the limit if that's expected)"
+                        : z.err == MSR_ZE_EOF  ? "the compressed data is cut short"
+                                               : "this isn't valid compressed data",
+                        limit);
+        return MSR_LIT("", 0);
+    }
+    msr_z_used = start + z.pos;
+    msr_txt t = msr_txt_from((const char *)z.out, z.olen);
+    msr_free(z.out);
+    return t;
+}
+MSR_FN int64_t msr_z_used_bytes(void) { return msr_z_used; } /* where the last inflate stopped */
+
+/* ---- deflate ---- */
+typedef struct {
+    uint8_t *buf;
+    int64_t len, cap;
+    uint64_t bits;
+    int nbits;
+} msr_zw;
+static void msr_zw_put(msr_zw *w, uint32_t v, int n) {
+    w->bits |= (uint64_t)v << w->nbits;
+    w->nbits += n;
+    while (w->nbits >= 8) {
+        if (w->len == w->cap) {
+            w->cap = w->cap ? w->cap * 2 : 4096;
+            w->buf = msr_realloc(w->buf, (size_t)w->cap);
+        }
+        w->buf[w->len++] = (uint8_t)w->bits;
+        w->bits >>= 8;
+        w->nbits -= 8;
+    }
+}
+static void msr_zw_align(msr_zw *w) {
+    if (w->nbits) msr_zw_put(w, 0, 8 - w->nbits);
+}
+/* Huffman code lengths (at most maxlen bits) for n symbols with these
+   frequencies: a Huffman tree's depths, then lengths past maxlen folded back
+   so the code stays complete (the most frequent symbols get the shortest). */
+static void msr_zw_lengths(const uint32_t *freq, int n, int maxlen, uint8_t *len) {
+    int sym[320], m = 0;
+    for (int i = 0; i < n; i++) {
+        len[i] = 0;
+        if (freq[i]) sym[m++] = i;
+    }
+    if (m == 0) return;
+    if (m == 1) {
+        len[sym[0]] = 1;
+        return;
+    }
+    for (int i = 1; i < m; i++) { /* by frequency, rarest first (insertion sort: n <= 288) */
+        int s = sym[i], j = i;
+        while (j > 0 && freq[sym[j - 1]] > freq[s]) {
+            sym[j] = sym[j - 1];
+            j--;
+        }
+        sym[j] = s;
+    }
+    /* the two-queue Huffman construction: leaves (sorted) and internal nodes (made in order) */
+    uint64_t w[640];
+    int parent[640], nodes = m, li = 0, ni = m;
+    for (int i = 0; i < m; i++) w[i] = freq[sym[i]];
+    for (int k = 0; k < m - 1; k++) {
+        int a, b;
+        a = (li < m && (ni >= nodes || w[li] <= w[ni])) ? li++ : ni++;
+        b = (li < m && (ni >= nodes || w[li] <= w[ni])) ? li++ : ni++;
+        w[nodes] = w[a] + w[b];
+        parent[a] = parent[b] = nodes;
+        nodes++;
+    }
+    int depth[640], hist[64] = {0};
+    depth[nodes - 1] = 0;
+    for (int i = nodes - 2; i >= 0; i--) depth[i] = depth[parent[i]] + 1;
+    for (int i = 0; i < m; i++) hist[depth[i] > maxlen ? maxlen : depth[i]]++;
+    uint32_t total = 0;
+    for (int i = 1; i <= maxlen; i++) total += (uint32_t)hist[i] << (maxlen - i);
+    while (total > (1u << maxlen)) { /* over-full after clamping: lengthen a shorter code */
+        hist[maxlen]--;
+        for (int i = maxlen - 1; i > 0; i--)
+            if (hist[i]) {
+                hist[i]--;
+                hist[i + 1] += 2;
+                break;
+            }
+        total--;
+    }
+    int k = m; /* the most frequent (last) get the shortest */
+    for (int l = 1; l <= maxlen; l++)
+        for (int c = hist[l]; c > 0; c--) len[sym[--k]] = (uint8_t)l;
+}
+/* canonical codes for lengths, bit-reversed for writing LSB first */
+static void msr_zw_codes(const uint8_t *len, int n, uint16_t *code) {
+    int count[16] = {0}, next[16];
+    for (int i = 0; i < n; i++) count[len[i]]++;
+    count[0] = 0;
+    int c = 0;
+    for (int b = 1; b < 16; b++) {
+        c = (c + count[b - 1]) << 1;
+        next[b] = c;
+    }
+    for (int i = 0; i < n; i++) {
+        int l = len[i];
+        if (!l) continue;
+        int v = next[l]++, r = 0;
+        for (int b = 0; b < l; b++) r |= ((v >> b) & 1) << (l - 1 - b);
+        code[i] = (uint16_t)r;
+    }
+}
+static int msr_z_lcode(int len) { /* match length -> length symbol index (0..28) */
+    int i = 0;
+    while (i < 28 && msr_z_lbase[i + 1] <= len) i++;
+    return i;
+}
+static int msr_z_dcode(int dist) {
+    int i = 0;
+    while (i < 29 && msr_z_dbase[i + 1] <= dist) i++;
+    return i;
+}
+/* one block: syms (literal: <256, end; match: 256 + length index, with its
+   length and distance), raw bytes [from, to) of the input */
+typedef struct {
+    uint16_t sym, len;
+    uint16_t dist;
+} msr_zsym;
+static void msr_zw_block(msr_zw *w, const msr_zsym *s, int ns, const uint8_t *raw, int64_t from, int64_t to, bool last) {
+    uint32_t lf[288] = {0}, df[30] = {0};
+    for (int i = 0; i < ns; i++) {
+        if (s[i].sym < 256) {
+            lf[s[i].sym]++;
+        } else {
+            lf[257 + msr_z_lcode(s[i].len)]++;
+            df[msr_z_dcode(s[i].dist)]++;
+        }
+    }
+    lf[256] = 1;
+    uint8_t ll[288], dl[30];
+    msr_zw_lengths(lf, 286, 15, ll);
+    msr_zw_lengths(df, 30, 15, dl);
+    int used = 0;
+    for (int i = 0; i < 30; i++) used += dl[i] != 0;
+    if (used < 2) { /* a complete distance code (two codes of 1 bit), whatever decoder reads it: the one used, if any, and another */
+        int one = -1;
+        for (int i = 0; i < 30; i++)
+            if (dl[i]) one = i;
+        for (int i = 0; i < 30; i++) dl[i] = 0;
+        if (one < 0) one = 0;
+        dl[one] = 1;
+        dl[one == 0 ? 1 : 0] = 1;
+    }
+    if (ll[256] == 0) ll[256] = 1; /* (never: the end is always counted) */
+    int nl = 286, nd = 30;
+    while (nl > 257 && !ll[nl - 1]) nl--;
+    while (nd > 1 && !dl[nd - 1]) nd--;
+    /* the code lengths, run-length coded (16 17 18) */
+    uint8_t all[320], rl[320], rx[320];
+    int na = 0, nr = 0;
+    for (int i = 0; i < nl; i++) all[na++] = ll[i];
+    for (int i = 0; i < nd; i++) all[na++] = dl[i];
+    for (int i = 0; i < na;) {
+        int v = all[i], run = 1;
+        while (i + run < na && all[i + run] == v) run++;
+        if (v == 0 && run >= 3) {
+            int r = run > 138 ? 138 : run;
+            rl[nr] = r >= 11 ? 18 : 17;
+            rx[nr++] = (uint8_t)(r >= 11 ? r - 11 : r - 3);
+            i += r;
+        } else if (v != 0 && run >= 4) {
+            rl[nr] = (uint8_t)v;
+            rx[nr++] = 0;
+            int r = run - 1 > 6 ? 6 : run - 1;
+            rl[nr] = 16;
+            rx[nr++] = (uint8_t)(r - 3);
+            i += 1 + r;
+        } else {
+            rl[nr] = (uint8_t)v;
+            rx[nr++] = 0;
+            i++;
+        }
+    }
+    uint32_t cf[19] = {0};
+    for (int i = 0; i < nr; i++) cf[rl[i]]++;
+    uint8_t cl[19];
+    msr_zw_lengths(cf, 19, 7, cl);
+    static const uint8_t order[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15};
+    int nc = 19;
+    while (nc > 4 && !cl[order[nc - 1]]) nc--;
+    /* sizes in bits: dynamic, fixed, stored */
+    uint64_t dyn = 3 + 14 + 3 * (uint64_t)nc, fix = 3;
+    for (int i = 0; i < nr; i++) dyn += cl[rl[i]] + (rl[i] == 16 ? 2 : rl[i] == 17 ? 3 : rl[i] == 18 ? 7 : 0);
+    for (int i = 0; i < 286; i++) {
+        dyn += (uint64_t)lf[i] * ll[i];
+        fix += (uint64_t)lf[i] * (i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8);
+    }
+    for (int i = 0; i < 30; i++) {
+        uint64_t extra = (uint64_t)df[i] * (uint64_t)msr_z_dext[i];
+        dyn += (uint64_t)df[i] * dl[i] + extra;
+        fix += (uint64_t)df[i] * 5 + extra;
+    }
+    for (int i = 0; i < 29; i++) {
+        dyn += (uint64_t)lf[257 + i] * (uint64_t)msr_z_lext[i];
+        fix += (uint64_t)lf[257 + i] * (uint64_t)msr_z_lext[i];
+    }
+    uint64_t stored = 3 + 7 + 32 + 8 * (uint64_t)(to - from) + 32 * (uint64_t)((to - from) / 65535);
+    if (stored < dyn && stored < fix) {
+        for (int64_t p = from; p < to || p == from;) {
+            int64_t n = to - p > 65535 ? 65535 : to - p;
+            msr_zw_put(w, (last && p + n >= to) ? 1 : 0, 1);
+            msr_zw_put(w, 0, 2);
+            msr_zw_align(w);
+            msr_zw_put(w, (uint32_t)n, 16);
+            msr_zw_put(w, (uint32_t)(~n & 0xFFFF), 16);
+            for (int64_t k = 0; k < n; k++) msr_zw_put(w, raw[p + k], 8);
+            p += n;
+            if (p >= to) break;
+        }
+        return;
+    }
+    uint16_t lcode[288], dcode[30];
+    if (fix <= dyn) {
+        for (int i = 0; i < 288; i++) ll[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+        for (int i = 0; i < 30; i++) dl[i] = 5;
+        msr_zw_codes(ll, 288, lcode);
+        msr_zw_codes(dl, 30, dcode);
+        msr_zw_put(w, last, 1);
+        msr_zw_put(w, 1, 2);
+    } else {
+        uint16_t ccode[19];
+        msr_zw_codes(ll, 286, lcode);
+        msr_zw_codes(dl, 30, dcode);
+        msr_zw_codes(cl, 19, ccode);
+        msr_zw_put(w, last, 1);
+        msr_zw_put(w, 2, 2);
+        msr_zw_put(w, (uint32_t)(nl - 257), 5);
+        msr_zw_put(w, (uint32_t)(nd - 1), 5);
+        msr_zw_put(w, (uint32_t)(nc - 4), 4);
+        for (int i = 0; i < nc; i++) msr_zw_put(w, cl[order[i]], 3);
+        for (int i = 0; i < nr; i++) {
+            msr_zw_put(w, ccode[rl[i]], cl[rl[i]]);
+            if (rl[i] == 16) msr_zw_put(w, rx[i], 2);
+            else if (rl[i] == 17) msr_zw_put(w, rx[i], 3);
+            else if (rl[i] == 18) msr_zw_put(w, rx[i], 7);
+        }
+    }
+    for (int i = 0; i < ns; i++) {
+        if (s[i].sym < 256) {
+            msr_zw_put(w, lcode[s[i].sym], ll[s[i].sym]);
+        } else {
+            int li = msr_z_lcode(s[i].len), di = msr_z_dcode(s[i].dist);
+            msr_zw_put(w, lcode[257 + li], ll[257 + li]);
+            if (msr_z_lext[li]) msr_zw_put(w, (uint32_t)(s[i].len - msr_z_lbase[li]), msr_z_lext[li]);
+            msr_zw_put(w, dcode[di], dl[di]);
+            if (msr_z_dext[di]) msr_zw_put(w, (uint32_t)(s[i].dist - msr_z_dbase[di]), msr_z_dext[di]);
+        }
+    }
+    msr_zw_put(w, lcode[256], ll[256]);
+}
+#define MSR_Z_HASH (1 << 15)
+#define MSR_Z_WINDOW 32768
+#define MSR_Z_BLOCK 16384
+/* data compressed as one DEFLATE stream; level 0 (stored) to 9 (smallest) */
+MSR_FN msr_txt msr_z_deflate(msr_txt data, int64_t level) {
+    const uint8_t *in = (const uint8_t *)data.ptr;
+    int64_t n = data.len;
+    if (level < 0) level = 0;
+    if (level > 9) level = 9;
+    static const int chains[10] = {0, 4, 8, 16, 32, 64, 128, 256, 1024, 4096};
+    int chain = chains[level];
+    int32_t *head = msr_alloc(sizeof(int32_t) * MSR_Z_HASH);
+    int32_t *prev = msr_alloc(sizeof(int32_t) * MSR_Z_WINDOW);
+    for (int i = 0; i < MSR_Z_HASH; i++) head[i] = -1;
+    msr_zsym *syms = msr_alloc(sizeof(msr_zsym) * (MSR_Z_BLOCK + 2));
+    msr_zw w = {0};
+    int ns = 0;
+    int64_t block_from = 0, p = 0;
+#define MSR_Z_H(q) ((((uint32_t)in[q] << 10) ^ ((uint32_t)in[(q) + 1] << 5) ^ in[(q) + 2]) & (MSR_Z_HASH - 1))
+    /* the longest match for position q (length, or 0), its distance in *dist */
+    while (p < n) {
+        int best = 0, bdist = 0;
+        if (chain && p + 3 <= n) {
+            uint32_t h = MSR_Z_H(p);
+            int64_t c = head[h];
+            int tries = chain;
+            int64_t maxl = n - p > 258 ? 258 : n - p;
+            while (c >= 0 && p - c <= MSR_Z_WINDOW && tries-- > 0) {
+                if (in[c + best] == in[p + best] && in[c] == in[p]) {
+                    int l = 0;
+                    while (l < maxl && in[c + l] == in[p + l]) l++;
+                    if (l > best) {
+                        best = l;
+                        bdist = (int)(p - c);
+                        if (l == maxl) break;
+                    }
+                }
+                int64_t nc = prev[c % MSR_Z_WINDOW];
+                if (nc >= c) break;
+                c = nc;
+            }
+            prev[p % MSR_Z_WINDOW] = head[h];
+            head[h] = (int32_t)p;
+        }
+        if (best >= 3 && best < 32 && level >= 4 && p + 4 <= n) { /* lazy: is the match starting at the next byte longer? */
+            uint32_t h = MSR_Z_H(p + 1);
+            int64_t c = head[h];
+            int tries = chain / 2 + 1, better = 0;
+            int64_t maxl = n - p - 1 > 258 ? 258 : n - p - 1;
+            while (c >= 0 && p + 1 - c <= MSR_Z_WINDOW && tries-- > 0 && !better) {
+                if (c < p + 1 && in[c] == in[p + 1]) {
+                    int l = 0;
+                    while (l < maxl && in[c + l] == in[p + 1 + l]) l++;
+                    if (l > best + 1) better = 1;
+                }
+                int64_t nc = prev[c % MSR_Z_WINDOW];
+                if (nc >= c) break;
+                c = nc;
+            }
+            if (better) best = 0;
+        }
+        if (best >= 3) {
+            syms[ns].sym = 256;
+            syms[ns].len = (uint16_t)best;
+            syms[ns].dist = (uint16_t)bdist;
+            ns++;
+            for (int64_t k = p + 1; k < p + best && k + 3 <= n; k++) { /* the matched bytes go into the chains too */
+                uint32_t h = MSR_Z_H(k);
+                prev[k % MSR_Z_WINDOW] = head[h];
+                head[h] = (int32_t)k;
+            }
+            p += best;
+        } else {
+            syms[ns].sym = in[p];
+            syms[ns].len = 0;
+            syms[ns].dist = 0;
+            ns++;
+            p++;
+        }
+        if (ns >= MSR_Z_BLOCK) {
+            msr_zw_block(&w, syms, ns, in, block_from, p, p >= n);
+            block_from = p;
+            ns = 0;
+        }
+    }
+#undef MSR_Z_H
+    if (ns > 0 || n == 0 || block_from < n) msr_zw_block(&w, syms, ns, in, block_from, n, true);
+    else if (w.len == 0) msr_zw_block(&w, syms, 0, in, n, n, true);
+    msr_zw_align(&w);
+    msr_txt t = msr_txt_from((const char *)w.buf, w.len);
+    msr_free(w.buf);
+    msr_free(head);
+    msr_free(prev);
+    msr_free(syms);
+    return t;
+}
+/* Adler-32 (the zlib format's check) */
+MSR_FN int64_t msr_z_adler32(msr_txt s) {
+    uint32_t a = 1, b = 0;
+    for (int32_t i = 0; i < s.len;) {
+        int32_t end = s.len - i > 5552 ? i + 5552 : s.len;
+        for (; i < end; i++) {
+            a += (uint8_t)s.ptr[i];
+            b += a;
+        }
+        a %= 65521;
+        b %= 65521;
+    }
+    return (int64_t)(b << 16 | a);
+}
+#endif
 
 /* ---- hash and crypto (lib/hash.msr, lib/crypto.msr) ----
    mbedTLS, reached through the TLS library (runtime/messer_tls.c), which is
@@ -5067,6 +5688,242 @@ MSR_FN msr_txt msr_net_sha1(msr_txt data) {
     return msr_txt_from(out, 20);
 }
 #endif /* MSR_NET */
+
+/* ---- sqlite (lib/sqlite.msr) ----
+   SQLite, reached through runtime/messer_sqlite.c, which is linked into
+   programs that use the sqlite module and fills msr_sqlite_hook in.
+   Databases and statements are handles into a table, like sockets: a closed
+   one is an error, never someone else's. */
+#ifdef MSR_SQLITE
+typedef struct msr_sqlite_api {
+    void *(*open)(const char *path, char *err, size_t errn);
+    void (*close)(void *db);
+    int (*exec)(void *db, const char *sql, char *err, size_t errn);
+    void *(*prepare)(void *db, const char *sql, int n, char *err, size_t errn);
+    int (*bind_null)(void *st, int i);
+    int (*bind_int)(void *st, int i, int64_t v);
+    int (*bind_float)(void *st, int i, double v);
+    int (*bind_text)(void *st, int i, const char *s, int n);
+    int (*bind_blob)(void *st, int i, const char *s, int n);
+    int (*bind_count)(void *st);
+    int (*step)(void *st);
+    int (*columns)(void *st);
+    const char *(*column_name)(void *st, int i);
+    int (*column_type)(void *st, int i);
+    int64_t (*column_int)(void *st, int i);
+    double (*column_float)(void *st, int i);
+    const char *(*column_bytes)(void *st, int i, int *n);
+    void (*finalize)(void *st);
+    const char *(*errmsg)(void *db);
+    int64_t (*last_id)(void *db);
+    int64_t (*changes)(void *db);
+} msr_sqlite_api;
+msr_sqlite_api *msr_sqlite_hook;
+typedef struct {
+    void *p;    /* sqlite3 * or sqlite3_stmt *; NULL: free */
+    int64_t db; /* a statement: its database's handle; a database: 0 */
+} msr_sql_slot;
+static msr_sql_slot *msr_sql_tab;
+static int64_t msr_sql_cap;
+#ifdef MSR_THREADS
+#ifdef _WIN32
+static msr_lock_t msr_sql_mu;
+#else
+static msr_lock_t msr_sql_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
+#define MSR_SQL_LOCK() msr_lock(&msr_sql_mu)
+#define MSR_SQL_UNLOCK() msr_unlock(&msr_sql_mu)
+#else
+#define MSR_SQL_LOCK() ((void)0)
+#define MSR_SQL_UNLOCK() ((void)0)
+#endif
+static bool msr_sql_ready(void) {
+    msr_native_failed = false;
+    if (msr_sqlite_hook) return true;
+    msr_native_fail("sqlite isn't available: this program was linked without Messer's SQLite library");
+    return false;
+}
+static int64_t msr_sql_add(void *p, int64_t db) {
+    MSR_SQL_LOCK();
+    int64_t h = 1;
+    while (h < msr_sql_cap && msr_sql_tab[h].p) h++;
+    if (h >= msr_sql_cap) {
+        int64_t cap = msr_sql_cap ? msr_sql_cap * 2 : 16;
+        msr_sql_tab = realloc(msr_sql_tab, sizeof(msr_sql_slot) * (size_t)cap);
+        if (!msr_sql_tab) msr_panic("out of memory", 0);
+        memset(msr_sql_tab + msr_sql_cap, 0, sizeof(msr_sql_slot) * (size_t)(cap - msr_sql_cap));
+        msr_sql_cap = cap;
+    }
+    msr_sql_tab[h].p = p;
+    msr_sql_tab[h].db = db;
+    MSR_SQL_UNLOCK();
+    return h;
+}
+/* the database (want_stmt false) or statement h, or NULL after failing */
+static void *msr_sql_get(int64_t h, bool want_stmt, int64_t *db) {
+    void *p = NULL;
+    MSR_SQL_LOCK();
+    if (h > 0 && h < msr_sql_cap && msr_sql_tab[h].p && (msr_sql_tab[h].db != 0) == want_stmt) {
+        p = msr_sql_tab[h].p;
+        if (db) *db = msr_sql_tab[h].db;
+    }
+    MSR_SQL_UNLOCK();
+    if (!p) msr_native_fail(want_stmt ? "this statement is finished" : "this database is closed");
+    return p;
+}
+static char *msr_sql_cstr(msr_txt s) { /* a NUL-terminated copy */
+    char *c = msr_alloc((size_t)s.len + 1);
+    if (s.len) memcpy(c, s.ptr, (size_t)s.len);
+    c[s.len] = '\0';
+    return c;
+}
+MSR_FN int64_t msr_sqlite_open(msr_txt path) {
+    if (!msr_sql_ready()) return 0;
+    if (memchr(path.ptr, '\0', (size_t)path.len)) {
+        msr_native_fail("a database's path can't contain a NUL byte");
+        return 0;
+    }
+    char *c = msr_sql_cstr(path), err[400];
+    void *db = msr_sqlite_hook->open(c, err, sizeof err);
+    msr_free(c);
+    if (!db) {
+        msr_native_fail("%s", err);
+        return 0;
+    }
+    return msr_sql_add(db, 0);
+}
+MSR_FN void msr_sqlite_close(int64_t h) {
+    if (!msr_sql_ready()) return;
+    void *db = msr_sql_get(h, false, NULL);
+    if (!db) {
+        msr_native_failed = false; /* closing twice is fine */
+        return;
+    }
+    MSR_SQL_LOCK();
+    for (int64_t i = 1; i < msr_sql_cap; i++) /* its statements first */
+        if (msr_sql_tab[i].p && msr_sql_tab[i].db == h) {
+            msr_sqlite_hook->finalize(msr_sql_tab[i].p);
+            msr_sql_tab[i].p = NULL;
+        }
+    msr_sql_tab[h].p = NULL;
+    MSR_SQL_UNLOCK();
+    msr_sqlite_hook->close(db);
+}
+MSR_FN void msr_sqlite_exec(int64_t h, msr_txt sql) {
+    if (!msr_sql_ready()) return;
+    void *db = msr_sql_get(h, false, NULL);
+    if (!db) return;
+    char *c = msr_sql_cstr(sql), err[600];
+    if (msr_sqlite_hook->exec(db, c, err, sizeof err) != 0) msr_native_fail("%s", err);
+    msr_free(c);
+}
+MSR_FN int64_t msr_sqlite_prepare(int64_t h, msr_txt sql) {
+    if (!msr_sql_ready()) return 0;
+    void *db = msr_sql_get(h, false, NULL);
+    if (!db) return 0;
+    char err[600];
+    void *st = msr_sqlite_hook->prepare(db, sql.ptr, (int)sql.len, err, sizeof err);
+    if (!st) {
+        msr_native_fail("%s", err);
+        return 0;
+    }
+    return msr_sql_add(st, h);
+}
+/* a bind's result: SQLite's error for its database */
+static void msr_sql_bound(int rc, int64_t st_h, int64_t i) {
+    if (rc == 0) return;
+    if (rc == 25 /* SQLITE_RANGE */) msr_native_fail("there's no ? number %" PRId64 " in this statement", i);
+    else {
+        int64_t db_h = 0;
+        msr_sql_get(st_h, true, &db_h);
+        void *db = msr_sql_get(db_h, false, NULL);
+        msr_native_fail("%s", db ? msr_sqlite_hook->errmsg(db) : "can't bind a value");
+    }
+}
+MSR_FN void msr_sqlite_bind_null(int64_t st, int64_t i) {
+    void *s = msr_sql_ready() ? msr_sql_get(st, true, NULL) : NULL;
+    if (s) msr_sql_bound(msr_sqlite_hook->bind_null(s, (int)i), st, i);
+}
+MSR_FN void msr_sqlite_bind_int(int64_t st, int64_t i, int64_t v) {
+    void *s = msr_sql_ready() ? msr_sql_get(st, true, NULL) : NULL;
+    if (s) msr_sql_bound(msr_sqlite_hook->bind_int(s, (int)i, v), st, i);
+}
+MSR_FN void msr_sqlite_bind_float(int64_t st, int64_t i, double v) {
+    void *s = msr_sql_ready() ? msr_sql_get(st, true, NULL) : NULL;
+    if (s) msr_sql_bound(msr_sqlite_hook->bind_float(s, (int)i, v), st, i);
+}
+MSR_FN void msr_sqlite_bind_text(int64_t st, int64_t i, msr_txt v) {
+    void *s = msr_sql_ready() ? msr_sql_get(st, true, NULL) : NULL;
+    if (s) msr_sql_bound(msr_sqlite_hook->bind_text(s, (int)i, v.ptr ? v.ptr : "", (int)v.len), st, i);
+}
+MSR_FN void msr_sqlite_bind_blob(int64_t st, int64_t i, msr_txt v) {
+    void *s = msr_sql_ready() ? msr_sql_get(st, true, NULL) : NULL;
+    if (s) msr_sql_bound(msr_sqlite_hook->bind_blob(s, (int)i, v.ptr ? v.ptr : "", (int)v.len), st, i);
+}
+MSR_FN int64_t msr_sqlite_bind_count(int64_t st) {
+    void *s = msr_sql_ready() ? msr_sql_get(st, true, NULL) : NULL;
+    return s ? msr_sqlite_hook->bind_count(s) : 0;
+}
+/* the next row: true; done: false; an error fails */
+MSR_FN bool msr_sqlite_step(int64_t st) {
+    int64_t db_h = 0;
+    void *s = msr_sql_ready() ? msr_sql_get(st, true, &db_h) : NULL;
+    if (!s) return false;
+    int r = msr_sqlite_hook->step(s);
+    if (r < 0) {
+        void *db = msr_sql_get(db_h, false, NULL);
+        msr_native_fail("%s", db ? msr_sqlite_hook->errmsg(db) : "the statement failed");
+        return false;
+    }
+    return r == 1;
+}
+MSR_FN int64_t msr_sqlite_columns(int64_t st) {
+    void *s = msr_sql_ready() ? msr_sql_get(st, true, NULL) : NULL;
+    return s ? msr_sqlite_hook->columns(s) : 0;
+}
+MSR_FN msr_txt msr_sqlite_column_name(int64_t st, int64_t i) {
+    void *s = msr_sql_ready() ? msr_sql_get(st, true, NULL) : NULL;
+    const char *n = s ? msr_sqlite_hook->column_name(s, (int)i) : NULL;
+    return n ? msr_txt_from(n, (int64_t)strlen(n)) : MSR_LIT("", 0);
+}
+MSR_FN int64_t msr_sqlite_column_type(int64_t st, int64_t i) {
+    void *s = msr_sql_ready() ? msr_sql_get(st, true, NULL) : NULL;
+    return s ? msr_sqlite_hook->column_type(s, (int)i) : 0;
+}
+MSR_FN int64_t msr_sqlite_column_int(int64_t st, int64_t i) {
+    void *s = msr_sql_ready() ? msr_sql_get(st, true, NULL) : NULL;
+    return s ? msr_sqlite_hook->column_int(s, (int)i) : 0;
+}
+MSR_FN double msr_sqlite_column_float(int64_t st, int64_t i) {
+    void *s = msr_sql_ready() ? msr_sql_get(st, true, NULL) : NULL;
+    return s ? msr_sqlite_hook->column_float(s, (int)i) : 0.0;
+}
+MSR_FN msr_txt msr_sqlite_column_bytes(int64_t st, int64_t i) {
+    void *s = msr_sql_ready() ? msr_sql_get(st, true, NULL) : NULL;
+    if (!s) return MSR_LIT("", 0);
+    int n = 0;
+    const char *p = msr_sqlite_hook->column_bytes(s, (int)i, &n);
+    return msr_txt_from(p, n);
+}
+MSR_FN void msr_sqlite_finalize(int64_t st) {
+    if (!msr_sql_ready()) return;
+    void *s = msr_sql_get(st, true, NULL);
+    msr_native_failed = false;
+    if (!s) return;
+    MSR_SQL_LOCK();
+    msr_sql_tab[st].p = NULL;
+    MSR_SQL_UNLOCK();
+    msr_sqlite_hook->finalize(s);
+}
+MSR_FN int64_t msr_sqlite_last_id(int64_t h) {
+    void *db = msr_sql_ready() ? msr_sql_get(h, false, NULL) : NULL;
+    return db ? msr_sqlite_hook->last_id(db) : 0;
+}
+MSR_FN int64_t msr_sqlite_changes(int64_t h) {
+    void *db = msr_sql_ready() ? msr_sql_get(h, false, NULL) : NULL;
+    return db ? msr_sqlite_hook->changes(db) : 0;
+}
+#endif
 
 /* messer test: main runs the test function named by argv[1] */
 static __attribute__((unused)) bool msr_test_is(const char *name) { return msr_argc > 1 && !strcmp(msr_argv[1], name); }

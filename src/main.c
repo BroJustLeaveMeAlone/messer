@@ -366,6 +366,22 @@ static bool add_tls_libs(const char **argv, int *n) {
     return true;
 }
 
+/* A program that uses sqlite links SQLite (build/sqlite3.o) and its glue
+   (runtime/messer_sqlite.c). */
+static bool add_sqlite_libs(const char **argv, int *n) {
+    static char glue[4200], lib[4200];
+    if (!runtime_file("messer_sqlite.o", glue, sizeof glue) || !runtime_file("sqlite3.o", lib, sizeof lib)) {
+        fprintf(stderr, "messer: the SQLite library '%s' is missing (run make)\n", glue);
+        return false;
+    }
+    argv[(*n)++] = glue;
+    argv[(*n)++] = lib;
+#if !defined(_WIN32) && !defined(__APPLE__)
+    argv[(*n)++] = "-pthread";
+#endif
+    return true;
+}
+
 /* The C wrappers in an assembly file (NATIVE_C_SHIM lines, Linux / macOS)
    -> an object file next to it; NULL when there are none (or on failure,
    with *ok false). */
@@ -436,6 +452,7 @@ static bool assemble(const char *asm_path, const char *exe_path, bool release, c
         char *text = read_file(asm_path, &asz);
         bool threads = text && strstr(text, "; messer: threads") != NULL; /* the program spawns: the threaded runtime */
         bool net = text && (strstr(text, "msrn_lib_net_") != NULL || strstr(text, "msrn_lib_crypto_") != NULL);
+        bool sql = text && strstr(text, "msrn_lib_sqlite_") != NULL;
         shim = compile_shim(text, release, log_path, &ok);
         free(text);
         const char *rt_name =
@@ -459,7 +476,7 @@ static bool assemble(const char *asm_path, const char *exe_path, bool release, c
             ok = false;
         } else {
             fclose(f);
-            const char *largv[24];
+            const char *largv[32];
             int ln = 0;
             largv[ln++] = c_compiler();
             largv[ln++] = "-o";
@@ -467,7 +484,7 @@ static bool assemble(const char *asm_path, const char *exe_path, bool release, c
             largv[ln++] = obj;
             largv[ln++] = rt;
             if (shim) largv[ln++] = shim;
-            if (net && !add_tls_libs(largv, &ln)) {
+            if ((net && !add_tls_libs(largv, &ln)) || (sql && !add_sqlite_libs(largv, &ln))) {
                 remove(obj);
                 free(obj);
                 if (shim) {
@@ -522,8 +539,10 @@ static bool compile_c(const char *c_path, const char *exe_path, bool release, co
     size_t csz;
     char *ctext = read_file(c_path, &csz);
     bool net = ctext && (strstr(ctext, "\n#define MSR_NET 1\n") != NULL || strstr(ctext, "\n#define MSR_CRYPTO 1\n") != NULL);
+    bool sql = ctext && strstr(ctext, "\n#define MSR_SQLITE 1\n") != NULL;
     free(ctext);
     if (net && !add_tls_libs(argv, &n)) return false;
+    if (sql && !add_sqlite_libs(argv, &n)) return false;
     argv[n++] = "-lm";
     argv[n++] = stack;
     for (int i = 0; harden_link[i]; i++) argv[n++] = harden_link[i];
