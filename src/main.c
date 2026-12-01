@@ -32,7 +32,7 @@
 #include "pkg.h"
 #include "fmt.h"
 
-#define MESSER_VERSION "0.1.1"
+#define MESSER_VERSION "0.2.0"
 
 /* --native writes x86-64 code for the system the compiler runs on */
 #if defined(_WIN32)
@@ -1189,7 +1189,8 @@ static bool has_test_fns(const char *path) {
     size_t n;
     char *text = read_file(path, &n);
     if (!text) return false;
-    bool yes = !strncmp(text, "fn test_", 8) || strstr(text, "\nfn test_");
+    const char *start = n >= 3 && !memcmp(text, "\xEF\xBB\xBF", 3) ? text + 3 : text; /* a byte order mark (Notepad, PowerShell) */
+    bool yes = !strncmp(start, "fn test_", 8) || strstr(start, "\nfn test_");
     free(text);
     return yes;
 }

@@ -5,6 +5,9 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 6 (in progress)
 
+- Release 0.2.0: everything below down to (and including) the stack traces:
+  projects and packages, `messer test` and `messer fmt`, and eleven new
+  libraries.
 - New libraries:
   - `hash`: SHA-2 (224 to 512), SHA-3, HMAC, MD5 and SHA-1 (for checksums),
     CRC-32, hex.

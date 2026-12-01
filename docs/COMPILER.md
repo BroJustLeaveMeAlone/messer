@@ -1866,6 +1866,16 @@ symbol entry:
   fail sets `msr_native_failed`; the Messer wrapper in `lib/` checks
   `msr_native_ok()` and raises `msr_native_error()`.
 
+- Parts compiled only into programs that use them, decided by the names of
+  the program's `extern` functions: `MSR_NET` (`msr_net_*`: sockets),
+  `MSR_CRYPTO` (`msr_crypto_*`: hash and crypto through mbedTLS),
+  `MSR_SQLITE` (`msr_sqlite_*`), `MSR_ZIP` (`msr_z_*`: DEFLATE). The first
+  three link libraries built with the compiler (`build/messer_tls.o` and
+  `libmesser_mbedtls.a`; `build/messer_sqlite.o` and `sqlite3.o`), which fill
+  in hook tables (`msr_tls_hook`, `msr_crypto_hook`, `msr_sqlite_hook`) as
+  they load, so the runtime never names a vendored library. The native
+  runtime has all of them, with an `msrn_lib_` wrapper per function.
+
 ## 8b. `extern fn` and the standard library
 
 `extern fn name(...) -> T` (or `extern "c_name" fn ...`) declares a function with
