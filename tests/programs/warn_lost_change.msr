@@ -7,6 +7,13 @@ struct Node:
     seen: bool = false
     tags: list[txt] = []
 
+fn tag(var n: Node):
+    n.tags.append("y")
+
+fn count_tags(var n: Node) -> int:
+    n.seen = true
+    return len(n.tags)
+
 struct Tree:
     nodes: list[Node]
     by_name: dict[txt, list[int]] = {}
@@ -30,6 +37,10 @@ fn main():
     third.name = "c"
     print(third.name)             # used: fine
 
+    var fourth = t.nodes[1]
+    tag(fourth)                   # changed through var...
+    print(count_tags(fourth))     # ...and read by the next call through var: fine
+
     for i in 0..2:
         var n = t.nodes[i]
         print(n.seen)             # read before the change, but the next round...
@@ -42,6 +53,7 @@ fn main():
 # expect-warning: this changes 'first', a copy of t.nodes[0], and nothing uses 'first' afterwards
 # expect-warning: write it back when done: t.nodes[0] = first
 # expect: c
+# expect: 1
 # expect: false
 # expect: true
 # expect: false true []

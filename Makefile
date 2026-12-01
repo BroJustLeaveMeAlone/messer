@@ -165,6 +165,8 @@ test-selfhost: $(MESSERC)
 	$(SHELL_MESSER) run tools/selfhost.msr -- lex $(MESSER) $(MESSERC) lib tests examples compiler tools
 	$(SHELL_MESSER) run tools/selfhost.msr -- parse $(MESSER) $(MESSERC) lib tests examples compiler tools
 	$(SHELL_MESSER) run tools/selfhost.msr -- "check --dump" $(MESSER) $(MESSERC) lib tests examples compiler tools
+	$(SHELL_MESSER) run tools/selfhost.msr -- emit-c $(MESSER) $(MESSERC) lib tests examples compiler tools
+	$(SHELL_MESSER) run tools/selfhost.msr -- "emit-c --release" $(MESSER) $(MESSERC) lib tests examples compiler tools
 
 # messer audit on a program with one of everything it reports (exit code 1 is expected).
 test-audit: $(MESSER)

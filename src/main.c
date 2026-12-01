@@ -1511,6 +1511,24 @@ int main(int argc, char **argv) {
         }
         return cmd_audit(argv[2], all, release);
     }
+    if (!strcmp(cmd, "emit-c")) { /* the generated C on stdout, no C compiler run (the compiler in Messer is compared with it) */
+        bool release = false; /* --release before or after the file */
+        const char *file = NULL;
+        for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--release")) release = true;
+            else if (!file) file = argv[i];
+        }
+        if (!file) {
+            fprintf(stderr, "usage: messer emit-c <file.msr> [--release]\n");
+            return 2;
+        }
+        CompileOpts co = {release, stderr, NULL, false, NULL, NULL};
+        char *c = compile_to_c(file, &co);
+        if (c) fputs(c, stdout);
+        int rc = c ? 0 : 1;
+        free(c);
+        return rc;
+    }
     if (!strcmp(cmd, "explain")) { /* the report alone: no C compiler needed */
         StrBuf report = {0};
         CompileOpts co = {argc > 3 && !strcmp(argv[3], "--release"), stderr, &report, false, NULL, NULL};

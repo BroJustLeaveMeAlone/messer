@@ -33,6 +33,18 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   backends and on Linux.
 - `messer check file.msr --dump` prints the checked tree: each expression
   with its type, each constant with its computed value.
+- Stage 4, the ownership pass and the C backend (`compiler/own.msr`,
+  `codegen.msr`): `messerc emit-c file.msr` writes the same C as
+  `messer emit-c`, byte for byte, with and without `--release` and with
+  either list layout forced (`MESSER_SOA_ALL`, `MESSER_NO_SOA`), on every
+  `.msr` file in the repository (the compiler's own 4.5 MB of C included)
+  and on 7,600 mutated programs; with both backends and on Linux. It reads
+  the runtime from `runtime/` (decision 196).
+- `messer emit-c file.msr [--release]` prints the generated C without
+  running a C compiler.
+- Fixed: passing a variable as a `var` argument counts as reading it, so
+  `var t = x.tree`, `check(t)`, `generate(t)` no longer warns that the
+  first call's change is lost.
 
 ## Phase 6 (in progress)
 

@@ -4,6 +4,7 @@
 #   messerc lex file.msr      the tokens, as `messer lex` shows them
 #   messerc parse file.msr    the syntax tree, as `messer parse` shows it
 #   messerc check file.msr    the errors, as `messer check` reports them (--dump: the checked tree)
+#   messerc emit-c file.msr   the generated C, as `messer emit-c` prints it (--release: without checks)
 
 import fs
 import os
@@ -14,6 +15,7 @@ import diag
 import ast
 import loader
 import check
+import codegen
 
 extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
 
@@ -152,8 +154,48 @@ fn cmd_check(path: txt, dump: bool) -> int:
     return 0 if ok else 1
 
 
+fn base_name(path: txt) -> txt:
+    n = diag.byte_len(path)
+    var b = 0
+    for i in 0..n:
+        c = bytes_of(path, i, i + 1)
+        if c == "/" or c == "\\":
+            b = i + 1
+    return bytes_of(path, b, n)
+
+
+fn runtime_text() -> txt:
+    """runtime/messer_rt.h, next to the standard library."""
+    lib = loader.find_lib_dir()
+    return fs.read(lib + "/../runtime/messer_rt.h") except: ""
+
+
+fn cmd_emit_c(path: txt, release: bool) -> int:
+    L, loaded = loader.load_program(path)
+    if len(L.tree.modules) == 0:
+        diag.eprint(cannot_read(path))
+        return 1
+    var tree = L.tree
+    var diags = L.diags
+    var ok = loaded
+    if loaded:
+        ok = check.check(tree, diags)
+    if not ok or diags.warnings > 0:
+        diag.eprint(diags.render())
+    if not ok:
+        return 1
+    var paths: list[txt] = []
+    for s in diags.sources:
+        paths.append(s.path)
+    c = codegen.codegen_c(tree, release, base_name(path), paths, runtime_text())
+    n = diag.byte_len(c)
+    if n > 0:
+        print(bytes_of(c, 0, n - 1))  # it ends with a newline, which print adds back
+    return 0
+
+
 fn usage() -> int:
-    diag.eprint("usage: messerc lex|parse|check <file.msr>\n")
+    diag.eprint("usage: messerc lex|parse|check|emit-c <file.msr>\n")
     return 2
 
 
@@ -169,4 +211,8 @@ fn main() -> int:
         if args[1] == "--dump" and len(args) > 2:
             return cmd_check(args[2], true)
         return cmd_check(args[1], len(args) > 2 and args[2] == "--dump")
+    if args[0] == "emit-c":  # --release before or after the file
+        if args[1] == "--release" and len(args) > 2:
+            return cmd_emit_c(args[2], true)
+        return cmd_emit_c(args[1], len(args) > 2 and args[2] == "--release")
     return usage()

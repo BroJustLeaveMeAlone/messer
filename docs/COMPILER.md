@@ -1948,14 +1948,16 @@ repository (decision 194, DESIGN.md §9.8).
 | `types.msr` | `check.c` (types) | the type table (`Tree.tys`, the built-in types at fixed places, each made type made once), the type predicates, the built-in names, format specs |
 | `check.msr` | `check.c` | `check`: the six passes, every error message, every rewrite; the checker's annotations live in the same node lists (`Expr.type`, `Expr.ref`, `Stmt.local`...) and locals in `Tree.locals` |
 | `consteval.msr` | `consteval.c` | runs constants at compile time (128-bit arithmetic for the overflow checks, as C's `__int128`), keeps the value in `ConstDecl.folded` |
-| `messerc.msr` | `main.c` | the driver: `messerc lex`, `parse` and `check [--dump]` print like `messer lex`, `parse` and `check [--dump]` |
+| `own.msr` | `own.c` | the ownership pass: last uses (moves), borrowed parameters and loop variables, kept parameters, `take`, in-place updates, text on the stack |
+| `codegen.msr` | `codegen.c` | `codegen_c`: the C program, the same text: names, temporaries, retain/release, struct-of-arrays, list/dict/box/interface helpers, `main` |
+| `messerc.msr` | `main.c` | the driver: `messerc lex`, `parse`, `check [--dump]` and `emit-c [--release]` print like the same `messer` commands |
 
 - The source is a `list[int]` of its bytes, read once; positions are byte
   offsets, so columns and token text match the C lexer on any UTF-8 input.
   Token text is cut out with `msr_txt_bytes` (a view, no copy).
 - `tools/selfhost.msr <cmd> <old> <new> <folders...>` runs both compilers on
   every `.msr` file and compares stdout, stderr and the exit code.
-  `make test-selfhost` runs it for `lex`; `tests/selfhost/lex_*.msr` are
+  `make test-selfhost` runs it for each stage; `tests/selfhost/lex_*.msr` are
   broken inputs that go through every lexer error.
 - A node's fields depend on its kind (`Expr.a`, `b`, `c`, `items`...); the
   comment on each struct in `ast.msr` says which is which.
@@ -1966,8 +1968,13 @@ repository (decision 194, DESIGN.md §9.8).
   expression followed by `:its type` and each constant by `= its value`: the
   checker stage is compared with it, so a rewrite or an inferred type that
   differs shows up even when both compilers find no errors.
-- Each new stage adds its command to `messerc` (next: the ownership pass and
-  the C backend, compared by the C they generate) and to `test-selfhost`;
+- `messer emit-c file.msr [--release]` prints the generated C (the runtime
+  included) without running a C compiler; the C backend stage is compared
+  with it. `messerc emit-c` reads the runtime from `runtime/messer_rt.h`
+  next to `lib/` (decision 196). `MESSER_NO_SOA` and `MESSER_SOA_ALL`
+  change the list layout in both, and are compared too.
+- Each new stage adds its command to `messerc` (next: the driver, which
+  runs the C compiler) and to `test-selfhost`;
   `tests/selfhost/parse_*.msr` go through the parser's error paths.
 
 ## 9. Tests

@@ -5642,6 +5642,7 @@ struct Checker:
                 v = lost_var(x, a) if var_arg else -1
                 if v >= 0:
                     lost_place_parts(x, a)
+                    x.vars[v].last_read = x.seq  # the function sees what it had: a read too
                     lost_changed(x, v, a)
                 else:
                     lost_expr(x, a)

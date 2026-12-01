@@ -1,0 +1,1764 @@
+# The ownership pass (port of src/own.c): which values can be read in place
+# instead of being shared with a reference count of their own, which
+# variable uses can move their value, which text and lists can live on the
+# stack. It only sets flags in the tree; both backends read them.
+#
+# Messer has no references: a variable's value can only change through a
+# statement that names the variable. So "nothing writes y here" is a
+# question about the text of the function, which this pass answers by
+# walking it.
+
+import token
+import ast
+import types
+
+const LV_CLEAN = 0
+const LV_DIRTY = 1
+const LV_GONE = 2
+
+const STACK_TXT = 120       # bytes of a stack text area: longer text goes to the heap
+const STATIC_RC = "4611686018427387904"   # the count a static list starts with: it never comes down to 1
+
+
+struct Writes:
+    root: int = -1
+    self_: bool = false
+    found: bool = false
+    place: int = -1         # only writes that may reach this part of root count
+
+
+struct Uses:
+    l: int
+    count: int = 0
+    in_defer: int = 0
+    bad: bool = false
+    moves: bool = false     # a use that may move l
+
+
+struct UseRec:
+    l: int
+    e: int
+    stmt: int
+    loops: int
+    path: list[(int, int)]
+
+
+struct Scan:
+    loops: int = 0
+    in_defer: int = 0
+    stmt: int = -1
+    counting: int = -1      # counting mode: only count the uses of this variable
+    count: int = 0
+    found: int = -1
+    arms: list[(int, int)] = []
+    uses: list[UseRec] = []
+
+
+struct Leave:
+    w: Writes
+    inner: list[int] = []
+    fail: bool = false
+
+
+struct Walk:
+    """Every expression and statement each_block reaches, in its order."""
+    exprs: list[int] = []
+    stmts: list[int] = []
+
+
+struct Stk:
+    l: int = -1
+    uses: int = 0
+    reads: int = 0
+    targets: list[int] = []
+    lets: list[int] = []
+    defers: list[int] = []
+    fors: list[int] = []
+    captured: bool = false
+    read: list[int] = []
+    keeps: int = -1
+
+
+struct Own:
+    tree: ast.Tree
+    fn_: int = -1
+    bad_roots: list[int] = []
+
+    # ---- small helpers ----
+
+    fn tk(t: int) -> int:
+        return tree.tys[t].kind
+
+    fn managed(t: int) -> bool:
+        return types.is_managed(tree, t)
+
+    fn base(l0: int) -> int:
+        """A narrowed optional (inside `if p:`) stands for the variable it unwraps."""
+        var l = l0
+        while l >= 0 and tree.locals[l].narrowed_from >= 0:
+            l = tree.locals[l].narrowed_from
+        return l
+
+    fn field_boxed(e: int) -> bool:
+        x = tree.exprs[e]
+        if x.kind == ast.EX_FIELD:
+            ot = tree.exprs[x.a].type
+            if ot >= 0 and tk(ot) == ast.TY_STRUCT and tree.tys[ot].decl >= 0:
+                fs = tree.structs[tree.tys[ot].decl].fields
+                return x.field >= 0 and x.field < len(fs) and fs[x.field].boxed
+            return false
+        if x.kind == ast.EX_NAME and x.ref == ast.REF_FIELD and x.strukt >= 0:
+            return tree.structs[x.strukt].fields[x.field].boxed
+        return false
+
+    fn place_root(first: int) -> (int, bool):
+        """The variable a place belongs to: y for y, y.f, y[i]; self is true for
+        self and its fields. -1 when e isn't a place."""
+        var e = first
+        while true:
+            x = tree.exprs[e]
+            if x.kind == ast.EX_NAME:
+                if x.ref == ast.REF_LOCAL:
+                    return (base(x.local), false)
+                return (-1, x.ref == ast.REF_SELF or x.ref == ast.REF_FIELD)
+            if x.kind == ast.EX_FIELD or x.kind == ast.EX_INDEX:
+                e = x.a
+            else:
+                return (-1, false)
+
+    fn is_place(e: int) -> bool:
+        """A place whose value can be read in place."""
+        x = tree.exprs[e]
+        if x.kind == ast.EX_NAME:
+            return x.ref == ast.REF_LOCAL or x.ref == ast.REF_SELF or (x.ref == ast.REF_FIELD and not field_boxed(e))
+        if x.kind == ast.EX_FIELD:
+            t = tree.exprs[x.a].type
+            return t >= 0 and (tk(t) == ast.TY_STRUCT or tk(t) == ast.TY_TUPLE) and not field_boxed(e) and is_place(x.a)
+        if x.kind == ast.EX_INDEX:
+            t = tree.exprs[x.a].type
+            return t >= 0 and (tk(t) == ast.TY_LIST or tk(t) == ast.TY_DICT or tk(t) == ast.TY_TUPLE) and is_place(x.a)
+        return false
+
+    # ---- does this code write the variable root (or self)? ----
+
+    fn place_steps(e: int, var st: list[txt], max: int) -> int:
+        """The fields and indexes from a place's variable outward ("[]": an index); -1 when too many."""
+        x = tree.exprs[e]
+        if x.kind == ast.EX_NAME:
+            if x.ref != ast.REF_FIELD:
+                return 0
+            st.append(x.s)
+            return 1
+        if x.kind == ast.EX_FIELD or x.kind == ast.EX_INDEX:
+            n = place_steps(x.a, st, max)
+            if n < 0 or n == max:
+                return -1
+            st.append(x.s if x.kind == ast.EX_FIELD else "[]")
+            return n + 1
+        return 0
+
+    fn disjoint(a: int, b: int) -> bool:
+        """self.evicted and self.data are different values: a write to one never touches the other."""
+        var x: list[txt] = []
+        var y: list[txt] = []
+        n = place_steps(a, x, 16)
+        m = place_steps(b, y, 16)
+        if n < 0 or m < 0:
+            return false
+        for i in 0..min(n, m):
+            if x[i] == "[]" or y[i] == "[]":
+                return false
+            if x[i] != y[i]:
+                return true
+        return false
+
+    fn hits(w: Writes, target: int) -> bool:
+        r, self_ = place_root(target)
+        same = w.self_ if self_ else (r >= 0 and w.root >= 0 and r == w.root)
+        return same and not (w.place >= 0 and disjoint(target, w.place))
+
+    fn w_expr(var w: Writes, e: int):
+        if e < 0 or w.found:
+            return
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_INTERP:
+            for pi in x.items:
+                w_expr(w, tree.parts[pi].expr)
+        elif k == ast.EX_UNARY or k == ast.EX_FIELD or k == ast.EX_SAFE_FIELD or k == ast.EX_TRY or k == ast.EX_BOX:
+            w_expr(w, x.a)
+        elif k == ast.EX_BINARY or k == ast.EX_INDEX or k == ast.EX_RANGE:
+            w_expr(w, x.a)
+            w_expr(w, x.b)
+        elif k == ast.EX_COND:
+            w_expr(w, x.a)
+            w_expr(w, x.b)
+            w_expr(w, x.c)
+        elif k == ast.EX_CALL:
+            callee = x.a
+            recv = x.receiver
+            if x.has_var_arg:  # changes its receiver or a var argument
+                if recv >= 0 and hits(w, recv):
+                    w.found = true
+                if recv < 0 and callee >= 0 and tree.exprs[callee].kind == ast.EX_NAME and tree.exprs[callee].ref == ast.REF_METHOD and w.self_:
+                    w.found = true
+                if callee >= 0 and tree.exprs[callee].kind == ast.EX_FIELD and hits(w, tree.exprs[callee].a):
+                    w.found = true
+                for ai in x.items:
+                    if hits(w, tree.args[ai].value):
+                        w.found = true
+            w_expr(w, callee)
+            if recv >= 0:
+                w_expr(w, recv)
+            for ai in x.items:
+                w_expr(w, tree.args[ai].value)
+        elif k == ast.EX_LIST or k == ast.EX_TUPLE:
+            for it in x.items:
+                w_expr(w, it)
+        elif k == ast.EX_DICT:
+            for i in 0..len(x.items):
+                w_expr(w, x.items[i])
+                w_expr(w, x.items2[i])
+        elif k == ast.EX_COMP:
+            if x.loop >= 0:
+                w_block(w, x.loop)
+
+    fn w_stmt(var w: Writes, si: int):
+        if w.found:
+            return
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_EXPR or k == ast.ST_LET or k == ast.ST_RETURN or k == ast.ST_RAISE:
+            w_expr(w, s.a)
+        elif k == ast.ST_ASSIGN:
+            if s.declares < 0 and hits(w, s.a):
+                w.found = true
+            w_expr(w, s.a)
+            w_expr(w, s.b)
+        elif k == ast.ST_IF:
+            for i in 0..len(s.items):
+                w_expr(w, s.items[i])
+                w_block(w, s.blocks[i])
+            if s.flag:
+                w_block(w, s.body)
+        elif k == ast.ST_WHILE:
+            w_expr(w, s.a)
+            w_block(w, s.body)
+        elif k == ast.ST_FOR:
+            w_expr(w, s.a)
+            w_expr(w, s.lo)
+            w_expr(w, s.hi)
+            w_expr(w, s.step)
+            w_block(w, s.body)
+        elif k == ast.ST_MATCH:
+            if s.by_ref and hits(w, s.a):
+                w.found = true  # var names change it in place
+            w_expr(w, s.a)
+            for ai in s.items:
+                w_block(w, tree.arms[ai].body)
+        elif k == ast.ST_COMP_PUSH:
+            if w.root >= 0 and base(s.local) == w.root:
+                w.found = true
+            w_expr(w, s.a)
+            w_expr(w, s.b)
+        elif k == ast.ST_UNPACK:
+            for i in 0..len(s.locals):
+                if i < len(s.names) and s.locals[i] >= 0 and not s.declares_each[i] and w.root >= 0 and base(s.locals[i]) == w.root:
+                    w.found = true
+            w_expr(w, s.a)
+        elif k == ast.ST_DEFER or k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+            w_block(w, s.body)
+        if s.exc >= 0:
+            w_block(w, tree.excepts[s.exc].body)
+
+    fn w_block(var w: Writes, b: int):
+        if b < 0:
+            return
+        for si in tree.blocks[b]:
+            if w.found:
+                return
+            w_stmt(w, si)
+
+    # ---- uses of a variable: how many, and whether a defer or lambda sees it ----
+
+    fn u_expr(var u: Uses, e: int):
+        if e < 0:
+            return
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_NAME:
+            if x.ref == ast.REF_LOCAL and base(x.local) == u.l:
+                u.count += 1
+                if u.in_defer > 0:
+                    u.bad = true
+                if x.local == u.l and no_move(u.l, e) == "":
+                    u.moves = true
+        elif k == ast.EX_INTERP:
+            for pi in x.items:
+                u_expr(u, tree.parts[pi].expr)
+        elif k == ast.EX_UNARY or k == ast.EX_FIELD or k == ast.EX_SAFE_FIELD or k == ast.EX_TRY or k == ast.EX_BOX:
+            u_expr(u, x.a)
+        elif k == ast.EX_BINARY or k == ast.EX_INDEX or k == ast.EX_RANGE:
+            u_expr(u, x.a)
+            u_expr(u, x.b)
+        elif k == ast.EX_COND:
+            u_expr(u, x.a)
+            u_expr(u, x.b)
+            u_expr(u, x.c)
+        elif k == ast.EX_CALL:
+            u_expr(u, x.a)
+            if x.receiver >= 0:
+                u_expr(u, x.receiver)
+            for ai in x.items:
+                u_expr(u, tree.args[ai].value)
+        elif k == ast.EX_LIST or k == ast.EX_TUPLE:
+            for it in x.items:
+                u_expr(u, it)
+        elif k == ast.EX_DICT:
+            for i in 0..len(x.items):
+                u_expr(u, x.items[i])
+                u_expr(u, x.items2[i])
+        elif k == ast.EX_COMP:
+            if x.loop >= 0:
+                u_block(u, x.loop)
+        elif k == ast.EX_LAMBDA:
+            for c in x.captures:
+                if base(c) == u.l:
+                    u.count += 1
+                    u.bad = true
+
+    fn u_stmt(var u: Uses, si: int):
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_EXPR or k == ast.ST_LET or k == ast.ST_RETURN or k == ast.ST_RAISE or k == ast.ST_UNPACK:
+            u_expr(u, s.a)
+        elif k == ast.ST_ASSIGN or k == ast.ST_COMP_PUSH:
+            u_expr(u, s.a)
+            u_expr(u, s.b)
+        elif k == ast.ST_IF:
+            for i in 0..len(s.items):
+                u_expr(u, s.items[i])
+                u_block(u, s.blocks[i])
+            if s.flag:
+                u_block(u, s.body)
+        elif k == ast.ST_WHILE:
+            u_expr(u, s.a)
+            u_block(u, s.body)
+        elif k == ast.ST_FOR:
+            u_expr(u, s.a)
+            u_expr(u, s.lo)
+            u_expr(u, s.hi)
+            u_expr(u, s.step)
+            u_block(u, s.body)
+        elif k == ast.ST_MATCH:
+            u_expr(u, s.a)
+            for ai in s.items:
+                u_block(u, tree.arms[ai].body)
+        elif k == ast.ST_DEFER:
+            u.in_defer += 1
+            u_block(u, s.body)
+            u.in_defer -= 1
+        elif k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+            u_block(u, s.body)
+        if s.exc >= 0:
+            u_block(u, tree.excepts[s.exc].body)
+
+    fn u_block(var u: Uses, b: int):
+        if b < 0:
+            return
+        for si in tree.blocks[b]:
+            u_stmt(u, si)
+
+    # ---- the decisions ----
+
+    fn root_ok(r: int, self_: bool) -> bool:
+        if self_:
+            return not tree.fn_decls[fn_].is_mutating
+        if r < 0:
+            return false
+        return not (r in bad_roots)
+
+    fn try_borrow(b: int, i: int, l: int, init: int):
+        """x = place at b[i]: borrowed if nothing from here to x's last use in
+        this block writes the place's variable."""
+        if l < 0:
+            return
+        tree.locals[l].borrowed = false
+        lo = tree.locals[l]
+        ix = tree.exprs[init]
+        # d.get(k) reads a value of d's in place too (an optional around it)
+        get = ix.kind == ast.EX_CALL and ix.call_kind == ast.CALL_BUILTIN and ix.builtin == ast.BI_GET and ix.receiver >= 0 and tree.exprs[ix.receiver].type >= 0 and tk(tree.exprs[ix.receiver].type) == ast.TY_DICT and is_place(ix.receiver)
+        if lo.is_var or not managed(lo.type) or ix.type != lo.type or not (is_place(init) or get):
+            return
+        r, self_ = place_root(ix.receiver if get else init)
+        if not root_ok(r, self_) or r == l:
+            return
+        bl = tree.blocks[b]
+        var last = i
+        for k in i + 1..len(bl):
+            var u = Uses(l)
+            u_stmt(u, bl[k])
+            if u.bad:
+                tree.locals[l].why = ast.WHY_LAMBDA_DEFER
+                return
+            if u.count > 0:
+                last = k
+        var w = Writes(-1 if self_ else r, self_)
+        w_expr(w, init)
+        var k = i + 1
+        while k <= last and not w.found:
+            w_stmt(w, bl[k])
+            k += 1
+        if w.found:
+            tree.locals[l].why = ast.WHY_SOURCE_WRITTEN
+            tree.locals[l].why_name = "self" if self_ else tree.locals[r].name
+            tree.locals[l].why_line = tree.stmts[bl[k - 1]].line if k - 1 > i else ix.line
+            return
+        # r may not be moved while l is in use
+        if r >= 0:
+            var ru = Uses(r)
+            u_expr(ru, init)
+            var m = i + 1
+            while m <= last and not ru.moves:
+                u_stmt(ru, bl[m])
+                m += 1
+            if ru.moves:
+                tree.locals[l].why = ast.WHY_SOURCE_MOVED
+                tree.locals[l].why_name = tree.locals[r].name
+                tree.locals[l].why_line = tree.stmts[bl[m - 1]].line if m - 1 > i else ix.line
+                return
+        tree.locals[l].borrowed = true
+        tree.locals[l].why = ast.WHY_NONE
+
+    # ---- a loop body that leaves right after changing what it loops over ----
+
+    fn inner_stmt(var v: list[int], si: int):
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_LET:
+            if s.local >= 0:
+                v.append(s.local)
+        elif k == ast.ST_ASSIGN:
+            if s.declares >= 0:
+                v.append(s.declares)
+        elif k == ast.ST_UNPACK:
+            for i in 0..len(s.locals):
+                if i < len(s.names) and s.locals[i] >= 0:
+                    v.append(s.locals[i])
+        elif k == ast.ST_IF:
+            for bb in s.blocks:
+                inner_locals(v, bb)
+            for nl in s.narrowed:
+                if nl >= 0:
+                    v.append(nl)
+            if s.flag:
+                inner_locals(v, s.body)
+        elif k == ast.ST_WHILE:
+            inner_locals(v, s.body)
+        elif k == ast.ST_FOR:
+            if s.local >= 0:
+                v.append(s.local)
+            inner_locals(v, s.body)
+        elif k == ast.ST_MATCH:
+            for ai in s.items:
+                a = tree.arms[ai]
+                for pi in a.patterns:
+                    for bl in tree.patterns[pi].bind_locals:
+                        if bl >= 0:
+                            v.append(bl)
+                inner_locals(v, a.body)
+        elif k == ast.ST_DEFER or k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+            inner_locals(v, s.body)
+        if s.exc >= 0:
+            if tree.excepts[s.exc].local >= 0:
+                v.append(tree.excepts[s.exc].local)
+            inner_locals(v, tree.excepts[s.exc].body)
+
+    fn inner_locals(var v: list[int], b: int):
+        if b < 0:
+            return
+        for si in tree.blocks[b]:
+            inner_stmt(v, si)
+
+    fn lv_writes_expr(x: Leave, e: int) -> bool:
+        var w = x.w
+        w.found = false
+        w_expr(w, e)
+        return w.found
+
+    fn lv_writes(x: Leave, si: int) -> bool:
+        var w = x.w
+        w.found = false
+        w_stmt(w, si)
+        return w.found
+
+    fn lv_stmt(var x: Leave, si: int, st: int) -> int:
+        if x.fail or st == LV_GONE:
+            return st
+        if st == LV_DIRTY:  # after the change: nothing that may point into it
+            for l in x.inner:
+                if not managed(tree.locals[l].type):
+                    continue
+                var u = Uses(l)
+                u_stmt(u, si)
+                if u.count > 0:
+                    x.fail = true
+                    return st
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_BREAK or k == ast.ST_RETURN or k == ast.ST_RAISE:
+            return LV_GONE
+        if k == ast.ST_CONTINUE:
+            if st == LV_DIRTY:
+                x.fail = true
+            return LV_GONE
+        if k == ast.ST_IF:
+            var out = LV_GONE
+            for i in 0..len(s.items):
+                if lv_writes_expr(x, s.items[i]):
+                    x.fail = true
+                out = lv_join(out, lv_block(x, s.blocks[i], st))
+            out = lv_join(out, lv_block(x, s.body, st) if s.flag else st)
+            return out
+        if k == ast.ST_MATCH:
+            if lv_writes_expr(x, s.a) or (s.by_ref and lv_writes(x, si)):
+                x.fail = true
+                return st
+            var out = st
+            for ai in s.items:
+                out = lv_join(out, lv_block(x, tree.arms[ai].body, st))
+            return out
+        if k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+            return lv_block(x, s.body, st)
+        if k == ast.ST_WHILE or k == ast.ST_FOR or k == ast.ST_DEFER:
+            if lv_writes(x, si):
+                x.fail = true  # a change inside an inner loop or a defer: not followed
+            return st
+        if s.exc >= 0:
+            if lv_writes(x, si):
+                x.fail = true
+                return st
+            return lv_join(st, lv_block(x, tree.excepts[s.exc].body, st))
+        return LV_DIRTY if lv_writes(x, si) else st
+
+    fn lv_block(var x: Leave, b: int, st0: int) -> int:
+        var st = st0
+        if b < 0:
+            return st
+        for si in tree.blocks[b]:
+            if x.fail:
+                break
+            st = lv_stmt(x, si, st)
+        return st
+
+    fn leaves_after_change(w: Writes, el: int, body: int) -> bool:
+        """Does every change of the loop's variable in body leave the loop at once?"""
+        var x = Leave(w)
+        if el >= 0:
+            x.inner.append(el)
+        inner_locals(x.inner, body)
+        st = lv_block(x, body, LV_CLEAN)
+        return not x.fail and st != LV_DIRTY
+
+    fn own_stmt(si: int):
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_IF:
+            for bb in s.blocks:
+                own_block(bb)
+            if s.flag:
+                own_block(s.body)
+        elif k == ast.ST_WHILE or k == ast.ST_DEFER or k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+            own_block(s.body)
+        elif k == ast.ST_FOR:
+            own_block(s.body)
+            tree.stmts[si].borrow_iter = false
+            it = s.a
+            if s.iter_kind == ast.FOR_RANGE or it < 0 or not is_place(it):
+                pass
+            else:
+                r, self_ = place_root(it)
+                # (self in a changing method too: every write to it is in the text)
+                if self_ or root_ok(r, self_):
+                    var w = Writes(-1 if self_ else r, self_, place=it)
+                    w_expr(w, it)
+                    if not w.found:
+                        w_block(w, s.body)
+                        changed = w.found
+                        w.found = false
+                        tree.stmts[si].borrow_iter = not changed or leaves_after_change(w, s.local, s.body)
+        elif k == ast.ST_MATCH:
+            for ai in s.items:
+                own_block(tree.arms[ai].body)
+            # match on a place nothing in the cases writes or moves: read where it is
+            tree.stmts[si].in_place = false
+            subj = s.a
+            st = tree.exprs[subj].type
+            if not (s.by_ref or st < 0 or not managed(st) or not is_place(subj)):
+                r, self_ = place_root(subj)
+                if root_ok(r, self_):
+                    var w = Writes(-1 if self_ else r, self_)
+                    w_expr(w, subj)
+                    for ai in s.items:
+                        if not w.found:
+                            w_block(w, tree.arms[ai].body)
+                    if not w.found:
+                        var moved = false
+                        if r >= 0:
+                            var ru = Uses(r)
+                            for ai in s.items:
+                                for bs in tree.blocks[tree.arms[ai].body]:
+                                    if not ru.moves:
+                                        u_stmt(ru, bs)
+                            moved = ru.moves
+                        if not moved:
+                            tree.stmts[si].in_place = true
+        if s.exc >= 0:
+            own_block(tree.excepts[s.exc].body)
+
+    fn own_block(b: int):
+        if b < 0:
+            return
+        for i in 0..len(tree.blocks[b]):
+            si = tree.blocks[b][i]
+            own_stmt(si)
+            s = tree.stmts[si]
+            if s.exc >= 0:
+                continue
+            if s.kind == ast.ST_LET and not s.is_var and s.local >= 0:
+                try_borrow(b, i, s.local, s.a)
+            elif s.kind == ast.ST_ASSIGN and s.declares >= 0 and s.op == token.EQ:
+                try_borrow(b, i, s.declares, s.b)
+
+    fn collect_bad(b: int):
+        """Variables bound by match patterns and except clauses: never borrowed from."""
+        if b < 0:
+            return
+        for si in tree.blocks[b]:
+            s = tree.stmts[si]
+            if s.exc >= 0:
+                if tree.excepts[s.exc].local >= 0:
+                    bad_roots.append(tree.excepts[s.exc].local)
+                collect_bad(tree.excepts[s.exc].body)
+            k = s.kind
+            if k == ast.ST_IF:
+                for bb in s.blocks:
+                    collect_bad(bb)
+                if s.flag:
+                    collect_bad(s.body)
+            elif k == ast.ST_WHILE or k == ast.ST_FOR or k == ast.ST_DEFER or k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+                collect_bad(s.body)
+            elif k == ast.ST_MATCH:
+                for ai in s.items:
+                    a = tree.arms[ai]
+                    for pi in a.patterns:
+                        for bl in tree.patterns[pi].bind_locals:
+                            if bl >= 0:
+                                bad_roots.append(bl)
+                    collect_bad(a.body)
+
+    fn run_fn(f: int):
+        if f < 0 or tree.fn_decls[f].is_extern:
+            return
+        fn_ = f
+        bad_roots = []
+        scan_fn(f)  # last uses first: a borrow must not stop a move
+        collect_bad(tree.fn_decls[f].body)
+        own_block(tree.fn_decls[f].body)
+        take_block(tree.fn_decls[f].body)
+        stack_text(f)
+
+    # ---- last-use scan: storing a variable's value at its last use moves it ----
+
+    fn scan_arm(var s: Scan, st: int, arm: int, b: int):
+        """One arm of an if or match: uses in different arms never both run."""
+        if s.counting >= 0:
+            scan_block(s, b)
+            return
+        s.arms.append((st, arm))
+        scan_block(s, b)
+        s.arms.pop()
+
+    fn scan_decl(s: Scan, l: int):
+        if l < 0 or s.counting >= 0:
+            return
+        tree.locals[l].movable = true
+        tree.locals[l].decl_loops = s.loops
+        tree.locals[l].last_use = -1
+        tree.locals[l].last_stmt = -1
+
+    fn scan_use(var s: Scan, e: int):
+        l = base(tree.exprs[e].local)  # inside if p: the unwrapped p is a use of p
+        if s.counting >= 0:
+            if l == s.counting:
+                s.count += 1
+                s.found = e
+            return
+        if l < 0 or tree.locals[l].last_use == e:
+            return  # the same expression reached twice
+        if s.in_defer > 0:
+            tree.locals[l].no_move = true
+        s.uses.append(UseRec(l, e, s.stmt, s.loops, s.arms))
+        if tree.locals[l].last_stmt == s.stmt:
+            tree.locals[l].last_stmt_uses += 1
+        else:
+            tree.locals[l].last_stmt = s.stmt
+            tree.locals[l].last_stmt_uses = 1
+        tree.locals[l].last_use = e
+        tree.locals[l].last_loops = s.loops
+
+    fn scan_expr(var s: Scan, e: int):
+        if e < 0:
+            return
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_NAME:
+            if x.ref == ast.REF_LOCAL:
+                scan_use(s, e)
+        elif k == ast.EX_INTERP:
+            for pi in x.items:
+                scan_expr(s, tree.parts[pi].expr)
+        elif k == ast.EX_UNARY or k == ast.EX_FIELD or k == ast.EX_SAFE_FIELD or k == ast.EX_TRY or k == ast.EX_BOX:
+            scan_expr(s, x.a)
+        elif k == ast.EX_BINARY or k == ast.EX_INDEX or k == ast.EX_RANGE:
+            scan_expr(s, x.a)
+            scan_expr(s, x.b)
+        elif k == ast.EX_COND:
+            scan_expr(s, x.a)
+            scan_expr(s, x.b)
+            scan_expr(s, x.c)
+        elif k == ast.EX_CALL:
+            callee = x.a
+            recv = x.receiver
+            scan_expr(s, callee)
+            if recv >= 0 and not (callee >= 0 and tree.exprs[callee].kind == ast.EX_FIELD and tree.exprs[callee].a == recv):
+                scan_expr(s, recv)
+            for ai in x.items:
+                scan_expr(s, tree.args[ai].value)
+        elif k == ast.EX_LIST or k == ast.EX_TUPLE:
+            for it in x.items:
+                scan_expr(s, it)
+        elif k == ast.EX_DICT:
+            for i in 0..len(x.items):
+                scan_expr(s, x.items[i])
+                scan_expr(s, x.items2[i])
+        elif k == ast.EX_COMP:
+            before = s.count
+            if x.loop >= 0:
+                scan_block(s, x.loop)
+            if s.counting >= 0 and s.count > before:
+                s.count += 2  # used in a loop: never a single use
+        elif k == ast.EX_LAMBDA:  # copies the captured variables when it's made
+            for l in x.captures:
+                if s.counting >= 0:
+                    if l == s.counting:
+                        s.count += 2
+                else:
+                    tree.locals[l].no_move = true
+
+    fn scan_stmt(var s: Scan, si: int):
+        outer = s.stmt
+        s.stmt = si
+        st = tree.stmts[si]
+        k = st.kind
+        if k == ast.ST_EXPR or k == ast.ST_LET or k == ast.ST_RETURN or k == ast.ST_RAISE or k == ast.ST_UNPACK:
+            scan_expr(s, st.a)
+        elif k == ast.ST_ASSIGN:
+            t = st.a
+            scan_expr(s, st.b)
+            if not (st.op == token.EQ and tree.exprs[t].kind == ast.EX_NAME):
+                scan_expr(s, t)  # x = ... only writes x
+        elif k == ast.ST_IF:
+            for i in 0..len(st.items):
+                scan_expr(s, st.items[i])
+                scan_arm(s, si, i, st.blocks[i])
+            if st.flag:
+                scan_arm(s, si, len(st.items), st.body)
+        elif k == ast.ST_WHILE:
+            s.loops += 1
+            scan_expr(s, st.a)
+            scan_block(s, st.body)
+            s.loops -= 1
+        elif k == ast.ST_FOR:
+            scan_expr(s, st.a)
+            s.loops += 1
+            scan_block(s, st.body)
+            s.loops -= 1
+        elif k == ast.ST_MATCH:
+            scan_expr(s, st.a)
+            for i in 0..len(st.items):
+                scan_arm(s, si, i, tree.arms[st.items[i]].body)
+        elif k == ast.ST_COMP_PUSH:
+            scan_expr(s, st.a)
+            scan_expr(s, st.b)
+        elif k == ast.ST_DEFER:
+            s.in_defer += 1
+            scan_block(s, st.body)
+            s.in_defer -= 1
+        elif k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+            scan_block(s, st.body)
+        if st.exc >= 0:
+            scan_block(s, tree.excepts[st.exc].body)
+        s.stmt = outer
+        # declarations take effect after their statement
+        st2 = tree.stmts[si]
+        if st2.kind == ast.ST_LET:
+            scan_decl(s, st2.local)
+        if st2.kind == ast.ST_ASSIGN:
+            scan_decl(s, st2.declares)
+        if st2.kind == ast.ST_UNPACK:
+            for i in 0..min(len(st2.locals), len(st2.names)):
+                if st2.declares_each[i]:
+                    scan_decl(s, st2.locals[i])
+
+    fn mark_overwrite(st: int, nx: int):
+        """use(x) followed by x = <something without x>: the one use of x in the
+        first statement may move it, even in a loop."""
+        n = tree.stmts[nx]
+        if n.kind != ast.ST_ASSIGN or n.op != token.EQ or n.declares >= 0 or n.exc >= 0:
+            return
+        t = tree.exprs[n.a]
+        if t.kind != ast.EX_NAME or t.ref != ast.REF_LOCAL or t.local < 0:
+            return
+        s = tree.stmts[st]
+        if s.exc >= 0 or not (s.kind == ast.ST_EXPR or s.kind == ast.ST_LET or s.kind == ast.ST_ASSIGN or s.kind == ast.ST_COMP_PUSH):
+            return
+        l = t.local
+        var c = Scan(counting=l)
+        scan_expr(c, n.b)
+        if c.count > 0:
+            return
+        scan_stmt(c, st)
+        if s.kind == ast.ST_ASSIGN and tree.exprs[s.a].kind == ast.EX_NAME and tree.exprs[s.a].local == l:
+            return
+        if c.count == 1:
+            tree.exprs[c.found].overwritten_next = true
+
+    fn scan_block(var s: Scan, b: int):
+        if b < 0:
+            return
+        n = len(tree.blocks[b])
+        for i in 0..n:
+            si = tree.blocks[b][i]
+            if s.counting < 0:
+                mark_self_replace(si)
+            scan_stmt(s, si)
+            if s.counting < 0 and i + 1 < n:
+                mark_overwrite(si, tree.blocks[b][i + 1])
+
+    fn exclusive(a: UseRec, b: UseRec) -> bool:
+        """Can use b run after use a? Not in different arms of the same if or match."""
+        for k in 0..min(len(a.path), len(b.path)):
+            sa, aa = a.path[k]
+            sb, ab = b.path[k]
+            if sa != sb:
+                return false
+            if aa != ab:
+                return true
+        return false
+
+    fn dict_key_target(st: int, e: int) -> bool:
+        if st < 0:
+            return false
+        s = tree.stmts[st]
+        if s.kind != ast.ST_ASSIGN or s.op != token.EQ or s.exc >= 0:
+            return false
+        t = tree.exprs[s.a]
+        if t.kind != ast.EX_INDEX or t.b != e:
+            return false
+        ot = tree.exprs[t.a].type
+        return ot >= 0 and tk(ot) == ast.TY_DICT
+
+    fn mark_path_last(s: Scan):
+        """A use that is the last one on every path through it may move the
+        variable like its last use."""
+        for i in 0..len(s.uses):
+            u = s.uses[i]
+            l = u.l
+            if u.loops != tree.locals[l].decl_loops or not tree.locals[l].movable:
+                continue
+            key = dict_key_target(u.stmt, u.e)  # d[k] = v: v is computed before k is stored
+            var ok = true
+            for j in 0..len(s.uses):
+                if not ok:
+                    break
+                v = s.uses[j]
+                if v.l != l or j == i:
+                    continue
+                if v.stmt == u.stmt:
+                    ok = key and j < i
+                elif j > i and not exclusive(u, v):
+                    ok = false
+            if ok:
+                tree.exprs[u.e].path_last = true
+
+    fn scan_fn(f: int):
+        var s = Scan()
+        for pi in tree.fn_decls[f].params:
+            l = tree.params[pi].local
+            if l >= 0 and tree.locals[l].sink:  # a kept parameter owns its value, like a variable
+                scan_decl(s, l)
+        scan_block(s, tree.fn_decls[f].body)
+        mark_path_last(s)
+
+    fn count_uses_of(l: int, e: int) -> int:
+        var c = Scan(counting=l)
+        scan_expr(c, e)
+        return c.count
+
+    fn no_move(l: int, e: int) -> txt:
+        """Why storing local l (read by e) can't be a move ("" if it can)."""
+        lo = tree.locals[l]
+        if (lo.is_param and not lo.sink) or lo.by_ref:
+            return "a parameter: borrowed from the caller"
+        if lo.borrowed:
+            return "it reads another variable in place"
+        if lo.narrowed_from >= 0 or not lo.movable:
+            return "it is part of another value (a list being looped over, a matched value or an unwrapped optional), which keeps it too"
+        if lo.no_move:
+            return "used by a defer or a lambda"
+        x = tree.exprs[e]
+        if not x.overwritten_next and not x.path_last:
+            if lo.last_use != e:
+                return "used again later"
+            if lo.last_loops != lo.decl_loops:
+                return "inside a loop"
+            if lo.last_stmt_uses != 1:
+                return "used twice in this statement"
+        return ""
+
+    # ---- each_block: every expression (and statement), in its order ----
+
+    fn walk_expr(var w: Walk, e: int):
+        """Every expression, statements and lambdas included; a function named
+        as the callee of a call is not visited."""
+        if e < 0:
+            return
+        w.exprs.append(e)
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_INTERP:
+            for pi in x.items:
+                walk_expr(w, tree.parts[pi].expr)
+        elif k == ast.EX_UNARY or k == ast.EX_FIELD or k == ast.EX_SAFE_FIELD or k == ast.EX_TRY or k == ast.EX_BOX:
+            walk_expr(w, x.a)
+        elif k == ast.EX_BINARY or k == ast.EX_INDEX or k == ast.EX_RANGE:
+            walk_expr(w, x.a)
+            walk_expr(w, x.b)
+        elif k == ast.EX_COND:
+            walk_expr(w, x.a)
+            walk_expr(w, x.b)
+            walk_expr(w, x.c)
+        elif k == ast.EX_CALL:
+            callee = x.a
+            if callee >= 0:
+                cx = tree.exprs[callee]
+                if not (cx.kind == ast.EX_NAME and (cx.ref == ast.REF_FN or cx.ref == ast.REF_METHOD)):
+                    walk_expr(w, callee)
+            if x.receiver >= 0:
+                walk_expr(w, x.receiver)
+            for ai in x.items:
+                walk_expr(w, tree.args[ai].value)
+        elif k == ast.EX_LIST or k == ast.EX_TUPLE:
+            for it in x.items:
+                walk_expr(w, it)
+        elif k == ast.EX_DICT:
+            for i in 0..len(x.items):
+                walk_expr(w, x.items[i])
+                walk_expr(w, x.items2[i])
+        elif k == ast.EX_COMP:
+            if x.loop >= 0:
+                walk_block(w, x.loop)
+        elif k == ast.EX_LAMBDA:
+            if x.func >= 0:
+                walk_block(w, tree.fn_decls[x.func].body)
+            else:
+                walk_expr(w, x.a)
+
+    fn walk_stmt(var w: Walk, si: int):
+        w.stmts.append(si)
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_EXPR or k == ast.ST_LET or k == ast.ST_RETURN or k == ast.ST_RAISE or k == ast.ST_UNPACK:
+            walk_expr(w, s.a)
+        elif k == ast.ST_ASSIGN or k == ast.ST_COMP_PUSH:
+            walk_expr(w, s.a)
+            walk_expr(w, s.b)
+        elif k == ast.ST_IF:
+            for i in 0..len(s.items):
+                walk_expr(w, s.items[i])
+                walk_block(w, s.blocks[i])
+            if s.flag:
+                walk_block(w, s.body)
+        elif k == ast.ST_WHILE:
+            walk_expr(w, s.a)
+            walk_block(w, s.body)
+        elif k == ast.ST_FOR:
+            walk_expr(w, s.a)
+            walk_expr(w, s.lo)
+            walk_expr(w, s.hi)
+            walk_expr(w, s.step)
+            walk_block(w, s.body)
+        elif k == ast.ST_MATCH:
+            walk_expr(w, s.a)
+            for ai in s.items:
+                walk_block(w, tree.arms[ai].body)
+        elif k == ast.ST_DEFER or k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+            walk_block(w, s.body)
+        if s.exc >= 0:
+            walk_block(w, tree.excepts[s.exc].body)
+
+    fn walk_block(var w: Walk, b: int):
+        if b < 0:
+            return
+        for si in tree.blocks[b]:
+            walk_stmt(w, si)
+
+    fn block_exprs(b: int) -> list[int]:
+        var w = Walk()
+        walk_block(w, b)
+        return w.exprs
+
+    fn expr_exprs(e: int) -> list[int]:
+        var w = Walk()
+        walk_expr(w, e)
+        return w.exprs
+
+    # ---- kept parameters (own_module) ----
+
+    fn iface_method(f: int) -> bool:
+        name = tree.fn_decls[f].name
+        for it in tree.ifaces:
+            for m in it.methods:
+                if tree.fn_decls[m].name == name:
+                    return true
+        return false
+
+    fn plain_fn(f: int) -> bool:
+        if f < 0:
+            return false
+        fd = tree.fn_decls[f]
+        return not fd.is_extern and not fd.is_lambda and not fd.is_generic and not fd.is_script and (fd.owner < 0 or not iface_method(f))
+
+    fn kept_at(p: int, x: int) -> bool:
+        """Is x the last use of p (stored there, so an owned p would move)?"""
+        if x < 0:
+            return false
+        xx = tree.exprs[x]
+        return xx.kind == ast.EX_NAME and xx.ref == ast.REF_LOCAL and base(xx.local) == p and x == tree.locals[p].last_use
+
+    fn kept_expr(p: int, e: int) -> bool:
+        x = tree.exprs[e]
+        if x.kind == ast.EX_LIST or x.kind == ast.EX_TUPLE:
+            for it in x.items:
+                if kept_at(p, it):
+                    return true
+        elif x.kind == ast.EX_DICT:
+            for i in 0..len(x.items):
+                if kept_at(p, x.items[i]) or kept_at(p, x.items2[i]):
+                    return true
+        elif x.kind == ast.EX_CALL:
+            ck = x.call_kind
+            b = x.builtin
+            f = x.func
+            for i in 0..len(x.items):
+                a = tree.args[x.items[i]].value
+                if ck == ast.CALL_CONSTRUCT or ck == ast.CALL_VARIANT or (ck == ast.CALL_BUILTIN and (b == ast.BI_APPEND or b == ast.BI_INSERT)):
+                    if kept_at(p, a):
+                        return true
+                elif (ck == ast.CALL_FN or ck == ast.CALL_METHOD) and plain_fn(f) and i < len(tree.fn_decls[f].params):
+                    pl = tree.params[tree.fn_decls[f].params[i]].local
+                    if pl >= 0 and tree.locals[pl].sink and kept_at(p, a):
+                        return true
+        return false
+
+    fn kept_stmts(p: int, b: int) -> bool:
+        if b < 0:
+            return false
+        var found = false
+        for si in tree.blocks[b]:
+            s = tree.stmts[si]
+            k = s.kind
+            if k == ast.ST_RETURN or k == ast.ST_LET:
+                if kept_at(p, s.a):
+                    found = true
+            elif k == ast.ST_ASSIGN:
+                if s.op == token.EQ and kept_at(p, s.b):
+                    found = true
+            elif k == ast.ST_COMP_PUSH:
+                if kept_at(p, s.a) or kept_at(p, s.b):
+                    found = true
+            elif k == ast.ST_IF:
+                for bb in s.blocks:
+                    if kept_stmts(p, bb):
+                        found = true
+                if s.flag and kept_stmts(p, s.body):
+                    found = true
+            elif k == ast.ST_WHILE or k == ast.ST_FOR or k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+                if kept_stmts(p, s.body):
+                    found = true
+            elif k == ast.ST_MATCH:
+                for ai in s.items:
+                    if kept_stmts(p, tree.arms[ai].body):
+                        found = true
+            if s.exc >= 0 and kept_stmts(p, tree.excepts[s.exc].body):
+                found = true
+        return found
+
+    fn param_kept(f: int, p: int) -> bool:
+        if p < 0:
+            return false
+        lo = tree.locals[p]
+        if lo.sink or lo.is_var or lo.by_ref or not managed(lo.type):
+            return false
+        if lo.last_use < 0 or lo.no_move or lo.last_loops != 0 or lo.last_stmt_uses != 1:
+            return false
+        if kept_stmts(p, tree.fn_decls[f].body):
+            return true
+        for e in block_exprs(tree.fn_decls[f].body):
+            if kept_expr(p, e):
+                return true
+        return false
+
+    fn mark_self_replace(si: int):
+        """x = f(..., x, ...): the statement replaces x once the value is made, so
+        its one read there may move x, even in a loop."""
+        st = tree.stmts[si]
+        if st.kind != ast.ST_ASSIGN or st.op != token.EQ or st.declares >= 0 or st.exc >= 0:
+            return
+        t = tree.exprs[st.a]
+        if t.kind != ast.EX_NAME or t.ref != ast.REF_LOCAL or t.local < 0 or not managed(t.type):
+            return
+        v = tree.exprs[st.b]
+        if v.kind != ast.EX_CALL or (v.call_kind != ast.CALL_FN and v.call_kind != ast.CALL_METHOD):
+            return
+        for e in expr_exprs(st.b):
+            ex = tree.exprs[e]
+            if ex.kind == ast.EX_TRY or (ex.kind == ast.EX_COMP and ex.exc >= 0):
+                return
+        var c = Scan(counting=t.local)
+        scan_expr(c, st.b)
+        if c.count == 1 and c.found >= 0:
+            tree.exprs[c.found].overwritten_next = true
+
+    # ---- moving a value out of its box ----
+
+    fn mentions_root(e: int, root: int) -> bool:
+        for x in expr_exprs(e):
+            xx = tree.exprs[x]
+            if xx.kind == ast.EX_NAME and xx.ref == ast.REF_LOCAL and xx.local == root:
+                return true
+        return false
+
+    fn same_field_place(a: int, b: int) -> bool:
+        x = tree.exprs[a]
+        y = tree.exprs[b]
+        if x.kind != y.kind:
+            return false
+        if x.kind == ast.EX_NAME:
+            return x.ref == ast.REF_LOCAL and x.local == y.local
+        if x.kind == ast.EX_FIELD:
+            return x.field == y.field and same_field_place(x.a, y.a)
+        return false
+
+    fn box_take_stmt(si: int):
+        s = tree.stmts[si]
+        if s.kind != ast.ST_ASSIGN or s.op != token.EQ or s.exc >= 0:
+            return
+        t = s.a
+        v = s.b
+        tx = tree.exprs[t]
+        vx = tree.exprs[v]
+        if tx.kind != ast.EX_FIELD or not field_boxed(t) or vx.kind != ast.EX_CALL:
+            return
+        var r = t
+        while tree.exprs[r].kind == ast.EX_FIELD:
+            r = tree.exprs[r].a
+        rx = tree.exprs[r]
+        if rx.kind != ast.EX_NAME or rx.ref != ast.REF_LOCAL or rx.local < 0:
+            return
+        root = rx.local
+        f = vx.func
+        if (vx.call_kind != ast.CALL_FN and vx.call_kind != ast.CALL_METHOD) or f < 0 or tree.fn_decls[f].is_extern or tree.fn_decls[f].rt < 0 or tk(tree.fn_decls[f].rt) == ast.TY_RESULT:
+            return
+        var at = -1
+        for i in 0..len(vx.items):
+            a = tree.args[vx.items[i]].value
+            if same_field_place(a, t):
+                if at >= 0:
+                    return  # twice
+                at = i
+                continue
+            if mentions_root(a, root):
+                return
+        fd = tree.fn_decls[f]
+        if at < 0 or at >= len(fd.params):
+            return
+        p = tree.params[fd.params[at]].local
+        av = tree.args[vx.items[at]].value
+        if p < 0 or not tree.locals[p].sink or tree.params[fd.params[at]].is_var or tree.exprs[av].type != tree.locals[p].type:
+            return
+        if vx.receiver >= 0 and mentions_root(vx.receiver, root):
+            return
+        if vx.call_kind == ast.CALL_METHOD and vx.receiver < 0:
+            return  # a method of self: keep it plain
+        tree.exprs[av].take = true
+
+    fn box_take_block(b: int):
+        if b < 0:
+            return
+        for si in tree.blocks[b]:
+            box_take_stmt(si)
+            s = tree.stmts[si]
+            k = s.kind
+            if k == ast.ST_IF:
+                for bb in s.blocks:
+                    box_take_block(bb)
+                if s.flag:
+                    box_take_block(s.body)
+            elif k == ast.ST_WHILE or k == ast.ST_FOR or k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+                box_take_block(s.body)
+            elif k == ast.ST_MATCH:
+                for ai in s.items:
+                    box_take_block(tree.arms[ai].body)
+
+    fn run_module():
+        var all: list[int] = []
+        for f in tree.fns:
+            all.append(f)
+        for f in tree.instances:
+            all.append(f)
+        for s in tree.struct_order:
+            for m in tree.structs[s].methods:
+                all.append(m)
+        if tree.main >= 0:
+            all.append(tree.main)
+        for f in all:
+            if tree.fn_decls[f].is_extern:
+                continue
+            for e in block_exprs(tree.fn_decls[f].body):
+                mark_value(e)
+            for pi in tree.fn_decls[f].params:
+                d = tree.params[pi].default
+                if d >= 0:
+                    for e in expr_exprs(d):
+                        mark_value(e)
+        if tree.script >= 0:
+            for e in block_exprs(tree.script):
+                mark_value(e)
+        for f in all:
+            if plain_fn(f):
+                scan_fn(f)
+        # a parameter kept by passing it on to another function's kept parameter
+        var changed = true
+        while changed:
+            changed = false
+            for f in all:
+                if not plain_fn(f):
+                    continue
+                for pi in tree.fn_decls[f].params:
+                    p = tree.params[pi].local
+                    if param_kept(f, p):
+                        tree.locals[p].sink = true
+                        changed = true
+        reads_only_params(all)
+        for f in all:
+            if not tree.fn_decls[f].is_extern and not tree.fn_decls[f].is_generic:
+                box_take_block(tree.fn_decls[f].body)
+
+    fn mark_value(e: int):
+        x = tree.exprs[e]
+        if x.kind == ast.EX_NAME and x.ref == ast.REF_FN and x.func >= 0:
+            tree.fn_decls[x.func].as_value = true
+
+    # ---- take a value out, change it, put it back ----
+
+    fn same_key(a: int, b: int) -> bool:
+        x = tree.exprs[a]
+        y = tree.exprs[b]
+        if x.kind != y.kind:
+            return false
+        if x.kind == ast.EX_INT:
+            return x.ival == y.ival
+        if x.kind == ast.EX_STRING:
+            return x.s == y.s
+        if x.kind == ast.EX_NAME:
+            return x.ref == ast.REF_LOCAL and y.ref == ast.REF_LOCAL and base(x.local) == base(y.local)
+        return false
+
+    fn key_ok(k: int) -> bool:
+        x = tree.exprs[k]
+        return x.kind == ast.EX_INT or x.kind == ast.EX_STRING or (x.kind == ast.EX_NAME and x.ref == ast.REF_LOCAL)
+
+    fn same_place(a: int, b: int) -> bool:
+        x = tree.exprs[a]
+        y = tree.exprs[b]
+        if x.kind != y.kind:
+            return false
+        if x.kind == ast.EX_NAME:
+            return x.ref == ast.REF_LOCAL and y.ref == ast.REF_LOCAL and base(x.local) == base(y.local)
+        if x.kind == ast.EX_FIELD:
+            return x.field == y.field and same_place(x.a, y.a)
+        if x.kind == ast.EX_INDEX:
+            return same_key(x.b, y.b) and same_place(x.a, y.a)
+        return false
+
+    fn changeable_place(e: int, var root: int, var keys: list[int]) -> bool:
+        x = tree.exprs[e]
+        if x.kind == ast.EX_NAME:
+            if x.ref != ast.REF_LOCAL or x.local < 0 or not tree.locals[x.local].is_var or tree.locals[x.local].narrowed_from >= 0:
+                return false
+            root = x.local
+            return true
+        if x.kind == ast.EX_FIELD:
+            ot = tree.exprs[x.a].type
+            return ot >= 0 and tk(ot) == ast.TY_STRUCT and not field_boxed(e) and changeable_place(x.a, root, keys)
+        if x.kind == ast.EX_INDEX:
+            t = tree.exprs[x.a].type
+            if t < 0 or (tk(t) != ast.TY_LIST and tk(t) != ast.TY_DICT) or not key_ok(x.b):
+                return false
+            if tree.exprs[x.b].kind == ast.EX_NAME:
+                keys.append(base(tree.exprs[x.b].local))
+            return changeable_place(x.a, root, keys)
+        return false
+
+    fn x_stmt(var loops: int, si: int) -> bool:
+        """Does this code leave early (return, raise, a failure handled
+        elsewhere, break/continue of a loop outside it)?"""
+        s = tree.stmts[si]
+        var found = s.exc >= 0
+        k = s.kind
+        if k == ast.ST_RETURN or k == ast.ST_RAISE:
+            found = true
+        elif k == ast.ST_BREAK or k == ast.ST_CONTINUE:
+            if loops == 0:
+                found = true
+        elif k == ast.ST_IF:
+            for bb in s.blocks:
+                if x_block(loops, bb):
+                    found = true
+            if s.flag and x_block(loops, s.body):
+                found = true
+        elif k == ast.ST_WHILE or k == ast.ST_FOR:
+            loops += 1
+            if x_block(loops, s.body):
+                found = true
+            loops -= 1
+        elif k == ast.ST_MATCH:
+            for ai in s.items:
+                if x_block(loops, tree.arms[ai].body):
+                    found = true
+        elif k == ast.ST_DEFER or k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+            if x_block(loops, s.body):
+                found = true
+        var w = Walk()
+        walk_stmt(w, si)
+        for e in w.exprs:
+            if tree.exprs[e].kind == ast.EX_TRY:
+                found = true
+        return found
+
+    fn x_block(var loops: int, b: int) -> bool:
+        if b < 0:
+            return false
+        for si in tree.blocks[b]:
+            if x_stmt(loops, si):
+                return true
+        return false
+
+    fn try_take(b: int, i: int, l: int, init: int):
+        tree.locals[l].take = false
+        lo = tree.locals[l]
+        ix = tree.exprs[init]
+        if not lo.is_var or not managed(lo.type) or ix.type != lo.type:
+            return
+        # the place l = init reads: init itself, or d[k] for d.get(k) ?? <a default of the same type>
+        var src = -1
+        var dict = -1
+        var key = -1
+        if ix.kind == ast.EX_INDEX or ix.kind == ast.EX_FIELD:
+            src = init
+        elif ix.kind == ast.EX_BINARY and ix.op == token.QQ:
+            g = tree.exprs[ix.a]
+            d = tree.exprs[ix.b]
+            if g.kind == ast.EX_CALL and g.call_kind == ast.CALL_BUILTIN and g.builtin == ast.BI_GET and g.receiver >= 0 and len(g.items) == 1 and d.type == ix.type:
+                dict = g.receiver
+                key = tree.args[g.items[0]].value
+        var root = -1
+        var keys: list[int] = []
+        var ok = false
+        if src >= 0:
+            ok = changeable_place(src, root, keys)
+        else:
+            ok = dict >= 0 and key_ok(key) and tree.exprs[dict].type >= 0 and tk(tree.exprs[dict].type) == ast.TY_DICT and changeable_place(dict, root, keys)
+        if ok and src < 0 and tree.exprs[key].kind == ast.EX_NAME:
+            keys.append(base(tree.exprs[key].local))
+        bl = tree.blocks[b]
+        var k = i + 1
+        while ok and k < len(bl):
+            si = bl[k]
+            var u = Uses(root)
+            u_stmt(u, si)
+            if u.count == 0:
+                var loops = 0
+                xf = x_stmt(loops, si)
+                var w = Writes()
+                for q in keys:
+                    if not w.found:
+                        w.root = q
+                        w_stmt(w, si)
+                if xf or w.found:
+                    ok = false
+                k += 1
+                continue
+            # the first statement touching the place's variable must put l back
+            s = tree.stmts[si]
+            if s.kind == ast.ST_ASSIGN and s.op == token.EQ and s.exc < 0:
+                t = s.a
+                v = tree.exprs[s.b]
+                var back = v.kind == ast.EX_NAME and v.ref == ast.REF_LOCAL and v.local == l and tree.locals[l].last_use == s.b and no_move(l, s.b) == ""
+                if back:
+                    if src >= 0:
+                        back = same_place(t, src)
+                    else:
+                        tt = tree.exprs[t]
+                        back = tt.kind == ast.EX_INDEX and same_place(tt.a, dict) and same_key(tt.b, key)
+                if back:
+                    tree.locals[l].take = true
+            break
+
+    fn take_stmt(si: int):
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_IF:
+            for bb in s.blocks:
+                take_block(bb)
+            if s.flag:
+                take_block(s.body)
+        elif k == ast.ST_WHILE or k == ast.ST_FOR or k == ast.ST_DEFER or k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+            take_block(s.body)
+        elif k == ast.ST_MATCH:
+            for ai in s.items:
+                take_block(tree.arms[ai].body)
+        if s.exc >= 0:
+            take_block(tree.excepts[s.exc].body)
+
+    fn take_block(b: int):
+        if b < 0:
+            return
+        for i in 0..len(tree.blocks[b]):
+            si = tree.blocks[b][i]
+            take_stmt(si)
+            s = tree.stmts[si]
+            if s.exc >= 0:
+                continue
+            if s.kind == ast.ST_LET and s.local >= 0:
+                try_take(b, i, s.local, s.a)
+            elif s.kind == ast.ST_ASSIGN and s.declares >= 0 and s.op == token.EQ:
+                try_take(b, i, s.declares, s.b)
+
+    # ---- text and number lists kept on the stack ----
+
+    fn scalar_type(t: int) -> bool:
+        return t >= 0 and (tk(t) == ast.TY_INT or tk(t) == ast.TY_FLOAT or tk(t) == ast.TY_BOOL)
+
+    fn num_list(t: int) -> bool:
+        return t >= 0 and tk(t) == ast.TY_LIST and scalar_type(tree.tys[t].elem)
+
+    fn stack_candidate(e: int) -> bool:
+        """What can live on the stack when it's only read: text being built and
+        lists of numbers or bools being built."""
+        if e < 0:
+            return false
+        x = tree.exprs[e]
+        if x.type < 0:
+            return false
+        k = x.kind
+        if k == ast.EX_INTERP:
+            return tk(x.type) == ast.TY_TXT
+        if k == ast.EX_BINARY:
+            return tk(x.type) == ast.TY_TXT and x.op == token.PLUS
+        if k == ast.EX_CALL:
+            if tk(x.type) != ast.TY_TXT or x.call_kind != ast.CALL_CONVERT or len(x.items) != 1:
+                return false
+            at = tree.exprs[tree.args[x.items[0]].value].type
+            return at >= 0 and tk(at) != ast.TY_TXT and tk(at) != ast.TY_ERRVAL
+        if k == ast.EX_LIST:
+            return num_list(x.type) and len(x.items) > 0 and not const_list(tree, e)
+        return false
+
+    fn callee_reads(call: int, i: int) -> bool:
+        x = tree.exprs[call]
+        ck = x.call_kind
+        f = x.func
+        if (ck != ast.CALL_FN and ck != ast.CALL_METHOD) or f < 0:
+            return false
+        fd = tree.fn_decls[f]
+        if fd.is_extern or fd.is_generic or fd.is_script:
+            return false
+        if i >= len(fd.params):
+            return false
+        p = tree.params[fd.params[i]]
+        return p.local >= 0 and tree.locals[p.local].reads_only and not p.is_var
+
+    fn reads_child(st: Stk, p: int, c: int) -> bool:
+        """Does p only read its operand c (never keep it, never hand out a view)?"""
+        px = tree.exprs[p]
+        k = px.kind
+        if k == ast.EX_CALL:
+            b = px.builtin
+            if px.call_kind == ast.CALL_BUILTIN:
+                if b == ast.BI_PRINT or b == ast.BI_LEN:
+                    return true
+                if b == ast.BI_CONTAINS or b == ast.BI_STARTS_WITH or b == ast.BI_ENDS_WITH:
+                    return true
+                if b == ast.BI_GET:
+                    return len(px.items) > 0 and c == tree.args[px.items[0]].value
+                if b == ast.BI_SUM:
+                    return num_list(tree.exprs[c].type)
+                return false
+            for i in 0..len(px.items):
+                if tree.args[px.items[i]].value == c:
+                    return callee_reads(p, i)
+            return false
+        if k == ast.EX_BINARY:
+            op = px.op
+            if op == token.EQEQ or op == token.BANGEQ or op == token.LT or op == token.LE or op == token.GT or op == token.GE or op == token.IN:
+                return true
+            if op == token.PLUS:  # text built on the stack copies its parts; a + b of lists copies the numbers
+                return (px.type >= 0 and tk(px.type) == ast.TY_TXT and px.stack) or num_list(tree.exprs[c].type)
+            return false
+        if k == ast.EX_INDEX:
+            if p in st.targets:
+                return false
+            ot = tree.exprs[px.a].type
+            if c == px.b:
+                return ot >= 0 and tk(ot) == ast.TY_DICT
+            return c == px.a and num_list(tree.exprs[c].type) and tree.exprs[px.b].kind != ast.EX_RANGE
+        if k == ast.EX_INTERP:
+            return true
+        return false
+
+    fn children(p: int) -> list[int]:
+        """each_child's order (a receiver also reached through the callee: twice)."""
+        px = tree.exprs[p]
+        var out: list[int] = []
+        k = px.kind
+        if k == ast.EX_CALL:
+            r = px.receiver
+            callee = px.a
+            if r >= 0:
+                out.append(r)
+            if r >= 0 and callee >= 0 and tree.exprs[callee].kind == ast.EX_FIELD and tree.exprs[callee].a == r:
+                out.append(r)
+            for ai in px.items:
+                out.append(tree.args[ai].value)
+        elif k == ast.EX_BINARY or k == ast.EX_INDEX:
+            out.append(px.a)
+            out.append(px.b)
+        elif k == ast.EX_INTERP:
+            for pi in px.items:
+                if tree.parts[pi].expr >= 0:
+                    out.append(tree.parts[pi].expr)
+        return out
+
+    fn stk_scan(var st: Stk, body: int):
+        var w = Walk()
+        walk_block(w, body)
+        for si in w.stmts:
+            s = tree.stmts[si]
+            if s.kind == ast.ST_ASSIGN:
+                st.targets.append(s.a)
+                if s.declares >= 0 and s.op == token.EQ and stack_candidate(s.b):
+                    st.lets.append(si)
+            elif s.kind == ast.ST_DEFER:
+                st.defers.append(si)
+            elif s.kind == ast.ST_FOR and s.a >= 0 and num_list(tree.exprs[s.a].type):
+                st.fors.append(si)
+            elif s.kind == ast.ST_LET and s.local >= 0 and stack_candidate(s.a):
+                st.lets.append(si)
+
+    fn count_uses_in(var st: Stk, b: int):
+        for e in block_exprs(b):
+            x = tree.exprs[e]
+            if x.kind == ast.EX_NAME and x.ref == ast.REF_LOCAL and x.local == st.l:
+                st.uses += 1
+                if not (e in st.read) and st.keeps < 0:
+                    st.keeps = e
+            if x.kind == ast.EX_LAMBDA:
+                if st.l in x.captures:
+                    st.captured = true
+            for c in children(e):
+                cx = tree.exprs[c]
+                if c >= 0 and cx.kind == ast.EX_NAME and cx.ref == ast.REF_LOCAL and cx.local == st.l and reads_child(st, e, c):
+                    st.reads += 1
+                    st.read.append(c)
+
+    fn only_read(var st: Stk, l: int, body: int, defers_ok: bool, decls: int, decl: int) -> bool:
+        """Does every use of l (in body) only read it?"""
+        st.l = l
+        st.uses = 0
+        st.reads = 0
+        st.captured = false
+        st.keeps = -1
+        st.read = []
+        if decl >= 0:
+            st.read.append(decl)  # x = ... names x to declare it
+        for fs in st.fors:
+            st.read.append(tree.stmts[fs].a)
+        count_uses_in(st, body)
+        for fs in st.fors:  # for x in l: reads a list of numbers
+            it = tree.exprs[tree.stmts[fs].a]
+            if it.kind == ast.EX_NAME and it.ref == ast.REF_LOCAL and it.local == l:
+                st.reads += 1
+        var ok = not st.captured and st.uses - decls == st.reads
+        if ok and not defers_ok:
+            st.uses = 0
+            for ds in st.defers:
+                count_uses_in(st, tree.stmts[ds].body)
+            ok = st.uses == 0
+            if not ok:
+                tree.locals[l].why = ast.WHY_IN_DEFER
+        elif not ok:
+            tree.locals[l].why = ast.WHY_CAPTURED if st.captured else ast.WHY_KEPT_USE if st.keeps >= 0 else ast.WHY_NONE
+            tree.locals[l].why_line = tree.exprs[st.keeps].line if st.keeps >= 0 else 0
+        st.l = -1
+        return ok
+
+    fn reads_only_params(all: list[int]):
+        """txt parameters a function only reads (repeated until nothing changes)."""
+        var changed = true
+        while changed:
+            changed = false
+            for f in all:
+                fd = tree.fn_decls[f]
+                if fd.is_extern or fd.is_generic or fd.is_script:
+                    continue
+                var st = Stk()
+                var scanned = false
+                for pi in fd.params:
+                    p = tree.params[pi].local
+                    if p < 0:
+                        continue
+                    lo = tree.locals[p]
+                    if lo.reads_only or lo.sink or lo.is_var or tree.params[pi].is_var or not ((lo.type >= 0 and tk(lo.type) == ast.TY_TXT) or num_list(lo.type)):
+                        continue
+                    if not scanned:
+                        stk_scan(st, fd.body)
+                        scanned = true
+                    if only_read(st, p, fd.body, true, 0, -1):
+                        tree.locals[p].reads_only = true
+                        changed = true
+
+    fn stack_text(f: int):
+        var st = Stk()
+        body = tree.fn_decls[f].body
+        stk_scan(st, body)
+        for e in block_exprs(body):  # (in each_block's order: a parent is marked before its parts)
+            for c in children(e):
+                if stack_candidate(c) and reads_child(st, e, c):
+                    tree.exprs[c].stack = true
+        for fs in st.fors:  # for x in [a, b, c]
+            it = tree.stmts[fs].a
+            if stack_candidate(it):
+                tree.exprs[it].stack = true
+        for si in st.lets:
+            s = tree.stmts[si]
+            decl = s.kind == ast.ST_ASSIGN
+            l = s.declares if decl else s.local
+            init = s.b if decl else s.a
+            if tree.locals[l].is_var or tree.locals[l].type != tree.exprs[init].type:
+                continue
+            if only_read(st, l, body, false, 1 if decl else 0, s.a if decl else -1):
+                tree.exprs[init].stack = true
+
+
+fn lv_join(a: int, b: int) -> int:
+    if a == LV_GONE:
+        return b
+    if b == LV_GONE:
+        return a
+    return max(a, b)
+
+
+fn same_scalar(tree: ast.Tree, a: int, b: int) -> bool:
+    if a < 0 or b < 0:
+        return false
+    x = tree.tys[a]
+    y = tree.tys[b]
+    return x.kind == y.kind and x.bits == y.bits and x.signed == y.signed
+
+
+fn const_item(tree: ast.Tree, e: int, t: int) -> bool:
+    """One item of a constant list literal: a literal of the element's own type."""
+    var x = tree.exprs[e]
+    var neg = false
+    if x.kind == ast.EX_UNARY and x.op == token.MINUS:
+        neg = true
+        x = tree.exprs[x.a]
+    ty = tree.tys[t]
+    if ty.kind == ast.TY_INT:
+        return ty.bits == 64 and ty.signed and x.kind == ast.EX_INT and same_scalar(tree, x.type, t)
+    if ty.kind == ast.TY_FLOAT:
+        return ty.bits == 64 and x.kind == ast.EX_FLOAT and same_scalar(tree, x.type, t)
+    if ty.kind == ast.TY_BOOL:
+        return not neg and x.kind == ast.EX_BOOL
+    if ty.kind == ast.TY_TXT:
+        return not neg and x.kind == ast.EX_STRING
+    return false
+
+
+fn const_item_int(tree: ast.Tree, e: int) -> int:
+    """The value of a constant list's int or bool item."""
+    x = tree.exprs[e]
+    if x.kind == ast.EX_UNARY and x.op == token.MINUS:
+        return 0 -% tree.exprs[x.a].ival
+    if x.kind == ast.EX_BOOL:
+        return 1 if x.flag else 0
+    return x.ival
+
+
+fn const_item_float(tree: ast.Tree, e: int) -> float:
+    x = tree.exprs[e]
+    if x.kind == ast.EX_UNARY and x.op == token.MINUS:
+        return -tree.exprs[x.a].fval
+    return x.fval
+
+
+fn const_list(tree: ast.Tree, e: int) -> bool:
+    """[1, 2, 3]: a list literal made only of constants of its element type,
+    built once as static data."""
+    x = tree.exprs[e]
+    if x.kind != ast.EX_LIST or x.type < 0 or tree.tys[x.type].kind != ast.TY_LIST or len(x.items) == 0:
+        return false
+    for it in x.items:
+        if not const_item(tree, it, tree.tys[x.type].elem):
+            return false
+    return true
+
+
+fn own_module(var tree: ast.Tree):
+    """Once per program, before any own_fn: which parameters functions keep."""
+    var o = Own(tree)
+    tree = ast.Tree()
+    o.run_module()
+    tree = o.tree
+
+
+fn own_fn(var tree: ast.Tree, f: int):
+    var o = Own(tree)
+    tree = ast.Tree()
+    o.run_fn(f)
+    tree = o.tree
+
+
+fn no_move(tree: ast.Tree, l: int, e: int) -> txt:
+    """Why storing local l, read by e, can't move it ("": it can)."""
+    var o = Own(tree)
+    return o.no_move(l, e)
+
+
+fn count_uses(tree: ast.Tree, l: int, e: int) -> int:
+    """How many times e reads local l (a lambda capturing it counts twice)."""
+    var o = Own(tree)
+    return o.count_uses_of(l, e)

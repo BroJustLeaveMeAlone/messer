@@ -6354,6 +6354,7 @@ static void lost_expr(Lost *x, Expr *e) {
             LostVar *v = var_arg ? lost_var(x, a) : NULL;
             if (v) {
                 lost_place_parts(x, a);
+                v->last_read = x->seq; /* the function sees what it had: a read too */
                 lost_changed(x, v, a);
             } else {
                 lost_expr(x, a);
