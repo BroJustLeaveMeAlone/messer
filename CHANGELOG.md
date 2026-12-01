@@ -3,6 +3,19 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
+## Phase 7 (in progress): the compiler in Messer
+
+- Started the compiler written in Messer, in `compiler/` (`messerc`). It is
+  a port of the C compiler, built one stage at a time, and every stage must
+  print exactly what the C compiler prints (decision 194).
+- Stage 1, the lexer (`compiler/token.msr`, `lexer.msr`, `diag.msr`):
+  `messerc lex file.msr` gives the same tokens, positions and errors as
+  `messer lex` on every `.msr` file in the repository, on 48 broken inputs
+  in `tests/selfhost/`, and on 2,000 randomly damaged programs, with both
+  backends and on Linux. Errors print exactly as the C compiler prints them.
+- `make test` runs `test-selfhost`: it builds `build/messerc` and compares
+  the two compilers with `tools/selfhost.msr`.
+
 ## Phase 6 (in progress)
 
 - Release 0.2.0: everything below down to (and including) the stack traces:

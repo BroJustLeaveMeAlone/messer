@@ -1930,6 +1930,30 @@ message (`assert_compare`): `if true:` holding `__assert_left = l` for a side
 that isn't a literal or a plain name or field, then `assert` of the
 comparison with an interpolated message built only when it fails.
 
+## 8d. The compiler in Messer (`compiler/`, phase 7)
+
+`compiler/messerc.msr` is the start of the compiler written in Messer. It is
+a port of this C compiler, checked stage by stage: a stage is done when it
+prints exactly what the C stage prints on every `.msr` file in the
+repository (decision 194, DESIGN.md §9.8).
+
+| File | Port of | What it does |
+|---|---|---|
+| `token.msr` | `token.h` | token kinds (the same numbers), their names, the keywords, `Token` (kind, byte offset, length, line, column) |
+| `diag.msr` | `common.c` (diagnostics) | `Source` (path, text, its bytes), `Diags` with `error` / `note` / `warning` and `render()`, which sorts and prints like `diags_print`, source line and caret included |
+| `lexer.msr` | `lexer.c` | `Lexer.next()`, the same state machine: indentation stack, bracket and interpolation stacks, the same error messages (cut at 159 bytes like the C buffer) |
+| `messerc.msr` | `main.c` | the driver: `messerc lex file.msr` prints like `messer lex` |
+
+- The source is a `list[int]` of its bytes, read once; positions are byte
+  offsets, so columns and token text match the C lexer on any UTF-8 input.
+  Token text is cut out with `msr_txt_bytes` (a view, no copy).
+- `tools/selfhost.msr <cmd> <old> <new> <folders...>` runs both compilers on
+  every `.msr` file and compares stdout, stderr and the exit code.
+  `make test-selfhost` runs it for `lex`; `tests/selfhost/lex_*.msr` are
+  broken inputs that go through every lexer error.
+- Each new stage adds its command to `messerc` (next: `parse`, compared with
+  `messer parse`) and to `test-selfhost`.
+
 ## 9. Tests
 
 ```bash

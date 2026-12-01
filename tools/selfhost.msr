@@ -1,0 +1,47 @@
+# Checks the self-hosted compiler against the C one: runs `<old> <cmd> f` and
+# `<new> <cmd> f` on every .msr file under the given folders and compares
+# what each prints (stdout and stderr) and its exit code.
+#   messer run tools/selfhost.msr -- lex build/messer build/messerc lib tests compiler
+
+import fs
+import os
+import sys
+
+
+fn quoted(s: txt) -> txt:
+    return "\"" + s + "\""
+
+
+fn run(exe: txt, cmd: txt, file: txt, out: txt) -> (int, txt, txt):
+    prog = exe.replace("/", "\\") if os.name() == "windows" else exe
+    code = os.run(prog + " " + cmd + " " + quoted(file) + " > " + quoted(out + ".out") + " 2> " + quoted(out + ".err"))
+    o = fs.read(out + ".out") except e: ""
+    r = fs.read(out + ".err") except e: ""
+    return (code, o, r)
+
+
+fn main() -> int:
+    args = sys.args()
+    if len(args) < 4:
+        print("usage: selfhost <cmd> <old compiler> <new compiler> <folders...>")
+        return 2
+    cmd = args[0]
+    var files: list[txt] = []
+    for dir in args[3..len(args)]:
+        found = os.walk(dir) except e:
+            print("can't read {dir}: {e}")
+            return 2
+        for f in found:
+            if f.ends_with(".msr"):
+                files.append(f)
+    var bad = 0
+    for f in files:
+        ca, oa, ea = run(args[1], cmd, f, "build/selfhost_a")
+        cb, ob, eb = run(args[2], cmd, f, "build/selfhost_b")
+        if ca != cb or oa != ob or ea != eb:
+            bad += 1
+            if bad <= 10:
+                what = "exit code {ca} vs {cb}" if ca != cb else "stdout" if oa != ob else "stderr"
+                print("differs: {f} ({what})")
+    print("selfhost {cmd}: {len(files)} files, {bad} differ")
+    return 1 if bad > 0 else 0

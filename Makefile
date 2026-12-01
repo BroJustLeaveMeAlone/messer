@@ -27,7 +27,7 @@ EMBED   = build/embed$(EXE)
 RUNTIME = build/runtime_embed.c
 TESTS   = build/test_lexer$(EXE)
 
-.PHONY: all test test-lexer test-programs test-native test-examples test-examples-c test-audit install uninstall clean
+.PHONY: all test test-selfhost test-lexer test-programs test-native test-examples test-examples-c test-audit install uninstall clean
 
 # the native runtime is hardened like the programs that link it (see compile_c in main.c)
 RT_HARDEN = -fstack-protector-strong -D_FORTIFY_SOURCE=2
@@ -134,10 +134,10 @@ $(TESTS): src/token.c src/lexer.c tests/test_lexer.c $(HDR) | build
 	$(CC) $(CFLAGS) -Isrc -o $@ src/token.c src/lexer.c tests/test_lexer.c
 
 ifeq ($(NATIVE_TESTS),yes)
-test: test-lexer test-programs test-native test-examples test-audit test-fmt
+test: test-lexer test-programs test-native test-examples test-audit test-fmt test-selfhost
 else
 # ARM: the C backend only (the native one makes x86-64 code)
-test: test-lexer test-programs test-examples-c test-audit test-fmt
+test: test-lexer test-programs test-examples-c test-audit test-fmt test-selfhost
 endif
 
 test-lexer: $(TESTS)
@@ -154,6 +154,15 @@ test-fmt: $(MESSER)
 	$(SHELL_MESSER) fmt --stdout tests/fmt/messy.txt > build/fmt1.out
 	$(SHELL_MESSER) fmt --stdout tests/fmt/tidy.txt > build/fmt2.out
 	$(MESSER) run tools/same.msr -- tests/fmt/tidy.txt build/fmt1.out build/fmt2.out
+
+# The compiler written in Messer (compiler/, phase 7): each finished stage
+# must print exactly what the C compiler prints, on every .msr file here.
+MESSERC = build/messerc$(EXE)
+$(MESSERC): $(MESSER) $(wildcard compiler/*.msr)
+	$(SHELL_MESSER) build compiler/messerc.msr -o $(MESSERC)
+
+test-selfhost: $(MESSERC)
+	$(SHELL_MESSER) run tools/selfhost.msr -- lex $(MESSER) $(MESSERC) lib tests examples compiler tools
 
 # messer audit on a program with one of everything it reports (exit code 1 is expected).
 test-audit: $(MESSER)

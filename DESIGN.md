@@ -430,7 +430,7 @@ Every phase produces a working language.
 | **5** ✅ | Loops checked once + SIMD through the C compiler ✅, field reordering ✅, automatic SoA layout ✅ | | C |
 | **6** 🚧 | Native backend: the whole language ✅ (every test program, example and library module, same output as the C backend), ownership inference ✅, optimizer passes ✅ (loop versioning, regions per iteration, unrolling, hoisting, inlining), 0.96× C on the benchmarks; left: struct-of-arrays lists natively, ARM (x86-64 Windows, Linux and macOS done) | Same ownership pass as the C backend; reference counting only for what is really shared | NASM x86-64 |
 | **6b** 🚧 | Libraries and tooling: `os`, `path`, `json`, `csv`, `datetime`, `collections`, `heap`, `log`, `scan` ✅; VS Code extension with hover types, errors as you type, go to definition ✅ (`messer ide`); next: `regex`, command-line arguments, HTTP | | |
-| **7** | Self-hosting: rewrite the compiler in Messer | | |
+| **7** 🚧 | Self-hosting: the compiler written in Messer (`compiler/`), stage by stage against the C compiler's output (§9.8); lexer ✅ | | C, then native |
 
 ### 9.1 Phase 1: what was built (2026-11-13)
 
@@ -833,6 +833,36 @@ default instead: binarytrees made 22 M changes, wordfreq 12 M. Steps:
   size of values (a txt is 24 bytes, so the interpreter's values are 32
   where C's are 16); in native, the optimizer it doesn't have yet.
 
+### 9.8 Phase 7: self-hosting (started 2026-12-01)
+
+The compiler is rewritten in Messer, in `compiler/`, as a port of the C
+compiler, not a redesign: every stage must give exactly the output of its C
+counterpart, so each one is checked against something that already works
+(the test programs, the examples, the library and the compiler's own
+sources).
+
+| Stage | Checked with | Status |
+|---|---|---|
+| Lexer | `messer lex`: every token, position and error | ✅ |
+| Parser | `messer parse`: the tree printout | |
+| Checker | the same errors, and the checked tree | |
+| Ownership, constants | the C they lead to | |
+| C backend | the generated C, byte for byte | |
+| Driver | builds every test program the same way | |
+
+- **The tree lives in flat lists.** Messer values are copied, not shared,
+  and the checker rewrites the tree in place all the time. So nodes sit in
+  lists and point at each other by index: a rewrite is one write to a list
+  element, and walking stays fast.
+- **Source as bytes.** Positions are byte offsets, as in the C compiler, so
+  columns and token text match on any UTF-8 input.
+- **Bootstrapping.** The C compiler stays as stage 0 until the Messer one
+  builds itself and gives the same output as stage 0 does. Then its generated C
+  (`bootstrap/messerc.c`) is kept in the repository, so a fresh checkout
+  still needs only gcc, and the C sources retire.
+- **Then the rest.** The native backend, `fmt`, `ide`, `audit` and the
+  package commands are ported after the C backend, each checked the same way.
+
 ---
 
 ## 10. Open questions
@@ -945,6 +975,7 @@ default instead: binarytrees made 22 M changes, wordfreq 12 M. Steps:
 | 89 | Native defer: generated at every exit, error set aside | Each way out of a block (its end, `break`/`continue`, `return`, a failure leaving the function) generates the pending deferred blocks in place, newest first; on a failure the pending error is moved to a frame slot while they run and put back after | A runtime stack of deferred closures; one shared cleanup block per function reached by jumps with a "where to next" variable | Like the C backend, the cost is only code size: no runtime bookkeeping, and every deferred block is ordinary straight-line code the register allocator already understands. Setting the error aside keeps the one-slot error design (decision 86) correct when a deferred block calls something that can fail |
 | 90 | Native interfaces: one pointer to a counted box, vtables of the struct's own methods | An interface value points at `{rc, struct descriptor, vtable, struct copy}`, the closure header (decision 88), so the runtime retains, releases and prints boxes with the code it has. The vtable holds the struct's method symbols directly; a call passes box + 24 as `self` and finds the vtable at `[self - 8]` | The C backend's `{box, vtable}` pair with a thunk per method; a separate box layout | Native methods already take `self` by address, so the thunks the C backend needs (to turn `void *` into the struct pointer) would only add a jump. Sharing the closure header kept the runtime change to one constructor |
 | 193 | New libraries reuse what's inside Messer, and vendor only SQLite | `hash` and `crypto` call mbedTLS (already vendored for TLS) through a second hook table in the TLS glue; `sqlite` vendors the official amalgamation, built once like mbedTLS and linked only into programs whose externs name it (`MSR_SQLITE`); compression is Messer's own DEFLATE in the runtime (`MSR_ZIP`, compiled only when used); `toml`, `uuid`, `bytes`, `term`, the gzip and zip formats are Messer code. Handles to databases and statements are table slots, like sockets | Vendoring zlib or miniz; libsodium for crypto; a TOML library in C; exposing raw pointers to Messer code | Every dependency is code to update and audit: mbedTLS was already there, SQLite has no substitute, and DEFLATE is a few hundred lines that, tested against zlib both ways, give the same ratio. Writing the formats in Messer keeps them memory-safe and exercises the language |
+| 194 | Self-hosting as a port checked against the C compiler | `compiler/*.msr` mirrors the C compiler stage by stage (lexer, parser, checker, ownership, C backend, driver); each stage's output must equal the C stage's on every `.msr` file in the repository; the tree is kept in flat lists with index links; positions are byte offsets | A fresh redesign around an intermediate representation; porting only the front end and calling the C backends through `extern` | A port has an oracle at every step, so months of work never go unchecked. Value semantics make pointer-linked trees awkward to rewrite in place, and flat lists make rewrites single writes. A redesign can follow once the port builds itself |
 | 192 | `messer fmt` normalizes spacing only, and proves it changed nothing else | The formatter keeps every token on its line and rewrites the whitespace between them (indentation from the lexer's blocks; continuation lines keep their offset from the statement's start; spacing from the two tokens and the bracket around them). Strings, interpolations and comments are copied byte for byte. Before writing, the result is lexed again and must give the same token sequence, blocks included | Re-printing from the syntax tree, which can also wrap long lines (comments have to be re-attached, and every construct needs printing code that must never drop anything); leaving trailing-comment alignment to the formatter | A spacing-only formatter can't break code it doesn't understand, and the token check turns any bug into "left as it is" rather than a changed program. Keeping line breaks respects how people group long calls; wrapping can come later on top of the same safety check |
 | 191 | Packages are git repositories, fetched into the project and pinned by commit; dotted imports are folders | `messer.toml` lists dependencies as `name = { git = url, tag/branch/rev }`; they and their own dependencies are cloned into `.messer/packages/<name>/` (one copy per name: the first found wins, two sources under one name is an error) and `messer.lock` records each commit and what it was resolved from, so a changed tag or branch resolves again and nothing else moves until `messer update`. `import a.b` is `a/b.msr`, looked for next to the importer, at the importer's project root (nearest `messer.toml` above it), in the packages (`a` = the package) and in the standard library. Modules are told apart by absolute path, and their C prefix is made unique | A central registry (needs hosting, accounts, name policy: later, when there are packages to list); semantic version ranges with a solver (git tags already name versions; pinning commits is what makes builds repeat); a global package cache shared by projects (harder to reason about and to delete); Python-style nested module objects for `a.b` | Git is what people already publish code with, and pinning commits gives reproducible builds with no infrastructure. Keeping packages inside the project makes a project self-contained and its packages easy to inspect. Binding `import a.b` to `b` keeps `module.name` access unchanged in the checker and both backends |
 | 190 | Test functions run one per process; `assert a == b` shows its sides | A file with top-level `fn test_*()` functions is compiled once with a `main` that runs the test named by `argv[1]` (both backends; `msr_test_is`); the runner starts the executable once per test and reports each. `assert left op right` without a message is rewritten by the parser into a block that keeps a side that calls something in a temporary (evaluated once, as before), asserts the comparison of the temporaries and builds the message (the condition's source text and each non-literal side's value) only on failure | Running every test in one process with panics recovered (a crash, stack overflow or corrupted state would take the rest with it; the panic guard is per thread and leaks what it unwinds); a test module with its own syntax or decorators; showing the values through a runtime helper per type in both backends | A process per test costs a few milliseconds and makes every failure independent, including crashes. Doing the assert message as source rewriting reuses interpolation, which already prints every printable type the same way in both backends |

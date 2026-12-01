@@ -1,0 +1,597 @@
+# The lexer: source bytes to tokens, a port of src/lexer.c.
+#
+# - Python-style blocks: NEWLINE at the end of each logical line, INDENT and
+#   DEDENT when the indentation changes. Blank and comment-only lines are
+#   skipped, and newlines inside (), [] and {} don't end a line.
+# - Tokens hold byte offsets into the source.
+# - Never stops on an error: errors are recorded and lexing goes on.
+
+import token
+from token import Token
+
+extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt   # bytes a..b-1
+
+const MAX_INDENT = 128     # nested block depth
+const MAX_INTERP = 32      # nested "{...}" inside strings
+const MAX_ERRORS = 64      # errors stored (error_count keeps counting)
+const MAX_OPEN = 256       # open brackets whose positions are remembered
+const MSG_MAX = 159        # the C lexer keeps messages in 160 bytes
+
+
+struct LexError:
+    line: int
+    col: int
+    msg: txt
+
+
+struct Open:
+    ch: int
+    line: int
+    col: int
+
+
+struct Interp:
+    quote: int             # the string's quote character
+    triple: bool           # a """...""" string
+    nesting: int           # bracket nesting just inside the '{'
+
+
+fn is_digit(c: int) -> bool:
+    return c >= 48 and c <= 57
+
+fn is_hex(c: int) -> bool:
+    return is_digit(c) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70)
+
+# Bytes >= 0x80 are UTF-8, so names may use any script.
+fn is_alpha(c: int) -> bool:
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c == 95 or c >= 128
+
+fn is_alnum(c: int) -> bool:
+    return is_alpha(c) or is_digit(c)
+
+fn is_base_digit(c: int, base: int) -> bool:
+    if base == 2:
+        return c == 48 or c == 49
+    if base == 8:
+        return c >= 48 and c <= 55
+    if base == 16:
+        return is_hex(c)
+    return is_digit(c)
+
+
+const STATEMENT_WORDS = ["fn", "struct", "const", "if", "for", "while", "return", "var", "import", "from", "enum", "interface", "match"]
+
+
+struct Lexer:
+    text: txt
+    b: list[int]
+    n: int
+    cur: int = 0
+    line_start: int = 0
+    line: int = 1
+    indent_stack: list[int] = [0]
+    pending_dedents: int = 0
+    indent_char: int = 0   # ' ' or '\t' once the file has chosen
+    at_line_start: bool = true
+    line_has_tokens: bool = false
+    nesting: int = 0
+    open: list[Open] = []
+    interp: list[Interp] = []
+    errors: list[LexError] = []
+    error_count: int = 0
+
+    # -------------------------------------------------------------- helpers
+
+    fn ch(i: int) -> txt:
+        """Byte i as a one-byte text (what C prints for %c)."""
+        return bytes_of(text, i, i + 1)
+
+    fn col_of(p: int) -> int:
+        return p - line_start + 1
+
+    fn error_at(line: int, col: int, msg: txt):
+        if error_count < MAX_ERRORS:
+            errors.append(LexError(line, col, bytes_of(msg, 0, MSG_MAX)))
+        error_count += 1
+
+    fn at_end() -> bool:
+        return cur >= n
+
+    fn peek() -> int:
+        return 0 if cur >= n else b[cur]
+
+    fn peek_at(k: int) -> int:
+        return b[cur + k] if n - cur > k else 0
+
+    fn match_byte(expected: int) -> bool:
+        if peek() != expected:
+            return false
+        cur += 1
+        return true
+
+    fn new_line():
+        """Call right after stepping over a newline."""
+        line += 1
+        line_start = cur
+
+    # -------------------------------------------------------------- brackets
+
+    fn open_bracket(c: int, l: int, col: int):
+        if nesting < MAX_OPEN:
+            o = Open(c, l, col)
+            if nesting < len(open):
+                open[nesting] = o
+            else:
+                open.append(o)
+        nesting += 1
+
+    fn close_bracket(c: int, l: int, col: int):
+        # never close past the '{' of a string interpolation we're inside
+        floor = interp[len(interp) - 1].nesting if len(interp) > 0 else 0
+        if nesting <= floor:
+            error_at(l, col, "unmatched '{ascii(c)}'")
+            return
+        nesting -= 1
+        if nesting < MAX_OPEN:
+            o = open[nesting]
+            want = 41 if o.ch == 40 else 93 if o.ch == 91 else 125
+            if want != c:
+                error_at(l, col, "'{ascii(c)}' doesn't match the '{ascii(o.ch)}' opened at line {o.line}, column {o.col}")
+
+    fn report_unclosed():
+        i = nesting - 1
+        if i >= 0 and i < MAX_OPEN:
+            o = open[i]
+            error_at(o.line, o.col, "'{ascii(o.ch)}' was never closed")
+        else:
+            error_at(line, col_of(cur), "a bracket was never closed")
+
+    fn starts_statement(p: int) -> bool:
+        """Does the text at p (a line start) begin with a word that starts a
+        declaration or statement? Finds a bracket left open earlier."""
+        for w in STATEMENT_WORDS:
+            k = len(w)
+            if n - p >= k and bytes_of(text, p, p + k) == w and (n - p == k or not is_alnum(b[p + k])):
+                return true
+        return false
+
+    fn emit(kind: int, start: int, stop: int, l: int, col: int) -> Token:
+        """A real token (not layout): the line now owes a NEWLINE."""
+        line_has_tokens = true
+        return Token(kind, start, stop - start, l, col)
+
+    fn keyword_kind(start: int, k: int) -> int:
+        if k < 2 or k > 9:
+            return token.IDENT
+        word = bytes_of(text, start, start + k)
+        for i in 0..len(token.KEYWORDS):
+            if token.KEYWORDS[i] == word:
+                return token.KEYWORD_KINDS[i]
+        return token.IDENT
+
+    # -------------------------------------------------------------- indentation
+
+    fn handle_indentation() -> Token?:
+        """At the start of a line: measure its indentation, skipping blank and
+        comment-only lines. An INDENT or DEDENT if it changed."""
+        at_line_start = false
+        while true:
+            var p = cur
+            var width = 0
+            var spaces = false
+            var tabs = false
+            while p < n and (b[p] == 32 or b[p] == 9):
+                if b[p] == 32:
+                    spaces = true
+                else:
+                    tabs = true
+                width += 1
+                p += 1
+            if p >= n:             # trailing whitespace at the end of the file
+                cur = p
+                return none
+            if b[p] == 10 or b[p] == 13 or b[p] == 35:   # blank or comment-only line
+                while p < n and b[p] != 10:
+                    p += 1
+                cur = p
+                if p >= n:
+                    return none
+                cur += 1
+                new_line()
+                continue
+            cur = p
+            if width > 0:
+                if spaces and tabs:
+                    error_at(line, 1, "indentation mixes tabs and spaces")
+                else:
+                    c = 9 if tabs else 32
+                    if indent_char == 0:
+                        indent_char = c
+                    elif indent_char != c:
+                        now = "tabs" if tabs else "spaces"
+                        before = "spaces" if tabs else "tabs"
+                        error_at(line, 1, "indentation uses {now} here but {before} earlier in the file")
+            l = line
+            col = col_of(p)
+            top = indent_stack[len(indent_stack) - 1]
+            if width > top:
+                if len(indent_stack) >= MAX_INDENT:
+                    error_at(l, col, "blocks are nested too deeply")
+                    return none
+                indent_stack.append(width)
+                return Token(token.INDENT, p, 0, l, col)
+            if width < top:
+                var dedents = 0
+                while len(indent_stack) > 1 and indent_stack[len(indent_stack) - 1] > width:
+                    indent_stack.pop()
+                    dedents += 1
+                if indent_stack[len(indent_stack) - 1] != width:
+                    error_at(l, col, "dedent does not match any outer indentation level")
+                pending_dedents = dedents - 1
+                return Token(token.DEDENT, p, 0, l, col)
+            return none
+        return none
+
+    # -------------------------------------------------------------- space
+
+    fn skip_space():
+        while cur < n:
+            c = b[cur]
+            if c == 32 or c == 9 or c == 13 or c == 12:
+                cur += 1
+            elif c == 35:
+                while cur < n and b[cur] != 10:
+                    cur += 1
+            elif c == 92 and (peek_at(1) == 10 or (peek_at(1) == 13 and peek_at(2) == 10)):
+                # explicit line continuation
+                cur += 3 if peek_at(1) == 13 else 2
+                new_line()
+            elif c == 10 and nesting > 0:
+                # Inside brackets a newline doesn't end the line... unless we're
+                # in the {expression} of a one-line string.
+                if len(interp) > 0 and not interp[len(interp) - 1].triple:
+                    f = interp.pop()
+                    nesting = f.nesting - 1
+                    error_at(line, col_of(cur), "string interpolation '{{' was not closed before the end of the line")
+                    continue
+                if len(interp) == 0 and starts_statement(cur + 1):
+                    # a new statement at column 1: an earlier bracket was left open
+                    report_unclosed()
+                    nesting = 0
+                    return
+                cur += 1
+                new_line()
+            else:
+                return
+
+    # -------------------------------------------------------------- numbers
+
+    fn lex_number(start: int, l: int, col: int) -> Token:
+        var kind = token.INT
+        p = peek()
+        if b[start] == 48 and (p == 120 or p == 88 or p == 98 or p == 66 or p == 111 or p == 79):
+            base = 16 if p == 120 or p == 88 else 2 if p == 98 or p == 66 else 8
+            cur += 1
+            digits = cur
+            while is_base_digit(peek(), base) or peek() == 95:
+                cur += 1
+            if cur == digits:
+                error_at(l, col, "expected digits after '0{ascii(p)}'")
+        else:
+            while is_digit(peek()) or peek() == 95:
+                cur += 1
+            # "1.5" is a float, but "0..10" is a range and "x.y" a field
+            if peek() == 46 and is_digit(peek_at(1)):
+                kind = token.FLOAT
+                cur += 1
+                while is_digit(peek()) or peek() == 95:
+                    cur += 1
+            e1 = peek_at(1)
+            if (peek() == 101 or peek() == 69) and (is_digit(e1) or ((e1 == 43 or e1 == 45) and is_digit(peek_at(2)))):
+                kind = token.FLOAT
+                cur += 1 if is_digit(e1) else 2
+                while is_digit(peek()) or peek() == 95:
+                    cur += 1
+        if is_alnum(peek()):       # 123abc, 0b102
+            error_at(l, col_of(cur), "invalid character '{ch(cur)}' in number literal")
+            while is_alnum(peek()):
+                cur += 1
+        for q in start..cur:
+            if b[q] == 95 and (q + 1 == cur or b[q + 1] == 95):
+                error_at(l, col, "'_' must sit between digits (no doubles or trailing '_')")
+                break
+        return emit(kind, start, cur, l, col)
+
+    # -------------------------------------------------------------- strings
+
+    fn lex_escape():
+        """At a backslash inside a string: check the escape and step over it."""
+        l = line
+        col = col_of(cur)
+        cur += 1
+        if cur >= n:
+            return
+        e = b[cur]
+        if e == 110 or e == 116 or e == 114 or e == 48 or e == 92 or e == 34 or e == 39:
+            cur += 1
+            return
+        if e == 10:                # backslash-newline: the string goes on
+            cur += 1
+            new_line()
+            return
+        if e == 13 and peek_at(1) == 10:
+            cur += 2
+            new_line()
+            return
+        if e == 117:
+            cur += 1
+            var digits = 0
+            if match_byte(123):
+                while is_hex(peek()):
+                    cur += 1
+                    digits += 1
+            if digits < 1 or digits > 6 or not match_byte(125):
+                error_at(l, col, "invalid unicode escape (expected \\u{{...} with 1-6 hex digits)")
+            return
+        if e == 123 or e == 125:
+            c = ch(cur)
+            error_at(l, col, "unknown escape sequence '\\{c}' (write {c}{c} for a literal '{c}')")
+        else:
+            error_at(l, col, "unknown escape sequence '\\{ch(cur)}'")
+        cur += 1
+
+    fn lex_string_body(quote: int, triple: bool, first: bool, l: int, col: int) -> Token:
+        """String text up to the closing quote (STRING or INTERP_END) or up to
+        an interpolation's opening brace (INTERP_START or INTERP_MID). `first`:
+        the start of the string, not a resume after the closing brace."""
+        start = cur
+        done_kind = token.STRING if first else token.INTERP_END
+        q = ascii(quote)
+        while true:
+            if cur >= n or (b[cur] == 10 and not triple):
+                if not first:
+                    error_at(l, col, "unterminated string; '{{' inside a string starts a value: write {{{{ for a literal brace")
+                elif triple:
+                    error_at(l, col, "unterminated string (missing closing {q}{q}{q})")
+                else:
+                    error_at(l, col, "unterminated string (missing closing {q})")
+                return emit(done_kind, start, cur, l, col)
+            c = b[cur]
+            if c == quote and (not triple or (peek_at(1) == quote and peek_at(2) == quote)):
+                stop = cur
+                cur += 3 if triple else 1
+                return emit(done_kind, start, stop, l, col)
+            if c == 92:
+                lex_escape()
+                continue
+            if c == 123:
+                if peek_at(1) == 123:      # "{{" is a literal brace
+                    cur += 2
+                    continue
+                # "{" and "{}" can't be interpolations: text
+                after = b[cur + 2] if cur + 2 < n else 10
+                if (peek_at(1) == quote and not triple and ends_string(after)) or peek_at(1) == 125:
+                    cur += 2 if peek_at(1) == 125 else 1
+                    continue
+                if len(interp) >= MAX_INTERP:
+                    error_at(line, col_of(cur), "string interpolation nested too deeply")
+                    cur += 1
+                    continue
+                stop = cur
+                open_bracket(123, line, col_of(cur))
+                cur += 1
+                interp.append(Interp(quote, triple, nesting))
+                return emit(token.INTERP_START if first else token.INTERP_MID, start, stop, l, col)
+            cur += 1
+            if c == 10:
+                new_line()         # only in triple-quoted strings
+
+    fn lex_raw_string(l: int, col: int) -> Token:
+        """A raw string: the text as written, no escapes or values."""
+        cur += 1
+        triple = peek() == 34 and peek_at(1) == 34
+        if triple:
+            cur += 2
+        start = cur
+        while true:
+            if cur >= n or (b[cur] == 10 and not triple):
+                if triple:
+                    error_at(l, col, "unterminated raw string (missing closing \"\"\")")
+                else:
+                    error_at(l, col, "unterminated raw string (missing closing \")")
+                return emit(token.RAW_STRING, start, cur, l, col)
+            if b[cur] == 34 and (not triple or (peek_at(1) == 34 and peek_at(2) == 34)):
+                stop = cur
+                cur += 3 if triple else 1
+                return emit(token.RAW_STRING, start, stop, l, col)
+            if b[cur] == 10:
+                new_line()
+            cur += 1
+        return emit(token.RAW_STRING, start, cur, l, col)
+
+    fn lex_string(quote: int, l: int, col: int) -> Token:
+        var triple = false
+        if quote == 34 and peek() == 34 and peek_at(1) == 34:
+            cur += 2
+            triple = true
+        if quote == 39:
+            error_at(l, col, "Messer strings use double quotes: \"...\"")
+        return lex_string_body(quote, triple, true, l, col)
+
+    # -------------------------------------------------------------- tokens
+
+    fn tok(kind: int, start: int, l: int, col: int) -> Token:
+        return emit(kind, start, cur, l, col)
+
+    fn next() -> Token:
+        """The next token; EOF forever once the input is done."""
+        if pending_dedents > 0:
+            pending_dedents -= 1
+            return Token(token.DEDENT, cur, 0, line, col_of(cur))
+        if at_line_start:
+            t = handle_indentation()
+            if t != none:
+                return t
+        while true:
+            skip_space()
+            start = cur
+            l = line
+            col = col_of(start)
+            if cur >= n:
+                if len(interp) > 0:
+                    error_at(l, col, "unterminated string interpolation at end of file")
+                    interp = []
+                    nesting = 0
+                if nesting > 0:
+                    report_unclosed()
+                    nesting = 0
+                if line_has_tokens:
+                    line_has_tokens = false
+                    return Token(token.NEWLINE, start, 0, l, col)
+                if len(indent_stack) > 1:
+                    indent_stack.pop()
+                    return Token(token.DEDENT, start, 0, l, col)
+                return Token(token.EOF, start, 0, l, col)
+            c = b[cur]
+            cur += 1
+            if c == 10:
+                new_line()
+                if nesting > 0:
+                    continue
+                at_line_start = true
+                if line_has_tokens:
+                    line_has_tokens = false
+                    return Token(token.NEWLINE, start, 1, l, col)
+                t = handle_indentation()
+                if t != none:
+                    return t
+                continue
+            if c == 114 and peek() == 34:
+                return lex_raw_string(l, col)
+            if is_alpha(c):
+                while is_alnum(peek()):
+                    cur += 1
+                return tok(keyword_kind(start, cur - start), start, l, col)
+            if is_digit(c):
+                return lex_number(start, l, col)
+            if c == 34 or c == 39:
+                return lex_string(c, l, col)
+            # Inside a string's {expression}, at its own bracket level: '}'
+            # resumes the string and ':' starts a format spec.
+            if len(interp) > 0 and nesting == interp[len(interp) - 1].nesting:
+                f = interp[len(interp) - 1]
+                if c == 125:
+                    interp.pop()
+                    nesting -= 1
+                    return lex_string_body(f.quote, f.triple, false, l, col)
+                if c == 58:
+                    spec = cur
+                    while cur < n and b[cur] != 125 and b[cur] != 10 and b[cur] != f.quote:
+                        cur += 1
+                    if peek() != 125:
+                        error_at(l, col, "format spec must end with '}'")
+                    return emit(token.FORMAT_SPEC, spec, cur, l, col)
+            k = punct(c)
+            if k >= 0:
+                return tok(k, start, l, col)
+            if c >= 32 and c < 127:
+                error_at(l, col, "unexpected character '{ascii(c)}'")
+            else:
+                error_at(l, col, "unexpected byte 0x{hex2(c)}")
+        # skip it and keep going
+        return Token(token.EOF, cur, 0, line, col_of(cur))
+
+    fn punct(c: int) -> int:
+        """The punctuation token starting with c (stepping over the rest of
+        it), or -1."""
+        if c == 40 or c == 91 or c == 123:
+            open_bracket(c, line, col_of(cur - 1))
+            return token.LPAREN if c == 40 else token.LBRACKET if c == 91 else token.LBRACE
+        if c == 41 or c == 93 or c == 125:
+            close_bracket(c, line, col_of(cur - 1))
+            return token.RPAREN if c == 41 else token.RBRACKET if c == 93 else token.RBRACE
+        if c == 44:
+            return token.COMMA
+        if c == 58:
+            return token.COLON
+        if c == 126:
+            return token.TILDE
+        if c == 64:
+            return token.AT
+        if c == 46:
+            if match_byte(46):
+                if match_byte(46):
+                    return token.PASS  # ... is a placeholder, like pass
+                return token.DOTDOTEQ if match_byte(61) else token.DOTDOT
+            return token.DOT
+        if c == 43:
+            if match_byte(37):
+                return token.PLUS_WRAP
+            return token.PLUS_EQ if match_byte(61) else token.PLUS
+        if c == 45:
+            if match_byte(62):
+                return token.ARROW
+            if match_byte(37):
+                return token.MINUS_WRAP
+            return token.MINUS_EQ if match_byte(61) else token.MINUS
+        if c == 42:
+            if match_byte(42):
+                return token.STARSTAR
+            if match_byte(37):
+                return token.STAR_WRAP
+            return token.STAR_EQ if match_byte(61) else token.STAR
+        if c == 47:
+            if match_byte(47):
+                return token.SLASHSLASH_EQ if match_byte(61) else token.SLASHSLASH
+            return token.SLASH_EQ if match_byte(61) else token.SLASH
+        if c == 37:
+            return token.PERCENT_EQ if match_byte(61) else token.PERCENT
+        if c == 38:
+            return token.AMP_EQ if match_byte(61) else token.AMP
+        if c == 124:
+            return token.PIPE_EQ if match_byte(61) else token.PIPE
+        if c == 94:
+            return token.CARET_EQ if match_byte(61) else token.CARET
+        if c == 60:
+            if match_byte(60):
+                return token.SHL_EQ if match_byte(61) else token.SHL
+            return token.LE if match_byte(61) else token.LT
+        if c == 62:
+            if match_byte(62):
+                return token.SHR_EQ if match_byte(61) else token.SHR
+            return token.GE if match_byte(61) else token.GT
+        if c == 61:
+            if match_byte(61):
+                return token.EQEQ
+            return token.FAT_ARROW if match_byte(62) else token.EQ
+        if c == 33:
+            return token.BANGEQ if match_byte(61) else token.BANG
+        if c == 63:
+            if match_byte(63):
+                return token.QQ
+            return token.QDOT if match_byte(46) else token.QUESTION
+        return -1
+
+
+fn ends_string(c: int) -> bool:
+    """After an opening brace and a quote: does this byte end the string's expression? (strchr in C
+    also finds the NUL byte.)"""
+    return c == 41 or c == 44 or c == 58 or c == 93 or c == 125 or c == 32 or c == 9 or c == 13 or c == 10 or c == 59 or c == 0
+
+
+fn ascii(c: int) -> txt:
+    return chr(c)
+
+
+fn hex2(c: int) -> txt:
+    digits = "0123456789ABCDEF"
+    return digits[c // 16] + digits[c % 16]
+
+
+fn new(text: txt, b: list[int]) -> Lexer:
+    """A lexer over text, whose bytes are b; skips a UTF-8 byte order mark."""
+    var L = Lexer(text, b, len(b))
+    if len(b) >= 3 and b[0] == 0xEF and b[1] == 0xBB and b[2] == 0xBF:
+        L.cur = 3
+    L.line_start = L.cur
+    return L

@@ -1,0 +1,145 @@
+# Token kinds, in the order of src/token.h (the numbers must match it).
+
+const EOF = 0
+const NEWLINE = 1
+const INDENT = 2
+const DEDENT = 3
+const IDENT = 4
+const INT = 5
+const FLOAT = 6
+const STRING = 7
+const RAW_STRING = 8
+const INTERP_START = 9
+const INTERP_MID = 10
+const INTERP_END = 11
+const FORMAT_SPEC = 12
+const AND = 13
+const AS = 14
+const BREAK = 15
+const CONST = 16
+const CONTINUE = 17
+const DEFER = 18
+const ELIF = 19
+const ELSE = 20
+const ENUM = 21
+const EXCEPT = 22
+const EXTERN = 23
+const FALSE = 24
+const FN = 25
+const FOR = 26
+const FROM = 27
+const IF = 28
+const IMPORT = 29
+const IN = 30
+const INTERFACE = 31
+const MATCH = 32
+const NONE = 33
+const NOT = 34
+const OR = 35
+const PASS = 36
+const RAISE = 37
+const RETURN = 38
+const SPAWN = 39
+const STRUCT = 40
+const TRUE = 41
+const TRY = 42
+const UNSAFE = 43
+const VAR = 44
+const WHILE = 45
+const WITH = 46
+const LPAREN = 47
+const RPAREN = 48
+const LBRACKET = 49
+const RBRACKET = 50
+const LBRACE = 51
+const RBRACE = 52
+const COMMA = 53
+const COLON = 54
+const DOT = 55
+const DOTDOT = 56
+const DOTDOTEQ = 57
+const ARROW = 58
+const FAT_ARROW = 59
+const AT = 60
+const PLUS = 61
+const MINUS = 62
+const STAR = 63
+const STARSTAR = 64
+const SLASH = 65
+const SLASHSLASH = 66
+const PERCENT = 67
+const AMP = 68
+const PIPE = 69
+const CARET = 70
+const TILDE = 71
+const SHL = 72
+const SHR = 73
+const PLUS_WRAP = 74
+const MINUS_WRAP = 75
+const STAR_WRAP = 76
+const EQ = 77
+const EQEQ = 78
+const BANG = 79
+const BANGEQ = 80
+const LT = 81
+const LE = 82
+const GT = 83
+const GE = 84
+const PLUS_EQ = 85
+const MINUS_EQ = 86
+const STAR_EQ = 87
+const SLASH_EQ = 88
+const SLASHSLASH_EQ = 89
+const PERCENT_EQ = 90
+const AMP_EQ = 91
+const PIPE_EQ = 92
+const CARET_EQ = 93
+const SHL_EQ = 94
+const SHR_EQ = 95
+const QUESTION = 96
+const QQ = 97
+const QDOT = 98
+
+const NAMES = [
+    "EOF", "NEWLINE", "INDENT", "DEDENT", "IDENT", "INT", "FLOAT", "STRING",
+    "RAW_STRING", "INTERP_START", "INTERP_MID", "INTERP_END", "FORMAT_SPEC",
+    "AND", "AS", "BREAK", "CONST", "CONTINUE", "DEFER", "ELIF", "ELSE", "ENUM",
+    "EXCEPT", "EXTERN", "FALSE", "FN", "FOR", "FROM", "IF", "IMPORT", "IN",
+    "INTERFACE", "MATCH", "NONE", "NOT", "OR", "PASS", "RAISE", "RETURN",
+    "SPAWN", "STRUCT", "TRUE", "TRY", "UNSAFE", "VAR", "WHILE", "WITH",
+    "LPAREN", "RPAREN", "LBRACKET", "RBRACKET", "LBRACE", "RBRACE", "COMMA",
+    "COLON", "DOT", "DOTDOT", "DOTDOTEQ", "ARROW", "FAT_ARROW", "AT", "PLUS",
+    "MINUS", "STAR", "STARSTAR", "SLASH", "SLASHSLASH", "PERCENT", "AMP",
+    "PIPE", "CARET", "TILDE", "SHL", "SHR", "PLUS_WRAP", "MINUS_WRAP",
+    "STAR_WRAP", "EQ", "EQEQ", "BANG", "BANGEQ", "LT", "LE", "GT", "GE",
+    "PLUS_EQ", "MINUS_EQ", "STAR_EQ", "SLASH_EQ", "SLASHSLASH_EQ",
+    "PERCENT_EQ", "AMP_EQ", "PIPE_EQ", "CARET_EQ", "SHL_EQ", "SHR_EQ",
+    "QUESTION", "QQ", "QDOT",
+]
+
+# Keywords and their kinds, in the C lexer's order.
+const KEYWORDS = [
+    "and", "as", "break", "const", "continue", "defer", "elif", "else", "enum",
+    "except", "extern", "false", "fn", "for", "from", "if", "import", "in",
+    "interface", "match", "none", "not", "or", "pass", "raise", "return",
+    "spawn", "struct", "true", "try", "unsafe", "var", "while", "with",
+]
+const KEYWORD_KINDS = [
+    AND, AS, BREAK, CONST, CONTINUE, DEFER, ELIF, ELSE, ENUM, EXCEPT, EXTERN,
+    FALSE, FN, FOR, FROM, IF, IMPORT, IN, INTERFACE, MATCH, NONE, NOT, OR,
+    PASS, RAISE, RETURN, SPAWN, STRUCT, TRUE, TRY, UNSAFE, VAR, WHILE, WITH,
+]
+
+
+struct Token:
+    """A token: its kind, where its text is in the source (byte offsets) and
+    where it starts (1-based line and byte column)."""
+    kind: int
+    start: int
+    length: int
+    line: int
+    col: int
+
+
+fn name(kind: int) -> txt:
+    return NAMES[kind]

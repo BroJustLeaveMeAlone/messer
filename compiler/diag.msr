@@ -1,0 +1,117 @@
+# Source files and diagnostics (errors, warnings, notes), printed exactly
+# like src/common.c prints them.
+
+extern "msr_bytes_get_int" fn _get(data: txt, pos: int, size: int, big: bool, signed: bool) -> int
+extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
+extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt   # bytes a..b-1
+extern "msr_eprint" fn eprint(s: txt)
+
+const ERROR = 0
+const NOTE = 1
+const WARNING = 2
+
+
+struct Source:
+    path: txt
+    text: txt
+    b: list[int] = []      # the text's bytes
+    order: int = 0
+
+
+fn source(path: txt, text: txt, order: int) -> Source:
+    n = byte_len(text)
+    var b: list[int] = []
+    for i in 0..n:
+        b.append(_get(text, i, 1, false, false))
+    return Source(path, text, b, order)
+
+
+struct Diag:
+    line: int
+    col: int
+    kind: int
+    msg: txt
+    seq: int
+    sort_line: int
+    sort_col: int
+    src: int               # index into Diags.sources
+
+
+struct Diags:
+    items: list[Diag] = []
+    errors: int = 0
+    warnings: int = 0
+    sources: list[Source] = []
+    cur: int = 0           # the source new diagnostics belong to
+
+    fn add(kind: int, line: int, col: int, msg: txt):
+        var sl = line
+        var sc = col
+        if kind == NOTE and len(items) > 0:
+            sl = items[len(items) - 1].sort_line
+            sc = items[len(items) - 1].sort_col
+        items.append(Diag(line, col, kind, msg, len(items), sl, sc, cur))
+        if kind == WARNING:
+            warnings += 1
+        elif kind == ERROR:
+            errors += 1
+
+    fn error(line: int, col: int, msg: txt):
+        add(ERROR, line, col, msg)
+
+    fn note(line: int, col: int, msg: txt):
+        add(NOTE, line, col, msg)
+
+    fn warning(line: int, col: int, msg: txt):
+        add(WARNING, line, col, msg)
+
+    fn render() -> txt:
+        """Everything as diags_print writes it: sorted by file, line, column."""
+        var order: list[int] = []
+        for d in items:
+            o = sources[d.src].order if d.src < len(sources) else 0
+            order.append(((o * 1048576 + d.sort_line) * 4194304 + d.sort_col) * 65536 + d.seq)
+        var idx = [i for i in 0..len(items)]
+        idx.sort(key=fn(i: int) => order[i])
+        var out = ""
+        var shown = 0
+        for i in idx:
+            d = items[i]
+            if d.kind == ERROR:
+                shown += 1
+                if shown > 50:
+                    out += "... stopping after 50 errors\n"
+                    break
+            var path = "<input>"
+            if d.src < len(sources):
+                path = sources[d.src].path
+            word = "note" if d.kind == NOTE else "warning" if d.kind == WARNING else "error"
+            out += "{path}:{d.line}:{d.col}: {word}: {d.msg}\n"
+            if d.line > 0 and d.src < len(sources):
+                out += source_line(sources[d.src], d.line, d.col)
+        if errors > 0:
+            plural = "" if errors == 1 else "s"
+            out += "{errors} error{plural}\n"
+        return out
+
+
+fn source_line(s: Source, line: int, col: int) -> txt:
+    """The line, and a caret under the column."""
+    n = len(s.b)
+    var p = 0
+    if n >= 3 and s.b[0] == 0xEF and s.b[1] == 0xBB and s.b[2] == 0xBF:
+        p = 3
+    var l = 1
+    while p < n and l < line:
+        if s.b[p] == 10:
+            l += 1
+        p += 1
+    var eol = p
+    while eol < n and s.b[eol] != 10 and s.b[eol] != 13:
+        eol += 1
+    var out = "    " + bytes_of(s.text, p, eol) + "\n    "
+    var i = 0
+    while i < col - 1 and p + i < eol:
+        out += "\t" if s.b[p + i] == 9 else " "
+        i += 1
+    return out + "^\n"
