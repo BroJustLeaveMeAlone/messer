@@ -256,7 +256,8 @@ app.msr ─► lexer ─► parser ─► type checker ─► ownership pass ─
                                                               └─► x86-64 assembly ─► NASM ─► executable   (--native)
 ```
 
-The compiler is about 32,000 lines of plain C11 with no dependencies. The type
+The compiler is about 36,000 lines of Messer (it compiles itself) with no
+dependencies. The type
 checker infers types (and makes generic functions per use), the ownership pass
 decides every move, borrow and release, and then one of two backends writes the
 program out:
@@ -280,7 +281,6 @@ runtime's regex, JSON and CSV against Python's. What's not there yet:
 
 - the native backend on ARM processors (Apple silicon, ARM Linux), which use the C backend;
 - a central package registry (packages are git repositories for now);
-- the compiler written in Messer itself: every stage and command is ported (the lexer, the parser, the checker, both backends, the driver, fmt, audit, ide and packages) and it builds itself, from its own C (`make bootstrap`, attached to each release); still to come, retiring the C sources (see `compiler/`).
 
 Found a bug or something confusing? [Open an issue](https://github.com/BroJustLeaveMeAlone/messer/issues).
 
@@ -317,9 +317,14 @@ make test         # every test program, on both backends where available
 sudo make install # Linux/macOS: /usr/local (or PREFIX=~/.local)
 ```
 
+Messer is written in Messer, so the first `make` fetches the last release's
+compiler as one C file (`messer-bootstrap.c`, checked against its SHA-256),
+builds it with gcc, and has it compile `compiler/`. To build offline, put a
+`messer-bootstrap.c` from a release at `build/stage0.c` first.
+
 | Folder | What's inside |
 |---|---|
-| `src/` | the compiler, in C: lexer, parser, type checker, ownership pass, C and x86-64 code generators |
+| `compiler/` | the compiler, in Messer: lexer, parser, type checker, ownership pass, C and x86-64 code generators, the `messer` command |
 | `runtime/` | the runtime every program carries (text, lists, dicts, printing, files) |
 | `lib/` | the standard library, written in Messer |
 | `tests/` | the test programs (each states its expected output) |

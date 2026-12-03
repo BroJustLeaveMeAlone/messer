@@ -1,7 +1,8 @@
-# Checks the self-hosted compiler against the C one: runs `<old> <cmd> f` and
-# `<new> <cmd> f` on every .msr file under the given folders and compares
+# Checks two builds of the compiler against each other (make test: the one
+# the last release built and the one it built itself): runs `<old> <cmd> f`
+# and `<new> <cmd> f` on every .msr file under the given folders and compares
 # what each prints (stdout and stderr) and its exit code.
-#   messer run tools/selfhost.msr -- lex build/messer build/messerc lib tests compiler
+#   messer run tools/selfhost.msr -- lex build/messer build/boot0 lib tests compiler
 #   messer run tools/selfhost.msr -- "audit {} --all" ...   ({} is where the file goes)
 
 import fs

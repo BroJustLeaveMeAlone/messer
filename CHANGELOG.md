@@ -3,7 +3,7 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
-## Phase 7 (in progress): the compiler in Messer
+## Phase 7: the compiler in Messer
 
 - Release 0.3.0: the compiler rewritten in Messer, stage by stage, and the
   first `messer-bootstrap.c` (below). The downloads still hold the compiler
@@ -101,6 +101,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   that it writes the same C again. `messerc` prints `messer`'s help and
   messages, and `emit-c` takes `-o <file>`. The downloads and `make install`
   carry `runtime/messer_rt.h`, which the compiler in Messer reads.
+- The C sources are retired (decision 202): `messer` is now the compiler in
+  `compiler/`. `make` fetches the last release's `messer-bootstrap.c` (once,
+  checked against its SHA-256; offline, put one at `build/stage0.c`), builds
+  it with gcc, and has it compile `compiler/` into `build/messer`.
+  `make test` checks that this `messer` and the compiler it builds from
+  itself do the same on every command and file.
 
 ## Phase 6 (in progress)
 

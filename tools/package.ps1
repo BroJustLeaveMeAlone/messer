@@ -8,15 +8,15 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 Set-Location $root
 
-$version = (Select-String -Path src\main.c -Pattern '#define MESSER_VERSION "([^"]+)"').Matches[0].Groups[1].Value
-$name = "messer-$version-windows-x64"
 $dist = Join-Path $root "dist"
-$out = Join-Path $dist $name
 $toolchain = Join-Path $dist "toolchain"
 if (-not (Test-Path "$toolchain\bin\gcc.exe")) { throw "no toolchain yet: run tools\toolchain.ps1 first" }
 
 & mingw32-make | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "the build failed" }
+$version = (& build\messer.exe version) -replace '[^0-9.]', ''
+$name = "messer-$version-windows-x64"
+$out = Join-Path $dist $name
 & powershell -File editors\vscode\package.ps1 | Out-Null
 $vsix = Get-ChildItem editors\vscode\*.vsix | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 

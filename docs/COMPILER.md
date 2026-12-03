@@ -21,51 +21,56 @@ main.msr ──► loader ──► lexer ──► parser ──► checker ─
 `messer ide` stops after the checker and reports the checked tree's names
 instead (§7d).
 
-The compiler is plain C11 with no dependencies. It writes **one C file** per
-program: the runtime (`runtime/messer_rt.h`) followed by the translated
-program. That file is compiled with `gcc` (or `$MESSER_CC`) into a native
-executable that depends only on the C standard library.
+The compiler is written in Messer (`compiler/`) and builds itself (§8d). It
+writes **one C file** per program: the runtime (`runtime/messer_rt.h`, read
+next to `lib/`) followed by the translated program. That file is compiled
+with `gcc` (or `$MESSER_CC`) into a native executable that depends only on
+the C standard library.
+
+The compiler began in C and was ported file by file, keeping the C's
+function names (`codegen_c`, `check`, `load_program`...); the sections below
+name the Messer files, and where they still say `parser.c` or `native.c`,
+read `compiler/parser.msr` or `compiler/native.msr` (the table in §8d maps
+each C file to its port).
 
 | File | Job |
 |---|---|
-| `src/main.c` | The `messer` command: run, build, check, explain, ide, test, lex, parse. |
-| `src/loader.c` | Loads the main file and every module it imports (once each), detects cycles. |
-| `src/lexer.c` | Text → tokens. Python-style INDENT/DEDENT/NEWLINE, interpolated strings, bracket tracking. |
-| `src/parser.c` | Tokens → syntax tree (AST). Recursive descent + precedence climbing, error recovery, hints for Python spellings, docstrings. |
-| `src/ast.h`, `src/ast.c` | The tree's types; `ast_dump` for `messer parse`. |
-| `src/check.c` | Names, types, inference, generics (functions and structs, made per use), narrowing, mutability, exhaustiveness, warnings. Annotates the tree and rewrites Python habits into plain Messer. |
-| `src/consteval.c` | Runs every `const` at compile time (a small interpreter) and stores the result. |
-| `src/own.c` | The ownership pass both backends share: moves at last use, borrows, hand-overs to kept parameters (§6g). |
-| `src/codegen.c` | Checked tree → C, including every memory retain/release. |
-| `src/hoist.c` | Native only, before code is made: tiny loops unrolled, invariant values hoisted, repeated values shared, accessors inlined, long sums accumulated. |
-| `src/native.c` | Checked tree → NASM x86-64 assembly (`--native`, phase 6): the whole language. |
-| `src/ide.c` | `messer ide`: every name in a file with its kind, type, definition and docs, as JSON for editors (§7d). |
-| `src/process.c` | Running gcc and programs (Windows and POSIX), temp files. |
-| `src/common.c` | Arena allocator, growable arrays, string builder, interning, diagnostics. |
+| `compiler/messerc.msr` | The `messer` command: run, build, check, explain, ide, audit, fmt, test, the package commands, lex, parse, emit-c. |
+| `compiler/driver.msr` | Source → C → gcc → executable (and NASM for `--native`), the build cache, running programs, `messer test`. |
+| `compiler/loader.msr` | Loads the main file and every module it imports (once each), detects cycles. |
+| `compiler/lexer.msr` | Text → tokens. Python-style INDENT/DEDENT/NEWLINE, interpolated strings, bracket tracking. |
+| `compiler/parser.msr` | Tokens → syntax tree (AST). Recursive descent + precedence climbing, error recovery, hints for Python spellings, docstrings. |
+| `compiler/ast.msr` | The tree (one list per kind of node, linked by index); `dump` for `messer parse`. |
+| `compiler/check.msr`, `types.msr` | Names, types, inference, generics (functions and structs, made per use), narrowing, mutability, exhaustiveness, warnings. Annotates the tree and rewrites Python habits into plain Messer. |
+| `compiler/consteval.msr` | Runs every `const` at compile time (a small interpreter) and stores the result. |
+| `compiler/own.msr` | The ownership pass both backends share: moves at last use, borrows, hand-overs to kept parameters (§6g). |
+| `compiler/codegen.msr` | Checked tree → C, including every memory retain/release. |
+| `compiler/hoist.msr` | Native only, before code is made: tiny loops unrolled, invariant values hoisted, repeated values shared, accessors inlined, long sums accumulated. |
+| `compiler/native.msr` | Checked tree → NASM x86-64 assembly (`--native`, phase 6): the whole language. |
+| `compiler/ide.msr`, `audit.msr`, `fmt.msr`, `pkg.msr` | `messer ide` (§7d), `messer audit`, `messer fmt`, projects and packages. |
+| `compiler/diag.msr` | Sources and diagnostics: errors, notes and warnings with the source line and a caret. |
 | `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics, files, time, the OS calls the library uses. |
 | `runtime/native_rt.c` | The same runtime as an object file for `--native` programs, plus the `msrn_*` functions their assembly calls. |
-| `tools/embed.c` | Bakes the runtime into the compiler as a byte array at build time. |
 | `lib/*.msr` | The standard library, in Messer (C only through `extern` declarations of runtime functions). |
 | `editors/vscode/` | The VS Code extension (plain JavaScript over `messer ide`). |
 
 ---
 
-## 2. Shared building blocks (`common.h`)
+## 2. Shared building blocks (`ast.msr`, `diag.msr`)
 
-- **Arena:** the whole AST, types and generated names live in one arena that's
-  freed at once. No individual frees in the compiler.
-- **`Vec(T)`:** growable arrays (`vec_push`, `.items`, `.len`). Use a `typedef`
-  when a `Vec` is passed to a function (anonymous structs don't match).
-- **`StrBuf`:** a growing string with `sb_printf`.
-- **Interning:** `intern()` returns one pointer per distinct string, so names
-  compare with `==`. All identifiers in the AST are interned.
-- **Diagnostics:** `diag_error` / `diag_note` record errors with a line, column
-  and source file; `diags_print` sorts them by file and position and shows the
-  source line with a `^`.
+- **The tree is lists:** one list per kind of node in `ast.Tree` (`exprs`,
+  `stmts`, `types`, `blocks`, `fn_decls`...), nodes pointing at each other by
+  index (-1 for none). The C version's pointers became these indices, so the
+  tree is plain values that Messer's memory rules handle without cycles.
+- **Text:** the source is read once as its bytes; token text is cut out with
+  `msr_txt_bytes` (a view, no copy) and output is built with `+=`.
+- **Diagnostics:** `Diags.error` / `note` / `warning` record messages with a
+  line, column and source file; `render()` sorts them by file and position and
+  shows the source line with a `^`.
 
 ---
 
-## 3. Lexer (`lexer.c`)
+## 3. Lexer (`lexer.msr`)
 
 - Produces tokens on demand; tokens point into the source (no copies).
 - **Indentation:** a stack of indent widths. Emits `INDENT` / `DEDENT` when a
@@ -81,7 +86,7 @@ executable that depends only on the C standard library.
 
 ---
 
-## 4. Parser (`parser.c`)
+## 4. Parser (`parser.msr`)
 
 - Lexes the whole file into an array first (easy lookahead), then parses.
 - Statements by recursive descent; expressions by precedence climbing
@@ -101,7 +106,7 @@ executable that depends only on the C standard library.
 
 ---
 
-## 5. Loader (`loader.c`)
+## 5. Loader (`loader.msr`)
 
 - `load_program(path)` parses the main file, then for each `import x` loads
   `x.msr` from the importer's folder, recursively.
@@ -113,7 +118,7 @@ executable that depends only on the C standard library.
 
 ---
 
-## 6. Checker (`check.c`)
+## 6. Checker (`check.msr`)
 
 Runs in passes over the whole program:
 
@@ -258,7 +263,7 @@ Runs in passes over the whole program:
 
 ---
 
-## 7. Code generation (`codegen.c`)
+## 7. Code generation (`codegen.msr`)
 
 Writes the runtime, then: type declarations, type definitions (in dependency
 order), prototypes, per-type helpers, functions, constant setup, and `main`.
@@ -542,7 +547,7 @@ unsafe code may hand it to C. `--explain` reports structs that got smaller
 - Fixed with it: the checked-once analysis now counts `has_var_arg` calls
   (methods that change `xs[i]`, `var` arguments) as writes.
 
-## 6g. The ownership pass (`own.c`)
+## 6g. The ownership pass (`own.msr`)
 
 Decisions about reference counts that both backends share, made per
 function (and lambda) by `own_fn` before code is generated. Messer has no
@@ -882,7 +887,7 @@ frees.
   consteval computes them in `uint64_t` and `v_int` cuts to the type. hoist.c's
   `same_expr` tells `a +% b` from `a + b`.
 
-## 7b. Compile-time constants (`consteval.c`)
+## 7b. Compile-time constants (`consteval.msr`)
 
 After a successful check, `eval_consts` runs each constant's expression with a
 tree-walking interpreter and stores the result as a literal expression in
@@ -909,7 +914,7 @@ txt as a static literal (no allocation), and lists as a literal built before
 
 ---
 
-## 7c. The native backend (`native.c`, phase 6)
+## 7c. The native backend (`native.msr`, phase 6)
 
 `messer build --native` replaces the last two steps of the pipeline:
 
@@ -1715,7 +1720,7 @@ both backends, in debug and release.
   becomes `if j.has("f"): o.f = try _decode_at[F](...)` for those that do. The rewritten
   code is then checked like any other, so both backends need nothing new.
 
-## 7d. Editor support (`ide.c`, `messer ide`)
+## 7d. Editor support (`ide.msr`, `messer ide`)
 
 `messer ide file.msr [--stdin]` loads and checks the program like `check`
 (errors go to stderr in the usual format), then `ide_report` walks the checked
@@ -1887,7 +1892,7 @@ The library in `lib/` is ordinary Messer: `math.msr` maps straight onto the C
 math library; `text`, `fs`, `time`, `random` and `sys` wrap the runtime's
 `msr_*` natives and turn their failures into `T!` errors.
 
-## 8b2. Projects and packages (`pkg.c`, `loader.c`)
+## 8b2. Projects and packages (`pkg.msr`, `loader.msr`)
 
 `pkg.c` reads `messer.toml` / `messer.lock` with a small TOML reader (tables,
 `[[arrays]]`, strings, bare values, inline tables), runs git through
@@ -1902,7 +1907,7 @@ needs. The loader's `candidate` gives the places a dotted import can be
 modules are compared by absolute path and get a unique C prefix
 (`a__b__`, then `a__b_2__`).
 
-## 8b3. `messer fmt` (`fmt.c`)
+## 8b3. `messer fmt` (`fmt.msr`)
 
 `make_atoms` lexes the file and turns tokens into atoms: one per token, but a
 string with its interpolations (from the opening quote, found from the
@@ -1932,10 +1937,11 @@ comparison with an interpolated message built only when it fails.
 
 ## 8d. The compiler in Messer (`compiler/`, phase 7)
 
-`compiler/messerc.msr` is the start of the compiler written in Messer. It is
-a port of this C compiler, checked stage by stage: a stage is done when it
-prints exactly what the C stage prints on every `.msr` file in the
-repository (decision 194, DESIGN.md §9.8).
+The compiler was first written in C (`src/`, now retired; see the git
+history before decision 202) and then ported to Messer, checked stage by
+stage: a stage was done when it printed exactly what the C stage printed on
+every `.msr` file in the repository (decision 194, DESIGN.md §9.8). The C
+names below are the files each port came from.
 
 | File | Port of | What it does |
 |---|---|---|
@@ -1984,9 +1990,7 @@ repository (decision 194, DESIGN.md §9.8).
   `tests/selfhost/parse_*.msr` go through the parser's error paths.
 - The driver runs programs through `msr_os_run_to` (output and errors into
   files, as `run_process` does), `msr_os_setenv`, `msr_os_temp_path` and
-  `msr_os_make_exe` (decision 197). `test-selfhost` runs
-  `messerc test tests/programs`, compares `explain` on every file, then
-  has `messerc` build itself (`build/messerc2`) and checks that one's C.
+  `msr_os_make_exe` (decision 197).
 - `native.msr` keeps `native.c`'s state in one struct, `N`; a pointer in
   the C is an index in the port (a home: an index into `homes`, found by a
   key made of a kind and an index, `hkey(K_LOCAL, l)`, `hkey(K_STEP, s)`...).
@@ -2002,6 +2006,16 @@ repository (decision 194, DESIGN.md §9.8).
   -lm`; on Windows add `-Wl,--stack,67108864`). Releases carry it;
   `make test-bootstrap` builds a compiler from it and checks that it writes
   the same file again.
+- How `make` builds `messer` (decision 202): `build/stage0.c` is the last
+  release's `messer-bootstrap.c` (fetched once, checked against the SHA-256
+  in the Makefile); gcc turns it into `build/stage0`, which writes
+  `compiler/` as C (`build/messer.c`), and gcc turns that into
+  `build/messer`. So a change to the compiler only needs the last release's
+  compiler to understand the code it is written in. `make test` then builds
+  `build/boot0` from `messer`'s own C and runs `tools/selfhost.msr` with
+  `build/messer` and `build/boot0` on every command and file: the compiler
+  that the last release built and the one it built itself must do exactly the
+  same.
 
 ## 9. Tests
 
@@ -2009,7 +2023,6 @@ repository (decision 194, DESIGN.md §9.8).
 mingw32-make test        # or: make test
 ```
 
-- `tests/test_lexer.c`: unit tests for tokens (`expect_tokens`, `expect_error`).
 - `tests/programs/*.msr`: whole programs checked by `messer test` against their
   `# expect...` comments (see the cheat sheet §19). Every program is leak-checked.
   Helper modules for import tests are named `mod_*.msr`.
@@ -2018,16 +2031,27 @@ mingw32-make test        # or: make test
 
 ## 10. Recipes
 
+All in `compiler/` (the C names below are the functions' names there too).
+
 **Add a built-in function** (e.g. `round`)
-1. `ast.h`: add `BI_ROUND` to `Builtin`.
-2. `check.c`: add it to `builtin_fns[]` and type it in `check_builtin`.
-3. `codegen.c`: emit it in `gen_builtin` (add a runtime helper if needed).
-4. `native.c`: generate it in the builtin switch of its result kind (numbers
+1. `ast.msr`: add `BI_ROUND` to the built-ins.
+2. `types.msr` / `check.msr`: add it to the built-in names and type it in `check_builtin`.
+3. `codegen.msr`: emit it in `gen_builtin` (add a runtime helper if needed).
+4. `native.msr`: generate it in the builtin switch of its result kind (numbers
    next to `BI_ABS`, text next to `BI_INPUT`), calling an `msrn_` wrapper in
    `runtime/native_rt.c` (text results through `put_t`) that is listed in the
    externs table. `ord` / `chr` are a small example of both.
-5. `consteval.c`: compute it for constants, or fail with a reason.
+5. `consteval.msr`: compute it for constants, or fail with a reason.
 6. Add a test program, and a row in the cheat sheet §17.
+
+**Add a runtime function `--native` programs can call through `extern`:**
+declare it in `runtime/messer_rt.h`, wrap it as `msrn_lib_<name>` in
+`runtime/native_rt.c`, and add it to `lib_fn` in `compiler/native.msr`.
+
+**Change the compiler:** edit `compiler/`, then `make` (stage 0, the last
+release's compiler, builds the new one) and `make test`. Code in `compiler/`
+can use only what the last release understands; a new language feature
+reaches the compiler's own code after the next release.
 
 **Add a library function:** if it can be written in Messer, add it to the
 module in `lib/`. If it needs C, add a `MSR_FN` native to the runtime (take

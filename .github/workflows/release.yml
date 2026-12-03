@@ -51,7 +51,7 @@ jobs:
           - platform: macos
             os: macos-latest
             # one download for Apple silicon and Intel Macs
-            make: make CFLAGS="-std=c11 -Wall -Wextra -O2 -arch arm64 -arch x86_64 -mmacosx-version-min=11.0"
+            make: make CFLAGS="-O2 -arch arm64 -arch x86_64 -mmacosx-version-min=11.0"
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
