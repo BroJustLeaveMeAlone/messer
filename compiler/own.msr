@@ -1672,6 +1672,112 @@ struct Own:
             if only_read(st, l, body, false, 1 if decl else 0, s.a if decl else -1):
                 tree.exprs[init].stack = true
 
+    # ---- own_stack_layout: number the stack text of one function (not its
+    # lambdas, which have their own frames): native code gives each its own
+    # area ----
+
+    fn slot_size(e: int) -> int:
+        """The native backend's sizes: a list literal's buffer, else a text area."""
+        x = tree.exprs[e]
+        return 32 + 8 * len(x.items) if x.kind == ast.EX_LIST else STACK_TXT
+
+    fn slot_expr(e: int, var n: int):
+        if e < 0:
+            return
+        if tree.exprs[e].stack:
+            n += (slot_size(e) + 7) & ~7
+            tree.exprs[e].slot = n
+        slot_kids(e, n)
+
+    fn slot_kids(e: int, var n: int):
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_INTERP:
+            for pi in x.items:
+                slot_expr(tree.parts[pi].expr, n)
+        elif k == ast.EX_UNARY:
+            slot_expr(x.a, n)
+        elif k == ast.EX_BINARY:
+            slot_expr(x.a, n)
+            slot_expr(x.b, n)
+        elif k == ast.EX_COND:
+            slot_expr(x.a, n)
+            slot_expr(x.b, n)
+            slot_expr(x.c, n)
+        elif k == ast.EX_CALL:
+            slot_expr(x.a, n)
+            slot_expr(x.receiver, n)
+            for ai in x.items:
+                slot_expr(tree.args[ai].value, n)
+        elif k == ast.EX_FIELD or k == ast.EX_SAFE_FIELD:
+            slot_expr(x.a, n)
+        elif k == ast.EX_INDEX or k == ast.EX_RANGE:
+            slot_expr(x.a, n)
+            slot_expr(x.b, n)
+        elif k == ast.EX_LIST or k == ast.EX_TUPLE:
+            for it in x.items:
+                slot_expr(it, n)
+        elif k == ast.EX_DICT:
+            for i in 0..len(x.items):
+                slot_expr(x.items[i], n)
+                slot_expr(x.items2[i], n)
+        elif k == ast.EX_TRY or k == ast.EX_BOX:
+            slot_expr(x.a, n)
+        elif k == ast.EX_COMP:
+            if x.loop >= 0:
+                slot_block(x.loop, n)
+    # lambdas: their own function
+
+    fn slot_stmt(si: int, var n: int):
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_EXPR or k == ast.ST_LET or k == ast.ST_RETURN or k == ast.ST_RAISE or k == ast.ST_UNPACK:
+            slot_expr(s.a, n)
+        elif k == ast.ST_ASSIGN or k == ast.ST_COMP_PUSH:
+            slot_expr(s.a, n)
+            slot_expr(s.b, n)
+        elif k == ast.ST_IF:
+            for i in 0..len(s.items):
+                slot_expr(s.items[i], n)
+                slot_block(s.blocks[i], n)
+            if s.flag:
+                slot_block(s.body, n)
+        elif k == ast.ST_WHILE:
+            slot_expr(s.a, n)
+            slot_block(s.body, n)
+        elif k == ast.ST_FOR:
+            slot_expr(s.a, n)
+            slot_expr(s.lo, n)
+            slot_expr(s.hi, n)
+            slot_expr(s.step, n)
+            slot_block(s.body, n)
+        elif k == ast.ST_MATCH:
+            slot_expr(s.a, n)
+            for ai in s.items:
+                slot_block(tree.arms[ai].body, n)
+        elif k == ast.ST_DEFER or k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+            slot_block(s.body, n)
+        if s.exc >= 0:
+            slot_block(tree.excepts[s.exc].body, n)
+
+    fn slot_block(b: int, var n: int):
+        if b < 0:
+            return
+        for si in tree.blocks[b]:
+            slot_stmt(si, n)
+
+    # ---- own_mentions, for the checker: a match with var names ----
+
+    fn mention_hit(e: int, l: int, self_: bool) -> bool:
+        x = tree.exprs[e]
+        if x.kind == ast.EX_NAME:
+            if l >= 0 and x.ref == ast.REF_LOCAL and x.local == l:
+                return true
+            return self_ and (x.ref == ast.REF_SELF or x.ref == ast.REF_FIELD)
+        if x.kind == ast.EX_CALL:
+            return self_ and x.call_kind == ast.CALL_METHOD and x.receiver < 0  # a method of self, called on self
+        return false
+
 
 fn lv_join(a: int, b: int) -> int:
     if a == LV_GONE:
@@ -1762,3 +1868,26 @@ fn count_uses(tree: ast.Tree, l: int, e: int) -> int:
     """How many times e reads local l (a lambda capturing it counts twice)."""
     var o = Own(tree)
     return o.count_uses_of(l, e)
+
+
+fn stack_layout(var tree: ast.Tree, f: int) -> int:
+    """Gives each stack value of function f (Expr.stack) its own area,
+    Expr.slot = the area's end, sized for the native backend (a list
+    literal: 32 + 8 per item; text: STACK_TXT); returns the bytes used."""
+    var o = Own(tree)
+    tree = ast.Tree()
+    var n = 0
+    o.slot_block(o.tree.fn_decls[f].body, n)
+    tree = o.tree
+    return n
+
+
+fn mentions(tree: ast.Tree, b: int, l: int, self_: bool) -> int:
+    """The first expression in block b (in each_block's order) that uses
+    variable l (or self, when self_ is set), -1 for none. While a case's var
+    names point into the subject, nothing else may reach it."""
+    var o = Own(tree)
+    for e in o.block_exprs(b):
+        if o.mention_hit(e, l, self_):
+            return e
+    return -1

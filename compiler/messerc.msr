@@ -4,7 +4,7 @@
 #   messerc lex file.msr      the tokens, as `messer lex` shows them
 #   messerc parse file.msr    the syntax tree, as `messer parse` shows it
 #   messerc check file.msr    the errors, as `messer check` reports them (--dump: the checked tree)
-#   messerc emit-c file.msr   the generated C, as `messer emit-c` prints it (--release: without checks)
+#   messerc emit-c file.msr   the generated C, as `messer emit-c` prints it (--release: without checks; --native: the assembly)
 #   messerc build / run / test / explain   as `messer` does them (through the C backend)
 
 import fs
@@ -122,8 +122,8 @@ fn cmd_check(path: txt, dump: bool) -> int:
     return 0 if ok else 1
 
 
-fn cmd_emit_c(path: txt, release: bool) -> int:
-    r = driver.compile_to_c(path, release, false, false)
+fn cmd_emit_c(path: txt, release: bool, native_: bool) -> int:
+    r = driver.compile_to_c(path, release, false, false, native_)
     if r.diag != "":
         diag.eprint(r.diag)
     if not r.ok:
@@ -145,15 +145,15 @@ fn main() -> int:
     if len(args) >= 1 and args[0] == "test":
         var target = ""
         var filter = ""
+        var native_ = false
         for i in 1..len(args):
             if args[i] == "--native":
-                diag.eprint("messer: --native isn't in the compiler written in Messer yet\n")
-                return 1
-            if target == "":
+                native_ = true
+            elif target == "":
                 target = args[i]
             else:
                 filter = args[i]
-        return driver.cmd_test(target, filter)
+        return driver.cmd_test(target, filter, native_)
     if len(args) < 2:
         return usage()
     if args[0] == "lex":
@@ -164,10 +164,21 @@ fn main() -> int:
         if args[1] == "--dump" and len(args) > 2:
             return cmd_check(args[2], true)
         return cmd_check(args[1], len(args) > 2 and args[2] == "--dump")
-    if args[0] == "emit-c":  # --release before or after the file
-        if args[1] == "--release" and len(args) > 2:
-            return cmd_emit_c(args[2], true)
-        return cmd_emit_c(args[1], len(args) > 2 and args[2] == "--release")
+    if args[0] == "emit-c":  # --release / --native (the assembly) before or after the file
+        var release = false
+        var native_ = false
+        var file = ""
+        for i in 1..len(args):
+            if args[i] == "--release":
+                release = true
+            elif args[i] == "--native":
+                native_ = true
+            elif file == "":
+                file = args[i]
+        if file == "":
+            diag.eprint("usage: messer emit-c <file.msr> [--release] [--native]\n")
+            return 2
+        return cmd_emit_c(file, release, native_)
     if args[0] == "explain":
         return driver.cmd_explain(args[1], len(args) > 2 and args[2] == "--release")
     if args[0] == "build" or args[0] == "run":

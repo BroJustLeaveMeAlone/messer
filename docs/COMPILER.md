@@ -1951,7 +1951,9 @@ repository (decision 194, DESIGN.md §9.8).
 | `own.msr` | `own.c` | the ownership pass: last uses (moves), borrowed parameters and loop variables, kept parameters, `take`, in-place updates, text on the stack |
 | `codegen.msr` | `codegen.c` | `codegen_c`: the C program, the same text: names, temporaries, retain/release, struct-of-arrays, list/dict/box/interface helpers, `main`; with `explain`, the `--explain` report |
 | `driver.msr` | `main.c` (build, run, test, explain), `process.c` | source → C → the C compiler → an executable: the flags, the TLS and SQLite libraries, the build cache, the `extern` failure messages, and `messer test` with its `# expect` comments and test functions |
-| `messerc.msr` | `main.c` | the command line: `messerc lex`, `parse`, `check [--dump]`, `emit-c [--release]`, `explain`, `build`, `run`, `test` and `version`, like the same `messer` commands |
+| `hoist.msr` | `hoist.c` | the loop clean-up before the native backend: tiny loops unrolled, invariant values hoisted, repeated values shared, accessors inlined |
+| `native.msr` | `native.c` | `codegen_native`: the NASM x86-64 assembly, the same text: homes and registers, temporaries, retain/release stubs, versioned and vector loops, inlining, the descriptors, the peephole pass |
+| `messerc.msr` | `main.c` | the command line: `messerc lex`, `parse`, `check [--dump]`, `emit-c [--release] [--native]`, `explain`, `build`, `run`, `test` and `version`, like the same `messer` commands |
 
 - The source is a `list[int]` of its bytes, read once; positions are byte
   offsets, so columns and token text match the C lexer on any UTF-8 input.
@@ -1981,8 +1983,13 @@ repository (decision 194, DESIGN.md §9.8).
   `msr_os_make_exe` (decision 197). `test-selfhost` runs
   `messerc test tests/programs`, compares `explain` on every file, then
   has `messerc` build itself (`build/messerc2`) and checks that one's C.
-- Not ported yet: `--native` (the native backend), `fmt`, `ide`, `audit`,
-  and the package commands (`new`, `add`, `install`..., and fetching a
+- `native.msr` keeps `native.c`'s state in one struct, `N`; a pointer in
+  the C is an index in the port (a home: an index into `homes`, found by a
+  key made of a kind and an index, `hkey(K_LOCAL, l)`, `hkey(K_STEP, s)`...).
+  `messer emit-c --native` prints the assembly (`MESSER_NATIVE_TARGET`
+  picks the system), and `test-selfhost-native` compares it on every file
+  and runs `messerc test tests/programs --native`.
+- Not ported yet: `fmt`, `ide`, `audit`, and the package commands (`new`, `add`, `install`..., and fetching a
   project's packages before a build).
 
 ## 9. Tests

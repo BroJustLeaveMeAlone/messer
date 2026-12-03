@@ -27,7 +27,7 @@ EMBED   = build/embed$(EXE)
 RUNTIME = build/runtime_embed.c
 TESTS   = build/test_lexer$(EXE)
 
-.PHONY: all test test-selfhost test-lexer test-programs test-native test-examples test-examples-c test-audit install uninstall clean
+.PHONY: all test test-selfhost test-selfhost-native test-lexer test-programs test-native test-examples test-examples-c test-audit install uninstall clean
 
 # the native runtime is hardened like the programs that link it (see compile_c in main.c)
 RT_HARDEN = -fstack-protector-strong -D_FORTIFY_SOURCE=2
@@ -134,7 +134,7 @@ $(TESTS): src/token.c src/lexer.c tests/test_lexer.c $(HDR) | build
 	$(CC) $(CFLAGS) -Isrc -o $@ src/token.c src/lexer.c tests/test_lexer.c
 
 ifeq ($(NATIVE_TESTS),yes)
-test: test-lexer test-programs test-native test-examples test-audit test-fmt test-selfhost
+test: test-lexer test-programs test-native test-examples test-audit test-fmt test-selfhost test-selfhost-native
 else
 # ARM: the C backend only (the native one makes x86-64 code)
 test: test-lexer test-programs test-examples-c test-audit test-fmt test-selfhost
@@ -178,6 +178,12 @@ test-selfhost: $(MESSERC) $(TLS_LIB) $(SQL_LIB)
 	$(SHELL_MESSERC) test tests/programs
 	$(SHELL_MESSERC) build compiler/messerc.msr -o build/messerc2$(EXE)
 	$(SHELL_MESSER) run tools/selfhost.msr -- emit-c $(MESSER) build/messerc2$(EXE) compiler
+
+# ... and the native backend (x86-64): the same assembly on every file (not
+# compiler/, whose assembly takes minutes), and the test programs built with it.
+test-selfhost-native: $(MESSERC) $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB)
+	$(SHELL_MESSER) run tools/selfhost.msr -- "emit-c --native" $(MESSER) $(MESSERC) lib tests examples tools
+	$(SHELL_MESSERC) test tests/programs --native
 
 # messer audit on a program with one of everything it reports (exit code 1 is expected).
 test-audit: $(MESSER)

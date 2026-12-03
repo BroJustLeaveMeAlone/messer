@@ -1,0 +1,1317 @@
+# Loop clean-up for the native backend (port of src/hoist.c; gcc does this
+# for the C backend), on the checked tree, before own and code generation:
+#
+#   1. Tiny loops unrolled: `for d in -1..2:` with a short body that declares
+#      nothing, calls nothing and doesn't break/continue becomes one copy of
+#      the body per value, with d replaced by the number.
+#   2. Loop-invariant values hoisted: a costly value (with *, /, //, %, **,
+#      an element read or len()) whose variables the loop doesn't change is
+#      computed once, into a hidden variable just before the loop.
+#   3. Repeated values shared: a costly value written several times in one
+#      loop body is computed once at the top of the body.
+#
+# Moving a computation earlier must not add a panic (an index out of range,
+# an overflow) the program wouldn't have had, or move one before output. So
+# a value is only taken from a statement the loop runs on every round,
+# from a place in it that is always evaluated, with only statements that
+# call nothing and never jump before it; and hoisting needs a loop known to
+# run at least once (constant bounds, or a guard on the bounds).
+#
+# C pointers to nodes are indices here; a C node changed in place (*e = ...)
+# is the same index given a new value, a new C node is one appended to its
+# list of the tree.
+
+import token
+import ast
+
+extern "msr_bytes_put_float" fn _putf(x: float, size: int, big: bool) -> txt
+extern "msr_bytes_get_int" fn _get(data: txt, pos: int, size: int, big: bool, signed: bool) -> int
+
+
+fn float_bits(v: float) -> int:
+    """The bits of a double (C compares float literals with memcmp)."""
+    return _get(_putf(v, 8, false), 0, 8, false, false)
+
+
+# ---- what a block writes ----
+
+struct Writes:
+    locals: list[int] = []   # written or declared inside
+    self_: bool = false      # self may change
+
+
+fn has_local(v: list[int], l: int) -> bool:
+    for x in v:
+        if x == l:
+            return true
+    return false
+
+
+fn add_local(var v: list[int], l: int):
+    if l >= 0 and not has_local(v, l):
+        v.append(l)
+
+
+struct Hoisted:
+    expr: int    # the value (moved into the let)
+    l: int
+
+
+struct Pick:
+    """Replace, at the places always evaluated, the values that pass `wanted`
+    with hidden variables (one per distinct value, in out)."""
+    has_w: bool = false      # hoisting: w is what the loop changes; else sharing within a body
+    w: Writes = Writes()
+    out: list[Hoisted] = []
+    cands: list[int] = []    # sharing: values seen twice or more
+
+
+struct H:
+    tree: ast.Tree
+    fn_: int = -1
+    counter: int = 0
+
+    fn tk(t: int) -> int:
+        return tree.tys[t].kind
+
+    fn field_boxed(e: int) -> bool:
+        x = tree.exprs[e]
+        if x.kind == ast.EX_FIELD:
+            ot = tree.exprs[x.a].type
+            if ot >= 0 and tk(ot) == ast.TY_STRUCT and tree.tys[ot].decl >= 0:
+                fs = tree.structs[tree.tys[ot].decl].fields
+                return x.field >= 0 and x.field < len(fs) and fs[x.field].boxed
+            return false
+        if x.kind == ast.EX_NAME and x.ref == ast.REF_FIELD and x.strukt >= 0:
+            return tree.structs[x.strukt].fields[x.field].boxed
+        return false
+
+    # ---- what a block writes ----
+
+    fn place_root(first: int) -> int:
+        """The variable a place starts at (or self, or something else)."""
+        var e = first
+        while true:
+            x = tree.exprs[e]
+            if x.kind == ast.EX_FIELD or x.kind == ast.EX_INDEX or x.kind == ast.EX_SAFE_FIELD:
+                e = x.a
+            else:
+                return e
+
+    fn wr_root(var w: Writes, target: int):
+        r = tree.exprs[place_root(target)]
+        if r.kind != ast.EX_NAME:
+            return
+        if r.ref == ast.REF_LOCAL:
+            add_local(w.locals, r.local)
+        elif r.ref == ast.REF_SELF or r.ref == ast.REF_FIELD:
+            w.self_ = true
+
+    fn wr_expr(var w: Writes, e: int):
+        if e < 0:
+            return
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_CALL:
+            f = x.func
+            recv = x.receiver
+            if x.call_kind == ast.CALL_BUILTIN and x.has_var_arg and recv >= 0:
+                wr_root(w, recv)
+            if x.call_kind == ast.CALL_METHOD and f >= 0 and tree.fn_decls[f].is_mutating:
+                if recv >= 0:
+                    wr_root(w, recv)
+                else:
+                    w.self_ = true
+            if f >= 0 and x.call_kind != ast.CALL_BUILTIN:
+                ps = tree.fn_decls[f].params
+                var i = 0
+                while i < len(x.items) and i < len(ps):
+                    if tree.params[ps[i]].is_var:
+                        wr_root(w, tree.args[x.items[i]].value)
+                    i += 1
+            # (CALL_VALUE / CALL_IFACE leave self as it is)
+            wr_expr(w, x.a)
+            if recv >= 0:
+                wr_expr(w, recv)
+            for ai in x.items:
+                wr_expr(w, tree.args[ai].value)
+        elif k == ast.EX_UNARY:
+            wr_expr(w, x.a)
+        elif k == ast.EX_BINARY:
+            wr_expr(w, x.a)
+            wr_expr(w, x.b)
+        elif k == ast.EX_COND:
+            wr_expr(w, x.a)
+            wr_expr(w, x.b)
+            wr_expr(w, x.c)
+        elif k == ast.EX_FIELD or k == ast.EX_SAFE_FIELD:
+            wr_expr(w, x.a)
+        elif k == ast.EX_INDEX or k == ast.EX_RANGE:
+            wr_expr(w, x.a)
+            wr_expr(w, x.b)
+        elif k == ast.EX_INTERP:
+            for pi in x.items:
+                wr_expr(w, tree.parts[pi].expr)
+        elif k == ast.EX_LIST or k == ast.EX_TUPLE:
+            for it in x.items:
+                wr_expr(w, it)
+        elif k == ast.EX_DICT:
+            for i in 0..len(x.items):
+                wr_expr(w, x.items[i])
+                wr_expr(w, x.items2[i])
+        elif k == ast.EX_TRY or k == ast.EX_BOX or k == ast.EX_SPAWN:
+            wr_expr(w, x.a)
+        elif k == ast.EX_COMP:
+            add_local(w.locals, x.local)
+            if x.loop >= 0:
+                wr_block(w, x.loop)
+    # lambdas copy what they capture
+
+    fn wr_stmt(var w: Writes, si: int):
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_EXPR:
+            wr_expr(w, s.a)
+        elif k == ast.ST_LET:
+            add_local(w.locals, s.local)
+            wr_expr(w, s.a)
+        elif k == ast.ST_ASSIGN:
+            add_local(w.locals, s.declares)
+            wr_root(w, s.a)
+            wr_expr(w, s.a)
+            wr_expr(w, s.b)
+        elif k == ast.ST_UNPACK:
+            for i in 0..len(s.names):
+                if i < len(s.locals):
+                    add_local(w.locals, s.locals[i])
+            wr_expr(w, s.a)
+        elif k == ast.ST_IF:
+            for i in 0..len(s.items):
+                if i < len(s.narrowed):
+                    add_local(w.locals, s.narrowed[i])
+                wr_expr(w, s.items[i])
+                wr_block(w, s.blocks[i])
+            if s.flag:
+                wr_block(w, s.body)
+        elif k == ast.ST_WHILE:
+            wr_expr(w, s.a)
+            wr_block(w, s.body)
+        elif k == ast.ST_FOR:
+            add_local(w.locals, s.local)
+            add_local(w.locals, s.index)
+            wr_expr(w, s.a)
+            wr_expr(w, s.lo)
+            wr_expr(w, s.hi)
+            wr_expr(w, s.step)
+            wr_block(w, s.body)
+        elif k == ast.ST_RETURN or k == ast.ST_RAISE:
+            wr_expr(w, s.a)
+        elif k == ast.ST_MATCH:
+            if s.by_ref:
+                wr_root(w, s.a)
+            wr_expr(w, s.a)
+            for ai in s.items:
+                arm = tree.arms[ai]
+                for pi in arm.patterns:
+                    for bl in tree.patterns[pi].bind_locals:
+                        add_local(w.locals, bl)
+                wr_block(w, arm.body)
+        elif k == ast.ST_COMP_PUSH:
+            add_local(w.locals, s.local)
+            wr_expr(w, s.a)
+            wr_expr(w, s.b)
+        elif k == ast.ST_DEFER or k == ast.ST_ARENA:
+            wr_block(w, s.body)
+        elif k == ast.ST_UNSAFE:
+            w.self_ = true
+            wr_block(w, s.body)
+        if s.exc >= 0:
+            add_local(w.locals, tree.excepts[s.exc].local)
+            wr_block(w, tree.excepts[s.exc].body)
+
+    fn wr_block(var w: Writes, b: int):
+        if b < 0:
+            return
+        for si in tree.blocks[b]:
+            wr_stmt(w, si)
+
+    # ---- values ----
+
+    fn is_num(t: int) -> bool:
+        return t >= 0 and (tk(t) == ast.TY_INT or tk(t) == ast.TY_FLOAT or tk(t) == ast.TY_BOOL)
+
+    fn invariant(w: Writes, e: int) -> bool:
+        """Can e be computed before the loop (nothing in it changes inside)?"""
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_INT or k == ast.EX_FLOAT or k == ast.EX_BOOL:
+            return true
+        if k == ast.EX_NAME:
+            if x.ref == ast.REF_LOCAL:
+                return x.local >= 0 and not has_local(w.locals, x.local)
+            if x.ref == ast.REF_CONST:
+                return is_num(x.type)
+            if x.ref == ast.REF_SELF:
+                return not w.self_
+            if x.ref == ast.REF_FIELD:
+                return not w.self_ and is_num(x.type)
+            return false
+        if k == ast.EX_UNARY:
+            return (x.op == token.MINUS or x.op == token.NOT or x.op == token.TILDE) and is_num(x.type) and invariant(w, x.a)
+        if k == ast.EX_BINARY:
+            op = x.op
+            if op == token.AND or op == token.OR or op == token.QQ or op == token.IN:
+                return false
+            return is_num(x.type) and is_num(x.operand_type) and invariant(w, x.a) and invariant(w, x.b)
+        if k == ast.EX_INDEX:
+            ot = tree.exprs[x.a].type
+            if ot < 0 or tk(ot) != ast.TY_LIST or tree.exprs[x.b].kind == ast.EX_RANGE:
+                return false
+            if not (is_num(x.type) or (x.type >= 0 and tk(x.type) == ast.TY_LIST)):  # numbers, or a row
+                return false
+            return invariant(w, x.a) and invariant(w, x.b)
+        if k == ast.EX_FIELD:
+            ot = tree.exprs[x.a].type
+            if ot < 0 or tk(ot) != ast.TY_STRUCT or not is_num(x.type):
+                return false
+            if tree.structs[tree.tys[ot].decl].fields[x.field].boxed:
+                return false
+            return invariant(w, x.a)
+        if k == ast.EX_CALL:
+            if x.call_kind != ast.CALL_BUILTIN or x.builtin != ast.BI_LEN or len(x.items) != 1:
+                return false
+            return invariant(w, tree.args[x.items[0]].value)
+        return false
+
+    fn costly(e: int) -> bool:
+        """Worth a variable: does it compute something more than adds and reads?"""
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_BINARY:
+            op = x.op
+            if op == token.STAR or op == token.SLASH or op == token.SLASHSLASH or op == token.PERCENT or op == token.STARSTAR:
+                return true
+            return costly(x.a) or costly(x.b)
+        if k == ast.EX_UNARY:
+            return costly(x.a)
+        if k == ast.EX_INDEX:
+            return true
+        if k == ast.EX_FIELD:
+            return costly(x.a)
+        if k == ast.EX_CALL:
+            return true  # len()
+        return false
+
+    fn same_expr(a: int, b: int) -> bool:
+        x = tree.exprs[a]
+        y = tree.exprs[b]
+        if x.kind != y.kind or x.type != y.type:
+            return false
+        k = x.kind
+        if k == ast.EX_INT:
+            return x.ival == y.ival
+        if k == ast.EX_FLOAT:
+            return float_bits(x.fval) == float_bits(y.fval)
+        if k == ast.EX_BOOL:
+            return x.flag == y.flag
+        if k == ast.EX_NAME:
+            return x.ref == y.ref and x.local == y.local and x.cnst == y.cnst and x.field == y.field
+        if k == ast.EX_UNARY:
+            return x.op == y.op and same_expr(x.a, y.a)
+        if k == ast.EX_BINARY:
+            return x.op == y.op and x.flag == y.flag and x.operand_type == y.operand_type and same_expr(x.a, y.a) and same_expr(x.b, y.b)
+        if k == ast.EX_INDEX:
+            return same_expr(x.a, y.a) and same_expr(x.b, y.b)
+        if k == ast.EX_FIELD:
+            return x.field == y.field and same_expr(x.a, y.a)
+        if k == ast.EX_CALL:
+            return x.call_kind == ast.CALL_BUILTIN and y.call_kind == ast.CALL_BUILTIN and x.builtin == y.builtin and len(x.items) == 1 and len(y.items) == 1 and same_expr(tree.args[x.items[0]].value, tree.args[y.items[0]].value)
+        return false
+
+    # ---- statements that are safe to run past ----
+
+    fn quiet_expr(e: int) -> bool:
+        """No calls (other than len), no jumps, no defer: nothing after it can be
+        seen to happen earlier, and every later statement runs."""
+        if e < 0:
+            return true
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_CALL:
+            if not (x.call_kind == ast.CALL_BUILTIN and (x.builtin == ast.BI_LEN or x.builtin == ast.BI_ABS or x.builtin == ast.BI_MIN or x.builtin == ast.BI_MAX)):
+                return false
+            for ai in x.items:
+                if not quiet_expr(tree.args[ai].value):
+                    return false
+            return true
+        if k == ast.EX_UNARY:
+            return quiet_expr(x.a)
+        if k == ast.EX_BINARY:
+            return quiet_expr(x.a) and quiet_expr(x.b)
+        if k == ast.EX_COND:
+            return quiet_expr(x.a) and quiet_expr(x.b) and quiet_expr(x.c)
+        if k == ast.EX_FIELD or k == ast.EX_SAFE_FIELD:
+            return quiet_expr(x.a)
+        if k == ast.EX_INDEX:
+            return quiet_expr(x.a) and quiet_expr(x.b)
+        if k == ast.EX_INT or k == ast.EX_FLOAT or k == ast.EX_BOOL or k == ast.EX_NAME or k == ast.EX_NONE or k == ast.EX_STRING:
+            return true
+        if k == ast.EX_TUPLE or k == ast.EX_LIST:
+            for it in x.items:
+                if not quiet_expr(it):
+                    return false
+            return true
+        return false
+
+    fn quiet_stmt(si: int) -> bool:
+        s = tree.stmts[si]
+        if s.exc >= 0:
+            return false
+        k = s.kind
+        if k == ast.ST_EXPR or k == ast.ST_LET:
+            return quiet_expr(s.a)
+        if k == ast.ST_ASSIGN:
+            return quiet_expr(s.a) and quiet_expr(s.b)
+        if k == ast.ST_IF:
+            for i in 0..len(s.items):
+                if not quiet_expr(s.items[i]) or not quiet_block(s.blocks[i]):
+                    return false
+            return not s.flag or quiet_block(s.body)
+        if k == ast.ST_PASS:
+            return true
+        return false  # loops (they may not finish), jumps, defer, match...
+
+    fn quiet_block(b: int) -> bool:
+        if b < 0:
+            return true
+        for si in tree.blocks[b]:
+            if not quiet_stmt(si):
+                return false
+        return true
+
+    # ---- making hidden variables ----
+
+    fn new_hidden(init: int) -> int:
+        counter += 1
+        x = tree.exprs[init]
+        lid = tree.fn_decls[fn_].local_count
+        tree.fn_decls[fn_].local_count += 1
+        tree.locals.append(ast.Local("__h{counter}", x.line, x.col, type=x.type, id=lid))
+        return len(tree.locals) - 1
+
+    fn new_let(l: int, init: int) -> int:
+        x = tree.exprs[init]
+        lo = tree.locals[l]
+        return tree.add_stmt(ast.Stmt(ast.ST_LET, x.line, x.col, narrow_done=true, name=lo.name, name_line=lo.line, name_col=lo.col, a=init, local=l))
+
+    fn name_expr(line: int, col: int, l: int) -> ast.Expr:
+        lo = tree.locals[l]
+        return ast.Expr(ast.EX_NAME, line, col, type=lo.type, s=lo.name, ref=ast.REF_LOCAL, local=l)
+
+    fn make_name(e: int, l: int):
+        """e (in place) becomes a read of l."""
+        x = tree.exprs[e]
+        tree.exprs[e] = name_expr(x.line, x.col, l)
+
+    fn pick_local(var p: Pick, e: int) -> int:
+        for hd in p.out:
+            if same_expr(hd.expr, e):
+                return hd.l
+        copy = tree.add_expr(tree.exprs[e])
+        l = new_hidden(copy)
+        p.out.append(Hoisted(copy, l))
+        return l
+
+    fn wanted(p: Pick, e: int) -> bool:
+        if not costly(e):
+            return false
+        if p.has_w:
+            return invariant(p.w, e)
+        for c in p.cands:
+            if same_expr(c, e):
+                return true
+        return false
+
+    fn pick_expr(var p: Pick, e: int):
+        """Only the parts every evaluation of e runs."""
+        if e < 0:
+            return
+        if wanted(p, e):
+            l = pick_local(p, e)
+            make_name(e, l)
+            return
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_UNARY:
+            pick_expr(p, x.a)
+        elif k == ast.EX_BINARY:
+            pick_expr(p, x.a)
+            if x.op != token.AND and x.op != token.OR and x.op != token.QQ:
+                pick_expr(p, x.b)
+        elif k == ast.EX_COND:
+            pick_expr(p, x.a)
+        elif k == ast.EX_FIELD:
+            pick_expr(p, x.a)
+        elif k == ast.EX_INDEX:
+            pick_expr(p, x.a)
+            pick_expr(p, x.b)
+        elif k == ast.EX_CALL:
+            for ai in x.items:
+                pick_expr(p, tree.args[ai].value)
+
+    fn pick_body(var p: Pick, body: int):
+        """Statements from the start of the body while the previous ones are quiet."""
+        for si in tree.blocks[body]:
+            if not quiet_stmt(si):
+                break
+            s = tree.stmts[si]
+            k = s.kind
+            if k == ast.ST_EXPR or k == ast.ST_LET:
+                pick_expr(p, s.a)
+            elif k == ast.ST_ASSIGN:
+                pick_expr(p, s.b)
+                if tree.exprs[s.a].kind == ast.EX_INDEX:
+                    pick_expr(p, tree.exprs[s.a].b)
+            elif k == ast.ST_IF:
+                pick_expr(p, s.items[0])
+
+    # ---- counting repeats, for sharing ----
+
+    fn count_expr(var seen: list[int], var twice: list[int], e: int):
+        if e < 0:
+            return
+        x = tree.exprs[e]
+        if costly(e) and (is_num(x.type) or (x.kind == ast.EX_INDEX and x.type >= 0 and tk(x.type) == ast.TY_LIST)) and x.kind != ast.EX_CALL:
+            var dup = false
+            var i = 0
+            while i < len(seen) and not dup:
+                dup = same_expr(seen[i], e)
+                i += 1
+            if dup:
+                var have = false
+                var j = 0
+                while j < len(twice) and not have:
+                    have = same_expr(twice[j], e)
+                    j += 1
+                if not have:
+                    twice.append(e)
+            else:
+                seen.append(e)
+        k = x.kind
+        if k == ast.EX_UNARY:
+            count_expr(seen, twice, x.a)
+        elif k == ast.EX_BINARY:
+            count_expr(seen, twice, x.a)
+            count_expr(seen, twice, x.b)
+        elif k == ast.EX_FIELD:
+            count_expr(seen, twice, x.a)
+        elif k == ast.EX_INDEX:
+            count_expr(seen, twice, x.a)
+            count_expr(seen, twice, x.b)
+        elif k == ast.EX_CALL:
+            for ai in x.items:
+                count_expr(seen, twice, tree.args[ai].value)
+
+    # ---- the three steps ----
+
+    fn subst_expr(e: int, lv: int, v: int):
+        """Replace a loop variable by a number in a copy of the body."""
+        if e < 0:
+            return
+        x = tree.exprs[e]
+        if x.kind == ast.EX_NAME and x.ref == ast.REF_LOCAL and x.local == lv:
+            if v >= 0:
+                tree.exprs[e] = ast.Expr(ast.EX_INT, x.line, x.col, type=x.type, ival=v)
+            else:
+                n = tree.add_expr(ast.Expr(ast.EX_INT, x.line, x.col, type=x.type, ival=0 -% v))
+                tree.exprs[e] = ast.Expr(ast.EX_UNARY, x.line, x.col, type=x.type, op=token.MINUS, a=n)
+            return
+        k = x.kind
+        if k == ast.EX_UNARY:
+            subst_expr(x.a, lv, v)
+        elif k == ast.EX_BINARY:
+            subst_expr(x.a, lv, v)
+            subst_expr(x.b, lv, v)
+        elif k == ast.EX_COND:
+            subst_expr(x.a, lv, v)
+            subst_expr(x.b, lv, v)
+            subst_expr(x.c, lv, v)
+        elif k == ast.EX_FIELD or k == ast.EX_SAFE_FIELD:
+            subst_expr(x.a, lv, v)
+        elif k == ast.EX_INDEX:
+            subst_expr(x.a, lv, v)
+            subst_expr(x.b, lv, v)
+        elif k == ast.EX_CALL:
+            for ai in x.items:
+                subst_expr(tree.args[ai].value, lv, v)
+        elif k == ast.EX_TUPLE or k == ast.EX_LIST:
+            for it in x.items:
+                subst_expr(it, lv, v)
+
+    fn subst_stmt(si: int, lv: int, v: int):
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_EXPR:
+            subst_expr(s.a, lv, v)
+        elif k == ast.ST_ASSIGN:
+            subst_expr(s.a, lv, v)
+            subst_expr(s.b, lv, v)
+        elif k == ast.ST_IF:
+            for i in 0..len(s.items):
+                subst_expr(s.items[i], lv, v)
+                subst_block(s.blocks[i], lv, v)
+            if s.flag:
+                subst_block(s.body, lv, v)
+
+    fn subst_list(stmts: list[int], lv: int, v: int):
+        for si in stmts:
+            subst_stmt(si, lv, v)
+
+    fn subst_block(b: int, lv: int, v: int):
+        if b >= 0:
+            subst_list(tree.blocks[b], lv, v)
+
+    fn const_int(e: int) -> (bool, int):
+        """A constant: an int literal, or minus one."""
+        if e < 0:
+            return (false, 0)
+        x = tree.exprs[e]
+        if x.kind == ast.EX_INT and x.ival >= 0:  # (fits int64)
+            return (true, x.ival)
+        if x.kind == ast.EX_UNARY and x.op == token.MINUS and tree.exprs[x.a].kind == ast.EX_INT and tree.exprs[x.a].ival >= 0:
+            return (true, 0 - tree.exprs[x.a].ival)
+        return (false, 0)
+
+    fn unroll_ok_stmt(si: int, var count: int) -> bool:
+        """Bodies small and plain enough to copy: assignments to outer variables,
+        ifs of those; no declarations, calls, jumps or narrowing."""
+        s = tree.stmts[si]
+        if s.exc >= 0:
+            return false
+        count += 1
+        if count > 8:
+            return false
+        k = s.kind
+        if k == ast.ST_EXPR:
+            return false
+        if k == ast.ST_ASSIGN:
+            return s.declares < 0 and quiet_expr(s.a) and quiet_expr(s.b)
+        if k == ast.ST_IF:
+            for i in 0..len(s.items):
+                if (i < len(s.narrowed) and s.narrowed[i] >= 0) or not quiet_expr(s.items[i]) or not unroll_ok_block(s.blocks[i], count):
+                    return false
+            return not s.flag or unroll_ok_block(s.body, count)
+        if k == ast.ST_PASS:
+            return true
+        return false
+
+    fn unroll_ok_block(b: int, var count: int) -> bool:
+        if b < 0:
+            return true
+        for si in tree.blocks[b]:
+            if not unroll_ok_stmt(si, count):
+                return false
+        return true
+
+    # A copy of a checked body that keeps everything the checker set (only
+    # the statement and expression kinds unroll_ok allows). Each node is
+    # added before its parts, as the C allocates them.
+
+    fn dup_expr(e: int) -> int:
+        if e < 0:
+            return -1
+        c = tree.add_expr(tree.exprs[e])
+        var x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_UNARY:
+            x.a = dup_expr(x.a)
+        elif k == ast.EX_BINARY:
+            x.a = dup_expr(x.a)
+            x.b = dup_expr(x.b)
+        elif k == ast.EX_COND:
+            x.a = dup_expr(x.a)
+            x.b = dup_expr(x.b)
+            x.c = dup_expr(x.c)
+        elif k == ast.EX_FIELD or k == ast.EX_SAFE_FIELD:
+            x.a = dup_expr(x.a)
+        elif k == ast.EX_INDEX:
+            x.a = dup_expr(x.a)
+            x.b = dup_expr(x.b)
+        elif k == ast.EX_CALL:
+            var as_: list[int] = []
+            for ai in x.items:
+                var ar = tree.args[ai]
+                ar.value = dup_expr(ar.value)
+                as_.append(tree.add_arg(ar))
+            x.items = as_
+            x.a = dup_expr(x.a)
+            if x.receiver >= 0:
+                x.receiver = dup_expr(x.receiver)
+        elif k == ast.EX_TUPLE or k == ast.EX_LIST:
+            var its: list[int] = []
+            for it in x.items:
+                its.append(dup_expr(it))
+            x.items = its
+        tree.exprs[c] = x
+        return c
+
+    fn dup_stmt(si: int) -> int:
+        c = tree.add_stmt(tree.stmts[si])
+        var s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_ASSIGN:
+            s.a = dup_expr(s.a)
+            s.b = dup_expr(s.b)
+        elif k == ast.ST_IF:
+            var conds: list[int] = []
+            var bs: list[int] = []
+            var nar: list[int] = []
+            for i in 0..len(s.items):
+                conds.append(dup_expr(s.items[i]))
+                bs.append(dup_block(s.blocks[i]))
+                nar.append(-1)
+            s.items = conds
+            s.blocks = bs
+            s.narrowed = nar
+            s.body = dup_block(s.body)
+        tree.stmts[c] = s
+        return c
+
+    fn dup_list(b: int) -> list[int]:
+        var out: list[int] = []
+        if b >= 0:
+            for si in tree.blocks[b]:
+                out.append(dup_stmt(si))
+        return out
+
+    fn dup_block(b: int) -> int:
+        if b < 0:
+            return -1  # (no else block)
+        out = dup_list(b)
+        tree.blocks.append(out)
+        return len(tree.blocks) - 1
+
+    fn unroll(si: int) -> (bool, list[int]):
+        """for d in a..b (constant, at most 4 rounds): the body once per value.
+        The statements to put in place of the loop (false: leave it)."""
+        var out: list[int] = []
+        s = tree.stmts[si]
+        if s.kind != ast.ST_FOR or s.iter_kind != ast.FOR_RANGE or s.step >= 0 or s.index >= 0:
+            return (false, out)
+        ok_lo, lo = const_int(s.lo)
+        if not ok_lo:
+            return (false, out)
+        ok_hi, hi0 = const_int(s.hi)
+        if not ok_hi:
+            return (false, out)
+        var hi = hi0
+        if s.inclusive:
+            hi = hi +% 1
+        if hi <= lo or hi -% lo > 4:
+            return (false, out)
+        var count = 0
+        if not unroll_ok_block(s.body, count):
+            return (false, out)
+        var v = lo
+        while v < hi:
+            copy = dup_list(s.body)
+            subst_list(copy, s.local, v)
+            for c in copy:
+                out.append(c)
+            v += 1
+        return (true, out)
+
+    fn runs_once(si: int) -> bool:
+        """Does the loop run at least once? (Constant bounds that say so.)"""
+        s = tree.stmts[si]
+        if s.kind != ast.ST_FOR or s.iter_kind != ast.FOR_RANGE or s.step >= 0:
+            return false
+        ok_lo, lo = const_int(s.lo)
+        if not ok_lo:
+            return false
+        ok_hi, hi = const_int(s.hi)
+        if not ok_hi:
+            return false
+        return lo <= hi if s.inclusive else lo < hi
+
+    fn hoist_loop(si: int) -> list[Hoisted]:
+        """Values the loop doesn't change, computed before it: the lets to put
+        in front of the loop."""
+        var out: list[Hoisted] = []
+        if not runs_once(si):
+            return out
+        var w = Writes()
+        wr_stmt(w, si)  # the loop variable counts as changed
+        var p = Pick(has_w=true, w=w)
+        pick_body(p, tree.stmts[si].body)
+        return p.out
+
+    fn share_body(body: int):
+        """Values repeated in a body, computed once at its top."""
+        if body < 0:
+            return
+        var seen: list[int] = []
+        var twice: list[int] = []
+        var w = Writes()
+        wr_block(w, body)
+        for si in tree.blocks[body]:
+            if not quiet_stmt(si):
+                break
+            s = tree.stmts[si]
+            e = s.a if (s.kind == ast.ST_EXPR or s.kind == ast.ST_LET) else s.b if s.kind == ast.ST_ASSIGN else -1
+            if e >= 0:
+                count_expr(seen, twice, e)
+        # only values nothing in the body changes (else a later copy differs)
+        # Copies: picking turns the body's own node into a name in place, and a
+        # candidate that is that node would stop matching the later copies (its
+        # children are never changed: a picked value is replaced whole).
+        var cands: list[int] = []
+        for t in twice:
+            if invariant(w, t):
+                cands.append(tree.add_expr(tree.exprs[t]))
+        if len(cands) > 0:
+            var p = Pick(cands=cands)
+            pick_body(p, body)
+            if len(p.out) > 0:
+                var nb: list[int] = []
+                for hd in p.out:
+                    nb.append(new_let(hd.l, hd.expr))
+                for si in tree.blocks[body]:
+                    nb.append(si)
+                tree.blocks[body] = nb
+
+    fn opt_stmt(si: int):
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_IF:
+            for b in s.blocks:
+                opt_block(b)
+            if s.flag:
+                opt_block(s.body)
+        elif k == ast.ST_WHILE:
+            opt_block(s.body)
+            share_body(s.body)
+        elif k == ast.ST_FOR:
+            opt_block(s.body)
+        elif k == ast.ST_MATCH:
+            for ai in s.items:
+                opt_block(tree.arms[ai].body)
+        elif k == ast.ST_ARENA:
+            opt_block(s.body)
+        elif k == ast.ST_UNSAFE:
+            pass  # raw memory: left exactly as written
+        elif k == ast.ST_DEFER:
+            opt_block(s.body)
+
+    fn opt_block(b: int):
+        """Inner loops first, so what they hoist can move again."""
+        if b < 0:
+            return
+        var i = 0
+        while i < len(tree.blocks[b]):
+            si = tree.blocks[b][i]
+            opt_stmt(si)
+            if tree.stmts[si].kind != ast.ST_FOR:
+                i += 1
+                continue
+            ok, un = unroll(si)
+            if ok:  # the loop becomes its copies
+                old = tree.blocks[b]
+                var nb: list[int] = []
+                for k in 0..i:
+                    nb.append(old[k])
+                for x in un:
+                    nb.append(x)
+                for k in i + 1..len(old):
+                    nb.append(old[k])
+                tree.blocks[b] = nb
+                i += len(un) - 1
+                i += 1
+                continue
+            share_body(tree.stmts[si].body)
+            hv = hoist_loop(si)
+            if len(hv) > 0:
+                old = tree.blocks[b]
+                var nb: list[int] = []
+                for k in 0..i:
+                    nb.append(old[k])
+                for hd in hv:
+                    nb.append(new_let(hd.l, hd.expr))
+                for k in i..len(old):
+                    nb.append(old[k])
+                tree.blocks[b] = nb
+                i += len(hv)
+            i += 1
+
+    # ---- accessors inlined (before the loop steps) ----
+    # m.get(r, c) whose method body is `return data[r * n + c]` becomes
+    # m.data[r * m.n + c]; m.set(r, c, v) whose body is one assignment into
+    # self becomes that assignment on m. Only for a receiver that is a variable
+    # or a field path, call-free arguments, a call-free body using each
+    # parameter exactly once (so each argument is still evaluated once).
+
+    fn param_index(f: int, l: int) -> int:
+        ps = tree.fn_decls[f].params
+        for i in 0..len(ps):
+            if tree.params[ps[i]].local == l:
+                return i
+        return -1
+
+    fn count_params(f: int, e: int, var uses: list[int]):
+        if e < 0:
+            return
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_NAME:
+            i = param_index(f, x.local) if x.ref == ast.REF_LOCAL else -1
+            if i >= 0:
+                uses[i] += 1
+            elif x.ref == ast.REF_LOCAL:
+                uses[63] += 1  # a local of the method's own: not inlinable
+        elif k == ast.EX_UNARY:
+            count_params(f, x.a, uses)
+        elif k == ast.EX_BINARY:
+            count_params(f, x.a, uses)
+            count_params(f, x.b, uses)
+        elif k == ast.EX_FIELD:
+            count_params(f, x.a, uses)
+        elif k == ast.EX_INDEX:
+            count_params(f, x.a, uses)
+            count_params(f, x.b, uses)
+        elif k == ast.EX_CALL:
+            for ai in x.items:
+                count_params(f, tree.args[ai].value, uses)
+
+    fn plain_body_expr(e: int) -> bool:
+        """Only these kinds inside an accessor (all copied by dup_expr)."""
+        if e < 0:
+            return true
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_INT or k == ast.EX_FLOAT or k == ast.EX_BOOL:
+            return true
+        if k == ast.EX_NAME:
+            return x.ref == ast.REF_LOCAL or x.ref == ast.REF_FIELD or x.ref == ast.REF_SELF or x.ref == ast.REF_CONST
+        if k == ast.EX_UNARY:
+            return plain_body_expr(x.a)
+        if k == ast.EX_BINARY:
+            return x.op != token.AND and x.op != token.OR and x.op != token.QQ and plain_body_expr(x.a) and plain_body_expr(x.b)
+        if k == ast.EX_FIELD:
+            return not field_boxed(e) and plain_body_expr(x.a)
+        if k == ast.EX_INDEX:
+            ot = tree.exprs[x.a].type
+            return tree.exprs[x.b].kind != ast.EX_RANGE and ot >= 0 and tk(ot) == ast.TY_LIST and plain_body_expr(x.a) and plain_body_expr(x.b)
+        return false
+
+    fn plain_arg(e: int) -> bool:
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_INT or k == ast.EX_FLOAT or k == ast.EX_BOOL:
+            return true
+        if k == ast.EX_NAME:
+            return x.ref == ast.REF_LOCAL or x.ref == ast.REF_FIELD or x.ref == ast.REF_CONST
+        if k == ast.EX_UNARY:
+            return plain_arg(x.a)
+        if k == ast.EX_BINARY:
+            return x.op != token.AND and x.op != token.OR and x.op != token.QQ and plain_arg(x.a) and plain_arg(x.b)
+        if k == ast.EX_FIELD:
+            return not field_boxed(e) and plain_arg(x.a)
+        if k == ast.EX_INDEX:
+            return tree.exprs[x.b].kind != ast.EX_RANGE and plain_arg(x.a) and plain_arg(x.b)
+        return false
+
+    fn plain_receiver(first: int) -> bool:
+        """A receiver that can be written twice: a variable, self, or fields of them."""
+        var e = first
+        while tree.exprs[e].kind == ast.EX_FIELD and not field_boxed(e):
+            e = tree.exprs[e].a
+        x = tree.exprs[e]
+        return x.kind == ast.EX_NAME and (x.ref == ast.REF_LOCAL or x.ref == ast.REF_SELF or x.ref == ast.REF_FIELD) and not (x.ref == ast.REF_LOCAL and x.local >= 0 and tree.locals[x.local].narrowed_from >= 0)
+
+    fn put_in(f: int, e: int, recv: int, args: list[int]):
+        """The method's body expression with the call's receiver and arguments put in."""
+        if e < 0:
+            return
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_NAME:
+            i = param_index(f, x.local) if x.ref == ast.REF_LOCAL else -1
+            if i >= 0:
+                d = dup_expr(args[i])
+                tree.exprs[e] = tree.exprs[d]
+            elif x.ref == ast.REF_SELF:
+                d = dup_expr(recv)
+                tree.exprs[e] = tree.exprs[d]
+            elif x.ref == ast.REF_FIELD:  # data -> recv.data
+                obj = dup_expr(recv)
+                tree.exprs[e] = ast.Expr(ast.EX_FIELD, x.line, x.col, type=x.type, a=obj, s=x.s, field=x.field)
+        elif k == ast.EX_UNARY:
+            put_in(f, x.a, recv, args)
+        elif k == ast.EX_BINARY:
+            put_in(f, x.a, recv, args)
+            put_in(f, x.b, recv, args)
+        elif k == ast.EX_FIELD:
+            put_in(f, x.a, recv, args)
+        elif k == ast.EX_INDEX:
+            put_in(f, x.a, recv, args)
+            put_in(f, x.b, recv, args)
+
+    fn accessor_body(f: int, want_value: bool) -> int:
+        """The method f is an accessor this can inline: one `return v` (a number) or
+        one assignment into self, plain, each parameter used once. -1: not one."""
+        if f < 0:
+            return -1
+        fd = tree.fn_decls[f]
+        if fd.owner < 0 or fd.is_extern or fd.is_generic or fd.is_lambda or fd.body < 0 or len(tree.blocks[fd.body]) != 1 or len(fd.params) > 8:
+            return -1
+        si = tree.blocks[fd.body][0]
+        s = tree.stmts[si]
+        if s.exc >= 0:
+            return -1
+        for pi in fd.params:
+            if tree.params[pi].is_var or tree.params[pi].default >= 0:
+                return -1
+        var uses = [0] * 64
+        if want_value:
+            if s.kind != ast.ST_RETURN or s.a < 0 or not is_num(tree.exprs[s.a].type) or fd.rt < 0 or fd.rt != tree.exprs[s.a].type or not plain_body_expr(s.a):
+                return -1
+            count_params(f, s.a, uses)
+        else:
+            if s.kind != ast.ST_ASSIGN or s.declares >= 0 or not plain_body_expr(s.b) or not plain_body_expr(s.a):
+                return -1
+            r = tree.exprs[place_root(s.a)]
+            if r.kind != ast.EX_NAME or (r.ref != ast.REF_FIELD and r.ref != ast.REF_SELF):
+                return -1
+            count_params(f, s.a, uses)
+            count_params(f, s.b, uses)
+        if uses[63] != 0:
+            return -1
+        for i in 0..len(fd.params):
+            if uses[i] != 1:
+                return -1
+        return si
+
+    fn call_args_ok(call: int, f: int, var args: list[int]) -> bool:
+        x = tree.exprs[call]
+        ps = tree.fn_decls[f].params
+        if len(x.items) != len(ps) or x.receiver < 0 or not plain_receiver(x.receiver):
+            return false
+        for i in 0..len(ps):
+            a = tree.args[x.items[i]].value
+            args.append(a)
+            if tree.exprs[a].type != tree.locals[tree.params[ps[i]].local].type or not plain_arg(a):
+                return false
+        return true
+
+    fn acc_expr(e: int):
+        if e < 0:
+            return
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_CALL:
+            for ai in x.items:
+                acc_expr(tree.args[ai].value)
+            f = x.func
+            if x.call_kind != ast.CALL_METHOD or f < 0 or tree.fn_decls[f].is_mutating:
+                return
+            s = accessor_body(f, true)
+            var args: list[int] = []
+            if s < 0 or not call_args_ok(e, f, args):
+                return
+            v = dup_expr(tree.stmts[s].a)
+            put_in(f, v, x.receiver, args)
+            tree.exprs[e] = tree.exprs[v]
+        elif k == ast.EX_UNARY:
+            acc_expr(x.a)
+        elif k == ast.EX_BINARY:
+            acc_expr(x.a)
+            acc_expr(x.b)
+        elif k == ast.EX_COND:
+            acc_expr(x.a)
+            acc_expr(x.b)
+            acc_expr(x.c)
+        elif k == ast.EX_FIELD or k == ast.EX_SAFE_FIELD:
+            acc_expr(x.a)
+        elif k == ast.EX_INDEX:
+            acc_expr(x.a)
+            acc_expr(x.b)
+        elif k == ast.EX_INTERP:
+            for pi in x.items:
+                acc_expr(tree.parts[pi].expr)
+        elif k == ast.EX_LIST or k == ast.EX_TUPLE:
+            for it in x.items:
+                acc_expr(it)
+    # not into lambdas or comprehensions
+
+    fn acc_stmt(si: int):
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_EXPR:
+            e = s.a
+            acc_expr(e)
+            x = tree.exprs[e]
+            f = x.func if x.kind == ast.EX_CALL else -1
+            if s.exc >= 0 or x.kind != ast.EX_CALL or x.call_kind != ast.CALL_METHOD or f < 0 or not tree.fn_decls[f].is_mutating:
+                return
+            body = accessor_body(f, false)
+            var args: list[int] = []
+            if body < 0 or not call_args_ok(e, f, args):
+                return
+            bs = tree.stmts[body]
+            t = dup_expr(bs.a)
+            v = dup_expr(bs.b)
+            put_in(f, t, x.receiver, args)
+            put_in(f, v, x.receiver, args)
+            # m.set(r, c, x)  ->  m.data[r * m.n + c] = x (what C keeps outside the union stays)
+            tree.stmts[si] = ast.Stmt(ast.ST_ASSIGN, s.line, s.col, exc=s.exc, region=s.region, narrow_done=s.narrow_done, a=t, op=bs.op, b=v, operand_type=bs.operand_type)
+        elif k == ast.ST_LET:
+            acc_expr(s.a)
+        elif k == ast.ST_ASSIGN:
+            acc_expr(s.a)
+            acc_expr(s.b)
+        elif k == ast.ST_RETURN:
+            acc_expr(s.a)
+        elif k == ast.ST_IF:
+            for i in 0..len(s.items):
+                acc_expr(s.items[i])
+                acc_block(s.blocks[i])
+            if s.flag:
+                acc_block(s.body)
+        elif k == ast.ST_WHILE:
+            acc_expr(s.a)
+            acc_block(s.body)
+        elif k == ast.ST_FOR:
+            acc_block(s.body)
+        elif k == ast.ST_MATCH:
+            for ai in s.items:
+                acc_block(tree.arms[ai].body)
+        elif k == ast.ST_ARENA:
+            acc_block(s.body)
+
+    fn acc_block(b: int):
+        if b < 0:
+            return
+        for si in tree.blocks[b]:
+            acc_stmt(si)
+
+    # ---- indexes with calls in compound assignments ----
+    # heat[int(p.y)][int(p.x)] += 1.0: the native backend reads the target
+    # twice (old value, then the store), so an index that calls something goes
+    # into a hidden variable first. Only when the value calls nothing (else the
+    # calls' order could show).
+
+    fn has_call_expr(e: int) -> bool:
+        if e < 0:
+            return false
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_CALL or k == ast.EX_COMP or k == ast.EX_LAMBDA or k == ast.EX_SPAWN or k == ast.EX_TRY:
+            return true
+        if k == ast.EX_UNARY:
+            return has_call_expr(x.a)
+        if k == ast.EX_BINARY:
+            return has_call_expr(x.a) or has_call_expr(x.b)
+        if k == ast.EX_COND:
+            return has_call_expr(x.a) or has_call_expr(x.b) or has_call_expr(x.c)
+        if k == ast.EX_FIELD or k == ast.EX_SAFE_FIELD:
+            return has_call_expr(x.a)
+        if k == ast.EX_INDEX:
+            return has_call_expr(x.a) or has_call_expr(x.b)
+        if k == ast.EX_INTERP:
+            for pi in x.items:
+                if has_call_expr(tree.parts[pi].expr):
+                    return true
+            return false
+        if k == ast.EX_LIST or k == ast.EX_TUPLE:
+            for it in x.items:
+                if has_call_expr(it):
+                    return true
+            return false
+        return false
+
+    fn idx_stmt_blocks(si: int):
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_IF:
+            for b in s.blocks:
+                idx_block(b)
+            if s.flag:
+                idx_block(s.body)
+        elif k == ast.ST_WHILE or k == ast.ST_FOR or k == ast.ST_ARENA or k == ast.ST_DEFER:
+            idx_block(s.body)
+        elif k == ast.ST_MATCH:
+            for ai in s.items:
+                idx_block(tree.arms[ai].body)
+
+    fn idx_block(b: int):
+        if b < 0:
+            return
+        var i = 0
+        while i < len(tree.blocks[b]):
+            si = tree.blocks[b][i]
+            idx_stmt_blocks(si)
+            s = tree.stmts[si]
+            if s.kind != ast.ST_ASSIGN or s.op == token.EQ or s.exc >= 0 or has_call_expr(s.b):
+                i += 1
+                continue
+            var lets: list[int] = []
+            var t = s.a
+            while tree.exprs[t].kind == ast.EX_INDEX or tree.exprs[t].kind == ast.EX_FIELD:
+                tx = tree.exprs[t]
+                if tx.kind == ast.EX_INDEX and has_call_expr(tx.b) and tree.exprs[tx.b].kind != ast.EX_RANGE:
+                    ix = tx.b
+                    copy = tree.add_expr(tree.exprs[ix])
+                    l = new_hidden(copy)
+                    make_name(ix, l)
+                    lets.append(new_let(l, copy))
+                t = tx.a
+            if len(lets) == 0:
+                i += 1
+                continue
+            old = tree.blocks[b]
+            var nb: list[int] = []  # the outermost index was found first: it runs last, as it did
+            for k in 0..i:
+                nb.append(old[k])
+            var j = len(lets) - 1
+            while j >= 0:
+                nb.append(lets[j])
+                j -= 1
+            for k in i..len(old):
+                nb.append(old[k])
+            i += len(lets)
+            tree.blocks[b] = nb
+            i += 1
+
+    # ---- long sums into an accumulator ----
+    # n = up[cl] + up[c] + up[cr] + mid[cl] + ...: between terms the running
+    # total of a long chain lives in a stack slot (each term may call the
+    # runtime). As `var acc = up[cl]; acc += up[c]; ...` it is a variable the
+    # backend keeps in a register. Same order, same overflow checks.
+
+    fn is_i64t(t: int) -> bool:
+        return t >= 0 and tk(t) == ast.TY_INT and tree.tys[t].bits == 64 and tree.tys[t].signed
+
+    fn chain_terms(first: int, max: int) -> (list[int], list[int]):
+        """The terms of a + b - c ... and the operator before each (+ for the first)."""
+        var n = 0
+        var rev: list[int] = []
+        var rop: list[int] = []
+        var e = first
+        while true:
+            x = tree.exprs[e]
+            if not (x.kind == ast.EX_BINARY and (x.op == token.PLUS or x.op == token.MINUS) and not x.flag and is_i64t(x.type) and is_i64t(x.operand_type) and n < max - 1):
+                break
+            rev.append(x.b)
+            rop.append(x.op)
+            n += 1
+            e = x.a
+        var terms: list[int] = [e]
+        var ops: list[int] = [token.PLUS]
+        for i in 0..n:
+            terms.append(rev[n - 1 - i])
+            ops.append(rop[n - 1 - i])
+        return (terms, ops)
+
+    fn new_acc_step(l: int, op: int, v: int) -> int:
+        x = tree.exprs[v]
+        si = tree.add_stmt(ast.Stmt(ast.ST_ASSIGN, x.line, x.col, narrow_done=true, op=token.PLUS_EQ if op == token.PLUS else token.MINUS_EQ, b=v, operand_type=tree.locals[l].type))
+        t = tree.add_expr(name_expr(x.line, x.col, l))
+        tree.stmts[si].a = t
+        return si
+
+    fn chain_stmt_blocks(si: int):
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_IF:
+            for b in s.blocks:
+                chain_block(b)
+            if s.flag:
+                chain_block(s.body)
+        elif k == ast.ST_WHILE or k == ast.ST_FOR or k == ast.ST_ARENA:
+            chain_block(s.body)
+        elif k == ast.ST_MATCH:
+            for ai in s.items:
+                chain_block(tree.arms[ai].body)
+
+    fn chain_block(b: int):
+        if b < 0:
+            return
+        var i = 0
+        while i < len(tree.blocks[b]):
+            si = tree.blocks[b][i]
+            chain_stmt_blocks(si)
+            s = tree.stmts[si]
+            if s.exc >= 0:
+                i += 1
+                continue
+            var slot = 0  # 1: the let's init (a), 2: the assignment's value (b)
+            if s.kind == ast.ST_LET:
+                slot = 1
+            elif s.kind == ast.ST_ASSIGN and s.op == token.EQ and tree.exprs[s.a].kind == ast.EX_NAME and tree.exprs[s.a].ref == ast.REF_LOCAL:
+                slot = 2
+            e = s.a if slot == 1 else s.b if slot == 2 else -1
+            if e < 0 or tree.exprs[e].kind != ast.EX_BINARY:
+                i += 1
+                continue
+            terms, ops = chain_terms(e, 32)
+            n = len(terms)
+            var heavy = 0
+            for k in 1..n:
+                tk_ = tree.exprs[terms[k]].kind
+                if tk_ != ast.EX_NAME and tk_ != ast.EX_INT:
+                    heavy += 1
+            if n < 4 or heavy < 2:
+                i += 1
+                continue
+            l = new_hidden(terms[0])
+            tree.locals[l].type = tree.exprs[e].type
+            tree.locals[l].is_var = true
+            old = tree.blocks[b]
+            var nb: list[int] = []
+            for k in 0..i:
+                nb.append(old[k])
+            nb.append(new_let(l, terms[0]))
+            for k in 1..n:
+                nb.append(new_acc_step(l, ops[k], terms[k]))
+            ex = tree.exprs[e]
+            nm = tree.add_expr(name_expr(ex.line, ex.col, l))
+            if slot == 1:
+                tree.stmts[si].a = nm
+            else:
+                tree.stmts[si].b = nm
+            for k in i..len(old):
+                nb.append(old[k])
+            i += n
+            tree.blocks[b] = nb
+            i += 1
+
+    fn hoist_fn(f: int):
+        if f < 0:
+            return
+        fd = tree.fn_decls[f]
+        if fd.is_extern or fd.is_generic:
+            return
+        fn_ = f
+        idx_block(fd.body)
+        acc_block(fd.body)
+        opt_block(fd.body)
+        share_body(fd.body)
+        chain_block(fd.body)
+
+
+fn hoist_module(var tree: ast.Tree):
+    var h = H(tree)
+    tree = ast.Tree()
+    var all: list[int] = []
+    for f in h.tree.fns:
+        all.append(f)
+    for f in h.tree.instances:
+        all.append(f)
+    for s in h.tree.struct_order:
+        for m in h.tree.structs[s].methods:
+            all.append(m)
+    if h.tree.main >= 0:
+        all.append(h.tree.main)
+    for f in all:
+        h.hoist_fn(f)
+    tree = h.tree

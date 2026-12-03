@@ -60,6 +60,18 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   the self-built one.
 - The runtime has `msr_os_run_to`, `msr_os_setenv`, `msr_os_temp_path` and
   `msr_os_make_exe` for the driver (decision 197).
+- Stage 6, the native backend (`compiler/native.msr`, `hoist.msr`):
+  `messerc build`, `run` and `test` take `--native` and make x86-64 code
+  through NASM, as `messer` does. `messer emit-c --native` prints the
+  assembly; `messerc` prints the same, byte for byte, on every `.msr` file,
+  for Windows, Linux and macOS, with and without `--release`.
+  `messerc test tests/programs --native` passes 223/223 with the same output
+  as `messer`, on Windows and Linux, and a `messerc` built with `--native`
+  makes the same C and assembly. `make test` checks this
+  (`test-selfhost-native`).
+- `--native` gives the same assembly on every system: locals of equal
+  weight keep the order they were found in instead of the C library's sort
+  order. The runtime has `msr_os_arch` (decision 198).
 
 ## Phase 6 (in progress)
 

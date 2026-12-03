@@ -4648,6 +4648,18 @@ MSR_FN msr_txt msr_os_output_args(msr_txt joined) {
     return msr_sb_finish(&sb);
 }
 
+/* The processor the program runs on: "x86_64", "arm64" or "other" (the
+   compiler written in Messer checks it before --native, as main.c does) */
+MSR_FN msr_txt msr_os_arch(void) {
+#if defined(__x86_64__) || defined(_M_X64)
+    return MSR_LIT("x86_64", 6);
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    return MSR_LIT("arm64", 5);
+#else
+    return MSR_LIT("other", 5);
+#endif
+}
+
 MSR_FN msr_txt msr_os_name(void) {
 #if defined(_WIN32)
     return MSR_LIT("windows", 7);

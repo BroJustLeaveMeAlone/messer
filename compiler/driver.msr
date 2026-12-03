@@ -11,6 +11,7 @@ import ast
 import loader
 import check
 import codegen
+import native
 
 extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
 extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
@@ -21,6 +22,7 @@ extern "msr_os_run_to" fn _run_to(joined: txt, out_path: txt, err_path: txt) -> 
 extern "msr_os_setenv" fn set_env(name: txt, value: txt)
 extern "msr_os_temp_path" fn temp_path(suffix: txt) -> txt
 extern "msr_os_make_exe" fn make_exe(path: txt)
+extern "msr_os_arch" fn os_arch() -> txt
 
 const VERSION = "0.2.0"
 const CACHE_KEEP = 64      # the build cache keeps this many executables
@@ -168,8 +170,9 @@ fn cannot_read(path: txt) -> txt:
 # ---- compiling ----
 
 struct Compiled:
-    c: txt = ""
+    c: txt = ""                # the C, or with native the assembly
     ok: bool = false
+    not_yet: bool = false      # native: the program uses something the native backend lacks
     diag: txt = ""             # errors and warnings, as they're printed
     report: txt = ""           # --explain
     tests: list[txt] = []      # the main file's test functions (messer test)
@@ -188,8 +191,24 @@ fn is_test_fn(tree: ast.Tree, f: int) -> bool:
     return k == ast.TY_VOID or (k == ast.TY_RESULT and tree.tys[tree.tys[fd.rt].elem].kind == ast.TY_VOID)
 
 
-fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool) -> Compiled:
-    """Source -> C. With want_tests, main runs the test function argv[1] names."""
+fn native_target() -> int:
+    """The system --native writes x86-64 code for: this one, or
+    MESSER_NATIVE_TARGET (for checking another system's assembly)."""
+    t = env("MESSER_NATIVE_TARGET")
+    if t == "windows":
+        return native.NT_WINDOWS
+    if t == "linux":
+        return native.NT_LINUX
+    if t == "macos":
+        return native.NT_MACOS
+    if windows():
+        return native.NT_WINDOWS
+    return native.NT_MACOS if macos() else native.NT_LINUX
+
+
+fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, native_: bool = false) -> Compiled:
+    """Source -> C (with native_, NASM assembly). With want_tests, main runs
+    the test function argv[1] names."""
     var r = Compiled()
     L, loaded = loader.load_program(path)
     if len(L.tree.modules) == 0:
@@ -215,6 +234,19 @@ fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool) -> Co
     for s in diags.sources:
         paths.append(s.path)
         orders.append(s.order)
+    if native_:
+        if cpu_arch() != "x86_64":
+            r.diag += "messer: --native makes x86-64 code, and this computer has an ARM processor; build without --native (the usual build already makes ARM code, through C)\n"
+            r.not_yet = true
+            return r
+        code, why = native.codegen_native(tree, release, base_name(path), paths, native_target())
+        if why != "":
+            r.diag += "messer: the native backend can't compile {why}; build without --native\n"
+            r.not_yet = true
+            return r
+        r.c = code
+        r.ok = true
+        return r
     c, report = codegen.codegen_c(tree, release, base_name(path), paths, orders, runtime_text(), explain)
     r.c = c
     r.report = report
@@ -312,6 +344,141 @@ fn compile_c(c_path: txt, exe: txt, release: bool, log: txt, ctext: txt) -> bool
         diag.eprint("messer: couldn't run the C compiler '{cc}'. Install gcc or set MESSER_CC.\n")
         return false
     return code == 0
+
+
+fn bundled_tool(name: txt) -> txt:
+    """The Windows download carries its own gcc and NASM in toolchain\\bin,
+    next to bin\\; without one, the tool is looked up on PATH."""
+    if windows():
+        b = exe_dir() + "\\..\\toolchain\\bin\\" + name + ".exe"
+        if fs.exists(b):
+            return b
+    return name
+
+
+fn nasm_format() -> list[txt]:
+    """NASM's name for the object format, per system."""
+    if windows():
+        return ["-f", "win64"]
+    if macos():
+        return ["-f", "macho64", "--gprefix", "_"]  # C names start with _
+    return ["-f", "elf64"]
+
+
+fn nasm_hint() -> txt:
+    if windows():
+        return "Install NASM or set MESSER_NASM."
+    if macos():
+        return "Install NASM (brew install nasm) or set MESSER_NASM."
+    return "Install NASM (sudo apt install nasm, or your system's package) or set MESSER_NASM."
+
+
+fn compile_shim(text: txt, release: bool, log: txt) -> (txt, bool):
+    """The C wrappers in an assembly file (NATIVE_C_SHIM lines, Linux /
+    macOS) -> an object file next to it: its path ("" when there are none),
+    and false on failure."""
+    var c = ""
+    pre = native.NATIVE_C_SHIM
+    pn = byte_len(pre)
+    n = byte_len(text)
+    var p = 0
+    while p < n:
+        eol = bfind(text, "\n", p)
+        e = eol if eol >= 0 else n
+        if e - p >= pn and bytes_of(text, p, p + pn) == pre:
+            c += bytes_of(text, p + pn, e) + "\n"
+        p = e + 1 if eol >= 0 else n
+    if c == "":
+        return ("", true)
+    src = temp_path(".c")
+    obj = temp_path(".o")
+    var wrote = true
+    fs.write(src, c) except:
+        wrote = false
+    cc = c_compiler()
+    var code = -1
+    if wrote:
+        code = run_process([cc, "-std=gnu11", "-O2" if release else "-O1", "-w", "-fPIE", "-c", "-o", obj, src], log, log)
+    remove(src)
+    if code != 0:
+        if code == -1:
+            diag.eprint("messer: couldn't run the C compiler '{cc}'\n")
+        remove(obj)
+        return ("", false)
+    return (obj, true)
+
+
+fn assemble(asm_path: txt, exe: txt, release: bool, log: txt) -> bool:
+    """Assembly -> executable: NASM, then link with the prebuilt native
+    runtime (the C compiler is only the linker here, and compiles the C
+    wrappers)."""
+    var nasm = env("MESSER_NASM")
+    if nasm == "":
+        nasm = bundled_tool("nasm")
+    obj = temp_path(".obj")
+    var nargv = [nasm]
+    nargv += nasm_format()
+    # NASM's default, -Ox, sizes jumps over as many passes as it takes, which
+    # grows with the square of the program; -O1 is one pass
+    nargv += ["-O1", "-o", obj, asm_path]
+    var code = run_process(nargv, log, log)
+    if code == -1:
+        diag.eprint("messer: couldn't run the assembler '{nasm}'. {nasm_hint()}\n")
+        return false
+    var ok = code == 0
+    var shim = ""
+    if ok:
+        text = fs.read(asm_path) except: ""
+        threads = "; messer: threads" in text  # the program spawns: the threaded runtime
+        net = "msrn_lib_net_" in text or "msrn_lib_crypto_" in text
+        sql = "msrn_lib_sqlite_" in text
+        s, shim_ok = compile_shim(text, release, log)
+        shim = s
+        ok = shim_ok
+        rt_name = ("native_rt_mt_release.o" if release else "native_rt_mt.o") if threads else ("native_rt_release.o" if release else "native_rt.o")
+        rt, has_rt = runtime_file(rt_name)
+        if not ok:
+            pass  # the wrappers didn't compile (the log says why)
+        elif not has_rt:
+            diag.eprint("messer: the native runtime '{rt}' is missing (run make)\n")
+            ok = false
+        else:
+            cc = c_compiler()
+            var largv = [cc, "-o", exe, obj, rt]
+            if shim != "":
+                largv.append(shim)
+            if (net and not add_tls_libs(largv)) or (sql and not add_sqlite_libs(largv)):
+                remove(obj)
+                if shim != "":
+                    remove(shim)
+                return false
+            largv.append("-lm")
+            if windows():
+                largv.append("-Wl,--stack,67108864")
+            elif macos():
+                largv.append("-Wl,-stack_size,0x4000000")
+            elif threads:
+                largv.append("-pthread")
+            largv += harden_link()
+            code = run_process(largv, log, log)
+            if code == -1:
+                diag.eprint("messer: couldn't run the linker '{cc}'\n")
+            ok = code == 0
+    if shim != "":
+        remove(shim)
+    remove(obj)
+    return ok
+
+
+fn build_exe(native_: bool, path: txt, exe: txt, release: bool, log: txt, text: txt) -> bool:
+    """Generated code -> executable: the assembler and linker, or the C compiler."""
+    if native_:
+        return assemble(path, exe, release, log)
+    return compile_c(path, exe, release, log, text)
+
+
+fn cpu_arch() -> txt:
+    return os_arch()
 
 
 fn is_name_byte(c: int) -> bool:
@@ -450,11 +617,11 @@ fn cache_dir() -> txt:
     return dir
 
 
-fn cache_path(dir: txt, code: txt, release: bool) -> txt:
+fn cache_path(dir: txt, code: txt, native_: bool, release: bool) -> txt:
     """Where the executable for this generated code would be kept."""
     var h = (u64(0xcbf29ce4) << u64(32)) | u64(0x84222325)
     h = fnv_str(h, VERSION)
-    h = fnv_str(h, "c")
+    h = fnv_str(h, "native" if native_ else "c")
     h = fnv_str(h, "release" if release else "debug")
     h = fnv_str(h, c_compiler())
     h = fnv_str(h, env("MESSER_NASM"))
@@ -518,17 +685,15 @@ struct BuildArgs:
 
 
 fn cmd_build(a: BuildArgs) -> int:
-    if a.native:
-        diag.eprint("messer: --native isn't in the compiler written in Messer yet; build without --native\n")
-        return 1
-    r = compile_to_c(a.input, a.release, a.explain, false)
+    r = compile_to_c(a.input, a.release, a.explain, false, a.native)
     if r.diag != "":
         diag.eprint(r.diag)
     if not r.ok:
         return 1
-    if a.explain:
+    if a.explain and r.report != "":  # --native: the report comes from the C backend only
         print(without_last_newline(r.report))
-    var c_path = replace_ext(a.output if a.output != "" else a.input, ".c") if a.emit_c else temp_path(".c")
+    ext = ".asm" if a.native else ".c"
+    var c_path = replace_ext(a.output if a.output != "" else a.input, ext) if a.emit_c else temp_path(ext)
     var keep_c = a.emit_c
     var exe = ""
     if a.run:
@@ -540,7 +705,7 @@ fn cmd_build(a: BuildArgs) -> int:
     log = temp_path(".log")
     var rc = 1
     dir = "" if a.emit_c else cache_dir()
-    cached = cache_path(dir, r.c, a.release) if dir != "" else ""
+    cached = cache_path(dir, r.c, a.native, a.release) if dir != "" else ""
     var have = false       # an executable to run (or kept, for build)
     var exe_cached = false  # exe is the kept executable itself
     var finished = false
@@ -556,14 +721,18 @@ fn cmd_build(a: BuildArgs) -> int:
         fs.write(c_path, r.c) except:
             diag.eprint("messer: cannot write '{c_path}'\n")
             finished = true
-        if not finished and not compile_c(c_path, exe, a.release, log, r.c):
+        if not finished and not build_exe(a.native, c_path, exe, a.release, log, r.c):
             finished = true
             msg = fs.read(log) except: ""
             if not explain_extern_failure(msg):
-                diag.eprint("messer: the C compiler failed on the generated code. This is a bug in Messer.\n")
+                if a.native:
+                    diag.eprint("messer: assembling or linking the generated code failed. This is a bug in Messer.\n")
+                else:
+                    diag.eprint("messer: the C compiler failed on the generated code. This is a bug in Messer.\n")
                 diag.eprint(msg)
                 if not a.emit_c:
-                    diag.eprint("(generated C kept at {c_path})\n")
+                    what = "assembly" if a.native else "C"
+                    diag.eprint("(generated {what} kept at {c_path})\n")
                 keep_c = true
         if not finished:
             if cached != "":  # kept for next time: copied in under a temporary name, then renamed
@@ -694,17 +863,20 @@ struct Outcome:
     got: txt = ""
     has_want: bool = false
     want: txt = ""
+    skipped: bool = false      # native: not supported by the native backend yet
 
 
-fn run_one_test(path: txt) -> Outcome:
+fn run_one_test(path: txt, native_: bool) -> Outcome:
     """A program checked against its # expect comments."""
     var o = Outcome()
     text = fs.read(path) except:
         o.failed = true
         o.fail = "cannot read file"
         return o
-    ex = read_expectations(text)
-    r = compile_to_c(path, false, len(ex.explain_has) > 0, false)
+    var ex = read_expectations(text)
+    if native_:
+        ex.explain_has = []  # --explain reports come from the C backend; the output is still checked
+    r = compile_to_c(path, false, len(ex.explain_has) > 0, false, native_)
     for e in ex.explain_has:
         if r.ok and not o.failed and not (e in r.report):
             o.failed = true
@@ -719,6 +891,9 @@ fn run_one_test(path: txt) -> Outcome:
             o.has_got = true
             o.got = diag_text
     if o.failed:
+        return o
+    if r.not_yet and len(ex.errors) == 0:
+        o.skipped = true
         return o
     if len(ex.errors) > 0:
         if r.ok:
@@ -738,7 +913,7 @@ fn run_one_test(path: txt) -> Outcome:
         o.has_got = true
         o.got = diag_text
         return o
-    c_path = temp_path(".c")
+    c_path = temp_path(".asm" if native_ else ".c")
     exe = temp_path(exe_suffix())
     log = temp_path(".log")
     out_path = temp_path(".out")
@@ -747,10 +922,10 @@ fn run_one_test(path: txt) -> Outcome:
     fs.write(c_path, r.c) except:
         built = false
     if built:
-        built = compile_c(c_path, exe, false, log, r.c)
+        built = build_exe(native_, c_path, exe, false, log, r.c)
     if not built:
         o.failed = true
-        o.fail = "the C compiler failed on the generated code"
+        o.fail = "assembling or linking failed" if native_ else "the C compiler failed on the generated code"
         o.has_got = true
         o.got = read_normalized(log)
     else:
@@ -804,11 +979,11 @@ fn has_test_fns(path: txt) -> bool:
     return text.starts_with("fn test_") or "\nfn test_" in text
 
 
-fn run_test_fns(path: txt, filter: txt) -> (int, int):
+fn run_test_fns(path: txt, filter: txt, native_: bool) -> (int, int):
     """A file of test functions: built once, then each test runs in a process
     of its own. Prints a line per test; returns the failures (-1 when the file
     has no test functions after all) and the tests run."""
-    r = compile_to_c(path, false, false, true)
+    r = compile_to_c(path, false, false, true, native_)
     diag_text = r.diag.replace("\r\n", "\n")
     base = base_name(path)
     if r.ok and len(r.tests) == 0:
@@ -819,18 +994,19 @@ fn run_test_fns(path: txt, filter: txt) -> (int, int):
         return (1, 1)
     var failed = 0
     var count = 0
-    c_path = temp_path(".c")
+    c_path = temp_path(".asm" if native_ else ".c")
     exe = temp_path(exe_suffix())
     log = temp_path(".log")
     var built = true
     fs.write(c_path, r.c) except:
         built = false
     if built:
-        built = compile_c(c_path, exe, false, log, r.c)
+        built = build_exe(native_, c_path, exe, false, log, r.c)
     if not built:
         count = 1
         failed = 1
-        print("FAIL  {base}: the C compiler failed on the generated code")
+        what = "assembling or linking failed" if native_ else "the C compiler failed on the generated code"
+        print("FAIL  {base}: {what}")
         show_text("details", read_normalized(log))
     else:
         whole_file = filter == "" or filter in base  # a filter that names the file runs all its tests
@@ -878,7 +1054,7 @@ fn find_test_files(dir: txt, var out: list[txt], depth: int):
             out.append(p)
 
 
-fn cmd_test(target: txt, filter: txt) -> int:
+fn cmd_test(target: txt, filter: txt, native_: bool) -> int:
     """messer test [folder | file] [filter]: every .msr file in the folder (or
     the one file): a file with test functions runs each of them; any other is
     a program checked against its # expect comments. With no folder: the test
@@ -904,10 +1080,11 @@ fn cmd_test(target: txt, filter: txt) -> int:
     set_env("MESSER_CHECK_LEAKS", "1")
     set_env("MESSER_HASH_SEED", "0")  # fixed: tests can hold keys that collide on purpose
     var failed = 0
+    var skipped = 0
     var total = 0
     for f in files:
         if has_test_fns(f):
-            nf, n = run_test_fns(f, filter)
+            nf, n = run_test_fns(f, filter, native_)
             if nf >= 0:
                 failed += nf
                 total += n
@@ -915,8 +1092,11 @@ fn cmd_test(target: txt, filter: txt) -> int:
         if filter != "" and not (filter in base_name(f)):
             continue
         total += 1
-        o = run_one_test(f)
-        if o.failed:
+        o = run_one_test(f, native_)
+        if o.skipped:
+            skipped += 1
+            print("skip  {base_name(f)}")
+        elif o.failed:
             failed += 1
             print("FAIL  {base_name(f)}: {o.fail}")
             if o.has_want:
@@ -925,5 +1105,8 @@ fn cmd_test(target: txt, filter: txt) -> int:
                 show_text("got" if o.has_want else "details", o.got)
         else:
             print("ok    {base_name(f)}")
-    print("\n{total - failed}/{total} tests passed")
+    if skipped > 0:
+        print("\n{total - failed - skipped}/{total - skipped} tests passed, {skipped} skipped (not supported by the native backend yet)")
+    else:
+        print("\n{total - failed}/{total} tests passed")
     return 1 if failed > 0 else 0
