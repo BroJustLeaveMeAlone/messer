@@ -4648,6 +4648,44 @@ MSR_FN msr_txt msr_os_output_args(msr_txt joined) {
     return msr_sb_finish(&sb);
 }
 
+/* Bytes to stdout exactly as they are (no \r added before \n on Windows),
+   after what was printed so far: messer fmt --stdout / --stdin in the
+   compiler written in Messer. */
+MSR_FN void msr_io_write_raw(msr_txt s) {
+    fflush(stdout);
+#ifdef _WIN32
+    int old = _setmode(_fileno(stdout), 0x8000 /* _O_BINARY */);
+#endif
+    fwrite(s.ptr, 1, (size_t)s.len, stdout);
+    fflush(stdout);
+#ifdef _WIN32
+    if (old != -1) _setmode(_fileno(stdout), old);
+#endif
+}
+
+/* A file that can be removed: Windows refuses to delete a read-only file
+   (git's objects are), so the attribute goes; elsewhere nothing to do. */
+MSR_FN void msr_os_writable(msr_txt path) {
+#ifdef _WIN32
+    MSR_NUL_PATH(path, );
+    char *p = msr_cstr(path);
+    _chmod(p, 0x0080 /* _S_IWRITE */ | 0x0100 /* _S_IREAD */);
+    msr_free(p);
+#else
+    (void)path;
+#endif
+}
+/* All of stdin, as bytes (an editor's text for messer fmt --stdin). */
+MSR_FN msr_txt msr_io_read_stdin(void) {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), 0x8000 /* _O_BINARY */);
+#endif
+    msr_sb sb = msr_sb_new();
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, stdin)) > 0) msr_sb_putn(&sb, buf, (int64_t)n);
+    return msr_sb_finish(&sb);
+}
 /* The processor the program runs on: "x86_64", "arm64" or "other" (the
    compiler written in Messer checks it before --native, as main.c does) */
 MSR_FN msr_txt msr_os_arch(void) {

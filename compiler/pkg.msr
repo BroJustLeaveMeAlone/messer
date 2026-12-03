@@ -1,0 +1,826 @@
+# Projects and packages (port of src/pkg.c).
+#
+# A project is a folder with a messer.toml:
+#
+#     [package]
+#     name = "game"
+#     version = "0.1.0"
+#     main = "main.msr"          (what `messer run` runs with no file)
+#
+#     [dependencies]
+#     vec2 = { git = "https://github.com/someone/vec2", tag = "v1.0" }
+#
+# A dependency is a git repository (tag, branch or rev, or its default
+# branch), itself a project: `import vec2` is vec2.msr at its root, `import
+# vec2.extra` extra.msr. They're fetched into .messer/packages/<name>/, the
+# dependencies of dependencies too, and messer.lock records the exact
+# commit of each, so every build gets the same code until `messer update`.
+#
+# git runs with its arguments passed separately (no shell), and URLs that
+# look like options or name git's command-running transports are refused.
+
+import fs
+import os
+import diag
+import loader
+
+extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
+extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
+extern "msr_txt_find_byte" fn bfind(s: txt, sub: txt, start: int) -> int
+extern "msr_bytes_get_int" fn _get(data: txt, pos: int, size: int, big: bool, signed: bool) -> int
+extern "msr_os_run_to" fn _run_to(joined: txt, out_path: txt, err_path: txt) -> int
+extern "msr_os_temp_path" fn temp_path(suffix: txt) -> txt
+extern "msr_os_abs" fn abs_path(p: txt) -> txt
+extern "msr_os_mkdir" fn _mkdir(p: txt)
+extern "msr_os_rmdir" fn _rmdir(p: txt)
+extern "msr_os_writable" fn _writable(p: txt)
+
+
+fn byte(s: txt, i: int) -> int:
+    return _get(s, i, 1, false, false)
+
+
+fn is_alpha(c: int) -> bool:
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90)
+
+
+fn is_alnum(c: int) -> bool:
+    return is_alpha(c) or (c >= 48 and c <= 57)
+
+
+# ---- files and folders ----
+
+fn make_dir(p: txt) -> bool:
+    _mkdir(p)
+    return os.is_dir(p)
+
+
+fn save(path: txt, text: txt) -> bool:
+    fs.write(path, text) except:
+        return false
+    return true
+
+
+fn read_text(path: txt) -> (txt, bool):
+    t = fs.read(path) except:
+        return ("", false)
+    return (t, true)
+
+
+fn remove_tree(path: txt):
+    """A folder and everything in it (only ever one under .messer/packages/)."""
+    names = os.list_dir(path) except:
+        _rmdir(path)
+        return
+    for nm in names:
+        if nm == "." or nm == "..":
+            continue
+        p = "{path}/{nm}"
+        _writable(p)  # git's objects are read-only
+        if os.is_dir(p):
+            remove_tree(p)
+        else:
+            fs.remove(p) except: pass
+    _rmdir(path)
+
+
+# ---- a small TOML reader: [table], [[array]], key = "string" / 'string' /
+# number / true / false / { k = v, ... }. Each value is kept as text, under
+# "table.key" (an inline table's keys: "table.key.k"); the n-th [[array]] is
+# table "array#n". ----
+
+struct TomlEntry:
+    table: txt
+    key: txt
+    value: txt
+    line: int
+
+
+struct Toml:
+    entries: list[TomlEntry] = []
+
+    fn get(table: txt, key: txt) -> txt?:
+        for e in entries:
+            if e.table == table and e.key == key:
+                return e.value
+        return none
+
+
+struct Cursor:
+    """A position in a line (s: the text, p: where, n: the end)."""
+    s: txt
+    p: int
+    n: int
+
+    fn at() -> int:
+        return byte(s, p) if p < n else 0
+
+    fn at_k(k: int) -> int:
+        return byte(s, p + k) if p + k < n else 0
+
+    fn skip_ws():
+        while at() == 32 or at() == 9:
+            p += 1
+
+
+fn toml_key(var c: Cursor, var out: txt) -> bool:
+    """A key: bare (letters, digits, - _) or quoted."""
+    q = c.at()
+    if q == 34 or q == 39:
+        c.p += 1
+        var start = c.p
+        while c.at() != 0 and c.at() != q and c.at() != 10:
+            c.p += 1
+        out += bytes_of(c.s, start, c.p)
+        if c.at() != q:
+            return false
+        c.p += 1
+        return true
+    start = c.p
+    while is_alnum(c.at()) or c.at() == 95 or c.at() == 45:
+        c.p += 1
+    out += bytes_of(c.s, start, c.p)
+    return c.p > start
+
+
+fn toml_value(var c: Cursor, var t: Toml, table: txt, key: txt, line: int) -> bool:
+    """A value; false if it can't be read."""
+    var v = ""
+    if c.at() == 123:
+        c.p += 1
+        c.skip_ws()
+        while c.at() != 0 and c.at() != 125:
+            var k = ""
+            if not toml_key(c, k):
+                return false
+            c.skip_ws()
+            if c.at() != 61:
+                return false
+            c.p += 1
+            c.skip_ws()
+            if not toml_value(c, t, table, "{key}.{k}", line):
+                return false
+            c.skip_ws()
+            if c.at() == 44:
+                c.p += 1
+                c.skip_ws()
+        if c.at() != 125:
+            return false
+        c.p += 1
+        return true
+    if c.at() == 34:
+        c.p += 1
+        while c.at() != 0 and c.at() != 34 and c.at() != 10:
+            if c.at() == 92 and c.at_k(1) != 0:
+                c.p += 1
+                ch = c.at()
+                v += "\n" if ch == 110 else "\t" if ch == 116 else bytes_of(c.s, c.p, c.p + 1)
+                c.p += 1
+            else:
+                v += bytes_of(c.s, c.p, c.p + 1)
+                c.p += 1
+        if c.at() != 34:
+            return false
+        c.p += 1
+    elif c.at() == 39:
+        c.p += 1
+        start = c.p
+        while c.at() != 0 and c.at() != 39 and c.at() != 10:
+            c.p += 1
+        v = bytes_of(c.s, start, c.p)
+        if c.at() != 39:
+            return false
+        c.p += 1
+    else:
+        start = c.p
+        while c.at() != 0 and bfind(" \t\r\n,}#", bytes_of(c.s, c.p, c.p + 1), 0) < 0:
+            c.p += 1
+        v = bytes_of(c.s, start, c.p)
+        if v == "":
+            return false
+    t.entries.append(TomlEntry(table, key, v, line))
+    return true
+
+
+fn toml_read(path: txt, var t: Toml) -> int:
+    """Reads path into t: -1 when it's read, 0 when there's no file, else
+    the line that can't be read."""
+    text, ok = read_text(path)
+    if not ok:
+        return 0
+    var table = ""
+    var arrays: list[txt] = []   # [[name]] seen so far, to number them
+    var counts: list[int] = []
+    var line = 0
+    var good = true
+    n = byte_len(text)
+    var p = 0
+    if n >= 3 and byte(text, 0) == 239 and byte(text, 1) == 187 and byte(text, 2) == 191:
+        p = 3  # a byte order mark (Notepad, PowerShell)
+    while p < n and byte(text, p) != 0 and good:
+        line += 1
+        var eol = bfind(text, "\n", p)
+        if eol < 0:
+            eol = n
+        var c = Cursor(text, p, eol)
+        c.skip_ws()
+        if c.at() == 91:
+            arr = c.at_k(1) == 91
+            c.p += 2 if arr else 1
+            start = c.p
+            while c.p < eol and c.at() != 93:
+                c.p += 1
+            name = bytes_of(text, start, c.p)
+            if arr:
+                var k = 0
+                while k < len(arrays) and arrays[k] != name:
+                    k += 1
+                if k == len(arrays):
+                    arrays.append(name)
+                    counts.append(0)
+                table = "{name}#{counts[k]}"
+                counts[k] += 1
+            else:
+                table = name
+        elif c.at() != 0 and c.at() != 35 and c.at() != 13 and c.at() != 10:
+            var k = ""
+            if not toml_key(c, k):
+                good = false
+            else:
+                c.skip_ws()
+                if c.at() != 61:
+                    good = false
+                else:
+                    c.p += 1
+                    c.skip_ws()
+                    if not toml_value(c, t, table, k, line):
+                        good = false
+                    else:
+                        c.skip_ws()
+                        if c.at() != 0 and c.at() != 35 and c.at() != 13 and c.at() != 10:
+                            good = false
+        p = eol + 1 if eol < n else eol
+    return -1 if good else line
+
+
+# ---- projects ----
+
+struct Dep:
+    name: txt
+    git: txt
+    tag: txt? = none
+    branch: txt? = none
+    rev: txt? = none
+    from_: txt = ""            # the lock: what rev was found from ("tag v1.0", "branch main", "rev ...", "default")
+
+
+fn dep_from(d: Dep) -> txt:
+    """What a dependency's commit is chosen by, as the lock records it."""
+    if d.tag:
+        return "tag {d.tag}"
+    if d.branch:
+        return "branch {d.branch}"
+    if d.rev:
+        return "rev {d.rev}"
+    return "default"
+
+
+fn valid_name(s: txt) -> bool:
+    n = byte_len(s)
+    if n == 0 or not (is_alpha(byte(s, 0)) or byte(s, 0) == 95):
+        return false
+    for i in 0..n:
+        c = byte(s, i)
+        if not is_alnum(c) and c != 95:
+            return false
+    return true
+
+
+fn safe_url(u: txt) -> bool:
+    """A git URL Messer will pass to git: not an option, and not one of git's
+    transports that run commands (ext::, fd::)."""
+    return u != "" and byte(u, 0) != 45 and bfind(u, "::", 0) < 0 and bfind(u, "\n", 0) < 0 and bfind(u, "\r", 0) < 0
+
+
+fn read_deps(toml_path: txt, var out: list[Dep], quiet: bool) -> bool:
+    """The dependencies in a messer.toml ([dependencies] name = {{ git = ... })."""
+    var t = Toml()
+    bad = toml_read(toml_path, t)
+    if bad >= 0:
+        if bad > 0 and not quiet:
+            diag.eprint("messer: {toml_path}:{bad}: can't read this line (TOML: key = \"value\")\n")
+        return bad == 0  # no file: no dependencies
+    var ok = true
+    for e in t.entries:
+        if e.table != "dependencies":
+            continue
+        dot = bfind(e.key, ".", 0)
+        if dot < 0 or bytes_of(e.key, dot, byte_len(e.key)) != ".git":
+            continue
+        name = bytes_of(e.key, 0, dot)
+        d = Dep(name, e.value, t.get("dependencies", "{name}.tag"), t.get("dependencies", "{name}.branch"), t.get("dependencies", "{name}.rev"))
+        if not valid_name(d.name):
+            if not quiet:
+                diag.eprint("messer: {toml_path}:{e.line}: '{d.name}' can't be a package name (it's what you import: letters, digits and _)\n")
+            ok = false
+        elif not safe_url(d.git):
+            if not quiet:
+                diag.eprint("messer: {toml_path}:{e.line}: the git URL of '{d.name}' isn't allowed\n")
+            ok = false
+        out.append(d)
+    for e in t.entries:  # dependencies written another way
+        if e.table != "dependencies" or bfind(e.key, ".", 0) >= 0:
+            continue
+        if not quiet:
+            diag.eprint("messer: {toml_path}:{e.line}: write a dependency as {e.key} = {{ git = \"<url>\" } (optionally tag, branch or rev)\n")
+        ok = false
+    return ok
+
+
+fn read_lock(path: txt, var out: list[Dep]):
+    """messer.lock: [[package]] name, git, rev."""
+    var t = Toml()
+    if toml_read(path, t) != -1:
+        return
+    var i = 0
+    while true:
+        tb = "package#{i}"
+        i += 1
+        name = t.get(tb, "name")
+        if name == none:
+            break
+        git_ = t.get(tb, "git")
+        rev = t.get(tb, "rev")
+        from_ = t.get(tb, "from")
+        if git_ == none or rev == none or not valid_name(name ?? "") or not safe_url(git_ ?? ""):
+            continue
+        out.append(Dep(name ?? "", git_ ?? "", rev=rev, from_=from_ ?? "default"))
+
+
+fn write_lock(path: txt, var l: list[Dep]) -> bool:
+    l.sort(key=fn(d: Dep) => d.name)
+    var sb = "# Written by messer: the exact commit of every package this project uses.\n# Keep it in version control; `messer update` moves it forward.\n"
+    for d in l:
+        from_ = d.from_ if d.from_ != "" else "default"
+        sb += "\n[[package]]\nname = \"{d.name}\"\ngit = \"{d.git}\"\nfrom = \"{from_}\"\nrev = \"{d.rev ?? ""}\"\n"
+    return save(path, sb)
+
+
+fn current_root(say: bool) -> txt:
+    """The project around the current folder (its folder, with a separator
+    at the end), or "" after saying so."""
+    root = loader.project_root("")
+    if root == "" and say:
+        diag.eprint("messer: this folder isn't in a project (no messer.toml here or above): run messer init first\n")
+    return root
+
+
+# ---- git ----
+
+struct Git:
+    missing_said: bool = false
+
+    fn run(args: list[txt], out_path: txt) -> int:
+        var argv = ["git", "-c", "protocol.ext.allow=never", "-c", "protocol.fd.allow=never"]
+        for a in args:
+            if len(argv) < 22:
+                argv.append(a)
+        var joined = ""
+        for i in 0..len(argv):
+            if i > 0:
+                joined += chr(0)
+            joined += argv[i]
+        err = temp_path(".log")
+        code = _run_to(joined, out_path, err)
+        if code == -1 and not missing_said:
+            diag.eprint("messer: packages are fetched with git, and git isn't installed (or isn't on PATH): https://git-scm.com/downloads\n")
+            missing_said = true
+        elif code != 0:
+            msg, ok = read_text(err)
+            if ok and msg != "":
+                diag.eprint(msg)
+        fs.remove(err) except: pass
+        return code
+
+    fn head(dir: txt) -> txt?:
+        """The commit checked out in dir."""
+        out = temp_path(".txt")
+        var rev: txt? = none
+        if run(["-C", dir, "rev-parse", "HEAD"], out) == 0:
+            s, ok = read_text(out)
+            if ok:
+                var n = byte_len(s)
+                while n > 0 and (byte(s, n - 1) == 10 or byte(s, n - 1) == 13 or byte(s, n - 1) == 32):
+                    n -= 1
+                if n >= 7:
+                    rev = bytes_of(s, 0, n)
+        fs.remove(out) except: pass
+        return rev
+
+    fn fetch_dep(var d: Dep, dir: txt) -> bool:
+        """dir holds d's repository at d.rev if set (the locked commit), else
+        at its tag / branch / default branch, which becomes d.rev."""
+        if not os.is_dir(dir):
+            diag.eprint("messer: fetching {d.name} ({d.git})\n")
+            if run(["clone", "--quiet", "--", d.git, dir], "") != 0:
+                diag.eprint("messer: couldn't fetch {d.name} from {d.git}\n")
+                remove_tree(dir)
+                return false
+        var want: txt? = none
+        if d.rev:
+            want = d.rev
+        elif d.tag:
+            want = "refs/tags/{d.tag}"
+        elif d.branch:
+            want = "origin/{d.branch}"
+        var have = head(dir)
+        if want:
+            w = want
+            h = have ?? ""
+            if have == none or d.rev == none or not h.starts_with(w):
+                co = ["-C", dir, "checkout", "--quiet", "--detach", w]
+                if run(co, "") != 0:  # not here yet: fetch, then again
+                    if run(["-C", dir, "fetch", "--quiet", "--tags", "origin"], "") != 0 or run(co, "") != 0:
+                        what = "commit" if d.rev != none else "tag" if d.tag != none else "branch"
+                        which = d.rev ?? d.tag ?? d.branch ?? ""
+                        diag.eprint("messer: {d.name} has no {what} {which}\n")
+                        return false
+                have = head(dir)
+        if have == none:
+            return false
+        d.rev = have
+        return true
+
+    fn resolve(root: txt) -> bool:
+        """Every package the project at root needs, its dependencies' too,
+        fetched at the locked commits (others resolved now); messer.lock
+        rewritten."""
+        toml = "{root}messer.toml"
+        lock_path = "{root}messer.lock"
+        pkgs = "{root}.messer/packages"
+        var queue: list[Dep] = []
+        var lock: list[Dep] = []
+        var done: list[Dep] = []
+        var ok = read_deps(toml, queue, false)
+        read_lock(lock_path, lock)
+        if ok and len(queue) > 0:
+            make_dir("{root}.messer")
+            make_dir(pkgs)
+        var i = 0
+        while ok and i < len(queue):
+            var d = queue[i]
+            var dup = false
+            for k in 0..len(done):
+                if dup or done[k].name != d.name:
+                    continue
+                dup = true
+                if done[k].git != d.git:
+                    diag.eprint("messer: two packages are both called '{d.name}': {done[k].git} and {d.git}\n")
+                    ok = false
+            if dup:
+                i += 1
+                continue
+            from_ = dep_from(d)  # before a locked rev is filled in
+            for lk in lock:  # the locked commit, unless where it comes from changed
+                if lk.name == d.name and lk.git == d.git and lk.from_ == from_ and d.rev == none:
+                    d.rev = lk.rev
+            dir = "{pkgs}/{d.name}"
+            if not fetch_dep(d, dir):
+                ok = false
+                break
+            queue[i] = d
+            var more: list[Dep] = []  # its own dependencies
+            if not read_deps("{dir}/messer.toml", more, false):
+                ok = false
+            for m in more:
+                queue.append(m)
+            if not os.is_file("{dir}/{d.name}.msr"):
+                diag.eprint("messer: note: package {d.name} has no {d.name}.msr, so `import {d.name}` won't work (its other modules can be imported as {d.name}.<module>)\n")
+            done.append(Dep(d.name, d.git, rev=d.rev, from_=from_))
+            i += 1
+        if ok and (len(done) > 0 or os.is_file(lock_path)) and not write_lock(lock_path, done):
+            diag.eprint("messer: cannot write {lock_path}\n")
+            ok = false
+        if ok:  # packages no longer needed go
+            names = os.list_dir(pkgs) except: []
+            for nm in names:
+                if nm.starts_with("."):
+                    continue
+                var used = false
+                for d in done:
+                    if d.name == nm:
+                        used = true
+                if not used:
+                    remove_tree("{pkgs}/{nm}")
+        return ok
+
+
+# ---- commands ----
+
+fn ignore_packages(dir: txt):
+    """.gitignore gets .messer/ (the fetched packages)."""
+    gi = "{dir}.gitignore"
+    text, ok = read_text(gi)
+    if not ok or bfind(text, ".messer/", 0) < 0:
+        var sb = text if ok else ""
+        if ok and byte_len(text) > 0 and byte(text, byte_len(text) - 1) != 10:
+            sb += "\n"
+        sb += "# packages fetched by messer (messer.lock says which)\n.messer/\n"
+        save(gi, sb)
+
+
+fn cmd_init(dir: txt, quiet: bool) -> int:
+    """dir: the folder (ending in a separator, or "" for the current one)."""
+    toml = "{dir}messer.toml"
+    if os.is_file(toml):
+        diag.eprint("messer: {toml} is already there\n")
+        return 1
+    var buf = abs_path(dir if dir != "" else ".")
+    if buf == "":
+        buf = "project"
+    var bl = byte_len(buf)
+    while bl > 1 and (byte(buf, bl - 1) == 47 or byte(buf, bl - 1) == 92):
+        bl -= 1
+    buf = bytes_of(buf, 0, bl)
+    var base = 0
+    for i in 0..bl:
+        if byte(buf, i) == 47 or byte(buf, i) == 92:
+            base = i + 1
+    var name = ""  # the folder's name, as a name you could import
+    for i in base..bl:
+        c = byte(buf, i)
+        name += (chr(c + 32) if c >= 65 and c <= 90 else bytes_of(buf, i, i + 1)) if is_alnum(c) else "_"
+    if name == "" or (byte(name, 0) >= 48 and byte(name, 0) <= 57):
+        name += "_project"
+    text = "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nmain = \"main.msr\"\n\n[dependencies]\n# name = {{ git = \"https://github.com/someone/name\", tag = \"v1.0\" }\n"
+    ok = save(toml, text)
+    if ok:
+        ignore_packages(dir)
+    if not ok:
+        diag.eprint("messer: cannot write {toml}\n")
+    elif not quiet:
+        print("made {toml} (project '{name}')")
+    return 0 if ok else 1
+
+
+fn cmd_new(name: txt) -> int:
+    if not valid_name(name):
+        diag.eprint("messer: a project's name is something you could import: letters, digits and _ (not '{name}')\n")
+        return 1
+    if os.is_dir(name) or os.is_file(name):
+        diag.eprint("messer: '{name}' is already there\n")
+        return 1
+    var ok = make_dir(name) and make_dir("{name}/tests") and cmd_init("{name}/", true) == 0
+    lib = "\"\"\"{name}: what it does.\"\"\"\n\nfn greeting(who: txt) -> txt:\n    \"\"\"A friendly line for who.\"\"\"\n    return \"Hello, {{who}!\"\n"
+    mainf = "import {name}\n\nfn main():\n    print({name}.greeting(\"world\"))\n"
+    test = "import {name}\n\nfn test_greeting():\n    assert {name}.greeting(\"Ada\") == \"Hello, Ada!\"\n"
+    ok = ok and save("{name}/{name}.msr", lib) and save("{name}/main.msr", mainf) and save("{name}/tests/{name}_test.msr", test)
+    if ok:
+        print("made {name}/ with messer.toml, main.msr, {name}.msr and tests/{name}_test.msr\n")
+        print("  cd {name}\n  messer run        (runs main.msr)\n  messer test       (runs the tests)")
+    else:
+        diag.eprint("messer: couldn't make the project '{name}'\n")
+    return 0 if ok else 1
+
+
+fn edit_deps(toml: txt, name: txt, line: txt, has_line: bool) -> bool:
+    """messer.toml's [dependencies] with one more line (or, without
+    has_line, one line less)."""
+    text, ok = read_text(toml)
+    if not ok:
+        return false
+    var out = ""
+    var in_deps = false
+    var placed = false
+    var had_table = false
+    n = byte_len(text)
+    var p = 0
+    while p < n and byte(text, p) != 0:
+        eol = bfind(text, "\n", p)
+        e = eol + 1 if eol >= 0 else n
+        var c = Cursor(text, p, n)
+        c.skip_ws()
+        if c.at() == 91:
+            if in_deps and has_line and not placed:
+                out += line + "\n"
+                placed = true
+            in_deps = bytes_of(text, c.p, c.p + 14) == "[dependencies]"
+            had_table = had_table or in_deps
+        elif in_deps:
+            var k = ""
+            var kc = c
+            same = toml_key(kc, k) and k == name
+            if same:  # replaced (or removed)
+                if has_line and not placed:
+                    out += line + "\n"
+                    placed = true
+                p = e
+                continue
+        out += bytes_of(text, p, e)
+        if eol < 0 and e > p:
+            out += "\n"
+        p = e
+    if has_line and not placed:
+        if not had_table or not in_deps:
+            out += "\n[dependencies]\n"
+        out += line + "\n"
+    return save(toml, out)
+
+
+fn cmd_add(args: list[txt]) -> int:
+    """messer add <git url> [name] [--tag T | --branch B | --rev R]"""
+    var url = ""
+    var name = ""
+    var tag = ""
+    var branch = ""
+    var rev = ""
+    var i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--tag" and i + 1 < len(args):
+            i += 1
+            tag = args[i]
+        elif a == "--branch" and i + 1 < len(args):
+            i += 1
+            branch = args[i]
+        elif a == "--rev" and i + 1 < len(args):
+            i += 1
+            rev = args[i]
+        elif url == "":
+            url = a
+        elif name == "":
+            name = a
+        else:
+            diag.eprint("messer: what is '{a}'? (messer add <git url> [name] [--tag T | --branch B | --rev R])\n")
+            return 1
+        i += 1
+    if url == "":
+        diag.eprint("messer: add what? messer add <git url> [name] [--tag v1.0 | --branch main | --rev <commit>]\n")
+        return 1
+    if not safe_url(url):
+        diag.eprint("messer: '{url}' isn't a git URL Messer will use\n")
+        return 1
+    if (1 if tag != "" else 0) + (1 if branch != "" else 0) + (1 if rev != "" else 0) > 1:
+        diag.eprint("messer: give one of --tag, --branch and --rev\n")
+        return 1
+    if name == "":  # the URL's last part: https://github.com/x/vec2.git -> vec2
+        var n = byte_len(url)
+        while n > 0 and (byte(url, n - 1) == 47 or byte(url, n - 1) == 92):
+            n -= 1
+        var s = n
+        while s > 0 and byte(url, s - 1) != 47 and byte(url, s - 1) != 92 and byte(url, s - 1) != 58:
+            s -= 1
+        var d = bytes_of(url, s, n)
+        if byte_len(d) > 4 and d.ends_with(".git"):
+            d = bytes_of(d, 0, byte_len(d) - 4)
+        name = d.replace("-", "_").replace(".", "_")
+    if not valid_name(name):
+        diag.eprint("messer: '{name}' can't be the package's name (it's what you import); give one: messer add {url} <name>\n")
+        return 1
+    root = current_root(true)
+    if root == "":
+        return 1
+    toml = "{root}messer.toml"
+    pkg_dir = "{root}.messer/packages/{name}"
+    had_dir = os.is_dir(pkg_dir)
+    var extra = ""
+    if tag != "":
+        extra = ", tag = \"{tag}\""
+    elif branch != "":
+        extra = ", branch = \"{branch}\""
+    elif rev != "":
+        extra = ", rev = \"{rev}\""
+    line = "{name} = {{ git = \"{url}\"{extra} }"
+    before, had_before = read_text(toml)
+    var g = Git()
+    if not edit_deps(toml, name, line, true):
+        diag.eprint("messer: cannot change {toml}\n")
+        return 1
+    if not g.resolve(root):
+        if had_before:
+            save(toml, before)  # as it was
+        if not had_dir:
+            remove_tree(pkg_dir)
+        diag.eprint("messer: {name} wasn't added\n")
+        return 1
+    print("added {name}: import {name}")
+    return 0
+
+
+fn cmd_install() -> int:
+    root = current_root(true)
+    if root == "":
+        return 1
+    var g = Git()
+    ok = g.resolve(root)
+    if ok:
+        print("packages ready")
+    return 0 if ok else 1
+
+
+fn cmd_update(name: txt) -> int:
+    """Forget the locked commit of name (or of every package: name ""), then
+    resolve: each moves to the newest of its tag / branch / default branch."""
+    root = current_root(true)
+    if root == "":
+        return 1
+    lock_path = "{root}messer.lock"
+    var lock: list[Dep] = []
+    var keep: list[Dep] = []
+    read_lock(lock_path, lock)
+    var found = name == ""
+    var g = Git()
+    for d in lock:
+        if name != "" and d.name != name:
+            keep.append(d)
+        else:
+            found = true
+            dir = "{root}.messer/packages/{d.name}"
+            if os.is_dir(dir):
+                g.run(["-C", dir, "fetch", "--quiet", "--tags", "origin"], "")
+            if os.is_dir(dir):
+                g.run(["-C", dir, "checkout", "--quiet", "--detach", "origin/HEAD"], "")
+    if not found:
+        diag.eprint("messer: there's no package '{name}' in messer.lock\n")
+        return 1
+    if not write_lock(lock_path, keep):
+        diag.eprint("messer: cannot write {lock_path}\n")
+        return 1
+    if g.resolve(root):
+        print("updated {name if name != "" else "every package"}")
+        return 0
+    return 1
+
+
+fn cmd_remove(name: txt) -> int:
+    root = current_root(true)
+    if root == "":
+        return 1
+    toml = "{root}messer.toml"
+    var deps: list[Dep] = []
+    read_deps(toml, deps, true)
+    var there = false
+    for d in deps:
+        if d.name == name:
+            there = true
+    if not there:
+        diag.eprint("messer: '{name}' isn't in {toml}'s dependencies\n")
+        return 1
+    if not edit_deps(toml, name, "", false):
+        diag.eprint("messer: cannot change {toml}\n")
+        return 1
+    var g = Git()
+    if g.resolve(root):
+        print("removed {name}")
+        return 0
+    return 1
+
+
+fn ensure(path: txt) -> bool:
+    """Before a build: the packages of path's project are there (fetched if
+    some are missing, or never resolved)."""
+    var slash = -1
+    for i in 0..byte_len(path):
+        if byte(path, i) == 47 or byte(path, i) == 92:
+            slash = i
+    dir = bytes_of(path, 0, slash + 1) if slash >= 0 else ""
+    root = loader.project_root(dir)
+    if root == "":
+        return true
+    var deps: list[Dep] = []
+    var lock: list[Dep] = []
+    var ok = read_deps("{root}messer.toml", deps, false)
+    read_lock("{root}messer.lock", lock)
+    var missing = false
+    var i = 0
+    while ok and i < len(deps) + len(lock) and not missing:
+        n = deps[i].name if i < len(deps) else lock[i - len(deps)].name
+        missing = not os.is_dir("{root}.messer/packages/{n}")
+        i += 1
+    if ok and len(deps) > 0 and len(lock) == 0:
+        missing = true  # never resolved
+    if ok and missing:
+        var g = Git()
+        ok = g.resolve(root)
+    return ok
+
+
+fn default_main() -> txt:
+    """messer run / build in a project with no file: its main file ("" after
+    saying why)."""
+    root = current_root(false)
+    if root == "":
+        diag.eprint("messer: which file? messer run <file.msr> (or, in a project made with messer new / messer init, just messer run)\n")
+        return ""
+    var t = Toml()
+    toml_read("{root}messer.toml", t)
+    m = t.get("package", "main") ?? "main.msr"
+    here = loader.project_root("")  # the same as root: is the current folder the project's?
+    cwd = abs_path(".")
+    cl = byte_len(cwd)
+    at_root = here != "" and cl > 0 and here.starts_with(cwd) and byte_len(here) == cl + 1
+    path = m if at_root else root + m  # messages show main.msr, not its whole path
+    if not os.is_file(path):
+        diag.eprint("messer: the project's main file {path} isn't there (messer.toml's main = \"...\" names it)\n")
+        return ""
+    return path

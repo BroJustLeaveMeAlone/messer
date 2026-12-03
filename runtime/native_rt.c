@@ -1635,6 +1635,8 @@ MSRN int64_t msrn_lib_txt_byte_len(const T *s) { return msr_txt_byte_len(*s); }
 TXT_OUT(txt_bytes, (T *out, const T *s, int64_t a, int64_t b)) { put_t(out, msr_txt_bytes(*s, a, b)); }
 TXT_OUT(txt_view, (T *out, const T *s, int64_t a, int64_t b)) { put_t(out, msr_txt_view(*s, a, b)); }
 MSRN void msrn_lib_eprint(const T *s) { msr_eprint(*s); }
+MSRN void msrn_lib_io_write_raw(const T *s) { msr_io_write_raw(*s); }
+TXT_OUT(io_read_stdin, (T *out)) { put_t(out, msr_io_read_stdin()); }
 MSRN int64_t msrn_lib_txt_byte_at(const T *s, int64_t i) { return msr_txt_byte_at(*s, i); }
 MSRN int64_t msrn_lib_json_ws(const T *s, int64_t i) { return msr_json_ws(*s, i); }
 MSRN int64_t msrn_lib_json_str_end(const T *s, int64_t i) { return msr_json_str_end(*s, i); }
@@ -1655,6 +1657,7 @@ MSRN int64_t msrn_lib_os_size(const T *path) { return msr_os_size(*path); }
 MSRN double msrn_lib_os_mtime(const T *path) { return msr_os_mtime(*path); }
 MSRN void msrn_lib_os_mkdir(const T *path) { msr_os_mkdir(*path); }
 MSRN void msrn_lib_os_rmdir(const T *path) { msr_os_rmdir(*path); }
+MSRN void msrn_lib_os_writable(const T *path) { msr_os_writable(*path); }
 MSRN void msrn_lib_os_rename(const T *from, const T *to) { msr_os_rename(*from, *to); }
 TXT_OUT(os_cwd, (T *out)) { put_t(out, msr_os_cwd()); }
 TXT_OUT(os_abs, (T *out, const T *path)) { put_t(out, msr_os_abs(*path)); }

@@ -3221,7 +3221,7 @@ static bool lib_fn(const char *c) {
         "msr_exit", "msr_txt_find", "msr_txt_find_byte", "msr_txt_byte_len", "msr_txt_bytes", "msr_txt_view", "msr_txt_share", "msr_parse_int",
         "msr_parse_float", "msr_time_now", "msr_time_sleep", "msr_eprint", "msr_time_offset", "msr_os_list", "msr_os_is_dir",
         "msr_os_is_file", "msr_os_size", "msr_os_mtime", "msr_os_mkdir", "msr_os_rmdir", "msr_os_rename", "msr_os_cwd",
-        "msr_os_chdir", "msr_os_run", "msr_os_output", "msr_os_name", "msr_os_arch", "msr_txt_byte_at", "msr_json_ws", "msr_json_str_end",
+        "msr_os_chdir", "msr_os_run", "msr_os_output", "msr_os_name", "msr_os_arch", "msr_io_write_raw", "msr_io_read_stdin", "msr_os_writable", "msr_txt_byte_at", "msr_json_ws", "msr_json_str_end",
         "msr_json_num_end", "msr_json_unescape", "msr_json_quote",
         "msr_re_check", "msr_re_find", "msr_re_ncaps", "msr_re_cap", "msr_re_group_index", "msr_re_escape",
         "msr_os_run_args", "msr_os_output_args", "msr_txt_of_byte", "msr_txt_hex", "msr_txt_crc32", "msr_txt_same",

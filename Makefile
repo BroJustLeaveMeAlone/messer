@@ -149,11 +149,18 @@ test-programs: $(MESSER) $(TLS_LIB) $(SQL_LIB)
 test-native: $(MESSER) $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB)
 	$(MESSER) test tests/programs --native
 
-# messer fmt: a messy file comes out as tests/fmt/tidy.txt, which stays as it is.
+# messer fmt: a messy file comes out as tests/fmt/tidy.txt, which stays as it is;
+# a comment hanging under a block's first line stays put when formatted again;
+# a file that starts with a byte order mark and a string.
 test-fmt: $(MESSER)
 	$(SHELL_MESSER) fmt --stdout tests/fmt/messy.txt > build/fmt1.out
 	$(SHELL_MESSER) fmt --stdout tests/fmt/tidy.txt > build/fmt2.out
 	$(MESSER) run tools/same.msr -- tests/fmt/tidy.txt build/fmt1.out build/fmt2.out
+	$(SHELL_MESSER) fmt --stdout tests/fmt/hang_messy.txt > build/fmt3.out
+	$(SHELL_MESSER) fmt --stdout tests/fmt/hang.txt > build/fmt4.out
+	$(MESSER) run tools/same.msr -- tests/fmt/hang.txt build/fmt3.out build/fmt4.out
+	$(SHELL_MESSER) fmt --stdout tests/fmt/bom.txt > build/fmt5.out
+	$(MESSER) run tools/same.msr -- tests/fmt/bom.txt build/fmt5.out
 
 # The compiler written in Messer (compiler/, phase 7): each finished stage
 # must print exactly what the C compiler prints, on every .msr file here.
@@ -175,6 +182,9 @@ test-selfhost: $(MESSERC) $(TLS_LIB) $(SQL_LIB)
 	$(SHELL_MESSER) run tools/selfhost.msr -- emit-c $(MESSER) $(MESSERC) lib tests examples compiler tools
 	$(SHELL_MESSER) run tools/selfhost.msr -- "emit-c --release" $(MESSER) $(MESSERC) lib tests examples compiler tools
 	$(SHELL_MESSER) run tools/selfhost.msr -- explain $(MESSER) $(MESSERC) lib tests examples compiler tools
+	$(SHELL_MESSER) run tools/selfhost.msr -- "fmt --stdout" $(MESSER) $(MESSERC) lib tests examples compiler tools
+	$(SHELL_MESSER) run tools/selfhost.msr -- "audit {} --all" $(MESSER) $(MESSERC) lib tests examples tools
+	$(SHELL_MESSER) run tools/selfhost.msr -- ide $(MESSER) $(MESSERC) lib tests examples tools
 	$(SHELL_MESSERC) test tests/programs
 	$(SHELL_MESSERC) build compiler/messerc.msr -o build/messerc2$(EXE)
 	$(SHELL_MESSER) run tools/selfhost.msr -- emit-c $(MESSER) build/messerc2$(EXE) compiler

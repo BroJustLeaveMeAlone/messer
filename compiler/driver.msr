@@ -12,6 +12,9 @@ import loader
 import check
 import codegen
 import native
+import audit
+import ide
+import pkg
 
 extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
 extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
@@ -685,6 +688,8 @@ struct BuildArgs:
 
 
 fn cmd_build(a: BuildArgs) -> int:
+    if not pkg.ensure(a.input):
+        return 1
     r = compile_to_c(a.input, a.release, a.explain, false, a.native)
     if r.diag != "":
         diag.eprint(r.diag)
@@ -759,6 +764,52 @@ fn cmd_build(a: BuildArgs) -> int:
         remove(c_path)
     remove(log)
     return rc
+
+
+fn cmd_audit(path: txt, all: bool, release: bool) -> int:
+    """messer audit: the security-relevant spots in a program that compiles."""
+    L, loaded = loader.load_program(path)
+    if len(L.tree.modules) == 0:
+        diag.eprint(cannot_read(path))
+        return 1
+    var tree = L.tree
+    var diags = L.diags
+    var ok = loaded
+    if ok:
+        ok = check.check(tree, diags)
+    if not ok:
+        diag.eprint(diags.render())
+        diag.eprint("messer: fix the errors first; audit looks at programs that compile\n")
+        return 2
+    var paths: list[txt] = []
+    for s in diags.sources:
+        paths.append(s.path)
+    out, rc = audit.audit_report(tree, paths, all, release)
+    print(without_last_newline(out))
+    return rc
+
+
+extern "msr_io_read_stdin" fn read_stdin() -> txt
+
+
+fn cmd_ide(path: txt, from_stdin: bool) -> int:
+    """messer ide: the checked program's names as JSON on stdout, errors on stderr."""
+    text = read_stdin() if from_stdin else ""
+    L, loaded = loader.load_program_text(path, from_stdin, text)
+    if len(L.tree.modules) == 0:
+        diag.eprint(cannot_read(path))
+        return 1
+    var tree = L.tree
+    var diags = L.diags
+    var ok = loaded
+    if ok:
+        ok = check.check(tree, diags)
+        print(without_last_newline(ide.ide_report(tree, diags.sources)))
+    else:
+        print("{{\"symbols\": [], \"types\": {{}, \"modules\": {{}}}}")
+    if not ok or diags.warnings > 0:
+        diag.eprint(diags.render())
+    return 0 if ok else 1
 
 
 fn cmd_explain(path: txt, release: bool) -> int:
@@ -1059,6 +1110,11 @@ fn cmd_test(target: txt, filter: txt, native_: bool) -> int:
     the one file): a file with test functions runs each of them; any other is
     a program checked against its # expect comments. With no folder: the test
     files under the current one."""
+    var ens = target if target != "" else "./."  # the project the tests are in: its packages first
+    if target != "" and os.is_dir(target):
+        ens = target + "/."
+    if not pkg.ensure(ens):
+        return 1
     var files: list[txt] = []
     if target == "":
         find_test_files(".", files, 0)

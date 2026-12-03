@@ -96,6 +96,9 @@ struct Loader:
     stack: list[int] = []      # modules being loaded right now (for cycles)
     abs: list[txt] = []        # each loaded module's absolute path
     order: int = 0
+    has_override: bool = false  # messer ide --stdin: this path's text is the editor's, not the file's
+    override_path: txt = ""
+    override_text: txt = ""
 
     fn candidate(dir: txt, module: txt, from_step: int) -> (txt, int):
         """Where import `module` from a file in dir could be: the next place
@@ -130,8 +133,10 @@ struct Loader:
         for i in 0..len(tree.modules):
             if abs[i] == a:
                 return i
-        text = fs.read(path) except e:
-            return -1
+        var text = override_text
+        if not has_override or path != override_path:
+            text = fs.read(path) except e:
+                return -1
         src = diag.source(path, text, order)
         order += 1
         diags.sources.append(src)
@@ -212,7 +217,13 @@ struct Loader:
 
 fn load_program(path: txt) -> (Loader, bool):
     """The program at path and everything it imports; true if there were no errors."""
-    var L = Loader(lib_dir=find_lib_dir())
+    return load_program_text(path, false, "")
+
+
+fn load_program_text(path: txt, has_text: bool, text: txt) -> (Loader, bool):
+    """The same, with has_text: path's text is `text` (an editor's unsaved
+    buffer, messer ide --stdin) instead of what's on disk."""
+    var L = Loader(lib_dir=find_lib_dir(), has_override=has_text, override_path=path, override_text=text)
     proj = project_root(dir_of(path))
     if proj != "":
         L.packages = proj + ".messer/packages/"

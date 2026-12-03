@@ -1,0 +1,634 @@
+# messer ide <file> [--stdin]: what an editor needs to know about each name
+# in a file, as JSON on stdout (port of src/ide.c; errors go to stderr as
+# usual).
+#
+# After the checker has run, the syntax tree knows every name's meaning:
+# which local, parameter, field, function or type it is, and its type. This
+# walks the tree of the main file and prints one entry per name:
+#   {"l":3,"c":5,"n":4,"k":"variable","name":"name","t":"txt",
+#    "sig":"...","doc":"...","df":"path","dl":1,"dc":1,"decl":true}
+# l/c: 1-based position, n: length, k: kind, t: type, sig: a function's
+# signature, doc: its documentation, df/dl/dc: where it is defined.
+#
+# Documentation is the run of `#` comment lines right above a declaration,
+# a `#` comment at the end of its line, or a """docstring""" as the first
+# statement of a function's body.
+
+import ast
+import diag
+
+extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
+extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
+extern "msr_bytes_get_int" fn _get(data: txt, pos: int, size: int, big: bool, signed: bool) -> int
+
+
+fn hex4(c: int) -> txt:
+    digits = "0123456789abcdef"
+    return "00" + digits[c // 16] + digits[c % 16]
+
+
+fn js(s: txt) -> txt:
+    """A JSON string (bytes as they are, the control characters escaped)."""
+    var out = "\""
+    n = byte_len(s)
+    var last = 0
+    for i in 0..n:
+        c = _get(s, i, 1, false, false)
+        if c == 0:
+            out += bytes_of(s, last, i)
+            return out + "\""
+        if c == 34 or c == 92 or c < 32:
+            out += bytes_of(s, last, i)
+            if c == 34:
+                out += "\\\""
+            elif c == 92:
+                out += "\\\\"
+            elif c == 10:
+                out += "\\n"
+            elif c == 13:
+                pass
+            elif c == 9:
+                out += "\\t"
+            else:
+                out += "\\u" + hex4(c)
+            last = i + 1
+    return out + bytes_of(s, last, n) + "\""
+
+
+struct Span:
+    at: int
+    len: int
+
+
+struct Ide:
+    tree: ast.Tree
+    sources: list[diag.Source]
+    out: txt = ""
+    first: bool = true
+    cur: int = -1              # the module whose code is being walked
+    fn_: int = -1              # the function being walked
+
+    fn src_text(m: int) -> txt:
+        return sources[tree.modules[m].src].text
+
+    fn path_of(m: int) -> txt:
+        return sources[tree.modules[m].src].path
+
+    fn line_at(m: int, line: int) -> Span:
+        """The text of line `line` (1-based) of module m's source."""
+        t = src_text(m)
+        end = byte_len(t)
+        var p = 0
+        if end >= 3 and _get(t, 0, 1, false, false) == 239 and _get(t, 1, 1, false, false) == 187 and _get(t, 2, 1, false, false) == 191:
+            p = 3  # a byte-order mark: the lexer skips it too
+        var l = 1
+        while l < line and p < end:
+            if _get(t, p, 1, false, false) == 10:
+                l += 1
+            p += 1
+        var e = p
+        while e < end and _get(t, e, 1, false, false) != 10:
+            e += 1
+        var n = e - p
+        if n > 0 and _get(t, p + n - 1, 1, false, false) == 13:
+            n -= 1
+        return Span(p, n)
+
+    fn name_len(m: int, line: int, col: int) -> int:
+        """Length of the name written at line/col (identifier characters)."""
+        sp = line_at(m, line)
+        t = src_text(m)
+        i = col - 1
+        var n = 0
+        while i + n < sp.len:
+            c = _get(t, sp.at + i + n, 1, false, false)
+            if not (c == 95 or (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c >= 128):
+                break
+            n += 1
+        return n
+
+    fn doc_at(m: int, line: int) -> txt:
+        """The comments above line `line` and at its end ("": none)."""
+        if m < 0:
+            return ""
+        t = src_text(m)
+        var doc = ""
+        var first_ = line
+        var l = line - 1
+        while l >= 1:
+            sp = line_at(m, l)
+            var i = 0
+            while i < sp.len and (_get(t, sp.at + i, 1, false, false) == 32 or _get(t, sp.at + i, 1, false, false) == 9):
+                i += 1
+            if i >= sp.len or _get(t, sp.at + i, 1, false, false) != 35:
+                break
+            first_ = l
+            l -= 1
+        for k in first_..line:
+            sp = line_at(m, k)
+            var i = 0
+            while i < sp.len and (_get(t, sp.at + i, 1, false, false) == 32 or _get(t, sp.at + i, 1, false, false) == 9):
+                i += 1
+            i += 1  # #
+            if i < sp.len and _get(t, sp.at + i, 1, false, false) == 32:
+                i += 1
+            if doc != "":
+                doc += "\n"
+            doc += bytes_of(t, sp.at + i, sp.at + (i if i > sp.len else sp.len))
+        sp = line_at(m, line)
+        # `# ...` at the end of the line (outside strings)
+        var in_ = false
+        for i in 0..sp.len:
+            c = _get(t, sp.at + i, 1, false, false)
+            if c == 34 and (i == 0 or _get(t, sp.at + i - 1, 1, false, false) != 92):
+                in_ = not in_
+            if not in_ and c == 35:
+                var k = i + 1
+                while k < sp.len and _get(t, sp.at + k, 1, false, false) == 32:
+                    k += 1
+                if doc != "":
+                    doc += "\n"
+                doc += bytes_of(t, sp.at + k, sp.at + sp.len)
+                break
+        return doc
+
+    fn tname(t: int) -> txt:
+        if t < 0 or tree.tys[t].kind == ast.TY_VOID:
+            return ""
+        return tree.tys[t].name
+
+    fn struct_doc(s: int) -> txt:
+        sd = tree.structs[s]
+        d = doc_at(sd.mod, sd.line)
+        if sd.has_doc:
+            return "{cleandoc(sd.doc)}\n\n{d}" if d != "" else cleandoc(sd.doc)
+        return d
+
+    fn fn_doc(f: int) -> txt:
+        fd = tree.fn_decls[f]
+        d = doc_at(fd.mod, fd.line)
+        if fd.has_doc:  # """docstring"""
+            return "{cleandoc(fd.doc)}\n\n{d}" if d != "" else cleandoc(fd.doc)
+        return d
+
+    fn emit(line: int, col: int, kind: txt, name: txt, type: txt, sig: txt, doc: txt, dm: int, dl: int, dc: int, decl: bool):
+        """One entry ("" for a missing type, signature or doc; dm -1: no place)."""
+        if cur < 0 or not tree.modules[cur].is_root or line <= 0 or col <= 0:
+            return
+        if name.starts_with("__"):
+            return  # the checker's hidden variables
+        n = name_len(cur, line, col)
+        if n <= 0:
+            return
+        out += "\n" if first else ",\n"
+        first = false
+        out += "{{\"l\":{line},\"c\":{col},\"n\":{n},\"k\":" + js(kind) + ",\"name\":" + js(name)
+        if type != "":
+            out += ",\"t\":" + js(type)
+        if sig != "":
+            out += ",\"sig\":" + js(sig)
+        if doc != "":
+            out += ",\"doc\":" + js(doc)
+        if dm >= 0 and dl > 0:
+            out += ",\"df\":" + js(path_of(dm)) + ",\"dl\":{dl},\"dc\":{dc}"
+        if decl:
+            out += ",\"decl\":true"
+        out += "}"
+
+    fn signature(f: int) -> txt:
+        """fn name(a: int, b) -> txt"""
+        fd = tree.fn_decls[f]
+        var b = "fn "
+        if fd.owner >= 0:
+            b += tree.structs[fd.owner].name + "."
+        b += fd.name + "("
+        for i in 0..len(fd.params):
+            p = tree.params[fd.params[i]]
+            t = tname(tree.locals[p.local].type) if p.local >= 0 else ""
+            if i > 0:
+                b += ", "
+            if p.is_var:
+                b += "var "
+            b += p.name
+            if t != "":
+                b += ": " + t
+            if p.default >= 0:
+                b += " = ..."
+        b += ")"
+        if fd.rt >= 0 and tree.tys[fd.rt].kind != ast.TY_VOID and tname(fd.rt) != "":
+            b += " -> " + tname(fd.rt)
+        return b
+
+    fn emit_fn_ref(line: int, col: int, f: int):
+        if f < 0:
+            return
+        fd = tree.fn_decls[f]
+        g = fd.generic_of if fd.generic_of >= 0 else f
+        gd = tree.fn_decls[g]
+        emit(line, col, "method" if fd.owner >= 0 else "function", fd.name, "", signature(f), fn_doc(g), gd.mod, gd.line, gd.col, false)
+
+    fn emit_local(line: int, col: int, l: int, seen: int, decl: bool):
+        if l < 0:
+            return
+        lo = tree.locals[l]
+        d = tree.locals[lo.narrowed_from] if lo.narrowed_from >= 0 else lo
+        kind = "parameter" if lo.is_param else "var" if lo.is_var else "variable"
+        emit(line, col, kind, d.name, tname(seen if seen >= 0 else lo.type), "", "", cur, d.line, d.col, decl)
+
+    fn emit_field(line: int, col: int, s: int, fi: int):
+        if s < 0 or fi < 0 or fi >= len(tree.structs[s].fields):
+            return
+        sd = tree.structs[s]
+        f = sd.fields[fi]
+        g = sd.generic_of if sd.generic_of >= 0 else s
+        gs = tree.structs[g]
+        gf = gs.fields[fi] if fi < len(gs.fields) else f
+        sname = tname(sd.type) if sd.type >= 0 else sd.name
+        emit(line, col, "field", f.name, tname(f.type), "{sname}.{f.name}", doc_at(gs.mod, gf.line), gs.mod, gf.line, gf.col, false)
+
+    fn walk_args(e: int):
+        for ai in tree.exprs[e].items:
+            if not tree.args[ai].is_default:
+                walk_expr(tree.args[ai].value)
+
+    fn walk_call(e: int):
+        x = tree.exprs[e]
+        c = x.a
+        k = x.call_kind
+        if k == ast.CALL_FN or k == ast.CALL_METHOD:
+            if c >= 0 and tree.exprs[c].kind == ast.EX_FIELD:
+                walk_expr(tree.exprs[c].a)
+                emit_fn_ref(tree.exprs[c].line, tree.exprs[c].col, x.func)
+            elif c >= 0 and tree.exprs[c].kind == ast.EX_NAME:
+                emit_fn_ref(tree.exprs[c].line, tree.exprs[c].col, x.func)
+            else:
+                walk_expr(c)
+            if x.receiver >= 0 and (c < 0 or tree.exprs[c].kind != ast.EX_FIELD or tree.exprs[c].a != x.receiver):
+                walk_expr(x.receiver)
+        elif k == ast.CALL_CONSTRUCT:
+            s = x.strukt
+            g = tree.structs[s].generic_of if s >= 0 and tree.structs[s].generic_of >= 0 else s
+            if c >= 0 and tree.exprs[c].kind == ast.EX_FIELD:
+                walk_expr(tree.exprs[c].a)
+            if c >= 0 and s >= 0:
+                gs = tree.structs[g]
+                st = tname(tree.structs[s].type) if tree.structs[s].type >= 0 else ""
+                emit(tree.exprs[c].line, tree.exprs[c].col, "struct", gs.name, st, "", struct_doc(g), gs.mod, gs.line, gs.col, false)
+        elif k == ast.CALL_BUILTIN:
+            if c >= 0 and tree.exprs[c].kind == ast.EX_FIELD:
+                cx = tree.exprs[c]
+                walk_expr(cx.a)
+                emit(cx.line, cx.col, "method", cx.s, tname(x.type), "", "built-in", -1, 0, 0, false)
+            elif c >= 0 and tree.exprs[c].kind == ast.EX_NAME:
+                cx = tree.exprs[c]
+                emit(cx.line, cx.col, "builtin", cx.s, tname(x.type), "", "built-in function", -1, 0, 0, false)
+            if x.receiver >= 0 and (c < 0 or tree.exprs[c].kind != ast.EX_FIELD or tree.exprs[c].a != x.receiver):
+                walk_expr(x.receiver)
+        elif k == ast.CALL_VARIANT:
+            if c >= 0 and tree.exprs[c].kind == ast.EX_FIELD:
+                cx = tree.exprs[c]
+                walk_expr(cx.a)
+                emit(cx.line, cx.col, "variant", cx.s, tname(x.type), "", "", -1, 0, 0, false)
+            elif c >= 0 and tree.exprs[c].kind == ast.EX_NAME:
+                cx = tree.exprs[c]
+                emit(cx.line, cx.col, "variant", cx.s, tname(x.type), "", "", -1, 0, 0, false)
+        elif k == ast.CALL_CONVERT:
+            if c >= 0 and tree.exprs[c].kind == ast.EX_NAME:
+                cx = tree.exprs[c]
+                emit(cx.line, cx.col, "type", cx.s, "", "", "conversion", -1, 0, 0, false)
+        else:
+            walk_expr(c)
+            if x.receiver >= 0:
+                walk_expr(x.receiver)
+        walk_args(e)
+
+    fn walk_expr(e: int):
+        if e < 0:
+            return
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_NAME:
+            r = x.ref
+            if r == ast.REF_LOCAL:
+                emit_local(x.line, x.col, x.local, x.type, false)
+            elif r == ast.REF_SELF:
+                emit(x.line, x.col, "self", "self", tname(x.type), "", "", -1, 0, 0, false)
+            elif r == ast.REF_FIELD:
+                if fn_ >= 0 and tree.fn_decls[fn_].owner >= 0:
+                    emit_field(x.line, x.col, tree.fn_decls[fn_].owner, x.field)
+            elif r == ast.REF_CONST:
+                if x.cnst >= 0:
+                    cd = tree.consts[x.cnst]
+                    emit(x.line, x.col, "constant", cd.name, tname(cd.type), "", doc_at(cd.mod, cd.line), cd.mod, cd.line, cd.col, false)
+            elif r == ast.REF_FN or r == ast.REF_METHOD:
+                emit_fn_ref(x.line, x.col, x.func)
+            elif r == ast.REF_STRUCT:
+                if x.strukt >= 0:
+                    sd = tree.structs[x.strukt]
+                    emit(x.line, x.col, "struct", sd.name, "", "", struct_doc(x.strukt), sd.mod, sd.line, sd.col, false)
+            elif r == ast.REF_MODULE:
+                emit(x.line, x.col, "module", x.s, "", "", doc_at(x.module, 1), x.module, 1, 1, false)
+            elif r == ast.REF_ENUM:
+                emit(x.line, x.col, "enum", x.s, tname(x.type), "", "", -1, 0, 0, false)
+            elif r == ast.REF_TYPE:
+                emit(x.line, x.col, "type", x.s, "", "", "", -1, 0, 0, false)
+            elif r == ast.REF_BUILTIN:
+                emit(x.line, x.col, "builtin", x.s, "", "", "built-in function", -1, 0, 0, false)
+        elif k == ast.EX_FIELD or k == ast.EX_SAFE_FIELD:
+            o = x.a
+            walk_expr(o)
+            if x.variant_of >= 0:
+                emit(x.line, x.col, "variant", x.s, tname(x.type), "", "", -1, 0, 0, false)
+                return
+            var ot = tree.exprs[o].type if o >= 0 else -1
+            if ot >= 0 and tree.tys[ot].kind == ast.TY_OPTIONAL:
+                ot = tree.tys[ot].elem
+            if ot >= 0 and tree.tys[ot].kind == ast.TY_STRUCT and tree.tys[ot].decl >= 0:
+                emit_field(x.line, x.col, tree.tys[ot].decl, x.field)
+            elif o >= 0 and tree.exprs[o].kind == ast.EX_NAME and tree.exprs[o].ref == ast.REF_MODULE:
+                emit(x.line, x.col, "constant", x.s, tname(x.type), "", "", -1, 0, 0, false)
+        elif k == ast.EX_CALL:
+            walk_call(e)
+        elif k == ast.EX_INTERP:
+            for p in x.items:
+                walk_expr(tree.parts[p].expr)
+        elif k == ast.EX_UNARY or k == ast.EX_TRY or k == ast.EX_BOX or k == ast.EX_SPAWN:
+            walk_expr(x.a)
+        elif k == ast.EX_BINARY or k == ast.EX_INDEX or k == ast.EX_RANGE:
+            walk_expr(x.a)
+            walk_expr(x.b)
+        elif k == ast.EX_COND:
+            walk_expr(x.a)
+            walk_expr(x.b)
+            walk_expr(x.c)
+        elif k == ast.EX_LIST or k == ast.EX_TUPLE:
+            for it in x.items:
+                walk_expr(it)
+        elif k == ast.EX_DICT:
+            for i in 0..len(x.items):
+                walk_expr(x.items[i])
+                walk_expr(x.items2[i])
+        elif k == ast.EX_COMP:
+            if x.loop >= 0:
+                walk_block(x.loop)
+            else:
+                for c in x.items:
+                    walk_expr(tree.clauses[c].expr)
+                walk_expr(x.a)
+                walk_expr(x.b)
+            if x.exc >= 0:
+                walk_block(tree.excepts[x.exc].body)
+        elif k == ast.EX_LAMBDA:
+            f = x.func
+            if f >= 0:
+                for pi in tree.fn_decls[f].params:
+                    p = tree.params[pi]
+                    emit_local(p.line, p.col, p.local, -1, true)
+            walk_expr(x.a)
+
+    fn walk_stmt(si: int):
+        if si < 0:
+            return
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_EXPR or k == ast.ST_RETURN or k == ast.ST_RAISE:
+            walk_expr(s.a)
+        elif k == ast.ST_LET:
+            emit_local(s.name_line, s.name_col, s.local, -1, true)
+            walk_expr(s.a)
+        elif k == ast.ST_ASSIGN:
+            if s.declares >= 0 and tree.exprs[s.a].kind == ast.EX_NAME:
+                emit_local(tree.exprs[s.a].line, tree.exprs[s.a].col, s.declares, -1, true)
+            walk_expr(s.a)
+            walk_expr(s.b)
+        elif k == ast.ST_IF:
+            for i in 0..len(s.items):
+                walk_expr(s.items[i])
+                walk_block(s.blocks[i])
+            if s.flag:
+                walk_block(s.body)
+        elif k == ast.ST_WHILE:
+            walk_expr(s.a)
+            walk_block(s.body)
+        elif k == ast.ST_FOR:
+            if s.name_line > 0 and s.local >= 0:
+                emit_local(s.name_line, s.name_col, s.local, -1, true)
+            walk_expr(s.a)
+            walk_block(s.body)
+        elif k == ast.ST_MATCH:
+            walk_expr(s.a)
+            for arm in s.items:
+                walk_block(tree.arms[arm].body)
+        elif k == ast.ST_COMP_PUSH:
+            walk_expr(s.a)
+            walk_expr(s.b)
+        elif k == ast.ST_UNPACK:
+            if len(s.locals) > 0:
+                var i = 0
+                while i < len(s.names) and i < len(s.cols):
+                    if i < len(s.locals) and s.locals[i] >= 0:
+                        emit_local(s.line, s.cols[i], s.locals[i], -1, true)
+                    i += 1
+            for t in s.items:
+                walk_expr(t)
+            walk_expr(s.a)
+        elif k == ast.ST_DEFER or k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+            walk_block(s.body)
+        if s.exc >= 0:
+            ex = tree.excepts[s.exc]
+            if ex.local >= 0:
+                emit_local(ex.line, ex.col, ex.local, -1, true)
+            walk_block(ex.body)
+
+    fn walk_block(b: int):
+        if b < 0:
+            return
+        for si in tree.blocks[b]:
+            walk_stmt(si)
+
+    fn walk_fn(f: int, body: bool):
+        if f < 0 or tree.fn_decls[f].is_lambda:
+            return
+        fd = tree.fn_decls[f]
+        cur = fd.mod
+        fn_ = f
+        if not fd.is_script:
+            g = fd.generic_of if fd.generic_of >= 0 else f
+            gd = tree.fn_decls[g]
+            emit(gd.line, gd.col, "method" if fd.owner >= 0 else "function", fd.name, "", signature(f), fn_doc(g), gd.mod, gd.line, gd.col, true)
+            for pi in fd.params:
+                p = tree.params[pi]
+                if p.local >= 0:
+                    emit_local(p.line, p.col, p.local, -1, true)
+                walk_expr(p.default)
+        if body and not fd.is_generic:
+            walk_block(fd.body)
+
+    fn walk_struct(s: int):
+        sd = tree.structs[s]
+        g = sd.generic_of if sd.generic_of >= 0 else s
+        gs = tree.structs[g]
+        cur = gs.mod
+        fn_ = -1
+        emit(gs.line, gs.col, "struct", gs.name, "", "", struct_doc(g), gs.mod, gs.line, gs.col, true)
+        for i in 0..len(sd.fields):
+            f = sd.fields[i]
+            cur = gs.mod
+            emit_field(f.line, f.col, s, i)
+            walk_expr(f.default)
+        for m in sd.methods:
+            walk_fn(m, true)
+
+    fn member(var any: bool, kind: txt, nm: txt, sig: txt, ty: txt, doc: txt):
+        out += ", {{\"k\": " if any else "{{\"k\": "
+        any = true
+        out += js(kind) + ", \"name\": " + js(nm)
+        if sig != "":
+            out += ", \"sig\": " + js(sig)
+        if ty != "":
+            out += ", \"t\": " + js(ty)
+        if doc != "":
+            out += ", \"doc\": " + js(doc)
+        out += "}"
+
+    fn report() -> txt:
+        out = "{{\"symbols\": ["
+        for k in 0..len(tree.consts):
+            cd = tree.consts[k]
+            cur = cd.mod
+            fn_ = -1
+            emit(cd.line, cd.col, "constant", cd.name, tname(cd.type), "", doc_at(cd.mod, cd.line), cd.mod, cd.line, cd.col, true)
+            walk_expr(cd.value)
+        for ed in tree.enums:
+            cur = ed.mod
+            emit(ed.line, ed.col, "enum", ed.name, "", "", doc_at(ed.mod, ed.line), ed.mod, ed.line, ed.col, true)
+            for va in ed.variants:
+                emit(va.line, va.col, "variant", va.name, ed.name, "", doc_at(ed.mod, va.line), ed.mod, va.line, va.col, true)
+        for idd in tree.ifaces:
+            cur = idd.mod
+            emit(idd.line, idd.col, "interface", idd.name, "", "", doc_at(idd.mod, idd.line), idd.mod, idd.line, idd.col, true)
+            for m in idd.methods:
+                walk_fn(m, false)
+        for s in tree.struct_order:
+            walk_struct(s)
+        for f in tree.fns:
+            walk_fn(f, true)
+        for f in tree.instances:
+            walk_fn(f, true)
+        if tree.main >= 0 and tree.fn_decls[tree.main].is_script:
+            walk_fn(tree.main, true)
+        out += "\n],\n\"types\": {{"
+        # each struct's fields and methods, and each enum's variants, for completion after a dot
+        var first_ = true
+        for s in tree.struct_order:
+            sd = tree.structs[s]
+            if len(sd.type_params) > 0 or sd.type < 0 or tname(sd.type) == "":
+                continue
+            g = tree.structs[sd.generic_of] if sd.generic_of >= 0 else sd
+            out += "\n" if first_ else ",\n"
+            first_ = false
+            out += js(tname(sd.type)) + ": {{\"fields\": ["
+            for k in 0..len(sd.fields):
+                fd = sd.fields[k]
+                out += ", {{\"name\": " if k > 0 else "{{\"name\": "
+                out += js(fd.name)
+                if tname(fd.type) != "":
+                    out += ", \"t\": " + js(tname(fd.type))
+                d = doc_at(g.mod, g.fields[k].line) if k < len(g.fields) else ""
+                if d != "":
+                    out += ", \"doc\": " + js(d)
+                out += "}"
+            out += "], \"methods\": ["
+            for k in 0..len(sd.methods):
+                mf = sd.methods[k]
+                out += ", {{\"name\": " if k > 0 else "{{\"name\": "
+                out += js(tree.fn_decls[mf].name) + ", \"sig\": " + js(signature(mf))
+                gf = tree.fn_decls[mf].generic_of
+                d = fn_doc(gf if gf >= 0 else mf)
+                if d != "":
+                    out += ", \"doc\": " + js(d)
+                out += "}"
+            out += "]}"
+        for ed in tree.enums:
+            out += "\n" if first_ else ",\n"
+            first_ = false
+            out += js(ed.name) + ": {{\"variants\": ["
+            for v in 0..len(ed.variants):
+                if v > 0:
+                    out += ", "
+                out += js(ed.variants[v].name)
+            out += "]}"
+        out += "\n},\n\"modules\": {{"
+        # each imported module's public names, for completion after "json."
+        first_ = true
+        if len(tree.modules) > 0:
+            for im in tree.modules[0].imports:
+                if im.is_from or im.target < 0:
+                    continue
+                t = im.target
+                out += "\n" if first_ else ",\n"
+                first_ = false
+                out += js(im.alias) + ": ["
+                var any = false
+                for f in tree.fns:
+                    fd = tree.fn_decls[f]
+                    if fd.mod != t or fd.owner >= 0 or fd.is_lambda or fd.name.starts_with("_"):
+                        continue
+                    member(any, "function", fd.name, signature(f), "", fn_doc(f))
+                for cd in tree.consts:
+                    if cd.mod != t or cd.name.starts_with("_"):
+                        continue
+                    member(any, "constant", cd.name, "", tname(cd.type), doc_at(t, cd.line))
+                for s in tree.struct_order:
+                    sd = tree.structs[s]
+                    if sd.mod != t or sd.generic_of >= 0 or sd.name.starts_with("_"):
+                        continue
+                    member(any, "struct", sd.name, "", "", struct_doc(s))
+                for ed in tree.enums:
+                    if ed.mod != t or ed.name.starts_with("_"):
+                        continue
+                    member(any, "enum", ed.name, "", "", doc_at(t, ed.line))
+                out += "]"
+        out += "\n}}}}\n"
+        return out
+
+
+fn cleandoc(s: txt) -> txt:
+    """A docstring with the indentation of its later lines taken off (as
+    Python's inspect.cleandoc does)."""
+    n = byte_len(s)
+    var has_nl = false
+    for i in 0..n:
+        if _get(s, i, 1, false, false) == 10:
+            has_nl = true
+    if not has_nl:
+        return s
+    var min = 1073741824
+    for i in 0..n:
+        if _get(s, i, 1, false, false) != 10:
+            continue
+        var k = 0
+        while i + 1 + k < n and (_get(s, i + 1 + k, 1, false, false) == 32 or _get(s, i + 1 + k, 1, false, false) == 9):
+            k += 1
+        if i + 1 + k < n and _get(s, i + 1 + k, 1, false, false) != 10 and k < min:
+            min = k
+    if min == 1073741824:
+        min = 0
+    var b = ""
+    var p = 0
+    var last = 0
+    while p < n:
+        if _get(s, p, 1, false, false) == 10:
+            b += bytes_of(s, last, p + 1)
+            var k = 0
+            while k < min and p + 1 < n and (_get(s, p + 1, 1, false, false) == 32 or _get(s, p + 1, 1, false, false) == 9):
+                p += 1
+                k += 1
+            last = p + 1
+        p += 1
+    return b + bytes_of(s, last, n)
+
+
+fn ide_report(tree: ast.Tree, sources: list[diag.Source]) -> txt:
+    var I = Ide(tree, sources)
+    return I.report()

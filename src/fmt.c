@@ -105,7 +105,8 @@ static int count_lines(const char *s, const char *e) {
 
 /* Builds the atoms of src. False if it doesn't lex cleanly. */
 static bool make_atoms(const char *src, size_t n, AtomList *atoms, LineList *lines) {
-    vec_push(lines, src);
+    /* the lexer's columns on the first line start after a byte order mark */
+    vec_push(lines, n >= 3 && !memcmp(src, "\xEF\xBB\xBF", 3) ? src + 3 : src);
     for (size_t i = 0; i < n; i++)
         if (src[i] == '\n') vec_push(lines, src + i + 1);
     Toks toks = {0};
@@ -278,8 +279,12 @@ static char *format_text(const char *src, size_t n) {
             }
             blanks = 0;
             int ccol = line_indent_cols(lines.items[ln - 1]);
+            /* a comment hanging under the line before keeps that line's indent,
+               or the next line's when that's deeper (where a second run would
+               put it: formatting twice changes nothing) */
+            int hang = prev_indent > indent ? prev_indent : indent;
             int cind = !a ? (ccol >= prev_col && any ? prev_indent : 0)
-                       : (any && ccol >= prev_col && ccol > (a->first ? a->col0 : stmt_col) ? prev_indent : indent);
+                       : (any && ccol >= prev_col && ccol > (a->first ? a->col0 : stmt_col) ? hang : indent);
             put_indent(&o, cind);
             sb_putn(&o, c, (size_t)(ce - c));
             sb_puts(&o, nl);

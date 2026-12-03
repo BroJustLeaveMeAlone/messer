@@ -1,0 +1,454 @@
+# messer fmt: one layout for Messer code (port of src/fmt.c).
+#
+# It keeps the lines where they are and changes only the spacing: four
+# spaces per block, one space around binary operators and after commas and
+# colons, none inside brackets or before a call's parenthesis, `f(x=1)` for
+# keyword arguments, two spaces before a trailing comment, no trailing
+# whitespace, at most two blank lines in a row (one inside a block), one
+# newline at the end. Strings (with their interpolations) and comments are
+# kept exactly as written.
+#
+# Safety: the result is lexed again and must give the same tokens as the
+# original, in the same blocks; otherwise the file is left as it is.
+
+import fs
+import os
+import sys
+import token
+import lexer
+import diag
+import loader
+from token import Token
+
+extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
+extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
+extern "msr_txt_find_byte" fn bfind(s: txt, sub: txt, start: int) -> int
+extern "msr_io_write_raw" fn write_raw(s: txt)
+extern "msr_io_read_stdin" fn read_stdin() -> txt
+
+
+struct Atom:
+    kind: int
+    s: int                 # the source text, bytes s..e-1 (a string: with its quotes and r)
+    e: int
+    line: int
+    end_line: int = 0
+    col0: int = 0          # 0-based column of s
+    depth: int = 0         # block depth of the line it's in
+    first: bool = false    # first of its logical line
+    unary: bool = false    # an operator used as a prefix: -x, ~x, &x, *x, !x
+    glued: bool = false    # nothing between it and the atom before it in the source
+    ctx: int = 0           # the innermost open bracket: '(', '[' (a list), 'i' (an index: xs[...]), '{' or 0
+    def_parens: bool = false   # ctx '(' is a function's parameter list
+
+
+struct Br:
+    ch: int
+    def_: bool
+
+
+fn lex_all(text: txt, b: list[int], var out: list[Token]) -> bool:
+    var L = lexer.new(text, b)
+    while true:
+        t = L.next()
+        out.append(t)
+        if t.kind == token.EOF:
+            break
+    return L.error_count == 0
+
+
+fn is_value_kw(k: int) -> bool:
+    return k == token.TRUE or k == token.FALSE or k == token.NONE
+
+
+fn is_string_kind(k: int) -> bool:
+    return k == token.STRING or k == token.RAW_STRING or k == token.INTERP_START
+
+
+fn is_operator(k: int) -> bool:
+    return k == token.PLUS or k == token.MINUS or k == token.STAR or k == token.STARSTAR or k == token.SLASH or k == token.SLASHSLASH or k == token.PERCENT or k == token.AMP or k == token.PIPE or k == token.CARET or k == token.TILDE or k == token.SHL or k == token.SHR or k == token.PLUS_WRAP or k == token.MINUS_WRAP or k == token.STAR_WRAP or k == token.EQ or k == token.EQEQ or k == token.BANGEQ or k == token.LT or k == token.LE or k == token.GT or k == token.GE or k == token.PLUS_EQ or k == token.MINUS_EQ or k == token.STAR_EQ or k == token.SLASH_EQ or k == token.SLASHSLASH_EQ or k == token.PERCENT_EQ or k == token.AMP_EQ or k == token.PIPE_EQ or k == token.CARET_EQ or k == token.SHL_EQ or k == token.SHR_EQ or k == token.QQ or k == token.ARROW or k == token.FAT_ARROW or k == token.DOTDOT or k == token.DOTDOTEQ
+
+
+fn space(src: txt, p: Atom, c: Atom) -> txt:
+    """The space between two atoms on one line."""
+    P = p.kind
+    C = c.kind
+    if C == token.COMMA or C == token.RPAREN or C == token.RBRACKET or C == token.RBRACE or C == token.DOT or C == token.QDOT or C == token.COLON or C == token.QUESTION:
+        return ""
+    if C == token.BANG and (P == token.IDENT or P == token.RBRACKET or P == token.RPAREN or P == token.QUESTION):
+        return ""  # int!
+    if P == token.IDENT and is_string_kind(C) and c.glued:
+        return ""  # f"..." (not Messer, but kept as written: the checker explains it)
+    if P == token.LPAREN or P == token.LBRACKET or P == token.LBRACE or P == token.DOT or P == token.QDOT or P == token.AT:
+        return ""
+    if p.unary:
+        return ""
+    if P == token.COLON:
+        return "" if c.ctx == 105 else " "  # xs[1:3], but x: int, {k: v} and [f(x) except: 0 ...]
+    if C == token.DOTDOT or C == token.DOTDOTEQ or P == token.DOTDOT or P == token.DOTDOTEQ:
+        return ""  # 0..n
+    if (C == token.EQ and c.ctx == 40 and not c.def_parens) or (P == token.EQ and p.ctx == 40 and not p.def_parens):
+        return ""  # f(x=1)
+    if C == token.LPAREN and P == token.IDENT and not c.glued and p.e - p.s == 6 and bytes_of(src, p.s, p.e) == "assert":
+        return " "  # assert (x)
+    if C == token.LPAREN or C == token.LBRACKET:  # f(x), xs[i], list[int], fn(x) => ...
+        return "" if P == token.IDENT or P == token.RPAREN or P == token.RBRACKET or P == token.FN or is_string_kind(P) or P == token.QUESTION else " "
+    return " "
+
+
+fn count_lines(b: list[int], s: int, e: int) -> int:
+    var n = 0
+    for i in s..e:
+        if b[i] == 10:
+            n += 1
+    return n
+
+
+fn make_atoms(src: txt, b: list[int], var atoms: list[Atom], var lines: list[int]) -> bool:
+    """The atoms of src (lines: each line's first byte). False if it doesn't lex cleanly."""
+    n = len(b)
+    bom = n >= 3 and b[0] == 239 and b[1] == 187 and b[2] == 191
+    lines.append(3 if bom else 0)  # the lexer's columns on the first line start after a byte order mark
+    for i in 0..n:
+        if b[i] == 10:
+            lines.append(i + 1)
+    var toks: list[Token] = []
+    if not lex_all(src, b, toks):
+        return false
+    var depth = 0
+    var first = true
+    var stack: list[Br] = []
+    var sp = 0
+    var line_kw0 = token.EOF  # the logical line's first two kinds (fn / extern fn)
+    var line_kw1 = token.EOF
+    var i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t.kind == token.EOF:
+            break
+        if t.kind == token.INDENT:
+            depth += 1
+            i += 1
+            continue
+        if t.kind == token.DEDENT:
+            depth -= 1
+            i += 1
+            continue
+        if t.kind == token.NEWLINE:
+            first = true
+            i += 1
+            continue
+        var a = Atom(t.kind, lines[t.line - 1] + t.col - 1, t.start + t.length, t.line)
+        if t.kind == token.STRING or t.kind == token.RAW_STRING:
+            quotes = (t.start - a.s) - (1 if t.kind == token.RAW_STRING else 0)
+            a.e = t.start + t.length + quotes
+        elif t.kind == token.INTERP_START:  # the whole string, with what's interpolated, as one atom
+            quotes = t.start - a.s
+            var nest = 1
+            while nest > 0 and i + 1 < len(toks):
+                i += 1
+                u = toks[i]
+                if u.kind == token.INTERP_START:
+                    nest += 1
+                elif u.kind == token.INTERP_END:
+                    nest -= 1
+                if u.kind == token.EOF:
+                    break
+                if nest == 0:
+                    a.e = u.start + u.length + quotes
+            a.kind = token.STRING
+        a.end_line = a.line + count_lines(b, a.s, a.e)
+        a.col0 = t.col - 1
+        a.depth = depth
+        a.first = first
+        if first:
+            line_kw0 = t.kind
+            line_kw1 = toks[i + 1].kind if i + 1 < len(toks) else token.EOF
+        first = false
+        a.ctx = stack[sp - 1].ch if sp > 0 and sp <= 512 else 0
+        a.def_parens = sp > 0 and sp <= 512 and stack[sp - 1].def_
+        has_prev = len(atoms) > 0
+        var pk = -1
+        var p_unary = false
+        if has_prev:
+            prev = atoms[len(atoms) - 1]
+            pk = prev.kind
+            p_unary = prev.unary
+            a.glued = prev.e == a.s
+        # an operator that doesn't follow a value is a prefix
+        after_value = has_prev and not a.first and (pk == token.IDENT or pk == token.INT or pk == token.FLOAT or is_string_kind(pk) or pk == token.STRING or pk == token.RPAREN or pk == token.RBRACKET or pk == token.RBRACE or is_value_kw(pk) or pk == token.QUESTION or (pk == token.BANG and not p_unary))
+        ak = a.kind
+        if (is_operator(ak) or ak == token.BANG) and ak != token.EQ and not after_value and (ak == token.MINUS or ak == token.PLUS or ak == token.TILDE or ak == token.AMP or ak == token.STAR or ak == token.STARSTAR or ak == token.BANG):
+            a.unary = true
+        if ak == token.LPAREN or ak == token.LBRACKET or ak == token.LBRACE:
+            var d = false
+            if ak == token.LPAREN:  # fn name(...) / fn name[T](...) at the line's level, or fn(...) =>
+                d = (has_prev and pk == token.FN) or (sp == 0 and (line_kw0 == token.FN or (line_kw0 == token.EXTERN and line_kw1 == token.FN)))
+            index = ak == token.LBRACKET and has_prev and not a.first and (pk == token.IDENT or pk == token.RPAREN or pk == token.RBRACKET or is_string_kind(pk) or pk == token.QUESTION)
+            if sp < 512:
+                ch = 40 if ak == token.LPAREN else (105 if index else 91) if ak == token.LBRACKET else 123
+                if sp < len(stack):
+                    stack[sp] = Br(ch, d)
+                else:
+                    stack.append(Br(ch, d))
+            sp += 1
+        elif (ak == token.RPAREN or ak == token.RBRACKET or ak == token.RBRACE) and sp > 0:
+            sp -= 1
+        atoms.append(a)
+        i += 1
+    return true
+
+
+struct Comment:
+    at: int = -1           # -1: none
+    end: int = 0
+
+
+fn comment_on(b: list[int], lines: list[int], line: int, from_: int) -> Comment:
+    """The comment on line `line` after byte from_ (-1: from the line's start)."""
+    ls = lines[line - 1]
+    le = lines[line] if line < len(lines) else len(b)
+    var p = from_ if from_ > ls else ls
+    while p < le and b[p] != 10:
+        if b[p] == 35:
+            var e = p
+            while e < le and b[e] != 10:
+                e += 1
+            if e > p and b[e - 1] == 13:
+                e -= 1  # (a comment is kept exactly: tests read text from them)
+            return Comment(p, e)
+        p += 1
+    return Comment()
+
+
+fn line_indent_cols(b: list[int], ls: int) -> int:
+    var c = 0
+    var p = ls
+    while p < len(b) and (b[p] == 32 or b[p] == 9):
+        c += 4 if b[p] == 9 else 1
+        p += 1
+    return c
+
+
+fn format_text(src: txt, b: list[int]) -> (txt, bool):
+    """The formatted text, and false if src doesn't lex."""
+    var atoms: list[Atom] = []
+    var lines: list[int] = []
+    if not make_atoms(src, b, atoms, lines):
+        return ("", false)
+    n = len(b)
+    nl = "\r\n" if bfind(src, "\r\n", 0) >= 0 else "\n"
+    var o = ""
+    if n >= 3 and b[0] == 239 and b[1] == 187 and b[2] == 191:
+        o += bytes_of(src, 0, 3)
+    var cur_line = 0        # the source line the output is on (0: none yet)
+    var last_end = -1
+    var blanks = 0          # blank lines waiting
+    var any = false         # something written
+    var stmt_col = 0        # the logical line's first atom: its column, and its new indent
+    var stmt_indent = 0
+    var prev_col = 0        # the last code line's first column and new indent
+    var prev_indent = 0
+    for i in 0..len(atoms) + 1:
+        has_a = i < len(atoms)
+        var a = atoms[i] if has_a else Atom(0, 0, 0, 0)
+        if has_a and cur_line > 0 and a.line <= cur_line:  # same line
+            o += space(src, atoms[i - 1], a) + bytes_of(src, a.s, a.e)
+            cur_line = a.end_line
+            last_end = a.e
+            continue
+        # end of a line: its comment
+        if cur_line > 0:
+            c = comment_on(b, lines, cur_line, last_end)
+            if c.at >= 0:  # two spaces before it, or the gap it had if wider (comments lined up stay lined up)
+                var gap = 0
+                var g = c.at
+                while g > last_end and (b[g - 1] == 32 or b[g - 1] == 9):
+                    gap += 1
+                    g -= 1
+                o += " " * (gap if gap > 2 else 2) + bytes_of(src, c.at, c.end)
+            o += nl
+        # where the next line goes
+        var indent = 0
+        if has_a:
+            if a.first:
+                indent = 4 * a.depth
+                stmt_col = a.col0
+                stmt_indent = indent
+            else:
+                indent = stmt_indent + (a.col0 - stmt_col if a.col0 > stmt_col else 0)
+        # the lines in between: blank, or comments
+        last = a.line if has_a else len(lines) + 1
+        var ln = cur_line + 1
+        while ln < last and ln <= len(lines):
+            c = comment_on(b, lines, ln, -1)
+            if c.at < 0:
+                blanks += 1
+                ln += 1
+                continue
+            if any and blanks > 0:
+                keep = 1 if has_a and (not a.first or a.depth > 0) else 2
+                o += nl * (blanks if blanks < keep else keep)
+            blanks = 0
+            ccol = line_indent_cols(b, lines[ln - 1])
+            var cind = 0
+            if not has_a:
+                cind = prev_indent if ccol >= prev_col and any else 0
+            elif any and ccol >= prev_col and ccol > (a.col0 if a.first else stmt_col):
+                # a comment hanging under the line before: that line's indent, or
+                # the next line's when that's deeper (so a second run keeps it there)
+                cind = prev_indent if prev_indent > indent else indent
+            else:
+                cind = indent
+            o += " " * cind + bytes_of(src, c.at, c.end) + nl
+            any = true
+            ln += 1
+        if not has_a:
+            break
+        if any and blanks > 0:
+            keep = 2 if a.first and a.depth == 0 else 1
+            o += nl * (blanks if blanks < keep else keep)
+        blanks = 0
+        o += " " * indent + bytes_of(src, a.s, a.e)
+        cur_line = a.end_line
+        last_end = a.e
+        if a.first:
+            prev_col = a.col0
+            prev_indent = indent
+        any = true
+    return (o, true)
+
+
+fn same_program(a: txt, ab: list[int], b: txt, bb: list[int]) -> bool:
+    """Same tokens, in the same blocks?"""
+    var ta: list[Token] = []
+    var tb: list[Token] = []
+    var ok = lex_all(a, ab, ta) and lex_all(b, bb, tb) and len(ta) == len(tb)
+    debug = sys.env("MESSER_FMT_DEBUG") != none
+    var i = 0
+    while ok and i < len(ta):
+        x = ta[i]
+        y = tb[i]
+        layout = x.kind == token.NEWLINE or x.kind == token.INDENT or x.kind == token.DEDENT  # (their text is whitespace)
+        ok = x.kind == y.kind and (layout or (x.length == y.length and (x.length == 0 or bytes_of(a, x.start, x.start + x.length) == bytes_of(b, y.start, y.start + y.length))))
+        if not ok and debug:
+            xt = bytes_of(a, x.start, x.start + x.length)
+            yt = bytes_of(b, y.start, y.start + y.length)
+            diag.eprint("  token {i} differs: line {x.line} {token.name(x.kind)} '{xt}' -> line {y.line} {token.name(y.kind)} '{yt}'\n")
+        i += 1
+    if debug and len(ta) != len(tb):
+        diag.eprint("  {len(ta)} tokens -> {len(tb)}\n")
+    return ok
+
+
+fn bytes_list(s: txt) -> list[int]:
+    return diag.source("", s, 0).b
+
+
+fn fmt_file(path: txt, check: bool, to_stdout: bool) -> int:
+    """0: already formatted, 1: changed (or would be), -1: left alone (said
+    why). to_stdout: the formatted text is printed instead (the file isn't
+    touched)."""
+    src = fs.read(path) except:
+        diag.eprint("messer fmt: cannot read {path}\n")
+        return -1
+    b = bytes_list(src)
+    out, ok = format_text(src, b)
+    if not ok:
+        diag.eprint("messer fmt: {path} has errors (messer check {path}): left as it is\n")
+        return -1
+    if to_stdout:
+        same = out == src
+        if not same and not same_program(src, b, out, bytes_list(out)):
+            diag.eprint("messer fmt: couldn't format {path} safely (a bug in messer fmt)\n")
+            write_raw(src)
+            return -1
+        write_raw(out)
+        return 0 if same else 1
+    if out == src:
+        return 0
+    if not same_program(src, b, out, bytes_list(out)):
+        diag.eprint("messer fmt: couldn't format {path} safely (a bug in messer fmt): left as it is\n")
+        return -1
+    if check:
+        print("would format {path}")
+        return 1
+    fs.write(path, out) except:
+        diag.eprint("messer fmt: cannot write {path}\n")
+        return -1
+    print("formatted {path}")
+    return 1
+
+
+fn find_msr(dir: txt, var out: list[txt], depth: int):
+    names = os.list_dir(dir) except:
+        return
+    for nm in names:
+        if nm.starts_with(".") or nm == "build" or nm == "node_modules":
+            continue
+        p = "{dir}/{nm}"
+        if os.is_dir(p):
+            if depth < 20:
+                find_msr(p, out, depth + 1)
+        elif byte_len(nm) > 4 and nm.ends_with(".msr"):
+            out.append(p)
+
+
+fn fmt_stdin() -> int:
+    """messer fmt --stdin: the editor's text in, the formatted text out
+    (nothing, and exit 1, if it can't be formatted)."""
+    src = read_stdin()
+    b = bytes_list(src)
+    out, ok = format_text(src, b)
+    if not ok:
+        diag.eprint("messer fmt: the code has errors, so it wasn't formatted\n")
+        return 1
+    if out != src and not same_program(src, b, out, bytes_list(out)):
+        diag.eprint("messer fmt: couldn't format this safely\n")
+        return 1
+    write_raw(out)
+    return 0
+
+
+fn fmt_cmd(args: list[txt]) -> int:
+    for a in args:
+        if a == "--stdin":
+            return fmt_stdin()
+    var check = false
+    var to_stdout = false
+    var files: list[txt] = []
+    var named = 0
+    for a in args:
+        if a == "--check":
+            check = true
+            continue
+        if a == "--stdout":
+            to_stdout = true
+            continue
+        named += 1
+        if os.is_dir(a):
+            find_msr(a, files, 0)
+        else:
+            files.append(a)
+    if named == 0:  # the project, or this folder
+        root = loader.project_root("")
+        var dir = root if root != "" else "."
+        n = byte_len(dir)
+        if n > 1 and (dir.ends_with("/") or dir.ends_with("\\")):
+            dir = bytes_of(dir, 0, n - 1)
+        find_msr(dir, files, 0)
+    files.sort()
+    var changed = 0
+    var bad = 0
+    for f in files:
+        r = fmt_file(f, check, to_stdout)
+        if r > 0:
+            changed += 1
+        if r < 0:
+            bad += 1
+    if len(files) == 0:
+        diag.eprint("messer fmt: no .msr files here\n")
+    elif not to_stdout and changed == 0 and bad == 0:
+        s = "" if len(files) == 1 else "s"
+        print("{len(files)} file{s} already formatted")
+    return 1 if bad > 0 or (check and changed > 0) else 0

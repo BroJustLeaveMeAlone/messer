@@ -1,0 +1,346 @@
+# messer audit <file> [--all]: the security-relevant spots in a program
+# (port of src/audit.c).
+#
+# Messer programs are memory-safe and their integers are checked, so what is
+# left to look at is what a program does with the outside world. After the
+# checker has run, this walks the user's own modules (not the standard
+# library) and reports:
+#
+#   high    os.run / os.output with a command built from data: text with
+#           ; & | ` $( in it runs more commands (use os.run_args)
+#   high    sqlite SQL built from data (SQL injection: use ? values)
+#   medium  unsafe: blocks (raw memory, no checks); extern C functions;
+#           secrets written into the source (API keys, private keys,
+#           passwords assigned to names like password / token / api_key)
+#   high    verify=false on a network connection (no certificate check)
+#   info    (--all) files written or removed at paths built from data;
+#           regex patterns built from data without regex.check; servers
+#           listening on the network
+#
+# The exit code is 1 when there is something high or medium, so it can stop
+# a build pipeline.
+
+import token
+import ast
+
+extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
+extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
+extern "msr_txt_find_byte" fn bfind(s: txt, sub: txt, start: int) -> int
+extern "msr_bytes_get_int" fn _get(data: txt, pos: int, size: int, big: bool, signed: bool) -> int
+
+
+fn has_prefix_run(s: txt, prefix: txt, min_after: int, chars: txt) -> bool:
+    """prefix somewhere in s, followed by at least min_after bytes from chars."""
+    n = byte_len(s)
+    pl = byte_len(prefix)
+    var i = 0
+    while i + pl <= n:
+        if bytes_of(s, i, i + pl) == prefix:
+            var k = 0
+            while i + pl + k < n and bfind(chars, bytes_of(s, i + pl + k, i + pl + k + 1), 0) >= 0 and _get(s, i + pl + k, 1, false, false) != 0:
+                k += 1
+            if k >= min_after:
+                return true
+        i += 1
+    return false
+
+
+fn secret_kind(s: txt) -> txt:
+    """Does a string literal look like a key or a private key? ("" if not)"""
+    up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    word = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+    if has_prefix_run(s, "AKIA", 16, up):
+        return "an AWS access key"
+    if has_prefix_run(s, "ghp_", 30, word) or has_prefix_run(s, "github_pat_", 30, word):
+        return "a GitHub token"
+    if has_prefix_run(s, "xoxb-", 20, word) or has_prefix_run(s, "xoxp-", 20, word):
+        return "a Slack token"
+    if has_prefix_run(s, "sk-", 32, word):
+        return "an API secret key"
+    if has_prefix_run(s, "AIza", 30, word):
+        return "a Google API key"
+    if bfind(s, "PRIVATE KEY", 0) >= 0:
+        return "a private key"
+    return ""
+
+
+fn secret_name(name: txt) -> bool:
+    var low = ""
+    n = byte_len(name)
+    var i = 0
+    while i < n and i < 127:
+        c = _get(name, i, 1, false, false)
+        if c == 0:
+            break
+        low += chr(c + 32) if c >= 65 and c <= 90 else bytes_of(name, i, i + 1)
+        i += 1
+    for w in ["password", "passwd", "secret", "token", "api_key", "apikey", "private_key", "access_key"]:
+        if bfind(low, w, 0) >= 0:
+            return true
+    return false
+
+
+struct Audit:
+    tree: ast.Tree
+    paths: list[txt]           # each source's path
+    all: bool = false
+    high: int = 0
+    medium: int = 0
+    info: int = 0
+    mod: int = -1
+    secret_target: txt = ""    # the variable, field or function being given a value, when its name says it's a secret
+    out: txt = ""
+
+    fn report(line: int, col: int, level: txt, what: txt, msg: txt):
+        if level == "info" and not all:
+            info += 1
+            return
+        if level == "high":
+            high += 1
+        elif level == "medium":
+            medium += 1
+        else:
+            info += 1
+        path = paths[tree.modules[mod].src] if mod >= 0 else "?"
+        out += "{path}:{line}:{col}: {level} [{what}]: {msg}\n"
+
+    fn fixed_text(e: int) -> bool:
+        """Text fixed in the source (a plain literal, or a constant)."""
+        if e < 0:
+            return true
+        x = tree.exprs[e]
+        if x.kind == ast.EX_STRING:
+            return true
+        if x.kind == ast.EX_NAME and x.ref == ast.REF_CONST:
+            return true
+        if x.kind == ast.EX_BINARY and x.op == token.PLUS:
+            return fixed_text(x.a) and fixed_text(x.b)
+        return false
+
+    fn check_named_secret(name: txt, v: int, line: int, col: int):
+        if name != "" and v >= 0 and tree.exprs[v].kind == ast.EX_STRING and byte_len(tree.exprs[v].s) >= 4 and secret_name(name):
+            report(line, col, "medium", "secret", "'{name}' holds text written into the source; read secrets from the environment (sys.env) or a file kept out of version control")
+
+    fn arg_value(e: int, i: int) -> int:
+        return tree.args[tree.exprs[e].items[i]].value
+
+    fn param_name(f: int, k: int) -> txt:
+        return tree.params[tree.fn_decls[f].params[k]].name
+
+    fn check_call(e: int):
+        x = tree.exprs[e]
+        f = x.func
+        if f < 0 or tree.fn_decls[f].mod < 0 or not tree.modules[tree.fn_decls[f].mod].is_std:
+            return
+        fd = tree.fn_decls[f]
+        mod_ = tree.modules[fd.mod].name
+        fn_ = tree.fn_decls[fd.generic_of].name if fd.generic_of >= 0 else fd.name
+        nargs = len(x.items)
+        a0 = arg_value(e, 0) if nargs > 0 else -1
+        if mod_ == "os" and (fn_ == "run" or fn_ == "output") and not fixed_text(a0):
+            report(x.line, x.col, "high", "shell", "a shell command built from data: text with ; & | ` $( in it runs more commands. Pass the program and its arguments separately with os.run_args([...]) / os.output_args([...])")
+        elif mod_ == "os" and (fn_ == "run" or fn_ == "output"):
+            report(x.line, x.col, "info", "shell", "runs a fixed shell command")
+        if ((mod_ == "fs" and (fn_ == "write" or fn_ == "append" or fn_ == "remove")) or (mod_ == "os" and (fn_ == "remove_tree" or fn_ == "remove_dir" or fn_ == "rename"))) and not fixed_text(a0):
+            report(x.line, x.col, "info", "path", "a file changed at a path built from data: make sure it can't point outside where it should (\"..\", absolute paths)")
+        if ((mod_ == "fs" and fn_ == "read") or (mod_ == "os" and (fn_ == "list_dir" or fn_ == "walk" or fn_ == "size")) or (mod_ == "json" and fn_ == "load")) and not fixed_text(a0):
+            report(x.line, x.col, "info", "path", "a file read at a path built from data: a request's path or a name from a user can reach any file (\"..\", absolute paths); build it with path.safe_join(folder, name)")
+        if mod_ == "path" and fn_ == "join" and nargs >= 2 and not fixed_text(arg_value(e, 1)):
+            report(x.line, x.col, "info", "path", "path.join(folder, x) with x from data: an absolute x replaces the folder and \"..\" leaves it; path.safe_join(folder, x) refuses both")
+        if mod_ == "os" and (fn_ == "run_args" or fn_ == "output_args"):
+            var prog = -1
+            if a0 >= 0 and tree.exprs[a0].kind == ast.EX_LIST and len(tree.exprs[a0].items) > 0:
+                prog = tree.exprs[a0].items[0]
+            if prog < 0 or not fixed_text(prog):
+                report(x.line, x.col, "medium", "program", "the program to run comes from data: whoever controls it chooses what runs. Name the program in the source: os.run_args([\"git\", ...])")
+        if mod_ == "random" and secret_target != "" and fn_ != "token" and fn_ != "secure_bytes" and fn_ != "secure_between" and fn_ != "seed":
+            report(x.line, x.col, "high", "random", "'{secret_target}' looks like a secret, but random.{fn_} is guessable (its numbers follow from a few seen ones); use random.token, random.secure_bytes or random.secure_between")
+        if mod_ == "websocket" and (fn_ == "upgrade" or fn_ == "serve" or fn_ == "serve_on"):
+            var origins = false
+            for i in 0..nargs:
+                if not tree.args[x.items[i]].is_default and i < len(fd.params) and param_name(f, i) == "origins":
+                    origins = true
+            if not origins:
+                report(x.line, x.col, "info", "origin", "a WebSocket server without origins=[...]: a browser lets any web page open one to it (with the visitor's cookies); list the pages of yours that may")
+        # SQL text built from data (SQL injection): db.exec / run / query / one, and sqlite.query_as's SQL
+        var sql = -1
+        if mod_ == "sqlite" and fd.owner >= 0 and (fn_ == "exec" or fn_ == "run" or fn_ == "query" or fn_ == "one"):
+            sql = a0
+        elif mod_ == "sqlite" and fd.owner < 0 and fn_ == "query_as" and nargs >= 2:
+            sql = arg_value(e, 1)
+        if sql >= 0 and not fixed_text(sql):
+            report(x.line, x.col, "high", "sql", "SQL built from data: a ' in it can change the statement (SQL injection). Put values in with ? and the list: db.run(\"... WHERE name = ?\", [sqlite.text(name)])")
+        if mod_ == "regex" and fn_ != "check" and fn_ != "escape" and a0 >= 0 and not fixed_text(a0):
+            report(x.line, x.col, "info", "regex", "a pattern built from data: an invalid one stops the program; check it first with regex.check (searches are never slow)")
+        # the network: certificate checks turned off, and servers
+        netmod = mod_ == "net" or mod_ == "http" or mod_ == "websocket"
+        var vi = -1  # verify's position (the checker puts keyword arguments in their places)
+        if netmod:
+            for k in 0..len(fd.params):
+                if param_name(f, k) == "verify":
+                    vi = k
+            for i in 0..nargs:
+                a = tree.args[x.items[i]]
+                is_verify = a.name == "verify" if a.name != "" else i == vi
+                v = tree.exprs[a.value]
+                if is_verify and not (v.kind == ast.EX_BOOL and v.flag):
+                    report(x.line, x.col, "high", "tls", "verify=false: the server's certificate isn't checked, so anyone between the two computers can read and change everything. Trust a specific certificate with ca_file= instead")
+        if (mod_ == "net" and (fn_ == "listen" or fn_ == "udp")) or (mod_ == "http" and fn_ == "serve") or (mod_ == "websocket" and fn_ == "serve"):
+            report(x.line, x.col, "info", "listen", "listens on the network: anyone who can reach this port can connect (host=\"127.0.0.1\" keeps it to this computer)")
+
+    fn walk_expr(e: int):
+        if e < 0:
+            return
+        x = tree.exprs[e]
+        k = x.kind
+        if k == ast.EX_STRING:
+            sk = secret_kind(x.s)
+            if sk != "":
+                report(x.line, x.col, "medium", "secret", "this text looks like {sk}; secrets in source code end up in version control and in the program")
+        elif k == ast.EX_CALL:
+            check_call(e)
+            walk_expr(x.a)
+            if x.receiver >= 0:
+                walk_expr(x.receiver)
+            for ai in x.items:
+                if not tree.args[ai].is_default:
+                    walk_expr(tree.args[ai].value)
+        elif k == ast.EX_INTERP:
+            for p in x.items:
+                walk_expr(tree.parts[p].expr)
+        elif k == ast.EX_UNARY or k == ast.EX_FIELD or k == ast.EX_SAFE_FIELD or k == ast.EX_TRY or k == ast.EX_BOX or k == ast.EX_SPAWN or k == ast.EX_LAMBDA:
+            walk_expr(x.a)
+        elif k == ast.EX_BINARY or k == ast.EX_INDEX or k == ast.EX_RANGE:
+            walk_expr(x.a)
+            walk_expr(x.b)
+        elif k == ast.EX_COND:
+            walk_expr(x.a)
+            walk_expr(x.b)
+            walk_expr(x.c)
+        elif k == ast.EX_LIST or k == ast.EX_TUPLE:
+            for it in x.items:
+                walk_expr(it)
+        elif k == ast.EX_DICT:
+            for i in 0..len(x.items):
+                walk_expr(x.items[i])
+                walk_expr(x.items2[i])
+        elif k == ast.EX_COMP:
+            if x.loop >= 0:
+                walk_block(x.loop)
+            else:
+                for c in x.items:
+                    walk_expr(tree.clauses[c].expr)
+                walk_expr(x.a)
+                walk_expr(x.b)
+            if x.exc >= 0:
+                walk_block(tree.excepts[x.exc].body)
+
+    fn walk_stmt(si: int):
+        if si < 0:
+            return
+        s = tree.stmts[si]
+        k = s.kind
+        if k == ast.ST_EXPR or k == ast.ST_RETURN or k == ast.ST_RAISE:
+            walk_expr(s.a)
+        elif k == ast.ST_LET:
+            check_named_secret(s.name, s.a, s.line, s.col)
+            outer = secret_target
+            if s.name != "" and secret_name(s.name):
+                secret_target = s.name
+            walk_expr(s.a)
+            secret_target = outer
+        elif k == ast.ST_ASSIGN:
+            t = tree.exprs[s.a]
+            name = t.s if t.kind == ast.EX_NAME or t.kind == ast.EX_FIELD else ""
+            check_named_secret(name, s.b, s.line, s.col)
+            walk_expr(s.a)
+            outer = secret_target
+            if name != "" and secret_name(name):
+                secret_target = name
+            walk_expr(s.b)
+            secret_target = outer
+        elif k == ast.ST_IF:
+            for i in 0..len(s.items):
+                walk_expr(s.items[i])
+                walk_block(s.blocks[i])
+            if s.flag:
+                walk_block(s.body)
+        elif k == ast.ST_WHILE or k == ast.ST_FOR:
+            walk_expr(s.a)
+            walk_block(s.body)
+        elif k == ast.ST_MATCH:
+            walk_expr(s.a)
+            for arm in s.items:
+                walk_block(tree.arms[arm].body)
+        elif k == ast.ST_COMP_PUSH:
+            walk_expr(s.a)
+            walk_expr(s.b)
+        elif k == ast.ST_UNPACK:
+            for t in s.items:
+                walk_expr(t)
+            walk_expr(s.a)
+        elif k == ast.ST_DEFER or k == ast.ST_ARENA:
+            walk_block(s.body)
+        elif k == ast.ST_UNSAFE:
+            report(s.line, s.col, "medium", "unsafe", "an unsafe: block: raw memory with no bounds or overflow checks; a mistake here can corrupt memory like in C")
+            walk_block(s.body)
+        if s.exc >= 0:
+            walk_block(tree.excepts[s.exc].body)
+
+    fn walk_block(b: int):
+        if b < 0:
+            return
+        for si in tree.blocks[b]:
+            walk_stmt(si)
+
+    fn walk_fn(f: int):
+        if f < 0:
+            return
+        fd = tree.fn_decls[f]
+        if fd.mod < 0 or tree.modules[fd.mod].is_std or fd.is_generic:
+            return
+        mod = fd.mod
+        if fd.is_extern:
+            c = ast.cut_nul(fd.c_name) if fd.c_name != "" else fd.name
+            report(fd.line, fd.col, "medium", "extern", "extern function '{fd.name}' calls C ({c}): its memory safety is up to the C code")
+            return
+        secret_target = fd.name if secret_name(fd.name) else ""  # fn new_token(): what it returns is a secret
+        walk_block(fd.body)
+        secret_target = ""
+
+    fn run(release: bool) -> int:
+        for k in 0..len(tree.consts):
+            cd = tree.consts[k]
+            if cd.mod < 0 or tree.modules[cd.mod].is_std:
+                continue
+            mod = cd.mod
+            check_named_secret(cd.name, cd.value, cd.line, cd.col)
+            walk_expr(cd.value)
+        for sd in tree.struct_order:
+            s = tree.structs[sd]
+            if s.mod < 0 or tree.modules[s.mod].is_std:
+                continue
+            mod = s.mod
+            for fl in s.fields:
+                check_named_secret(fl.name, fl.default, fl.line, fl.col)
+                walk_expr(fl.default)
+            for m in s.methods:
+                walk_fn(m)
+        for f in tree.fns:
+            walk_fn(f)
+        for f in tree.instances:
+            walk_fn(f)
+        if tree.main >= 0 and tree.fn_decls[tree.main].is_script:
+            walk_fn(tree.main)
+        if release:
+            out += "note: --release turns off integer-overflow checks; bounds checks, memory safety and the other checks stay on\n"
+        more = "" if all else " (--all shows info)"
+        out += "audit: {high} high, {medium} medium, {info} info{more}\n"
+        return 1 if high > 0 or medium > 0 else 0
+
+
+fn audit_report(tree: ast.Tree, paths: list[txt], all: bool, release: bool) -> (txt, int):
+    """The report's text and the exit code (1: something high or medium)."""
+    var A = Audit(tree, paths, all=all)
+    rc = A.run(release)
+    return (A.out, rc)

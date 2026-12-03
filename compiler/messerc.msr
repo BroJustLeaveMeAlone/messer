@@ -18,6 +18,8 @@ import loader
 import check
 import codegen
 import driver
+import fmt
+import pkg
 
 extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
 
@@ -133,15 +135,49 @@ fn cmd_emit_c(path: txt, release: bool, native_: bool) -> int:
 
 
 fn usage() -> int:
-    diag.eprint("usage: messerc lex|parse|check|emit-c|explain|build|run|test <file.msr>\n")
+    diag.eprint("usage: messerc lex|parse|check|emit-c|explain|build|run|test|fmt|audit|ide <file.msr>\n")
     return 2
 
 
 fn main() -> int:
-    args = sys.args()
+    var args = sys.args()
     if len(args) >= 1 and (args[0] == "version" or args[0] == "--version"):
         print("messer {driver.VERSION}")
         return 0
+    if len(args) >= 1 and args[0] == "fmt":
+        var rest: list[txt] = []
+        for i in 1..len(args):
+            rest.append(args[i])
+        return fmt.fmt_cmd(rest)
+    if len(args) >= 1 and args[0] == "init":
+        return pkg.cmd_init("", false)
+    if len(args) >= 1 and args[0] == "install":
+        return pkg.cmd_install()
+    if len(args) >= 1 and args[0] == "update":
+        return pkg.cmd_update(args[1] if len(args) > 1 else "")
+    if len(args) >= 1 and args[0] == "new":
+        if len(args) < 2:
+            diag.eprint("messer: new what? messer new <name>\n")
+            return 1
+        return pkg.cmd_new(args[1])
+    if len(args) >= 1 and args[0] == "add":
+        var rest: list[txt] = []
+        for i in 1..len(args):
+            rest.append(args[i])
+        return pkg.cmd_add(rest)
+    if len(args) >= 1 and args[0] == "remove":
+        if len(args) < 2:
+            diag.eprint("messer: remove which package? messer remove <name>\n")
+            return 1
+        return pkg.cmd_remove(args[1])
+    if len(args) >= 1 and (args[0] == "run" or args[0] == "build") and (len(args) < 2 or args[1].starts_with("-")):
+        main_ = pkg.default_main()  # messer run / build in a project, with no file
+        if main_ == "":
+            return 1
+        var with_main = [args[0], main_]
+        for i in 1..len(args):
+            with_main.append(args[i])
+        args = with_main
     if len(args) >= 1 and args[0] == "test":
         var target = ""
         var filter = ""
@@ -179,12 +215,21 @@ fn main() -> int:
             diag.eprint("usage: messer emit-c <file.msr> [--release] [--native]\n")
             return 2
         return cmd_emit_c(file, release, native_)
+    if args[0] == "ide":
+        return driver.cmd_ide(args[1], len(args) > 2 and args[2] == "--stdin")
+    if args[0] == "audit":
+        var all = false
+        var release = false
+        for i in 2..len(args):
+            if args[i] == "--all":
+                all = true
+            elif args[i] == "--release":
+                release = true
+        return driver.cmd_audit(args[1], all, release)
     if args[0] == "explain":
         return driver.cmd_explain(args[1], len(args) > 2 and args[2] == "--release")
     if args[0] == "build" or args[0] == "run":
-        if args[1].starts_with("-"):
-            diag.eprint("messer: give the .msr file first (the compiler in Messer doesn't read projects yet)\n")
-            return 1
+
         var a = driver.BuildArgs(args[1], run=args[0] == "run")
         var i = 2
         if a.run:

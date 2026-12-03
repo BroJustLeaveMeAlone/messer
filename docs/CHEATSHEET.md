@@ -2191,6 +2191,6 @@ var while with`
 | Struct-of-arrays lists in the native backend (the C backend has them) | phase 6 |
 | Native backend for ARM (Apple silicon, ARM Linux): it writes x86-64 code | later |
 | Compressed HTTP bodies (gzip) | later |
-| The compiler written in Messer | phase 7 (started: `compiler/`, the lexer, parser, checker, C backend, driver and native backend so far; it builds itself) |
+| The compiler written in Messer | phase 7 (`compiler/`: every stage and command ported, and it builds itself; next, the bootstrap) |
 | `match` that gives a value inside brackets (`print(match x: ...)`); write `v = match x:` first | later |
 | Lambdas changing the variables they capture (by design: they copy them) | not planned |

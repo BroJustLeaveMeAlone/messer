@@ -72,6 +72,22 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 - `--native` gives the same assembly on every system: locals of equal
   weight keep the order they were found in instead of the C library's sort
   order. The runtime has `msr_os_arch` (decision 198).
+- Stage 7, `messer fmt` (`compiler/fmt.msr`): `messerc fmt` formats as
+  `messer fmt` does, with `--check`, `--stdout`, `--stdin`, folders and the
+  project. It gives the same text on every `.msr` file and on thousands of
+  randomly re-spaced copies of them, on Windows and Linux.
+- `messer fmt` fixes (decision 199): formatting twice now changes nothing
+  when a comment line hangs under a line that opens a block, and a file
+  that starts with a byte order mark and a string is formatted instead of
+  being read past its end. The runtime has `msr_io_read_stdin` and
+  `msr_io_write_raw`.
+- Stage 8, the rest of the commands (`compiler/audit.msr`, `ide.msr`,
+  `pkg.msr`): `messerc audit`, `ide` (with `--stdin`), `new`, `init`,
+  `add`, `install`, `update` and `remove` work as `messer`'s do, and
+  `messerc run` / `build` / `test` fetch a project's packages first and run
+  its main file when no file is given. Every command of the C compiler now has
+  its port; `make test-selfhost` compares `audit` and `ide` on every file
+  (decision 200).
 
 ## Phase 6 (in progress)
 

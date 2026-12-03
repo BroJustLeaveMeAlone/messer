@@ -2,6 +2,7 @@
 # `<new> <cmd> f` on every .msr file under the given folders and compares
 # what each prints (stdout and stderr) and its exit code.
 #   messer run tools/selfhost.msr -- lex build/messer build/messerc lib tests compiler
+#   messer run tools/selfhost.msr -- "audit {} --all" ...   ({} is where the file goes)
 
 import fs
 import os
@@ -14,7 +15,9 @@ fn quoted(s: txt) -> txt:
 
 fn run(exe: txt, cmd: txt, file: txt, out: txt) -> (int, txt, txt):
     prog = exe.replace("/", "\\") if os.name() == "windows" else exe
-    code = os.run(prog + " " + cmd + " " + quoted(file) + " > " + quoted(out + ".out") + " 2> " + quoted(out + ".err"))
+    # the file goes where the command has {}, else at its end ("audit {} --all")
+    line = cmd.replace("{{}}", quoted(file)) if "{{}}" in cmd else cmd + " " + quoted(file)
+    code = os.run(prog + " " + line + " > " + quoted(out + ".out") + " 2> " + quoted(out + ".err"))
     o = fs.read(out + ".out") except e: ""
     r = fs.read(out + ".err") except e: ""
     return (code, o, r)

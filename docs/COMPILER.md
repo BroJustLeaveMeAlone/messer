@@ -1953,7 +1953,11 @@ repository (decision 194, DESIGN.md §9.8).
 | `driver.msr` | `main.c` (build, run, test, explain), `process.c` | source → C → the C compiler → an executable: the flags, the TLS and SQLite libraries, the build cache, the `extern` failure messages, and `messer test` with its `# expect` comments and test functions |
 | `hoist.msr` | `hoist.c` | the loop clean-up before the native backend: tiny loops unrolled, invariant values hoisted, repeated values shared, accessors inlined |
 | `native.msr` | `native.c` | `codegen_native`: the NASM x86-64 assembly, the same text: homes and registers, temporaries, retain/release stubs, versioned and vector loops, inlining, the descriptors, the peephole pass |
-| `messerc.msr` | `main.c` | the command line: `messerc lex`, `parse`, `check [--dump]`, `emit-c [--release] [--native]`, `explain`, `build`, `run`, `test` and `version`, like the same `messer` commands |
+| `fmt.msr` | `fmt.c` | `messer fmt`: the same spacing rules, the token-for-token safety check, `--check`, `--stdout`, `--stdin` (raw streams through `msr_io_read_stdin` / `msr_io_write_raw`) |
+| `audit.msr` | `audit.c` | `messer audit`: shell commands, SQL and paths built from data, secrets in the source, `unsafe:` and `extern`, certificate checks off, servers |
+| `ide.msr` | `ide.c` | `messer ide`: every name in the main file with its kind, type, signature, documentation and where it's defined, as JSON; `--stdin` reads the editor's text (`loader.load_program_text`) |
+| `pkg.msr` | `pkg.c` | projects and packages: `messer.toml` and `messer.lock` (a small TOML reader), fetching with git, `new`, `init`, `add`, `install`, `update`, `remove`, the packages a build needs, a project's main file |
+| `messerc.msr` | `main.c` | the command line: `messerc lex`, `parse`, `check [--dump]`, `emit-c [--release] [--native]`, `explain`, `build`, `run`, `test`, `fmt`, `audit`, `ide`, the package commands and `version`, like the same `messer` commands |
 
 - The source is a `list[int]` of its bytes, read once; positions are byte
   offsets, so columns and token text match the C lexer on any UTF-8 input.
@@ -1989,8 +1993,8 @@ repository (decision 194, DESIGN.md §9.8).
   `messer emit-c --native` prints the assembly (`MESSER_NATIVE_TARGET`
   picks the system), and `test-selfhost-native` compares it on every file
   and runs `messerc test tests/programs --native`.
-- Not ported yet: `fmt`, `ide`, `audit`, and the package commands (`new`, `add`, `install`..., and fetching a
-  project's packages before a build).
+- Every command is ported. `tools/selfhost.msr` compares any of them on every
+  file (`{}` marks where the file goes: `"audit {} --all"`).
 
 ## 9. Tests
 
