@@ -1957,7 +1957,7 @@ repository (decision 194, DESIGN.md §9.8).
 | `audit.msr` | `audit.c` | `messer audit`: shell commands, SQL and paths built from data, secrets in the source, `unsafe:` and `extern`, certificate checks off, servers |
 | `ide.msr` | `ide.c` | `messer ide`: every name in the main file with its kind, type, signature, documentation and where it's defined, as JSON; `--stdin` reads the editor's text (`loader.load_program_text`) |
 | `pkg.msr` | `pkg.c` | projects and packages: `messer.toml` and `messer.lock` (a small TOML reader), fetching with git, `new`, `init`, `add`, `install`, `update`, `remove`, the packages a build needs, a project's main file |
-| `messerc.msr` | `main.c` | the command line: `messerc lex`, `parse`, `check [--dump]`, `emit-c [--release] [--native]`, `explain`, `build`, `run`, `test`, `fmt`, `audit`, `ide`, the package commands and `version`, like the same `messer` commands |
+| `messerc.msr` | `main.c` | the command line: `messerc lex`, `parse`, `check [--dump]`, `emit-c [--release] [--native] [-o file]`, `explain`, `build`, `run`, `test`, `fmt`, `audit`, `ide`, the package commands, `version` and `help`, like the same `messer` commands, with the same messages |
 
 - The source is a `list[int]` of its bytes, read once; positions are byte
   offsets, so columns and token text match the C lexer on any UTF-8 input.
@@ -1995,6 +1995,13 @@ repository (decision 194, DESIGN.md §9.8).
   and runs `messerc test tests/programs --native`.
 - Every command is ported. `tools/selfhost.msr` compares any of them on every
   file (`{}` marks where the file goes: `"audit {} --all"`).
+- The bootstrap (decision 201): `make bootstrap` runs
+  `messerc emit-c compiler/messerc.msr -o build/messer-bootstrap.c`, the
+  compiler's own C with the runtime inside, the same on every system. Any C
+  compiler builds `messer` from it (`gcc -std=gnu11 -O2 -w messer-bootstrap.c
+  -lm`; on Windows add `-Wl,--stack,67108864`). Releases carry it;
+  `make test-bootstrap` builds a compiler from it and checks that it writes
+  the same file again.
 
 ## 9. Tests
 

@@ -83,3 +83,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" dist/messer-*-${{ matrix.platform }}.tar.gz dist/messer-*-${{ matrix.platform }}.tar.gz.sha256 --clobber
+      # The bootstrap: the compiler's own C (make test built a compiler from it
+      # and checked it gives the same C again). gcc alone builds messer from it.
+      - name: Attach the bootstrap C
+        if: matrix.platform == 'linux-x64'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp build/messer-bootstrap.c dist/messer-bootstrap.c
+          (cd dist && sha256sum messer-bootstrap.c > messer-bootstrap.c.sha256)
+          gh release upload "$TAG" dist/messer-bootstrap.c dist/messer-bootstrap.c.sha256 --clobber

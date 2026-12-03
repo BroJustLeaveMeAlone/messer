@@ -6,7 +6,7 @@
 #
 # Inside (unpacked to ~/.local/share/messer by install.sh):
 #   bin/messer (and the native runtime, native_rt*.o, on x86-64 Linux and
-#   macOS), lib/ (the standard library), examples/, docs/, editors/*.vsix,
+#   macOS), lib/ (the standard library), runtime/messer_rt.h, examples/, docs/, editors/*.vsix,
 #   install.sh, README.md, LICENSE, CHANGELOG.md
 set -eu
 PLATFORM="$1"
@@ -24,6 +24,8 @@ for o in build/native_rt*.o build/messer_tls.o build/libmesser_mbedtls.a build/s
     [ -f "$o" ] && cp "$o" "$OUT/bin/"
 done
 cp lib/*.msr "$OUT/lib/"
+mkdir -p "$OUT/runtime"
+cp runtime/messer_rt.h "$OUT/runtime/" # the runtime the C backend puts into every program
 # only files the repository holds (no local experiments)
 git ls-files examples docs | while IFS= read -r f; do
     mkdir -p "$OUT/$(dirname "$f")"

@@ -88,6 +88,13 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   its main file when no file is given. Every command of the C compiler now has
   its port; `make test-selfhost` compares `audit` and `ide` on every file
   (decision 200).
+- The bootstrap (decision 201): `make bootstrap` writes the compiler's own C,
+  `build/messer-bootstrap.c` (7.3 MB, the same on every system), from which a
+  C compiler alone builds `messer`. Each release carries it, with its
+  SHA-256. `make test-bootstrap` builds a compiler from it with gcc and checks
+  that it writes the same C again. `messerc` prints `messer`'s help and
+  messages, and `emit-c` takes `-o <file>`. The downloads and `make install`
+  carry `runtime/messer_rt.h`, which the compiler in Messer reads.
 
 ## Phase 6 (in progress)
 

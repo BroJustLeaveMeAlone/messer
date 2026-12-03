@@ -131,9 +131,16 @@ fn remove(path: txt):
 
 
 fn runtime_text() -> txt:
-    """runtime/messer_rt.h, next to the standard library."""
+    """runtime/messer_rt.h: next to the standard library, else next to the
+    compiler's folder (this repository: build/messer + runtime/; a download:
+    bin/messer + runtime/) or where make install puts it."""
     lib = loader.find_lib_dir()
-    return fs.read(lib + "/../runtime/messer_rt.h") except: ""
+    dir = exe_dir()
+    for p in [lib + "/../runtime", dir + "/../runtime", dir + "/runtime", dir + "/../share/messer/runtime"]:
+        f = p + "/messer_rt.h"
+        if fs.exists(f):
+            return fs.read(f) except: ""
+    return ""
 
 
 fn cannot_read(path: txt) -> txt:
@@ -250,7 +257,11 @@ fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, nativ
         r.c = code
         r.ok = true
         return r
-    c, report = codegen.codegen_c(tree, release, base_name(path), paths, orders, runtime_text(), explain)
+    rt = runtime_text()
+    if rt == "":
+        r.diag += "messer: can't find the runtime (runtime/messer_rt.h, next to lib/); reinstall Messer or set MESSER_LIB\n"
+        return r
+    c, report = codegen.codegen_c(tree, release, base_name(path), paths, orders, rt, explain)
     r.c = c
     r.report = report
     r.ok = true

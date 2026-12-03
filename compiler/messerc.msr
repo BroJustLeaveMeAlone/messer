@@ -1,11 +1,9 @@
-# messerc: the Messer compiler, written in Messer (phase 7, in progress).
+# The Messer compiler, written in Messer: the `messer` command (see usage
+# below for every command it takes).
 #
-#   messer build compiler/messerc.msr
-#   messerc lex file.msr      the tokens, as `messer lex` shows them
-#   messerc parse file.msr    the syntax tree, as `messer parse` shows it
-#   messerc check file.msr    the errors, as `messer check` reports them (--dump: the checked tree)
-#   messerc emit-c file.msr   the generated C, as `messer emit-c` prints it (--release: without checks; --native: the assembly)
-#   messerc build / run / test / explain   as `messer` does them (through the C backend)
+#   messer build compiler/messerc.msr -o messer2
+#   messer emit-c compiler/messerc.msr -o messer.c    the C of the compiler
+#                                                     itself, which gcc alone builds
 
 import fs
 import os
@@ -124,23 +122,69 @@ fn cmd_check(path: txt, dump: bool) -> int:
     return 0 if ok else 1
 
 
-fn cmd_emit_c(path: txt, release: bool, native_: bool) -> int:
+fn cmd_emit_c(path: txt, release: bool, native_: bool, out: txt) -> int:
     r = driver.compile_to_c(path, release, false, false, native_)
     if r.diag != "":
         diag.eprint(r.diag)
     if not r.ok:
         return 1
+    if out != "":
+        fs.write(out, r.c) except e:
+            diag.eprint("messer: can't write {out}: {e}\n")
+            return 1
+        return 0
     print(driver.without_last_newline(r.c))  # it ends with a newline, which print adds back
     return 0
 
 
-fn usage() -> int:
-    diag.eprint("usage: messerc lex|parse|check|emit-c|explain|build|run|test|fmt|audit|ide <file.msr>\n")
-    return 2
+fn usage() -> txt:
+    return ("Messer {driver.VERSION} - write like Python, run like C\n" +
+        "\n" +
+        "usage:\n" +
+        "  messer run <file.msr> [--release] [--native] [args...]\n" +
+        "                                     compile and run a program\n" +
+        "  messer build <file.msr> [options]  compile to an executable\n" +
+        "      -o <path>      output file (default: next to the source)\n" +
+        "      --release      optimize; integer overflow is not checked\n" +
+        "      --emit-c       keep the generated C code (<output>.c)\n" +
+        "      --native       generate x86-64 assembly instead of C (needs NASM;\n" +
+        "                     Windows, Linux and Intel Macs)\n" +
+        "      --emit-asm     with --native: keep the assembly (<output>.asm)\n" +
+        "      --explain      report memory and performance decisions\n" +
+        "  messer explain <file.msr>          only the --explain report\n" +
+        "  messer check <file.msr>            report errors without compiling\n" +
+        "  messer check <file.msr> --dump     the checked tree, with each expression's type\n" +
+        "  messer ide <file.msr> [--stdin]    names, types and docs as JSON (for editors; --stdin: unsaved text)\n" +
+        "  messer audit <file.msr> [--all]    security report: shell commands built from data, unsafe, extern, secrets\n" +
+        "  messer fmt [files | dirs] [--check | --stdout]\n" +
+        "                                     one layout for the code (no files: the whole project)\n" +
+        "  messer new <name>                  make a project: messer.toml, main.msr, a module, a test\n" +
+        "  messer init                        make this folder a project (messer.toml)\n" +
+        "  messer add <git url> [name] [--tag T | --branch B | --rev R]\n" +
+        "                                     use a package (fetched into .messer/packages, pinned in messer.lock)\n" +
+        "  messer remove <name>               stop using a package\n" +
+        "  messer install                     fetch the packages messer.lock names\n" +
+        "  messer update [name]               move packages to their newest commit\n" +
+        "  messer run / build                 in a project: its main file\n" +
+        "  messer test [dir | file] [filter] [--native]\n" +
+        "                                     run the test_ functions of test files (each on its own),\n" +
+        "                                     and programs with # expect: comments; no dir: the test\n" +
+        "                                     files (test_*.msr, *_test.msr) under this folder\n" +
+        "  messer lex <file.msr>              show tokens\n" +
+        "  messer parse <file.msr>            show the syntax tree\n" +
+        "  messer version\n" +
+        "\n" +
+        "The C compiler is gcc; set MESSER_CC to use another (e.g. clang).\n")
 
 
 fn main() -> int:
     var args = sys.args()
+    if len(args) == 0:
+        diag.eprint(usage())
+        return 1
+    if args[0] == "help" or args[0] == "--help" or args[0] == "-h":
+        print(driver.without_last_newline(usage()))
+        return 0
     if len(args) >= 1 and (args[0] == "version" or args[0] == "--version"):
         print("messer {driver.VERSION}")
         return 0
@@ -191,7 +235,8 @@ fn main() -> int:
                 filter = args[i]
         return driver.cmd_test(target, filter, native_)
     if len(args) < 2:
-        return usage()
+        diag.eprint("messer: '{args[0]}' needs a file (try 'messer help')\n")
+        return 1
     if args[0] == "lex":
         return cmd_lex(args[1])
     if args[0] == "parse":
@@ -204,17 +249,23 @@ fn main() -> int:
         var release = false
         var native_ = false
         var file = ""
-        for i in 1..len(args):
+        var out = ""  # -o: into this file, byte for byte (stdout on Windows turns \n into \r\n)
+        var i = 1
+        while i < len(args):
             if args[i] == "--release":
                 release = true
             elif args[i] == "--native":
                 native_ = true
+            elif args[i] == "-o" and i + 1 < len(args):
+                i += 1
+                out = args[i]
             elif file == "":
                 file = args[i]
+            i += 1
         if file == "":
-            diag.eprint("usage: messer emit-c <file.msr> [--release] [--native]\n")
+            diag.eprint("usage: messer emit-c <file.msr> [--release] [--native] [-o <file>]\n")
             return 2
-        return cmd_emit_c(file, release, native_)
+        return cmd_emit_c(file, release, native_, out)
     if args[0] == "ide":
         return driver.cmd_ide(args[1], len(args) > 2 and args[2] == "--stdin")
     if args[0] == "audit":
@@ -263,4 +314,5 @@ fn main() -> int:
                     return 1
                 i += 1
         return driver.cmd_build(a)
-    return usage()
+    diag.eprint("messer: unknown command '{args[0]}' (try 'messer help')\n")
+    return 1

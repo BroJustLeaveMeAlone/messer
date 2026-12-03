@@ -27,7 +27,7 @@ EMBED   = build/embed$(EXE)
 RUNTIME = build/runtime_embed.c
 TESTS   = build/test_lexer$(EXE)
 
-.PHONY: all test test-selfhost test-selfhost-native test-lexer test-programs test-native test-examples test-examples-c test-audit install uninstall clean
+.PHONY: all bootstrap test test-bootstrap test-selfhost test-selfhost-native test-lexer test-programs test-native test-examples test-examples-c test-audit install uninstall clean
 
 # the native runtime is hardened like the programs that link it (see compile_c in main.c)
 RT_HARDEN = -fstack-protector-strong -D_FORTIFY_SOURCE=2
@@ -134,10 +134,10 @@ $(TESTS): src/token.c src/lexer.c tests/test_lexer.c $(HDR) | build
 	$(CC) $(CFLAGS) -Isrc -o $@ src/token.c src/lexer.c tests/test_lexer.c
 
 ifeq ($(NATIVE_TESTS),yes)
-test: test-lexer test-programs test-native test-examples test-audit test-fmt test-selfhost test-selfhost-native
+test: test-lexer test-programs test-native test-examples test-audit test-fmt test-selfhost test-selfhost-native test-bootstrap
 else
 # ARM: the C backend only (the native one makes x86-64 code)
-test: test-lexer test-programs test-examples-c test-audit test-fmt test-selfhost
+test: test-lexer test-programs test-examples-c test-audit test-fmt test-selfhost test-bootstrap
 endif
 
 test-lexer: $(TESTS)
@@ -189,6 +189,32 @@ test-selfhost: $(MESSERC) $(TLS_LIB) $(SQL_LIB)
 	$(SHELL_MESSERC) build compiler/messerc.msr -o build/messerc2$(EXE)
 	$(SHELL_MESSER) run tools/selfhost.msr -- emit-c $(MESSER) build/messerc2$(EXE) compiler
 
+# The bootstrap: the compiler's own C, which a C compiler alone turns into
+# messer (attached to each release). A compiler built from it must give the
+# same C again.
+BOOT_C = build/messer-bootstrap.c
+BOOT_CFLAGS = -std=gnu11 -O2 -w
+ifeq ($(OS),Windows_NT)
+    BOOT_LDFLAGS = -Wl,--stack,67108864
+    SHELL_BOOT0 = "build\boot0$(EXE)"
+else ifeq ($(UNAME_S),Darwin)
+    BOOT_LDFLAGS = -lm -Wl,-stack_size,0x4000000
+    SHELL_BOOT0 = build/boot0$(EXE)
+else
+    BOOT_LDFLAGS = -lm
+    SHELL_BOOT0 = build/boot0$(EXE)
+endif
+
+bootstrap: $(BOOT_C)
+
+$(BOOT_C): $(MESSERC) runtime/messer_rt.h $(wildcard lib/*.msr)
+	$(SHELL_MESSERC) emit-c compiler/messerc.msr -o $@
+
+test-bootstrap: $(BOOT_C)
+	$(CC) $(BOOT_CFLAGS) -o build/boot0$(EXE) $(BOOT_C) $(BOOT_LDFLAGS)
+	$(SHELL_BOOT0) emit-c compiler/messerc.msr -o build/messer-bootstrap2.c
+	$(MESSER) run tools/same.msr -- $(BOOT_C) build/messer-bootstrap2.c
+
 # ... and the native backend (x86-64): the same assembly on every file (not
 # compiler/, whose assembly takes minutes), and the test programs built with it.
 test-selfhost-native: $(MESSERC) $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB)
@@ -219,9 +245,10 @@ test-examples-c: $(MESSER)
 #   $(PREFIX)/bin/messer and the standard library in $(PREFIX)/share/messer/lib
 PREFIX ?= /usr/local
 install: $(MESSER) $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB)
-	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/messer/lib
+	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/messer/lib $(DESTDIR)$(PREFIX)/share/messer/runtime
 	install -m 755 $(MESSER) $(DESTDIR)$(PREFIX)/bin/messer
 	install -m 644 lib/*.msr $(DESTDIR)$(PREFIX)/share/messer/lib/
+	install -m 644 runtime/messer_rt.h $(DESTDIR)$(PREFIX)/share/messer/runtime/
 	for o in $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB); do install -m 644 $$o $(DESTDIR)$(PREFIX)/share/messer/; done
 
 uninstall:
