@@ -158,15 +158,26 @@ test-fmt: $(MESSER)
 # The compiler written in Messer (compiler/, phase 7): each finished stage
 # must print exactly what the C compiler prints, on every .msr file here.
 MESSERC = build/messerc$(EXE)
+ifeq ($(OS),Windows_NT)
+    SHELL_MESSERC = "build\messerc$(EXE)"
+else
+    SHELL_MESSERC = $(MESSERC)
+endif
 $(MESSERC): $(MESSER) $(wildcard compiler/*.msr)
 	$(SHELL_MESSER) build compiler/messerc.msr -o $(MESSERC)
 
-test-selfhost: $(MESSERC)
+# ... and then the driver: messerc runs the test programs itself, and builds
+# itself (build/messerc2), which must make the same C again (bootstrapping).
+test-selfhost: $(MESSERC) $(TLS_LIB) $(SQL_LIB)
 	$(SHELL_MESSER) run tools/selfhost.msr -- lex $(MESSER) $(MESSERC) lib tests examples compiler tools
 	$(SHELL_MESSER) run tools/selfhost.msr -- parse $(MESSER) $(MESSERC) lib tests examples compiler tools
 	$(SHELL_MESSER) run tools/selfhost.msr -- "check --dump" $(MESSER) $(MESSERC) lib tests examples compiler tools
 	$(SHELL_MESSER) run tools/selfhost.msr -- emit-c $(MESSER) $(MESSERC) lib tests examples compiler tools
 	$(SHELL_MESSER) run tools/selfhost.msr -- "emit-c --release" $(MESSER) $(MESSERC) lib tests examples compiler tools
+	$(SHELL_MESSER) run tools/selfhost.msr -- explain $(MESSER) $(MESSERC) lib tests examples compiler tools
+	$(SHELL_MESSERC) test tests/programs
+	$(SHELL_MESSERC) build compiler/messerc.msr -o build/messerc2$(EXE)
+	$(SHELL_MESSER) run tools/selfhost.msr -- emit-c $(MESSER) build/messerc2$(EXE) compiler
 
 # messer audit on a program with one of everything it reports (exit code 1 is expected).
 test-audit: $(MESSER)

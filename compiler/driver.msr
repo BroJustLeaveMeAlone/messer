@@ -1,0 +1,929 @@
+# The driver (port of the build, run, test and explain commands of
+# src/main.c): a program's source -> C (codegen) -> an executable (through
+# the C compiler), then run, kept, or checked against its # expect comments.
+
+import fs
+import os
+import sys
+import time
+import diag
+import ast
+import loader
+import check
+import codegen
+
+extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
+extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
+extern "msr_txt_find_byte" fn bfind(s: txt, sub: txt, start: int) -> int   # a byte position, -1 if not found
+extern "msr_bytes_get_int" fn _get(data: txt, pos: int, size: int, big: bool, signed: bool) -> int
+extern "msr_os_exe" fn exe_path() -> txt
+extern "msr_os_run_to" fn _run_to(joined: txt, out_path: txt, err_path: txt) -> int
+extern "msr_os_setenv" fn set_env(name: txt, value: txt)
+extern "msr_os_temp_path" fn temp_path(suffix: txt) -> txt
+extern "msr_os_make_exe" fn make_exe(path: txt)
+
+const VERSION = "0.2.0"
+const CACHE_KEEP = 64      # the build cache keeps this many executables
+
+
+# ---- helpers ----
+
+fn base_name(path: txt) -> txt:
+    n = byte_len(path)
+    var b = 0
+    for i in 0..n:
+        c = _get(path, i, 1, false, false)
+        if c == 47 or c == 92:  # / \
+            b = i + 1
+    return bytes_of(path, b, n)
+
+
+fn replace_ext(path: txt, suffix: txt) -> txt:
+    """"dir/hello.msr" -> "dir/hello" + suffix."""
+    n = byte_len(path)
+    var dot = -1
+    var base = 0
+    for i in 0..n:
+        c = _get(path, i, 1, false, false)
+        if c == 46:
+            dot = i
+        elif c == 47 or c == 92:
+            base = i + 1
+    cut = dot if dot > base else n
+    return bytes_of(path, 0, cut) + suffix
+
+
+fn without_last_newline(s: txt) -> txt:
+    n = byte_len(s)
+    if n > 0 and _get(s, n - 1, 1, false, false) == 10:
+        return bytes_of(s, 0, n - 1)
+    return s
+
+
+fn windows() -> bool:
+    return os.name() == "windows"
+
+
+fn macos() -> bool:
+    return os.name() == "macos"
+
+
+fn exe_suffix() -> txt:
+    return ".exe" if windows() else ""
+
+
+fn exe_dir() -> txt:
+    """The folder the compiler is in (the native runtime and the TLS library are next to it)."""
+    var exe = exe_path()
+    if exe == "":
+        exe = sys.program()
+    n = byte_len(exe)
+    var at = -1
+    for i in 0..n:
+        c = _get(exe, i, 1, false, false)
+        if c == 47 or c == 92:
+            at = i
+    return bytes_of(exe, 0, at) if at >= 0 else "."
+
+
+fn env(name: txt) -> txt:
+    return sys.env(name) ?? ""
+
+
+fn c_compiler() -> txt:
+    """MESSER_CC, or on Windows the gcc that comes with Messer (toolchain\\bin,
+    next to bin\\) and else the one on PATH; elsewhere the system's cc."""
+    cc = env("MESSER_CC")
+    if cc != "":
+        return cc
+    if windows():
+        b = exe_dir() + "\\..\\toolchain\\bin\\gcc.exe"
+        if fs.exists(b):
+            return b
+        return "gcc"
+    return "cc"
+
+
+fn run_process(argv: list[txt], out_path: txt, err_path: txt) -> int:
+    """Run a program (no shell); its output and errors go to these files ("":
+    ours). Its exit code, -1 if it couldn't start."""
+    var joined = ""
+    for i in 0..len(argv):
+        if i > 0:
+            joined += chr(0)
+        joined += argv[i]
+    return _run_to(joined, out_path, err_path)
+
+
+fn read_normalized(path: txt) -> txt:
+    """A whole file with \\r\\n turned into \\n ("" if it can't be read)."""
+    s = fs.read(path) except: ""
+    return s.replace("\r\n", "\n")
+
+
+fn remove(path: txt):
+    fs.remove(path) except: pass
+
+
+fn runtime_text() -> txt:
+    """runtime/messer_rt.h, next to the standard library."""
+    lib = loader.find_lib_dir()
+    return fs.read(lib + "/../runtime/messer_rt.h") except: ""
+
+
+fn cannot_read(path: txt) -> txt:
+    """Why path couldn't be read, as `messer` says it."""
+    if os.is_dir(path):
+        return "messer: '{path}' is a folder; give the .msr file in it, e.g. messer run {path}/main.msr\n"
+    if fs.exists(path):
+        return "messer: cannot read '{path}' (is another program holding it, or is it not allowed to be read?)\n"
+    cwd = os.cwd()
+    absolute = path.starts_with("/") or path.starts_with("\\") or (len(path) > 1 and path[1] == ":")
+    var out = ""
+    if absolute or cwd == "":
+        out = "messer: there's no file '{path}'\n"
+    else:
+        out = "messer: there's no file '{path}' in {cwd}\n"
+    alt = path + ".txt"
+    if fs.exists(alt):
+        rename = "ren" if windows() else "mv"
+        out += "  but there is '{alt}': it was saved with .txt added (Notepad does that, and Windows hides it).\n"
+        out += "  Rename it:  {rename} \"{alt}\" \"{path}\"\n"
+        out += "  (in Notepad, save with 'Save as type' set to 'All files')\n"
+    elif not path.ends_with(".msr"):
+        alt2 = path + ".msr"
+        if fs.exists(alt2):
+            out += "  but there is '{alt2}': messer run {alt2}\n"
+        else:
+            out += "  Messer programs end in .msr: messer run hello.msr\n"
+    else:
+        out += "  Go to the folder that holds it first (cd), or give its whole path, e.g.\n"
+        if windows():
+            out += "  messer run C:\\Users\\you\\Documents\\{path}\n"
+        else:
+            out += "  messer run ~/code/{path}\n"
+    return out
+
+
+# ---- compiling ----
+
+struct Compiled:
+    c: txt = ""
+    ok: bool = false
+    diag: txt = ""             # errors and warnings, as they're printed
+    report: txt = ""           # --explain
+    tests: list[txt] = []      # the main file's test functions (messer test)
+
+
+fn is_test_fn(tree: ast.Tree, f: int) -> bool:
+    """fn test_name() (or -> !) at the top level of the main file, taking nothing."""
+    fd = tree.fn_decls[f]
+    if fd.mod < 0 or not tree.modules[fd.mod].is_root:
+        return false
+    if fd.owner >= 0 or fd.is_lambda or fd.is_extern or fd.is_script or fd.generic_of >= 0 or fd.is_generic:
+        return false
+    if len(fd.params) != 0 or not fd.name.starts_with("test_"):
+        return false
+    k = tree.tys[fd.rt].kind
+    return k == ast.TY_VOID or (k == ast.TY_RESULT and tree.tys[tree.tys[fd.rt].elem].kind == ast.TY_VOID)
+
+
+fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool) -> Compiled:
+    """Source -> C. With want_tests, main runs the test function argv[1] names."""
+    var r = Compiled()
+    L, loaded = loader.load_program(path)
+    if len(L.tree.modules) == 0:
+        r.diag = cannot_read(path)
+        return r
+    var tree = L.tree
+    var diags = L.diags
+    var ok = loaded
+    if loaded:
+        ok = check.check(tree, diags)
+    if not ok:
+        r.diag = diags.render()
+        return r
+    if diags.warnings > 0:
+        r.diag = diags.render()
+    if want_tests:
+        for f in tree.fns:
+            if is_test_fn(tree, f):
+                tree.tests.append(f)
+                r.tests.append(tree.fn_decls[f].name)
+    var paths: list[txt] = []
+    var orders: list[int] = []
+    for s in diags.sources:
+        paths.append(s.path)
+        orders.append(s.order)
+    c, report = codegen.codegen_c(tree, release, base_name(path), paths, orders, runtime_text(), explain)
+    r.c = c
+    r.report = report
+    r.ok = true
+    return r
+
+
+fn extra_cflags() -> list[txt]:
+    """MESSER_CFLAGS: extra flags for the C compiler, separated by spaces."""
+    var out: list[txt] = []
+    var cur = ""
+    for ch in env("MESSER_CFLAGS"):
+        if ch == " " or ch == "\t":
+            if cur != "" and len(out) < 24:
+                out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    if cur != "" and len(out) < 24:
+        out.append(cur)
+    return out
+
+
+fn harden_link() -> list[txt]:
+    """Address randomization and non-executable data for every program built
+    (and on Windows -static: it runs on any PC)."""
+    if windows():
+        return ["-static", "-Wl,--dynamicbase", "-Wl,--nxcompat", "-Wl,--high-entropy-va"]
+    if macos():
+        return []
+    return ["-fPIE", "-pie", "-Wl,-z,relro,-z,now", "-Wl,-z,noexecstack"]
+
+
+fn runtime_file(name: txt) -> (txt, bool):
+    """A prebuilt runtime file: next to the compiler, or where make install
+    puts it (<prefix>/share/messer); false when it's in neither."""
+    dir = exe_dir()
+    p = "{dir}/{name}"
+    if fs.exists(p):
+        return (p, true)
+    if not windows():
+        alt = "{dir}/../share/messer/{name}"
+        if fs.exists(alt):
+            return (alt, true)
+    return (p, false)
+
+
+fn add_tls_libs(var argv: list[txt]) -> bool:
+    """A program that uses the network links the TLS library and what it needs."""
+    glue, has_glue = runtime_file("messer_tls.o")
+    lib, has_lib = runtime_file("libmesser_mbedtls.a")
+    if not has_glue or not has_lib:
+        diag.eprint("messer: the TLS library '{glue}' is missing (run make)\n")
+        return false
+    argv.append(glue)
+    argv.append(lib)
+    if windows():
+        argv += ["-lws2_32", "-lcrypt32", "-lbcrypt", "-pthread"]
+    elif not macos():
+        argv.append("-pthread")
+    return true
+
+
+fn add_sqlite_libs(var argv: list[txt]) -> bool:
+    glue, has_glue = runtime_file("messer_sqlite.o")
+    lib, has_lib = runtime_file("sqlite3.o")
+    if not has_glue or not has_lib:
+        diag.eprint("messer: the SQLite library '{glue}' is missing (run make)\n")
+        return false
+    argv.append(glue)
+    argv.append(lib)
+    if not windows() and not macos():
+        argv.append("-pthread")
+    return true
+
+
+fn compile_c(c_path: txt, exe: txt, release: bool, log: txt, ctext: txt) -> bool:
+    """C file -> executable, with the C compiler's messages in log."""
+    cc = c_compiler()
+    var argv = [cc, "-std=gnu11", "-O3" if release else "-O1", "-w", "-pipe", "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2"]
+    argv += extra_cflags()
+    argv += ["-o", exe, c_path]
+    net = "\n#define MSR_NET 1\n" in ctext or "\n#define MSR_CRYPTO 1\n" in ctext
+    sql = "\n#define MSR_SQLITE 1\n" in ctext
+    if net and not add_tls_libs(argv):
+        return false
+    if sql and not add_sqlite_libs(argv):
+        return false
+    argv.append("-lm")
+    # the main thread's stack: 64 MB (Linux: the runtime raises the limit as it starts)
+    argv.append("-Wl,--stack,67108864" if windows() else "-Wl,-stack_size,0x4000000" if macos() else "-lm")
+    argv += harden_link()
+    code = run_process(argv, log, log)
+    if code == -1:
+        diag.eprint("messer: couldn't run the C compiler '{cc}'. Install gcc or set MESSER_CC.\n")
+        return false
+    return code == 0
+
+
+fn is_name_byte(c: int) -> bool:
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 or c == 46
+
+
+fn quoted_after(msg: txt, pat: txt) -> txt:
+    """The name quoted after pat in the C compiler's or linker's message
+    (quotes '', `', or gcc's curly ones), or ""."""
+    at = bfind(msg, pat, 0)
+    if at < 0:
+        return ""
+    n = byte_len(msg)
+    var p = at + byte_len(pat)
+    while p < n and _get(msg, p, 1, false, false) == 32:
+        p += 1
+    if p + 3 <= n and bytes_of(msg, p, p + 3) == chr(8216):
+        p += 3
+    elif p < n:
+        c = _get(msg, p, 1, false, false)
+        if c == 39 or c == 96 or c == 34:
+            p += 1
+    var e = p
+    while e < n and is_name_byte(_get(msg, e, 1, false, false)):
+        e += 1
+    return bytes_of(msg, p, e)
+
+
+fn ours(name: txt) -> bool:
+    """The runtime's and the generated code's own names."""
+    return name.starts_with("msr") or name.starts_with("fn_")
+
+
+fn explain_extern_failure(msg: txt) -> bool:
+    """A failure that comes from an extern declaration in the program, not
+    from Messer: a C function that doesn't exist, or one declared with other
+    types than the C library's own declaration. Says so (true)."""
+    for pat in ["implicit declaration of function", "undefined reference to", "undefined symbol:", "unresolved external symbol", "call to undeclared function"]:
+        name = quoted_after(msg, pat)
+        if name == "":
+            continue
+        n = bytes_of(name, 1, byte_len(name)) if name.starts_with("_") and not name.starts_with("_t") else name  # macOS puts _ in front
+        if not ours(n) and not n.starts_with("__"):
+            diag.eprint("messer: there's no C function '{n}' to link with: check the name in its extern declaration (and that its library is linked)\n")
+            return true
+    var name = ""
+    for pat in ["conflicting types for", "too many arguments to function", "too few arguments to function"]:
+        if name == "":
+            name = quoted_after(msg, pat)
+    # "passing argument 1 of 'puts' makes pointer from integer", "incompatible type for argument 1 of 'f'"
+    var a = bfind(msg, "argument ", 0)
+    while a >= 0 and name == "":
+        of = bfind(msg, " of ", a)
+        er = bfind(msg, "error", a)
+        if of >= 0 and of - a < 16 and (er < 0 or er > of):
+            name = quoted_after(bytes_of(msg, of, byte_len(msg)), " of ")
+        a = bfind(msg, "argument ", a + 1)
+    if name == "":
+        return false
+    if ours(name):
+        return false
+    diag.eprint("messer: the extern declaration of '{name}' doesn't match the C library's own declaration of it: give it the same parameters and return type (the compiler's message below says which differ)\n{msg}")
+    return true
+
+
+# ---- the build cache ----
+# An executable is kept under a hash of everything that made it: the
+# generated C (the program, the libraries it uses and the runtime), the
+# build's options, the C compiler and this compiler itself. A program that
+# hasn't changed then takes the kept executable instead of running gcc again.
+# The folder: MESSER_CACHE, or the user's cache folder; MESSER_CACHE=off turns
+# it off. It keeps the newest CACHE_KEEP executables.
+
+fn fnv(h: u64, data: txt) -> u64:
+    var x = h
+    n = byte_len(data)
+    prime = u64(0x100000001b3)
+    unsafe:
+        for i in 0..n:
+            x = (x ^ u64(_get(data, i, 1, false, false))) * prime
+    return x
+
+
+fn fnv_str(h: u64, s: txt) -> u64:
+    """s and the 0 that ends it in C."""
+    prime = u64(0x100000001b3)
+    var x = fnv(h, s)
+    unsafe:
+        x = x * prime
+    return x
+
+
+fn fnv_int(h: u64, v: int) -> u64:
+    """v's 8 bytes, lowest first."""
+    prime = u64(0x100000001b3)
+    var x = h
+    var b = v
+    for i in 0..8:
+        bv = b & 255
+        b = b >> 8
+        unsafe:
+            x = (x ^ u64(bv)) * prime
+    return x
+
+
+fn cache_dir() -> txt:
+    """The cache folder (made if missing), or "" when it's off or can't be made."""
+    e = env("MESSER_CACHE")
+    if e == "off" or e == "0":
+        return ""
+    var dir = ""
+    if e != "":
+        dir = e
+        os.make_dir(dir) except: pass
+    else:
+        if windows():
+            base = env("LOCALAPPDATA")
+            if base == "":
+                return ""
+            os.make_dir(base + "\\messer") except: pass
+            dir = base + "\\messer\\cache"
+        else:
+            xdg = env("XDG_CACHE_HOME")
+            home = env("HOME")
+            if xdg != "":
+                dir = xdg
+            elif home != "":
+                dir = home + "/.cache"
+            else:
+                return ""
+            os.make_dir(dir) except: pass
+            dir += "/messer"
+        os.make_dir(dir) except: pass
+    if not os.is_dir(dir):
+        return ""
+    return dir
+
+
+fn cache_path(dir: txt, code: txt, release: bool) -> txt:
+    """Where the executable for this generated code would be kept."""
+    var h = (u64(0xcbf29ce4) << u64(32)) | u64(0x84222325)
+    h = fnv_str(h, VERSION)
+    h = fnv_str(h, "c")
+    h = fnv_str(h, "release" if release else "debug")
+    h = fnv_str(h, c_compiler())
+    h = fnv_str(h, env("MESSER_NASM"))
+    h = fnv_str(h, env("MESSER_CFLAGS"))
+    h = fnv_str(h, exe_dir())
+    self_ = exe_path()  # this compiler, as built: a new build of it makes new executables
+    if self_ != "" and os.is_file(self_):
+        h = fnv_int(h, os.size(self_) except: 0)
+        h = fnv_int(h, int(os.modified(self_) except: 0.0))
+    h = fnv(h, code)
+    hx = codegen.hexu(h)
+    return "{dir}/{"0" * (16 - len(hx))}{hx}{exe_suffix()}"
+
+
+fn copy_file(src: txt, dst: txt) -> bool:
+    data = fs.read(src) except:
+        return false
+    fs.write(dst, data) except:
+        return false
+    make_exe(dst)
+    return true
+
+
+fn cache_prune(dir: txt):
+    """The oldest kept executables go, past CACHE_KEEP."""
+    names = os.list_dir(dir) except:
+        return
+    var paths: list[txt] = []
+    var times: list[float] = []
+    for nm in names:
+        if nm.starts_with("."):
+            continue
+        p = "{dir}/{nm}"
+        if os.is_file(p):
+            paths.append(p)
+            times.append(os.modified(p) except: 0.0)
+    while len(paths) > CACHE_KEEP:
+        var old = 0
+        for i in 1..len(paths):
+            if int(times[i]) < int(times[old]):
+                old = i
+        remove(paths[old])
+        last = len(paths) - 1
+        paths[old] = paths[last]
+        times[old] = times[last]
+        paths.pop()
+        times.pop()
+
+
+# ---- build and run ----
+
+struct BuildArgs:
+    input: txt
+    output: txt = ""
+    release: bool = false
+    emit_c: bool = false
+    explain: bool = false
+    native: bool = false
+    run: bool = false
+    run_args: list[txt] = []
+
+
+fn cmd_build(a: BuildArgs) -> int:
+    if a.native:
+        diag.eprint("messer: --native isn't in the compiler written in Messer yet; build without --native\n")
+        return 1
+    r = compile_to_c(a.input, a.release, a.explain, false)
+    if r.diag != "":
+        diag.eprint(r.diag)
+    if not r.ok:
+        return 1
+    if a.explain:
+        print(without_last_newline(r.report))
+    var c_path = replace_ext(a.output if a.output != "" else a.input, ".c") if a.emit_c else temp_path(".c")
+    var keep_c = a.emit_c
+    var exe = ""
+    if a.run:
+        exe = temp_path(exe_suffix())
+    elif a.output != "":
+        exe = a.output
+    else:
+        exe = replace_ext(a.input, exe_suffix())
+    log = temp_path(".log")
+    var rc = 1
+    dir = "" if a.emit_c else cache_dir()
+    cached = cache_path(dir, r.c, a.release) if dir != "" else ""
+    var have = false       # an executable to run (or kept, for build)
+    var exe_cached = false  # exe is the kept executable itself
+    var finished = false
+    if cached != "" and (os.size(cached) except: 0) > 0:  # built before: no C compiler this time
+        if a.run:
+            exe = cached
+            exe_cached = true
+            have = true
+        elif copy_file(cached, exe):
+            rc = 0
+            finished = true
+    if not have and not finished:
+        fs.write(c_path, r.c) except:
+            diag.eprint("messer: cannot write '{c_path}'\n")
+            finished = true
+        if not finished and not compile_c(c_path, exe, a.release, log, r.c):
+            finished = true
+            msg = fs.read(log) except: ""
+            if not explain_extern_failure(msg):
+                diag.eprint("messer: the C compiler failed on the generated code. This is a bug in Messer.\n")
+                diag.eprint(msg)
+                if not a.emit_c:
+                    diag.eprint("(generated C kept at {c_path})\n")
+                keep_c = true
+        if not finished:
+            if cached != "":  # kept for next time: copied in under a temporary name, then renamed
+                part = "{cached}.{int(time.now() * 1000.0) % 65536}.part"
+                var stored = copy_file(exe, part)
+                if stored:
+                    os.rename(part, cached) except:
+                        stored = false
+                if stored:
+                    cache_prune(dir)
+                else:
+                    remove(part)
+            have = true
+    if have and not finished:
+        if a.run:
+            var argv = [exe]
+            argv += a.run_args
+            rc = run_process(argv, "", "")
+            if not exe_cached:
+                remove(exe)  # a temporary; a kept one stays
+        else:
+            rc = 0
+    if not keep_c:
+        remove(c_path)
+    remove(log)
+    return rc
+
+
+fn cmd_explain(path: txt, release: bool) -> int:
+    """The --explain report alone: no C compiler needed."""
+    r = compile_to_c(path, release, true, false)
+    if r.diag != "":
+        diag.eprint(r.diag)
+    if not r.ok:
+        return 1
+    print(without_last_newline(r.report))
+    return 0
+
+
+# ---- messer test ----
+#   # expect: <line>          expected line of output, in order
+#   # expect-error: <text>    compiling must fail with this message
+#   # expect-warning: <text>  compiling must warn with this message
+#   # expect-panic: <text>    the program must panic with this message
+#   # expect-stderr: <text>   the program's errors must hold this
+#   # expect-explain: <text>  the --explain report must hold this
+#   # expect-exit: <n>        the exit code when it doesn't panic (default 0)
+
+struct Expectations:
+    out: txt = ""
+    errors: list[txt] = []
+    warnings: list[txt] = []
+    panics: list[txt] = []
+    stderr_has: list[txt] = []
+    explain_has: list[txt] = []
+    exit_code: int = 0
+
+
+fn atoi(s: txt) -> int:
+    """C's atoi: leading spaces, a sign, then digits."""
+    var i = 0
+    n = len(s)
+    while i < n and (s[i] == " " or s[i] == "\t"):
+        i += 1
+    var neg = false
+    if i < n and (s[i] == "-" or s[i] == "+"):
+        neg = s[i] == "-"
+        i += 1
+    var v = 0
+    while i < n and s[i] >= "0" and s[i] <= "9":
+        v = v * 10 + (ord(s[i]) - 48)
+        i += 1
+    return -v if neg else v
+
+
+fn read_expectations(text: txt) -> Expectations:
+    var ex = Expectations()
+    n = byte_len(text)
+    var p = 0
+    while p < n:
+        var eol = bfind(text, "\n", p)
+        var line = bytes_of(text, p, eol if eol >= 0 else n)
+        p = eol + 1 if eol >= 0 else n
+        if line.ends_with("\r"):
+            line = bytes_of(line, 0, byte_len(line) - 1)
+        h = bfind(line, "# ", 0)
+        if h < 0:
+            continue
+        rest = bytes_of(line, h + 2, byte_len(line))
+        if rest.starts_with("expect:"):
+            var v = bytes_of(rest, 7, byte_len(rest))
+            if v.starts_with(" "):
+                v = bytes_of(v, 1, byte_len(v))
+            ex.out += v + "\n"
+        elif rest.starts_with("expect-error: "):
+            ex.errors.append(bytes_of(rest, 14, byte_len(rest)))
+        elif rest.starts_with("expect-warning: "):
+            ex.warnings.append(bytes_of(rest, 16, byte_len(rest)))
+        elif rest.starts_with("expect-panic: "):
+            ex.panics.append(bytes_of(rest, 14, byte_len(rest)))
+        elif rest.starts_with("expect-stderr: "):
+            ex.stderr_has.append(bytes_of(rest, 15, byte_len(rest)))
+        elif rest.starts_with("expect-explain: "):
+            ex.explain_has.append(bytes_of(rest, 16, byte_len(rest)))
+        elif rest.starts_with("expect-exit: "):
+            ex.exit_code = atoi(bytes_of(rest, 13, byte_len(rest)))
+    return ex
+
+
+fn show_text(label: txt, s: txt):
+    print("    {label}:")
+    if s == "":
+        print("      (nothing)")
+        return
+    n = byte_len(s)
+    var p = 0
+    while p < n:
+        eol = bfind(s, "\n", p)
+        e = eol if eol >= 0 else n
+        print("      | " + bytes_of(s, p, e))
+        p = e + 1 if eol >= 0 else n
+
+
+struct Outcome:
+    failed: bool = false
+    fail: txt = ""
+    has_got: bool = false
+    got: txt = ""
+    has_want: bool = false
+    want: txt = ""
+
+
+fn run_one_test(path: txt) -> Outcome:
+    """A program checked against its # expect comments."""
+    var o = Outcome()
+    text = fs.read(path) except:
+        o.failed = true
+        o.fail = "cannot read file"
+        return o
+    ex = read_expectations(text)
+    r = compile_to_c(path, false, len(ex.explain_has) > 0, false)
+    for e in ex.explain_has:
+        if r.ok and not o.failed and not (e in r.report):
+            o.failed = true
+            o.fail = "missing in the --explain report: {e}"
+            o.has_got = true
+            o.got = r.report
+    diag_text = r.diag.replace("\r\n", "\n")
+    for w in ex.warnings:
+        if not o.failed and not (w in diag_text):
+            o.failed = true
+            o.fail = "missing warning: {w}"
+            o.has_got = true
+            o.got = diag_text
+    if o.failed:
+        return o
+    if len(ex.errors) > 0:
+        if r.ok:
+            o.failed = true
+            o.fail = "expected a compile error, but it compiled"
+        else:
+            for e in ex.errors:
+                if not o.failed and not (e in diag_text):
+                    o.failed = true
+                    o.fail = "missing error: {e}"
+                    o.has_got = true
+                    o.got = diag_text
+        return o
+    if not r.ok:
+        o.failed = true
+        o.fail = "compile errors"
+        o.has_got = true
+        o.got = diag_text
+        return o
+    c_path = temp_path(".c")
+    exe = temp_path(exe_suffix())
+    log = temp_path(".log")
+    out_path = temp_path(".out")
+    err_path = temp_path(".err")
+    var built = true
+    fs.write(c_path, r.c) except:
+        built = false
+    if built:
+        built = compile_c(c_path, exe, false, log, r.c)
+    if not built:
+        o.failed = true
+        o.fail = "the C compiler failed on the generated code"
+        o.has_got = true
+        o.got = read_normalized(log)
+    else:
+        code = run_process([exe], out_path, err_path)
+        out = read_normalized(out_path)
+        err = read_normalized(err_path)
+        if len(ex.panics) > 0:
+            if code != 101:
+                o.failed = true
+                o.fail = "expected a panic, but the exit code was {code}"
+                o.has_got = true
+                o.got = err
+            for p in ex.panics:
+                if not o.failed and not (p in err):
+                    o.failed = true
+                    o.fail = "missing panic message: {p}"
+                    o.has_got = true
+                    o.got = err
+        elif code != ex.exit_code:
+            o.failed = true
+            o.fail = "exit code {code} (memory leak)" if code == 102 else "exit code {code}"
+            o.has_got = true
+            o.got = err
+        for s in ex.stderr_has:
+            if not o.failed and not (s in err):
+                o.failed = true
+                o.fail = "missing on stderr: {s}"
+                o.has_got = true
+                o.got = err
+        if not o.failed and out != ex.out:
+            o.failed = true
+            o.fail = "wrong output"
+            o.has_got = true
+            o.got = out
+            o.has_want = true
+            o.want = ex.out
+    remove(c_path)
+    remove(exe)
+    remove(log)
+    remove(out_path)
+    remove(err_path)
+    return o
+
+
+fn has_test_fns(path: txt) -> bool:
+    """Does the file define a test function (fn test_... at the start of a line)?"""
+    var text = fs.read(path) except:
+        return false
+    if text.starts_with(chr(65279)):  # a byte order mark (Notepad, PowerShell)
+        text = bytes_of(text, 3, byte_len(text))
+    return text.starts_with("fn test_") or "\nfn test_" in text
+
+
+fn run_test_fns(path: txt, filter: txt) -> (int, int):
+    """A file of test functions: built once, then each test runs in a process
+    of its own. Prints a line per test; returns the failures (-1 when the file
+    has no test functions after all) and the tests run."""
+    r = compile_to_c(path, false, false, true)
+    diag_text = r.diag.replace("\r\n", "\n")
+    base = base_name(path)
+    if r.ok and len(r.tests) == 0:
+        return (-1, 0)
+    if not r.ok:
+        print("FAIL  {base}: doesn't compile")
+        show_text("errors", diag_text)
+        return (1, 1)
+    var failed = 0
+    var count = 0
+    c_path = temp_path(".c")
+    exe = temp_path(exe_suffix())
+    log = temp_path(".log")
+    var built = true
+    fs.write(c_path, r.c) except:
+        built = false
+    if built:
+        built = compile_c(c_path, exe, false, log, r.c)
+    if not built:
+        count = 1
+        failed = 1
+        print("FAIL  {base}: the C compiler failed on the generated code")
+        show_text("details", read_normalized(log))
+    else:
+        whole_file = filter == "" or filter in base  # a filter that names the file runs all its tests
+        for name in r.tests:
+            if not whole_file and not (filter in name):
+                continue
+            count += 1
+            out_path = temp_path(".out")
+            err_path = temp_path(".err")
+            code = run_process([exe, name], out_path, err_path)
+            if code == 0:
+                print("ok    {base}: {name}")
+            else:
+                failed += 1
+                leak = " (memory leak)" if code == 102 else ""
+                print("FAIL  {base}: {name}{leak}")
+                out = read_normalized(out_path)
+                err = read_normalized(err_path)
+                if out != "":
+                    show_text("output", out)
+                show_text("panic" if code == 101 else "error" if code == 1 else "stderr", err)
+            remove(out_path)
+            remove(err_path)
+    remove(c_path)
+    remove(exe)
+    remove(log)
+    return (failed, count)
+
+
+fn find_test_files(dir: txt, var out: list[txt], depth: int):
+    """test_*.msr and *_test.msr files anywhere under dir (not in hidden
+    folders or build output)."""
+    if depth > 20:
+        return
+    names = os.list_dir(dir) except:
+        return
+    for nm in names:
+        if nm.starts_with(".") or nm == "build" or nm == "node_modules":
+            continue
+        p = "{dir}/{nm}"
+        n = byte_len(nm)
+        if os.is_dir(p):
+            find_test_files(p, out, depth + 1)
+        elif n > 4 and nm.ends_with(".msr") and (nm.starts_with("test_") or (n > 9 and nm.ends_with("_test.msr"))):
+            out.append(p)
+
+
+fn cmd_test(target: txt, filter: txt) -> int:
+    """messer test [folder | file] [filter]: every .msr file in the folder (or
+    the one file): a file with test functions runs each of them; any other is
+    a program checked against its # expect comments. With no folder: the test
+    files under the current one."""
+    var files: list[txt] = []
+    if target == "":
+        find_test_files(".", files, 0)
+        if len(files) == 0:
+            diag.eprint("messer: no test files here (test_*.msr or *_test.msr, with fn test_...() functions); give a folder or a file: messer test tests\n")
+            return 1
+    elif os.exists(target) and not os.is_dir(target):
+        files.append(target)
+    else:
+        names = os.list_dir(target) except:
+            diag.eprint("messer: cannot open directory '{target}'\n")
+            return 1
+        for nm in names:
+            if byte_len(nm) > 4 and nm.ends_with(".msr"):
+                p = "{target}/{nm}"
+                if filter == "" or filter in nm or has_test_fns(p):
+                    files.append(p)
+    files.sort()
+    set_env("MESSER_CHECK_LEAKS", "1")
+    set_env("MESSER_HASH_SEED", "0")  # fixed: tests can hold keys that collide on purpose
+    var failed = 0
+    var total = 0
+    for f in files:
+        if has_test_fns(f):
+            nf, n = run_test_fns(f, filter)
+            if nf >= 0:
+                failed += nf
+                total += n
+                continue
+        if filter != "" and not (filter in base_name(f)):
+            continue
+        total += 1
+        o = run_one_test(f)
+        if o.failed:
+            failed += 1
+            print("FAIL  {base_name(f)}: {o.fail}")
+            if o.has_want:
+                show_text("expected", o.want)
+            if o.has_got:
+                show_text("got" if o.has_want else "details", o.got)
+        else:
+            print("ok    {base_name(f)}")
+    print("\n{total - failed}/{total} tests passed")
+    return 1 if failed > 0 else 0

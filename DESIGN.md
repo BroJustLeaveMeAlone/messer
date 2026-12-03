@@ -430,7 +430,7 @@ Every phase produces a working language.
 | **5** ✅ | Loops checked once + SIMD through the C compiler ✅, field reordering ✅, automatic SoA layout ✅ | | C |
 | **6** 🚧 | Native backend: the whole language ✅ (every test program, example and library module, same output as the C backend), ownership inference ✅, optimizer passes ✅ (loop versioning, regions per iteration, unrolling, hoisting, inlining), 0.96× C on the benchmarks; left: struct-of-arrays lists natively, ARM (x86-64 Windows, Linux and macOS done) | Same ownership pass as the C backend; reference counting only for what is really shared | NASM x86-64 |
 | **6b** 🚧 | Libraries and tooling: `os`, `path`, `json`, `csv`, `datetime`, `collections`, `heap`, `log`, `scan` ✅; VS Code extension with hover types, errors as you type, go to definition ✅ (`messer ide`); next: `regex`, command-line arguments, HTTP | | |
-| **7** 🚧 | Self-hosting: the compiler written in Messer (`compiler/`), stage by stage against the C compiler's output (§9.8); lexer ✅, parser ✅, checker ✅, C backend ✅ | | C, then native |
+| **7** 🚧 | Self-hosting: the compiler written in Messer (`compiler/`), stage by stage against the C compiler's output (§9.8); lexer ✅, parser ✅, checker ✅, C backend ✅, driver ✅ (it builds itself) | | C, then native |
 
 ### 9.1 Phase 1: what was built (2026-11-13)
 
@@ -848,7 +848,7 @@ sources).
 | Checker (and constant folding) | `messer check --dump`: the errors, and the checked tree with every expression's type and each constant's value | ✅ |
 | Ownership, constants | the C they lead to | ✅ |
 | C backend | `messer emit-c`: the generated C, byte for byte, with and without `--release` | ✅ |
-| Driver | builds every test program the same way | |
+| Driver (`build`, `run`, `test`, `explain`, the build cache) | `messerc test tests/programs` prints what `messer test` prints; `messer explain` on every file; `messerc` builds itself and the result makes the same C | ✅ |
 
 - **The tree lives in flat lists.** Messer values are copied, not shared,
   and the checker rewrites the tree in place all the time. So nodes sit in
@@ -870,6 +870,15 @@ sources).
   standard library, so the two can't hold different copies (decision 196).
 - **Source as bytes.** Positions are byte offsets, as in the C compiler, so
   columns and token text match on any UTF-8 input.
+- **The driver runs programs the way the C one does.** Running gcc with its
+  messages in a file, running a test with its output and errors in files,
+  setting an environment variable for the programs it starts, and the
+  temporary files' names are runtime functions (`msr_os_run_to`,
+  `msr_os_setenv`, `msr_os_temp_path`, `msr_os_make_exe`), ports of
+  `process.c`, so exit codes (a crash on Linux: 128 + the signal) and file
+  handling are the same (decision 197).
+- **Built by itself.** `messerc` builds `messerc`; the two executables differ
+  only in the link time stamp, the checksum and the temporary C file's name.
 - **Bootstrapping.** The C compiler stays as stage 0 until the Messer one
   builds itself and gives the same output as stage 0 does. Then its generated C
   (`bootstrap/messerc.c`) is kept in the repository, so a fresh checkout
@@ -989,6 +998,7 @@ sources).
 | 89 | Native defer: generated at every exit, error set aside | Each way out of a block (its end, `break`/`continue`, `return`, a failure leaving the function) generates the pending deferred blocks in place, newest first; on a failure the pending error is moved to a frame slot while they run and put back after | A runtime stack of deferred closures; one shared cleanup block per function reached by jumps with a "where to next" variable | Like the C backend, the cost is only code size: no runtime bookkeeping, and every deferred block is ordinary straight-line code the register allocator already understands. Setting the error aside keeps the one-slot error design (decision 86) correct when a deferred block calls something that can fail |
 | 90 | Native interfaces: one pointer to a counted box, vtables of the struct's own methods | An interface value points at `{rc, struct descriptor, vtable, struct copy}`, the closure header (decision 88), so the runtime retains, releases and prints boxes with the code it has. The vtable holds the struct's method symbols directly; a call passes box + 24 as `self` and finds the vtable at `[self - 8]` | The C backend's `{box, vtable}` pair with a thunk per method; a separate box layout | Native methods already take `self` by address, so the thunks the C backend needs (to turn `void *` into the struct pointer) would only add a jump. Sharing the closure header kept the runtime change to one constructor |
 | 193 | New libraries reuse what's inside Messer, and vendor only SQLite | `hash` and `crypto` call mbedTLS (already vendored for TLS) through a second hook table in the TLS glue; `sqlite` vendors the official amalgamation, built once like mbedTLS and linked only into programs whose externs name it (`MSR_SQLITE`); compression is Messer's own DEFLATE in the runtime (`MSR_ZIP`, compiled only when used); `toml`, `uuid`, `bytes`, `term`, the gzip and zip formats are Messer code. Handles to databases and statements are table slots, like sockets | Vendoring zlib or miniz; libsodium for crypto; a TOML library in C; exposing raw pointers to Messer code | Every dependency is code to update and audit: mbedTLS was already there, SQLite has no substitute, and DEFLATE is a few hundred lines that, tested against zlib both ways, give the same ratio. Writing the formats in Messer keeps them memory-safe and exercises the language |
+| 197 | The self-hosted driver runs programs through runtime functions | `msr_os_run_to` (a program with its output and errors in files), `msr_os_setenv`, `msr_os_temp_path` and `msr_os_make_exe`, ports of `process.c`; a crash on Linux exits 128 + the signal there, as in the C driver | Running gcc through `os.run` and a shell redirection; new public `os` functions | `messerc test` must report exactly what `messer test` reports, crash exit codes included, and no shell may read the paths. They stay internal until the standard library wants them |
 | 196 | The self-hosted C backend reads the runtime from `runtime/` | `messerc emit-c` reads `runtime/messer_rt.h` from next to the standard library (found the way the loader finds `lib/`) and writes it into the program, as `messer` writes its embedded copy; `messer emit-c` prints the generated C, runtime included, so the two backends are compared on whole programs | Embedding the header in `messerc` as a generated Messer constant; comparing only the program part | One file on disk is one runtime: an embedded copy could go stale between builds, and a 300 KB string constant would slow every build of the compiler. Comparing the whole output also checks the header lines (`MSR_THREADS`, `MSR_NET`...) |
 | 195 | The self-hosted compiler calls C for what C computes | `msr_c_strtod`, `msr_c_fmt_g` (`%.*g`), `msr_os_abs` and `msr_os_exe` in the runtime; the parser reads floats and the dump prints them through them | Reimplementing float parsing and `%g` in Messer | The output must match the C compiler byte for byte, and correctly rounded decimal conversion is easy to get almost right. They are general enough for the C backend's float literals later |
 | 194 | Self-hosting as a port checked against the C compiler | `compiler/*.msr` mirrors the C compiler stage by stage (lexer, parser, checker, ownership, C backend, driver); each stage's output must equal the C stage's on every `.msr` file in the repository; the tree is kept in flat lists with index links; positions are byte offsets | A fresh redesign around an intermediate representation; porting only the front end and calling the C backends through `extern` | A port has an oracle at every step, so months of work never go unchecked. Value semantics make pointer-linked trees awkward to rewrite in place, and flat lists make rewrites single writes. A redesign can follow once the port builds itself |

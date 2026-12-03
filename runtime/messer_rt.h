@@ -4403,13 +4403,19 @@ static wchar_t *msr_find_program(const wchar_t *name) {
     return found;
 }
 #else
+#include <fcntl.h>
 #include <sys/wait.h>
 #endif
 
 /* why the last msr_run_argv refused to start a program ("" if it didn't) */
 static MSR_TLS char msr_run_refused[300];
 
-static int64_t msr_run_argv(msr_txt joined, msr_sb *out) {
+/* to[0], to[1]: files the program's output and errors go to (NULL: where
+   ours go; the same path twice: one file for both) */
+static int64_t msr_run_argv_to(msr_txt joined, msr_sb *out, const char *const *to);
+static int64_t msr_run_argv(msr_txt joined, msr_sb *out) { return msr_run_argv_to(joined, out, NULL); }
+
+static int64_t msr_run_argv_to(msr_txt joined, msr_sb *out, const char *const *to) {
     msr_run_refused[0] = 0;
     fflush(stdout);
     fflush(stderr);
@@ -4460,7 +4466,23 @@ static int64_t msr_run_argv(msr_txt joined, msr_sb *out) {
             saved = _dup(1);
             _dup2(fds[1], 1);
         }
+        int tf[2] = {-1, -1}, tsaved[2] = {-1, -1};
+        for (int s = 0; to && s < 2; s++) {
+            if (!to[s]) continue;
+            if (s == 1 && to[0] && !strcmp(to[0], to[1])) tf[1] = _dup(tf[0]); /* one file for both */
+            else tf[s] = _open(to[s], 0x0001 /* _O_WRONLY */ | 0x0100 /* _O_CREAT */ | 0x0200 /* _O_TRUNC */ | 0x8000 /* _O_BINARY */, 0600);
+            if (tf[s] < 0) continue;
+            tsaved[s] = _dup(s + 1);
+            _dup2(tf[s], s + 1);
+        }
         intptr_t h = _wspawnv(_P_NOWAIT, exe ? exe : wname, (const wchar_t *const *)wargv);
+        for (int s = 0; s < 2; s++) {
+            if (tsaved[s] >= 0) {
+                _dup2(tsaved[s], s + 1);
+                _close(tsaved[s]);
+            }
+            if (tf[s] >= 0) _close(tf[s]);
+        }
         if (saved >= 0) {
             _dup2(saved, 1);
             _close(saved);
@@ -4505,6 +4527,15 @@ static int64_t msr_run_argv(msr_txt joined, msr_sb *out) {
             close(fds[0]);
             close(fds[1]);
         }
+        for (int s = 0; to && s < 2; s++) {
+            if (!to[s]) continue;
+            if (s == 1 && to[0] && !strcmp(to[0], to[1])) {
+                dup2(1, 2); /* one file for both */
+                continue;
+            }
+            int fd = open(to[s], O_WRONLY | O_CREAT | O_TRUNC, 0600);
+            if (fd >= 0) dup2(fd, s + 1);
+        }
         execvp(argv[0], argv);
         _exit(127);
     }
@@ -4521,8 +4552,83 @@ static int64_t msr_run_argv(msr_txt joined, msr_sb *out) {
     int status;
     if (waitpid(pid, &status, 0) < 0) return -1;
     if (WIFEXITED(status)) return WEXITSTATUS(status) == 127 ? -1 : WEXITSTATUS(status);
+    if (to && WIFSIGNALED(status)) return 128 + WTERMSIG(status); /* the compiler's test runner: as the C one counts it */
     return -1;
 #endif
+}
+
+/* For the compiler written in Messer (compiler/driver.msr): what the C
+   compiler's process.c does. Run a program (no shell) with its output and
+   errors in files ("" for ours; the same path twice: one file); set an
+   environment variable for the programs it runs; a temporary file's path
+   (on Linux and macOS in a folder only this user can open). */
+MSR_FN int64_t msr_os_run_to(msr_txt joined, msr_txt out_path, msr_txt err_path) {
+    char *o = out_path.len ? msr_cstr(out_path) : NULL, *e = err_path.len ? msr_cstr(err_path) : NULL;
+    const char *to[2] = {o, e};
+    int64_t code = msr_run_argv_to(joined, NULL, to);
+    if (o) msr_free(o);
+    if (e) msr_free(e);
+    return code;
+}
+
+MSR_FN void msr_os_make_exe(msr_txt path) { /* a copied executable stays one (Linux, macOS) */
+#ifndef _WIN32
+    char *p = msr_cstr(path);
+    chmod(p, 0755);
+    msr_free(p);
+#else
+    (void)path;
+#endif
+}
+
+MSR_FN void msr_os_setenv(msr_txt name, msr_txt value) {
+    char *n = msr_cstr(name), *v = msr_cstr(value);
+#ifdef _WIN32
+    _putenv_s(n, v);
+#else
+    setenv(n, v, 1);
+#endif
+    msr_free(n);
+    msr_free(v);
+}
+
+#ifndef _WIN32
+static char *msr_private_tmp;
+static void msr_private_tmp_remove(void) {
+    if (msr_private_tmp) rmdir(msr_private_tmp); /* empty by now: the files were removed */
+}
+#else
+__declspec(dllimport) unsigned long __stdcall GetTempPathA(unsigned long, char *);
+__declspec(dllimport) unsigned long __stdcall GetCurrentProcessId(void);
+#endif
+
+MSR_FN msr_txt msr_os_temp_path(msr_txt suffix) {
+    static int counter;
+    char buf[4400];
+    char *sfx = msr_cstr(suffix);
+#ifdef _WIN32
+    char dir[300];
+    unsigned long n = GetTempPathA(sizeof dir, dir);
+    if (n == 0 || n >= sizeof dir) strcpy(dir, ".\\");
+    snprintf(buf, sizeof buf, "%smesser-%lu-%d%s", dir, GetCurrentProcessId(), ++counter, sfx);
+#else
+    if (!msr_private_tmp) {
+        const char *dir = getenv("TMPDIR");
+        if (!dir || !*dir) dir = "/tmp";
+        char *t = malloc(strlen(dir) + 20);
+        sprintf(t, "%s/messer-XXXXXX", dir);
+        if (mkdtemp(t)) {
+            msr_private_tmp = t;
+            atexit(msr_private_tmp_remove);
+        } else {
+            free(t);
+            msr_private_tmp = ".";
+        }
+    }
+    snprintf(buf, sizeof buf, "%s/%d%s", msr_private_tmp, ++counter, sfx);
+#endif
+    msr_free(sfx);
+    return msr_txt_from(buf, (int64_t)strlen(buf));
 }
 
 MSR_FN int64_t msr_os_run_args(msr_txt joined) { return msr_run_argv(joined, NULL); }

@@ -1949,8 +1949,9 @@ repository (decision 194, DESIGN.md §9.8).
 | `check.msr` | `check.c` | `check`: the six passes, every error message, every rewrite; the checker's annotations live in the same node lists (`Expr.type`, `Expr.ref`, `Stmt.local`...) and locals in `Tree.locals` |
 | `consteval.msr` | `consteval.c` | runs constants at compile time (128-bit arithmetic for the overflow checks, as C's `__int128`), keeps the value in `ConstDecl.folded` |
 | `own.msr` | `own.c` | the ownership pass: last uses (moves), borrowed parameters and loop variables, kept parameters, `take`, in-place updates, text on the stack |
-| `codegen.msr` | `codegen.c` | `codegen_c`: the C program, the same text: names, temporaries, retain/release, struct-of-arrays, list/dict/box/interface helpers, `main` |
-| `messerc.msr` | `main.c` | the driver: `messerc lex`, `parse`, `check [--dump]` and `emit-c [--release]` print like the same `messer` commands |
+| `codegen.msr` | `codegen.c` | `codegen_c`: the C program, the same text: names, temporaries, retain/release, struct-of-arrays, list/dict/box/interface helpers, `main`; with `explain`, the `--explain` report |
+| `driver.msr` | `main.c` (build, run, test, explain), `process.c` | source → C → the C compiler → an executable: the flags, the TLS and SQLite libraries, the build cache, the `extern` failure messages, and `messer test` with its `# expect` comments and test functions |
+| `messerc.msr` | `main.c` | the command line: `messerc lex`, `parse`, `check [--dump]`, `emit-c [--release]`, `explain`, `build`, `run`, `test` and `version`, like the same `messer` commands |
 
 - The source is a `list[int]` of its bytes, read once; positions are byte
   offsets, so columns and token text match the C lexer on any UTF-8 input.
@@ -1973,9 +1974,16 @@ repository (decision 194, DESIGN.md §9.8).
   with it. `messerc emit-c` reads the runtime from `runtime/messer_rt.h`
   next to `lib/` (decision 196). `MESSER_NO_SOA` and `MESSER_SOA_ALL`
   change the list layout in both, and are compared too.
-- Each new stage adds its command to `messerc` (next: the driver, which
-  runs the C compiler) and to `test-selfhost`;
+- Each new stage adds its command to `messerc` and to `test-selfhost`;
   `tests/selfhost/parse_*.msr` go through the parser's error paths.
+- The driver runs programs through `msr_os_run_to` (output and errors into
+  files, as `run_process` does), `msr_os_setenv`, `msr_os_temp_path` and
+  `msr_os_make_exe` (decision 197). `test-selfhost` runs
+  `messerc test tests/programs`, compares `explain` on every file, then
+  has `messerc` build itself (`build/messerc2`) and checks that one's C.
+- Not ported yet: `--native` (the native backend), `fmt`, `ide`, `audit`,
+  and the package commands (`new`, `add`, `install`..., and fetching a
+  project's packages before a build).
 
 ## 9. Tests
 

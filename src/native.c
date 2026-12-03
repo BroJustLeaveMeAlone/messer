@@ -3226,7 +3226,8 @@ static bool lib_fn(const char *c) {
         "msr_re_check", "msr_re_find", "msr_re_ncaps", "msr_re_cap", "msr_re_group_index", "msr_re_escape",
         "msr_os_run_args", "msr_os_output_args", "msr_txt_of_byte", "msr_txt_hex", "msr_txt_crc32", "msr_txt_same",
         "msr_bytes_put_int", "msr_bytes_get_int", "msr_bytes_put_float", "msr_bytes_get_float", "msr_term_is_tty", "msr_term_size",
-        "msr_term_read_key", "msr_term_write", "msr_os_abs", "msr_os_exe", "msr_c_strtod", "msr_c_fmt_g"};
+        "msr_term_read_key", "msr_term_write", "msr_os_abs", "msr_os_exe", "msr_c_strtod", "msr_c_fmt_g",
+        "msr_os_run_to", "msr_os_setenv", "msr_os_temp_path", "msr_os_make_exe"};
     for (size_t i = 0; i < sizeof names / sizeof *names; i++)
         if (!strcmp(c, names[i])) return true;
     return !strncmp(c, "msr_net_", 8) || !strncmp(c, "msr_crypto_", 11) || !strncmp(c, "msr_sqlite_", 11) ||

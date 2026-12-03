@@ -54,6 +54,13 @@ struct WriteBack:
     mark: int
 
 
+struct Note:
+    order: int             # the source's loading order
+    line: int
+    seq: int
+    text: txt
+
+
 struct ListUses:
     x: int
     names: int = 0         # every appearance of x
@@ -177,11 +184,74 @@ struct Gen:
     tasks_done: list[int] = []     # task types whose C struct is written
     src_paths: list[txt] = []      # each source's path (stack traces name the file)
     spawn_sites: int = 0
+    explain: bool = false          # --explain: notes of what the compiler decided
+    src_orders: list[int] = []     # each source's loading order (the report is sorted by it)
+    notes: list[Note] = []
+    n_moves: int = 0
+    n_shares: int = 0
+    n_borrows: int = 0
+    n_boxes: int = 0
+    n_closures: int = 0
+    n_vcalls: int = 0
+    n_regions: int = 0
+    n_stack: int = 0
 
     # ---- output helpers ----
 
     fn emit(line: txt):
         out += "    " * indent + line + "\n"
+
+    # ---- --explain ----
+
+    fn cur_mod() -> int:
+        """The module of the function being generated (the main module outside one)."""
+        if fn_ >= 0 and tree.fn_decls[fn_].mod >= 0:
+            return tree.fn_decls[fn_].mod
+        return 0
+
+    fn explaining() -> bool:
+        return explain and not tree.modules[cur_mod()].is_std
+
+    fn note_in(m: int, line: int, text: txt):
+        """Record a decision about the code at line of module m."""
+        mi = m if m >= 0 else 0
+        if not explain or tree.modules[mi].is_std:
+            return
+        s = tree.modules[mi].src
+        notes.append(Note(src_orders[s], line, len(notes), "{src_paths[s]}:{line}: {text}"))
+
+    fn note(line: int, text: txt):
+        note_in(cur_mod(), line, text)
+
+    fn report() -> txt:
+        var idx: list[int] = []
+        for i in 0..len(notes):
+            idx.append(i)
+        ns = notes
+        idx.sort(key=fn(i: int) => (ns[i].order * 1073741824 + ns[i].line) * 1048576 + ns[i].seq)
+        var r = ""
+        for i in idx:
+            r += notes[i].text + "\n"
+        checks = "on (use --release to turn them off)" if overflow_checks else "off (--release)"
+        r += "\nsummary: {n_moves} moved, {n_borrows} borrowed, {n_shares} shared, {n_stack} on the stack, {n_boxes} boxed, {n_closures} closures, {n_vcalls} vtable calls, {n_regions} loops with regions; integer overflow checks {checks}\n"
+        return r
+
+    fn explain_why(l: int, line: int):
+        """Why the ownership pass left l with a reference of its own."""
+        lo = tree.locals[l]
+        w = lo.why
+        if w == ast.WHY_LAMBDA_DEFER:
+            note(line, "'{lo.name}' has its own reference: a defer or a lambda uses it")
+        elif w == ast.WHY_SOURCE_WRITTEN:
+            note(line, "'{lo.name}' has its own reference instead of borrowing: '{lo.why_name}' changes at line {lo.why_line} while '{lo.name}' is in use")
+        elif w == ast.WHY_SOURCE_MOVED:
+            note(line, "'{lo.name}' has its own reference instead of borrowing: '{lo.why_name}' may be moved at line {lo.why_line} while '{lo.name}' is in use")
+        elif w == ast.WHY_KEPT_USE:
+            note(line, "'{lo.name}' is built on the heap, not the stack: line {lo.why_line} keeps it (stores, returns or passes it on)")
+        elif w == ast.WHY_CAPTURED:
+            note(line, "'{lo.name}' is built on the heap, not the stack: a lambda captures it")
+        elif w == ast.WHY_IN_DEFER:
+            note(line, "'{lo.name}' is built on the heap, not the stack: a defer uses it")
 
     fn new_tmp() -> txt:
         tmp += 1
@@ -647,6 +717,8 @@ struct Gen:
             emit("{T} *{p} = &{gen_lvalue(init)};")
             emit("{T} {v} = *{p};")
             emit("*{p} = ({T}){{0};")
+        if explaining():
+            note(ix.line, "'{tree.locals[l].name}' takes the value out and puts it back: changed in place, no copy")
         return v
 
     fn gen_init(l: int, init: int) -> (txt, bool):
@@ -656,12 +728,17 @@ struct Gen:
         lo = tree.locals[l]
         if not managed(lo.type):
             return (gen_expr(init).code, false)
+        if explaining() and lo.why != ast.WHY_NONE and not lo.borrowed and not tree.exprs[init].stack:
+            explain_why(l, tree.exprs[init].line)
         if lo.take:
             return (gen_take(l, init), true)
         if not lo.borrowed:
             return (gen_owned(init), true)
         v = gen_expr(init)
         if not v.owned:
+            if explaining():
+                n_borrows += 1
+                note(tree.exprs[init].line, "'{lo.name}' borrowed: reads its value in place (nothing changes it meanwhile), no reference count")
             return (v.code, false)
         if take_temp(v.code):
             return (v.code, true)
@@ -678,6 +755,8 @@ struct Gen:
             if isbox:  # p.f = g(p.f): moved out of its box
                 slot = "({gen_lvalue(x.a)}).{field_name(f.name)}"
                 how = "take_opt" if tk(f.type) == ast.TY_OPTIONAL else "take"
+                if explaining():
+                    note(x.line, "the boxed field is moved out of its box (it is replaced right after): no copy")
                 return hoist(x.type, "{bx_name(box_of(f))}__{how}(&{slot})", false).code
         if x.kind == ast.EX_NAME and x.ref == ast.REF_LOCAL and managed(x.type) and x.local >= 0 and tree.locals[x.local].narrowed_from >= 0:
             # inside if p:, p's last use: the value moved out of the optional
@@ -687,6 +766,9 @@ struct Gen:
                 src = local_name(r)
                 v = hoist(x.type, "({src}).val", false)
                 emit("{src} = ({ctype(ro.type)}){{0};")
+                if explaining():
+                    n_moves += 1
+                    note(x.line, "'{ro.name}' moved out of the optional (its last use): no copy, no reference count change")
                 return v.code
         if x.kind == ast.EX_TRY and managed(x.type) and tree.exprs[x.a].kind == ast.EX_CALL:
             # try f(): the value moves out of the call's result (its own temporary)
@@ -704,7 +786,14 @@ struct Gen:
                 src = local_name(l)
                 r = hoist(x.type, src, false)
                 emit("{src} = ({ctype(x.type)}){{0};")
+                if explaining():
+                    n_moves += 1
+                    how = "replaced by the next statement" if x.overwritten_next else "its last use"
+                    note(x.line, "'{tree.locals[l].name}' moved ({how}): no copy, no reference count change")
                 return r.code
+            if explaining():
+                n_shares += 1
+                note(x.line, "'{tree.locals[l].name}' shared (+1 reference; {why}); a write to either side copies first")
         v = gen_expr(e)
         if not managed(x.type):
             return v.code
@@ -1231,6 +1320,11 @@ struct Gen:
         var callee = ""
         if x.call_kind == ast.CALL_IFACE:  # shape.area() -> shape.vt->m_area(shape.box)
             recv = x.receiver
+            if explaining():
+                n_vcalls += 1
+                ce = tree.exprs[x.a]
+                mname = ce.s if ce.kind == ast.EX_FIELD else "method"
+                note(x.line, "{tree.tys[tree.exprs[recv].type].name}.{mname}(): dynamic call through a vtable (can't be inlined)")
             var o = gen_expr(recv)
             var later_calls = false
             for ai in x.items:
@@ -1337,6 +1431,9 @@ struct Gen:
         area = new_tmp()
         emit("_Alignas(8) char {area}[sizeof(msr_strbuf) + {own.STACK_TXT}];")
         emit("msr_sb {sb} = msr_sb_on({area}, sizeof {area});")
+        if explaining():
+            n_stack += 1
+            note(line, "text only read here: built on the stack, no allocation")
         return sb
 
     fn gen_to_txt_on(e: int, a: int) -> CVal:
@@ -1482,6 +1579,8 @@ struct Gen:
             v = gen_owned(a) if managed(at) else gen_expr(a).code
             emit("{sp}->a{i} = {cast(v, at, pt)};")
         emit("msr_task_start(&{sp}->k.h);")
+        if explaining():
+            note(x.line, "spawn: {fd.name} runs on a thread of its own; its arguments are handed over")
         t = new_tmp()
         emit("msr_task *{t} = &{sp}->k.h;")
         temps.append(Owned(t, x.type))
@@ -1557,6 +1656,7 @@ struct Gen:
         if b == ast.BI_ALLOC:
             et = x.conv
             nv = gen_expr(a0)
+            note(line, "alloc[{tree.tys[et].name}]: raw memory (zeroed, not reference counted): free it yourself")
             return hoist(x.type, "(({ctype(et)} *)msr_raw_alloc((int64_t)({nv.code}), sizeof({ctype(et)}), {line}))", false)
         if b == ast.BI_FREE:
             p = gen_expr(a0)
@@ -2147,6 +2247,16 @@ struct Gen:
             id = x.id
             ft = ctype(x.type)
             nc = len(x.captures)
+            if explaining():
+                if nc > 0:
+                    var cs = ""
+                    for q in 0..nc:
+                        sep = ", " if q > 0 else ""
+                        cs += "{sep}'{tree.locals[x.captures[q]].name}'"
+                    n_closures += 1
+                    note(x.line, "closure: copies {cs} into a heap environment (one allocation)")
+                else:
+                    note(x.line, "lambda captures nothing: a plain function pointer, no allocation")
             if nc == 0:
                 return val("(({ft}){{ lam{id}, NULL })", true)
             ev = new_tmp()
@@ -2214,6 +2324,9 @@ struct Gen:
             emit("}")
             return CVal(r, true, true)
         if k == ast.EX_BOX:  # Circle -> Shape: copy the struct into a shared box
+            if explaining():
+                n_boxes += 1
+                note(x.line, "{tree.tys[tree.exprs[x.a].type].name} boxed as {tree.tys[x.type].name}: one heap copy; its methods are called through a vtable")
             v = gen_expr(x.a)
             sd = tree.tys[tree.exprs[x.a].type].decl
             return hoist(x.type, "{ctype(x.type)}__from_{struct_name(sd)}(&{v.code})", true)
@@ -2470,6 +2583,9 @@ struct Gen:
             for i in 0..n:
                 emit("{k}.data[{i}] = {cast(vals[i].code, tree.exprs[x.items[i]].type, et)};")
             emit("{ln} {t} = {{ (struct {ln}_buf *)&{k} };")
+            if explaining():
+                n_stack += 1
+                note(x.line, "list only read here: built on the stack, no allocation")
             return CVal(t, true, false)
         if own.const_list(tree, e):  # built once, as static data that's never freed
             var init = ""
@@ -2492,6 +2608,8 @@ struct Gen:
             emit("static struct {{ int64_t rc, len, cap; {ctype(et)} data[{n}]; } {k} = {{ {own.STATIC_RC}, {n}, {n}, {{ {init} } };")
             emit("{ln} {t} = {{ (struct {ln}_buf *)&{k} };")
             emit("MSR_RC_INC({t}.b->rc);")  # the temporary's own reference, like a fresh list's
+            if explaining():
+                note(x.line, "constant list: built once, as static data (changing a copy of it copies it first)")
             temps.append(Owned(t, lt))
             return CVal(t, true, true)
         emit("{ln} {t} = {ln}__alloc({n});")
@@ -2811,6 +2929,7 @@ struct Gen:
             if u.names != u.indexed or u.writes == 0:
                 continue
             emit("{list_name(tree.locals[xl].type)}__unique(&{local_ref(xl)});")
+            note(tree.stmts[loop].line, "loop: list '{tree.locals[xl].name}' is checked for sharing once, before the loop (its writes skip the copy-on-write check)")
             nocow.append(xl)
             added += 1
         return added
@@ -2960,6 +3079,11 @@ struct Gen:
                     emit("{ctype(fd.type)} *restrict {fi.ptr}_{fname} = ({ref}).b ? ({ref}).b->{fname} : NULL;")
             else:
                 emit("{ctype(elem(lt))} *restrict {fi.ptr} = ({ref}).b ? ({ref}).b->data : NULL;")
+        var names = ""
+        for k in start..len(fast):
+            sep = ", " if names != "" else ""
+            names += "{sep}'{tree.locals[fast[k].list].name}'"
+        note(x.line, "loop: bounds of {names} checked once before the loop; no per-element checks (the C compiler can use SIMD)")
         emit("for ({ct} {var_} = {lo}; {var_} < {hi}; {var_}++) {{")
         gen_loop_body(s, x.body)
         emit("}")
@@ -2968,9 +3092,12 @@ struct Gen:
             fast.pop()
         emit("} else {{")
         indent += 1
+        was = explain  # the same body again: don't report it twice
+        explain = false
         emit("for ({ct} {var_} = {lo}; {var_} < {hi}; {var_}++) {{")
         gen_loop_body(s, x.body)
         emit("}")
+        explain = was
         indent -= 1
         emit("}")
         return true
@@ -2980,6 +3107,9 @@ struct Gen:
         outlives it, and the body allocates, each iteration gets a region."""
         loops.append(len(scopes))
         if tree.stmts[loop].region and block_allocates(b):
+            note(tree.stmts[loop].line, "loop: each iteration gets its own memory region (allocations are pointer bumps, freed together)")
+            if explaining():
+                n_regions += 1
             indent += 1
             emit("msr_region_begin_budget({LOOP_REGION_BUDGET});")
             scope_push()
@@ -3013,6 +3143,10 @@ struct Gen:
             elif not take_temp(v.code):
                 src = hoist(itt, v.code, false).code
                 emit_retain(itt, src)
+            if not owns and explaining():
+                n_borrows += 1
+                what = "dict" if x.iter_kind == ast.FOR_DICT else "text" if x.iter_kind == ast.FOR_TXT else "list"
+                note(tree.exprs[it].line, "loop reads its {what} in place (the body doesn't change it): no snapshot, no reference count")
         else:
             src = gen_owned(it)
         snap = new_tmp()
@@ -3173,6 +3307,8 @@ struct Gen:
             emit("msr_sb {sb} = msr_sb_take(&{lv});")
             gen_append("&" + sb, av.code, tree.exprs[a].type, "", false, false)
             emit("{lv} = msr_sb_finish(&{sb});")
+        if len(loops) > 0:
+            note(x.line, "txt += in a loop: written straight into the text (no temporary text)")
         return true
 
     fn same_place(a: int, b: int) -> bool:
@@ -3353,6 +3489,8 @@ struct Gen:
         code = binop(bin, ot, cast(lv, tt, ot), cast(rv.code, vx.type, rt), x.line)
         if tk(ot) == ast.TY_TXT:  # s += "x": grows s in place when it isn't shared
             emit("msr_txt_append(&{lv}, {rv.code});")
+            if len(loops) > 0:
+                note(x.line, "txt += in a loop: appends in place while the text isn't shared (no copy per step)")
         else:
             emit("{lv} = {cast(code, ot, tt)};")
         stmt_end(m)
@@ -3373,8 +3511,12 @@ struct Gen:
             emit("{ctype(t)} *{sp} = &{gen_lvalue(subj)};")
             stmt_end(m)
             snap = "(*{sp})"
+            if explaining():
+                note(sx.line, "match with var names: changes the value where it is (no copy)")
         elif managed(t) and (x.in_place or fixed_name(subj)):  # nothing can change it: matched where it is
             v = gen_expr(subj)
+            if explaining() and sx.kind != ast.EX_NAME:
+                note(sx.line, "match reads its value in place (no case changes it): no copy, no reference count")
             if sx.kind == ast.EX_NAME:
                 snap = v.code
             else:  # the place's address, found once
@@ -3387,6 +3529,8 @@ struct Gen:
             emit("{ctype(t)} {snap} = {src};")
             stmt_end(m)
             add_local(snap, t)
+            if explaining() and managed(t) and (sx.kind == ast.EX_NAME or sx.kind == ast.EX_FIELD or sx.kind == ast.EX_INDEX):
+                note(sx.line, "match copies its value (+1 reference): a case changes or may move the variable it comes from")
         var first = true
         for ai in x.items:
             arm = tree.arms[ai]
@@ -3559,6 +3703,7 @@ struct Gen:
             gen_except_stmt(s)
             return
         if k == ast.ST_UNSAFE:
+            note(x.line, "unsafe: no bounds or overflow checks in this block; memory from alloc is yours to free")
             unsafe_n += 1
             emit("{{ /* unsafe */")
             indent += 1
@@ -3570,6 +3715,7 @@ struct Gen:
             emit("}")
             unsafe_n -= 1
         elif k == ast.ST_ARENA:  # a region for everything allocated inside, released when the block is left
+            note(x.line, "with arena: allocations inside are bump-allocated and freed together when the block ends")
             emit("msr_region_begin();")
             emit("{{")
             indent += 1
@@ -3772,6 +3918,12 @@ struct Gen:
         arena_scopes = []
         own.own_fn(tree, f)
         fd = tree.fn_decls[f]
+        if fd.generic_of >= 0 and explaining():
+            var ts = ""
+            for q in 0..len(fd.params):
+                sep = ", " if q > 0 else ""
+                ts += sep + tree.tys[tree.locals[tree.params[fd.params[q]].local].type].name
+            note(fd.line, "generic '{fd.name}' compiled for ({ts}): a specialized copy, no boxing")
         emit("static {fn_signature(f)} {{")
         indent += 1
         emit_frame(f)
@@ -3781,6 +3933,8 @@ struct Gen:
             if p < 0 or not tree.locals[p].sink:
                 continue
             add_local(local_name(p), tree.locals[p].type)  # passed owned (own): released here unless moved on
+            if explaining():
+                note(tree.params[pi].line, "parameter '{tree.locals[p].name}' is kept (stored or returned): callers pass it owned, so their last use or temporary moves in")
         for si in tree.blocks[fd.body]:
             gen_stmt(si)
         scope_pop(not ends_with_jump(fd.body))
@@ -3832,6 +3986,34 @@ struct Gen:
 
     fn field_align(f: ast.Field) -> int:
         return 8 if f.boxed else type_align(f.type)
+
+    fn layout_size(fields: list[ast.Field], order: list[int]) -> int:
+        """Bytes the fields take in this order (for --explain; -1 if not simple)."""
+        var off = 0
+        var maxa = 1
+        for k in 0..len(fields):
+            t = fields[order[k]].type
+            kk = tk(t)
+            var a = 0
+            var sz = 0
+            if kk == ast.TY_INT or kk == ast.TY_FLOAT:
+                a = tree.tys[t].bits // 8
+                sz = a
+            elif kk == ast.TY_BOOL:
+                a = 1
+                sz = 1
+            elif kk == ast.TY_TXT:
+                a = 8
+                sz = 16
+            elif kk == ast.TY_LIST or kk == ast.TY_DICT or kk == ast.TY_PTR:
+                a = 8
+                sz = 8
+            else:
+                return -1
+            off = (off + a - 1) // a * a + sz
+            if a > maxa:
+                maxa = a
+        return (off + maxa - 1) // maxa * maxa
 
     fn keeps_declared_layout(t: int) -> bool:
         for p in tree.ptr_types:
@@ -3898,7 +4080,26 @@ struct Gen:
             emit_field_deps(sd.fields, done)
             emit("struct {struct_name(x.decl)} {{")
             indent += 1
-            emit_fields(sd.fields, not keeps_declared_layout(t))
+            fixed = keeps_declared_layout(t)
+            emit_fields(sd.fields, not fixed)
+            if not fixed and explaining():
+                var order: list[int] = []
+                for i in 0..len(sd.fields):
+                    order.append(i)
+                for i in 1..len(sd.fields):
+                    q = order[i]
+                    var j = i - 1
+                    while j >= 0 and field_align(sd.fields[order[j]]) < field_align(sd.fields[q]):
+                        order[j + 1] = order[j]
+                        j -= 1
+                    order[j + 1] = q
+                var plain: list[int] = []
+                for i in 0..len(sd.fields):
+                    plain.append(i)
+                before = layout_size(sd.fields, plain)
+                after = layout_size(sd.fields, order)
+                if before > 0 and after < before:
+                    note_in(sd.mod, sd.line, "struct {sd.name}: fields reordered in memory, {before} -> {after} bytes (no padding)")
             if len(sd.fields) == 0:
                 emit("char unused_;")
             indent -= 1
@@ -4373,8 +4574,12 @@ struct Gen:
         if sys.env("MESSER_SOA_ALL") != none:  # for testing both layouts
             all = true
         for c in s.total:
+            sd = tree.structs[tree.tys[elem(c.lt)].decl]
             if c.stream > c.other or all:
                 soa.append(c.lt)
+                note_in(sd.mod, sd.line, "{sd.name}: lists of it are stored as struct-of-arrays ({c.stream} field uses in streaming loops vs {c.other} others)")
+            elif c.stream > 0:
+                note_in(sd.mod, sd.line, "{sd.name}: lists of it keep the ordinary layout ({c.stream} field uses in streaming loops vs {c.other} others)")
 
     fn emit_soa_buf(lt: int):
         fs = tree.structs[tree.tys[elem(lt)].decl].fields
@@ -5231,13 +5436,28 @@ struct Gen:
         f = cd.folded
         if f < 0 or tk(t) == ast.TY_LIST:
             emit("static {ctype(t)} {name};")
+            if f >= 0:
+                note_in(cd.mod, cd.line, "const {cd.name} computed at compile time: a list of {len(tree.exprs[f].items)} items, filled in before main")
             return
         if tk(t) == ast.TY_TXT:
             s = tree.exprs[f].s
             emit("static msr_txt {name} = {{ {c_string(s)}, {byte_len(s)}, 0 };")
+            note_in(cd.mod, cd.line, "const {cd.name} computed at compile time: a text of {byte_len(s)} bytes, no allocation")
             return
         lit = gen_expr(f).code
         emit("static const {ctype(t)} {name} = {lit};")
+        fx = tree.exprs[f]
+        neg = fx.kind == ast.EX_UNARY
+        xx = tree.exprs[fx.a] if neg else fx
+        var shown = ""
+        if xx.kind == ast.EX_INT:
+            shown = ast.utxt(xx.ival)
+        elif xx.kind == ast.EX_FLOAT:
+            shown = fmt_g(xx.fval, 17)
+        else:
+            shown = "true" if xx.flag else "false"
+        sign = "-" if neg else ""
+        note_in(cd.mod, cd.line, "const {cd.name} computed at compile time: {sign}{shown}")
 
     fn emit_const_init(c: int, var done: list[int]):
         if c in done:
@@ -5597,9 +5817,10 @@ fn hexu(m: u64) -> txt:
     return out
 
 
-fn codegen_c(var tree: ast.Tree, release: bool, source_name: txt, src_paths: list[txt], runtime: txt) -> txt:
-    """The whole program as one C file (the runtime embedded)."""
-    var g = Gen(tree, overflow_checks=not release, source_name=source_name, src_paths=src_paths)
+fn codegen_c(var tree: ast.Tree, release: bool, source_name: txt, src_paths: list[txt], src_orders: list[int], runtime: txt, explain: bool) -> (txt, txt):
+    """The whole program as one C file (the runtime embedded), and with explain,
+    the --explain report ("" without)."""
+    var g = Gen(tree, overflow_checks=not release, source_name=source_name, src_paths=src_paths, explain=explain, src_orders=src_orders)
     out = g.program(runtime)
     tree = g.tree
-    return out
+    return (out, g.report() if explain else "")

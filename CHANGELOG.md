@@ -45,6 +45,21 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 - Fixed: passing a variable as a `var` argument counts as reading it, so
   `var t = x.tree`, `check(t)`, `generate(t)` no longer warns that the
   first call's change is lost.
+- Stage 5, the driver (`compiler/driver.msr`): `messerc build`, `run`,
+  `test` and `explain` work as `messer`'s do, through the C backend, with
+  the build cache, the hardening flags, the TLS and SQLite libraries, and the
+  messages for `extern` declarations that don't match C. `messerc test
+  tests/programs` prints exactly what `messer test` prints, and
+  `messerc explain` prints the same report as `messer explain` on every
+  `.msr` file, on Windows and Linux. The code generator now writes the
+  `--explain` notes too.
+- `messerc` builds itself: the result differs from the `messerc` the C
+  compiler built only in the link time stamp, the checksum and the
+  temporary C file's name, and makes the same C on every file.
+  `make test-selfhost` runs the test programs through `messerc` and checks
+  the self-built one.
+- The runtime has `msr_os_run_to`, `msr_os_setenv`, `msr_os_temp_path` and
+  `msr_os_make_exe` for the driver (decision 197).
 
 ## Phase 6 (in progress)
 

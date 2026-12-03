@@ -5,6 +5,7 @@
 #   messerc parse file.msr    the syntax tree, as `messer parse` shows it
 #   messerc check file.msr    the errors, as `messer check` reports them (--dump: the checked tree)
 #   messerc emit-c file.msr   the generated C, as `messer emit-c` prints it (--release: without checks)
+#   messerc build / run / test / explain   as `messer` does them (through the C backend)
 
 import fs
 import os
@@ -16,6 +17,7 @@ import ast
 import loader
 import check
 import codegen
+import driver
 
 extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
 
@@ -84,44 +86,10 @@ fn text_join(parts: list[txt]) -> txt:
     return out
 
 
-fn cannot_read(path: txt) -> txt:
-    """Why path couldn't be read, as `messer` says it."""
-    if os.is_dir(path):
-        return "messer: '{path}' is a folder; give the .msr file in it, e.g. messer run {path}/main.msr\n"
-    if fs.exists(path):
-        return "messer: cannot read '{path}' (is another program holding it, or is it not allowed to be read?)\n"
-    cwd = os.cwd()
-    absolute = path.starts_with("/") or path.starts_with("\\") or (len(path) > 1 and path[1] == ":")
-    var out = ""
-    if absolute or cwd == "":
-        out = "messer: there's no file '{path}'\n"
-    else:
-        out = "messer: there's no file '{path}' in {cwd}\n"
-    alt = path + ".txt"
-    if fs.exists(alt):
-        rename = "ren" if os.name() == "windows" else "mv"
-        out += "  but there is '{alt}': it was saved with .txt added (Notepad does that, and Windows hides it).\n"
-        out += "  Rename it:  {rename} \"{alt}\" \"{path}\"\n"
-        out += "  (in Notepad, save with 'Save as type' set to 'All files')\n"
-    elif not path.ends_with(".msr"):
-        alt2 = path + ".msr"
-        if fs.exists(alt2):
-            out += "  but there is '{alt2}': messer run {alt2}\n"
-        else:
-            out += "  Messer programs end in .msr: messer run hello.msr\n"
-    else:
-        out += "  Go to the folder that holds it first (cd), or give its whole path, e.g.\n"
-        if os.name() == "windows":
-            out += "  messer run C:\\Users\\you\\Documents\\{path}\n"
-        else:
-            out += "  messer run ~/code/{path}\n"
-    return out
-
-
 fn cmd_parse(path: txt) -> int:
     L, ok = loader.load_program(path)
     if len(L.tree.modules) == 0:
-        diag.eprint(cannot_read(path))
+        diag.eprint(driver.cannot_read(path))
         return 1
     out = ast.dump(L.tree)
     n = diag.byte_len(out)
@@ -135,7 +103,7 @@ fn cmd_parse(path: txt) -> int:
 fn cmd_check(path: txt, dump: bool) -> int:
     L, loaded = loader.load_program(path)
     if len(L.tree.modules) == 0:
-        diag.eprint(cannot_read(path))
+        diag.eprint(driver.cannot_read(path))
         return 1
     var tree = L.tree
     var diags = L.diags
@@ -154,53 +122,38 @@ fn cmd_check(path: txt, dump: bool) -> int:
     return 0 if ok else 1
 
 
-fn base_name(path: txt) -> txt:
-    n = diag.byte_len(path)
-    var b = 0
-    for i in 0..n:
-        c = bytes_of(path, i, i + 1)
-        if c == "/" or c == "\\":
-            b = i + 1
-    return bytes_of(path, b, n)
-
-
-fn runtime_text() -> txt:
-    """runtime/messer_rt.h, next to the standard library."""
-    lib = loader.find_lib_dir()
-    return fs.read(lib + "/../runtime/messer_rt.h") except: ""
-
-
 fn cmd_emit_c(path: txt, release: bool) -> int:
-    L, loaded = loader.load_program(path)
-    if len(L.tree.modules) == 0:
-        diag.eprint(cannot_read(path))
+    r = driver.compile_to_c(path, release, false, false)
+    if r.diag != "":
+        diag.eprint(r.diag)
+    if not r.ok:
         return 1
-    var tree = L.tree
-    var diags = L.diags
-    var ok = loaded
-    if loaded:
-        ok = check.check(tree, diags)
-    if not ok or diags.warnings > 0:
-        diag.eprint(diags.render())
-    if not ok:
-        return 1
-    var paths: list[txt] = []
-    for s in diags.sources:
-        paths.append(s.path)
-    c = codegen.codegen_c(tree, release, base_name(path), paths, runtime_text())
-    n = diag.byte_len(c)
-    if n > 0:
-        print(bytes_of(c, 0, n - 1))  # it ends with a newline, which print adds back
+    print(driver.without_last_newline(r.c))  # it ends with a newline, which print adds back
     return 0
 
 
 fn usage() -> int:
-    diag.eprint("usage: messerc lex|parse|check|emit-c <file.msr>\n")
+    diag.eprint("usage: messerc lex|parse|check|emit-c|explain|build|run|test <file.msr>\n")
     return 2
 
 
 fn main() -> int:
     args = sys.args()
+    if len(args) >= 1 and (args[0] == "version" or args[0] == "--version"):
+        print("messer {driver.VERSION}")
+        return 0
+    if len(args) >= 1 and args[0] == "test":
+        var target = ""
+        var filter = ""
+        for i in 1..len(args):
+            if args[i] == "--native":
+                diag.eprint("messer: --native isn't in the compiler written in Messer yet\n")
+                return 1
+            if target == "":
+                target = args[i]
+            else:
+                filter = args[i]
+        return driver.cmd_test(target, filter)
     if len(args) < 2:
         return usage()
     if args[0] == "lex":
@@ -215,4 +168,43 @@ fn main() -> int:
         if args[1] == "--release" and len(args) > 2:
             return cmd_emit_c(args[2], true)
         return cmd_emit_c(args[1], len(args) > 2 and args[2] == "--release")
+    if args[0] == "explain":
+        return driver.cmd_explain(args[1], len(args) > 2 and args[2] == "--release")
+    if args[0] == "build" or args[0] == "run":
+        if args[1].starts_with("-"):
+            diag.eprint("messer: give the .msr file first (the compiler in Messer doesn't read projects yet)\n")
+            return 1
+        var a = driver.BuildArgs(args[1], run=args[0] == "run")
+        var i = 2
+        if a.run:
+            while i < len(args) and (args[i] == "--release" or args[i] == "--native"):
+                if args[i] == "--release":
+                    a.release = true
+                else:
+                    a.native = true
+                i += 1
+            if i < len(args) and args[i] == "--":
+                i += 1
+            while i < len(args):
+                a.run_args.append(args[i])
+                i += 1
+        else:
+            while i < len(args):
+                o = args[i]
+                if o == "--release":
+                    a.release = true
+                elif o == "--emit-c" or o == "--emit-asm":
+                    a.emit_c = true
+                elif o == "--native":
+                    a.native = true
+                elif o == "--explain":
+                    a.explain = true
+                elif o == "-o" and i + 1 < len(args):
+                    i += 1
+                    a.output = args[i]
+                else:
+                    diag.eprint("messer: unknown option '{o}'\n")
+                    return 1
+                i += 1
+        return driver.cmd_build(a)
     return usage()
