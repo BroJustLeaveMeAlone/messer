@@ -272,7 +272,7 @@ standard library. The details are in [How the compiler works](docs/COMPILER.md).
 
 ## Status
 
-Messer is young: this is version 0.2.0. The whole language described in the
+Messer is young: this is version 0.3.0. The whole language described in the
 [cheat sheet](docs/CHEATSHEET.md) works on both backends. Every push runs the
 test suite (220 programs) on Windows, Linux and macOS, with both backends on
 Windows, x86-64 Linux and Intel Macs, plus a compiler fuzzer and a check of the

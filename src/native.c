@@ -8985,7 +8985,9 @@ static int trace_info(N *g, FnDecl *fn) {
     fn_trace_name(fn, name, sizeof name);
     const char *file = fn_trace_file(fn, g->o->source_name);
     const char *kept = F(g, "%s", name); /* the string table keeps the pointer */
-    sb_printf(&g->fis, "FI%d: dq S%d, S%d\n", g->nfi, str_index(g, kept, (int)strlen(kept)), str_index(g, file, (int)strlen(file)));
+    int sf = str_index(g, file, (int)strlen(file)); /* one at a time: the order of a call's arguments is the C compiler's choice */
+    int sn = str_index(g, kept, (int)strlen(kept));
+    sb_printf(&g->fis, "FI%d: dq S%d, S%d\n", g->nfi, sn, sf);
     return g->nfi++;
 }
 static void put_top(N *g, StrBuf *o, const char *reg) {

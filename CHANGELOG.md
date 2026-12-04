@@ -5,6 +5,12 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Phase 7 (in progress): the compiler in Messer
 
+- Release 0.3.0: the compiler rewritten in Messer, stage by stage, and the
+  first `messer-bootstrap.c` (below). The downloads still hold the compiler
+  built from C.
+- Fixed: `--native` numbered a stack trace's strings in an order that
+  depended on the C compiler Messer was built with (clang and gcc evaluate a
+  call's arguments in different orders); the assembly is now the same.
 - Started the compiler written in Messer, in `compiler/` (`messerc`). It is
   a port of the C compiler, built one stage at a time, and every stage must
   print exactly what the C compiler prints (decision 194).

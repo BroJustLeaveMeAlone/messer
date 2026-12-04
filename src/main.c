@@ -32,7 +32,7 @@
 #include "pkg.h"
 #include "fmt.h"
 
-#define MESSER_VERSION "0.2.0"
+#define MESSER_VERSION "0.3.0"
 
 /* --native writes x86-64 code for the system the compiler runs on */
 #if defined(_WIN32)

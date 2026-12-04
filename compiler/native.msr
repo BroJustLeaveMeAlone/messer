@@ -9800,8 +9800,7 @@ struct N:
         innermost frame set to the address in reg (clobbers r11 with threads)."""
         name = fn_trace_name(f)
         file = fn_trace_file(f)
-        # (the C compiler evaluates sb_printf's arguments right to left: the
-        # file's string is numbered before the name's)
+        # the file's string is numbered before the name's, as in native.c
         sf = str_index(file)
         sn = str_index(name)
         fis += "FI{nfi}: dq S{sn}, S{sf}\n"
