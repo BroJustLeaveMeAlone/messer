@@ -296,7 +296,7 @@ const BUILTIN_MEMBERS = {
 };
 const KEYWORDS = ["and", "as", "break", "const", "continue", "defer", "elif", "else", "enum", "except", "extern", "false", "fn",
     "for", "from", "if", "import", "in", "interface", "match", "none", "not", "or", "pass", "raise", "return", "spawn",
-    "struct", "true", "try", "unsafe", "var", "while", "with"];
+    "struct", "true", "try", "unsafe", "var", "while", "with", "yield"];
 const BUILTINS = ["print", "input", "len", "abs", "min", "max", "sum", "enumerate", "zip", "range", "sorted", "ord", "chr",
     "assert", "txt", "int", "float", "bool"];
 const ITEM_KIND = {

@@ -295,6 +295,7 @@ Found a bug or something confusing? [Open an issue](https://github.com/BroJustLe
 | `messer audit app.msr` | security report: shell commands and paths built from data, guessable random secrets, `unsafe:`, secrets in the source |
 | `messer test folder` | run test programs (`# expect:` comments) |
 | `--native` (with run/build) | Messer's own x86-64 code generator instead of C (Windows, Linux, Intel Macs) |
+| `--debug` (with run/build) | for gdb, lldb or VS Code: breakpoints and stepping on `.msr` lines |
 
 ## Documentation
 

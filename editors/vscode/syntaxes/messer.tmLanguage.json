@@ -104,7 +104,7 @@
 
     "field-declaration": {
       "comment": "a struct field on its own line: name: type (= default)",
-      "match": "^\\s+(?!(?:if|elif|else|for|while|match|try|except|with|unsafe|defer|return|raise|pass|break|continue|fn|var|const)\\b)([a-z_][A-Za-z0-9_]*)\\s*(:)\\s*(?=[A-Za-z_(\\[])",
+      "match": "^\\s+(?!(?:if|elif|else|for|while|match|try|except|with|unsafe|defer|return|yield|raise|pass|break|continue|fn|var|const)\\b)([a-z_][A-Za-z0-9_]*)\\s*(:)\\s*(?=[A-Za-z_(\\[])",
       "captures": {
         "1": { "name": "variable.other.property.messer" },
         "2": { "name": "punctuation.separator.annotation.messer" }
@@ -139,7 +139,7 @@
 
     "keyword": {
       "patterns": [
-        { "match": "\\b(if|elif|else|for|while|match|return|break|continue|pass|raise|try|except|defer|with|spawn|unsafe|arena)\\b", "name": "keyword.control.messer" },
+        { "match": "\\b(if|elif|else|for|while|match|return|yield|break|continue|pass|raise|try|except|defer|with|spawn|unsafe|arena)\\b", "name": "keyword.control.messer" },
         { "match": "\\b(import|from|as|extern)\\b", "name": "keyword.control.import.messer" },
         { "match": "\\b(and|or|not|in)\\b", "name": "keyword.operator.logical.messer" },
         { "match": "\\b(var)\\b", "name": "storage.modifier.messer" },

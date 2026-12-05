@@ -216,7 +216,7 @@ fn native_target() -> int:
     return native.NT_MACOS if macos() else native.NT_LINUX
 
 
-fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, native_: bool = false) -> Compiled:
+fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, native_: bool = false, debug: bool = false) -> Compiled:
     """Source -> C (with native_, NASM assembly). With want_tests, main runs
     the test function argv[1] names."""
     var r = Compiled()
@@ -263,7 +263,7 @@ fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, nativ
     if rt == "":
         r.diag += "messer: can't find the runtime (runtime/messer_rt.h, next to lib/); reinstall Messer or set MESSER_LIB\n"
         return r
-    c, report = codegen.codegen_c(tree, release, base_name(path), paths, orders, rt, explain)
+    c, report = codegen.codegen_c(tree, release, base_name(path), paths, orders, rt, explain, debug)
     r.c = c
     r.report = report
     r.ok = true
@@ -339,10 +339,16 @@ fn add_sqlite_libs(var argv: list[txt]) -> bool:
     return true
 
 
-fn compile_c(c_path: txt, exe: txt, release: bool, log: txt, ctext: txt) -> bool:
-    """C file -> executable, with the C compiler's messages in log."""
+fn compile_c(c_path: txt, exe: txt, release: bool, log: txt, ctext: txt, debug: bool = false) -> bool:
+    """C file -> executable, with the C compiler's messages in log. With debug:
+    debugging information and no optimization (the #line lines point gdb at
+    the .msr file)."""
     cc = c_compiler()
-    var argv = [cc, "-std=gnu11", "-O3" if release else "-O1", "-w", "-pipe", "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2"]
+    var argv = [cc, "-std=gnu11", "-O0" if debug else "-O3" if release else "-O1", "-w", "-pipe", "-fstack-protector-strong"]
+    if debug:
+        argv.append("-g")
+    else:
+        argv.append("-D_FORTIFY_SOURCE=2")  # (needs optimization)
     argv += extra_cflags()
     argv += ["-o", exe, c_path]
     net = "\n#define MSR_NET 1\n" in ctext or "\n#define MSR_CRYPTO 1\n" in ctext
@@ -486,11 +492,11 @@ fn assemble(asm_path: txt, exe: txt, release: bool, log: txt) -> bool:
     return ok
 
 
-fn build_exe(native_: bool, path: txt, exe: txt, release: bool, log: txt, text: txt) -> bool:
+fn build_exe(native_: bool, path: txt, exe: txt, release: bool, log: txt, text: txt, debug: bool = false) -> bool:
     """Generated code -> executable: the assembler and linker, or the C compiler."""
     if native_:
         return assemble(path, exe, release, log)
-    return compile_c(path, exe, release, log, text)
+    return compile_c(path, exe, release, log, text, debug)
 
 
 fn cpu_arch() -> txt:
@@ -696,6 +702,7 @@ struct BuildArgs:
     emit_c: bool = false
     explain: bool = false
     native: bool = false
+    debug: bool = false
     run: bool = false
     run_args: list[txt] = []
 
@@ -703,7 +710,10 @@ struct BuildArgs:
 fn cmd_build(a: BuildArgs) -> int:
     if not pkg.ensure(a.input):
         return 1
-    r = compile_to_c(a.input, a.release, a.explain, false, a.native)
+    if a.debug and a.native:
+        diag.eprint("messer: --debug works through C (gcc's -g); leave out --native\n")
+        return 1
+    r = compile_to_c(a.input, a.release, a.explain, false, a.native, a.debug)
     if r.diag != "":
         diag.eprint(r.diag)
     if not r.ok:
@@ -722,7 +732,7 @@ fn cmd_build(a: BuildArgs) -> int:
         exe = replace_ext(a.input, exe_suffix())
     log = temp_path(".log")
     var rc = 1
-    dir = "" if a.emit_c else cache_dir()
+    dir = "" if a.emit_c or a.debug else cache_dir()
     cached = cache_path(dir, r.c, a.native, a.release) if dir != "" else ""
     var have = false       # an executable to run (or kept, for build)
     var exe_cached = false  # exe is the kept executable itself
@@ -739,7 +749,7 @@ fn cmd_build(a: BuildArgs) -> int:
         fs.write(c_path, r.c) except:
             diag.eprint("messer: cannot write '{c_path}'\n")
             finished = true
-        if not finished and not build_exe(a.native, c_path, exe, a.release, log, r.c):
+        if not finished and not build_exe(a.native, c_path, exe, a.release, log, r.c, a.debug):
             finished = true
             msg = fs.read(log) except: ""
             if not explain_extern_failure(msg):

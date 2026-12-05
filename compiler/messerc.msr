@@ -143,7 +143,7 @@ fn usage() -> txt:
     return ("Messer {driver.VERSION} - write like Python, run like C\n" +
         "\n" +
         "usage:\n" +
-        "  messer run <file.msr> [--release] [--native] [args...]\n" +
+        "  messer run <file.msr> [--release] [--native] [--debug] [args...]\n" +
         "                                     compile and run a program\n" +
         "  messer build <file.msr> [options]  compile to an executable\n" +
         "      -o <path>      output file (default: next to the source)\n" +
@@ -153,6 +153,7 @@ fn usage() -> txt:
         "                     Windows, Linux and Intel Macs)\n" +
         "      --emit-asm     with --native: keep the assembly (<output>.asm)\n" +
         "      --explain      report memory and performance decisions\n" +
+        "      --debug        for a debugger (gdb, lldb, VS Code): .msr lines, no optimization\n" +
         "  messer explain <file.msr>          only the --explain report\n" +
         "  messer check <file.msr>            report errors without compiling\n" +
         "  messer check <file.msr> --dump     the checked tree, with each expression's type\n" +
@@ -286,9 +287,11 @@ fn main() -> int:
         var a = driver.BuildArgs(args[1], run=args[0] == "run")
         var i = 2
         if a.run:
-            while i < len(args) and (args[i] == "--release" or args[i] == "--native"):
+            while i < len(args) and (args[i] == "--release" or args[i] == "--native" or args[i] == "--debug"):
                 if args[i] == "--release":
                     a.release = true
+                elif args[i] == "--debug":
+                    a.debug = true
                 else:
                     a.native = true
                 i += 1
@@ -308,6 +311,8 @@ fn main() -> int:
                     a.native = true
                 elif o == "--explain":
                     a.explain = true
+                elif o == "--debug":
+                    a.debug = true
                 elif o == "-o" and i + 1 < len(args):
                     i += 1
                     a.output = args[i]

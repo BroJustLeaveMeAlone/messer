@@ -99,6 +99,7 @@ const SHR_EQ = 95
 const QUESTION = 96
 const QQ = 97
 const QDOT = 98
+const YIELD = 99
 
 const NAMES = [
     "EOF", "NEWLINE", "INDENT", "DEDENT", "IDENT", "INT", "FLOAT", "STRING",
@@ -114,7 +115,7 @@ const NAMES = [
     "STAR_WRAP", "EQ", "EQEQ", "BANG", "BANGEQ", "LT", "LE", "GT", "GE",
     "PLUS_EQ", "MINUS_EQ", "STAR_EQ", "SLASH_EQ", "SLASHSLASH_EQ",
     "PERCENT_EQ", "AMP_EQ", "PIPE_EQ", "CARET_EQ", "SHL_EQ", "SHR_EQ",
-    "QUESTION", "QQ", "QDOT",
+    "QUESTION", "QQ", "QDOT", "YIELD",
 ]
 
 # Keywords and their kinds, in the C lexer's order.
@@ -123,11 +124,13 @@ const KEYWORDS = [
     "except", "extern", "false", "fn", "for", "from", "if", "import", "in",
     "interface", "match", "none", "not", "or", "pass", "raise", "return",
     "spawn", "struct", "true", "try", "unsafe", "var", "while", "with",
+    "yield",
 ]
 const KEYWORD_KINDS = [
     AND, AS, BREAK, CONST, CONTINUE, DEFER, ELIF, ELSE, ENUM, EXCEPT, EXTERN,
     FALSE, FN, FOR, FROM, IF, IMPORT, IN, INTERFACE, MATCH, NONE, NOT, OR,
     PASS, RAISE, RETURN, SPAWN, STRUCT, TRUE, TRY, UNSAFE, VAR, WHILE, WITH,
+    YIELD,
 ]
 
 

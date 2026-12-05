@@ -141,6 +141,24 @@ struct Checker:
     n_for: int = 0
     n_narrow: int = 0
     n_up: int = 0
+    # generators (gen_build)
+    gen_fn: int = -1           # the generator whose body is being checked as written
+    gen_elem: int = -1         # what it yields
+    gen_refs: dict[txt, int] = {}     # "name@line:col" of a name read -> its local
+    gen_fors: dict[txt, int] = {}     # "line:col" of a for loop -> what it goes over (-2: a range)
+    gen_enum: dict[txt, bool] = {}    # ... a for i, v in enumerate(xs) checked as a loop over xs
+    gen_narrow: dict[txt, int] = {}   # "line:col:i" of an if's condition i -> the local it unwraps
+    gen_decl: dict[txt, int] = {}     # "name@line:col" of a declaration -> its local
+    gen_alias: dict[txt, txt] = {}    # a name narrowing renamed: its key -> the hidden name's key
+    gen_local: dict[int, txt] = {}    # a local -> its name in __next__
+    gen_vars: list[(txt, txt, int)] = []  # __next__'s variables: name, field, type
+    gen_saves: list[(int, int)] = []  # each yield: the block that keeps the variables, its return
+    gen_segs: list[list[int]] = []    # the statements of each state
+    gen_cur: int = 0
+    gen_loops: list[(int, int)] = []  # loops made of states: the state after it, the next round's
+    gen_bad: bool = false
+    n_gen: int = 0
+    n_genv: int = 0
 
     # ---- small helpers ----
 
@@ -582,6 +600,9 @@ struct Checker:
                             return generic_use(te, t2)
         if x.name == "str" or x.name == "string":
             err(x.line, x.col, "unknown type '{x.name}'; Messer's text type is 'txt'")
+            return ast.T_ERROR
+        if x.name == "iter" and x.qualifier == "":
+            err(x.line, x.col, "iter[T] is only for what a generator returns (each generator is its own type); to take any iterator, leave the parameter's type out")
             return ast.T_ERROR
         if x.name != "?":
             err(x.line, x.col, "unknown type '{x.name}'")
@@ -2577,6 +2598,8 @@ struct Checker:
                 check_fn_args(e, r.func, tree.fn_decls[r.func].name + "()", false)
                 return fn_ret(r.func)
             if ref == ast.REF_METHOD:
+                if gen_fn >= 0 and fn_ == gen_fn:
+                    gen_refs[gen_key(cx.s, cx.line, cx.col)] = -4
                 tree.exprs[e].call_kind = ast.CALL_METHOD
                 tree.exprs[e].func = r.func
                 tree.exprs[e].receiver = -1
@@ -3248,6 +3271,8 @@ struct Checker:
         if k == ast.EX_BOOL:
             return set(e, ast.T_BOOL)
         if k == ast.EX_NONE:
+            if x.flag and expected >= 0:  # a typed zero (a generator's fields start as one)
+                return set(e, expected)
             if expected >= 0 and tk(expected) == ast.TY_OPTIONAL:
                 return set(e, expected)
             err(x.line, x.col, "'none' needs an optional type here, e.g.  x: int? = none")
@@ -3279,7 +3304,14 @@ struct Checker:
                         err(p.line, p.col, "zero padding only applies to numbers, not {tn(t)}")
             return set(e, ast.T_TXT)
         if k == ast.EX_NAME:
-            return set(e, check_name(e))
+            nt = set(e, check_name(e))
+            if gen_fn >= 0 and fn_ == gen_fn:
+                gx = tree.exprs[e]
+                if gx.kind == ast.EX_NAME and gx.ref == ast.REF_LOCAL:
+                    gen_refs[gen_key(gx.s, gx.line, gx.col)] = gx.local
+                elif gx.kind == ast.EX_NAME and (gx.ref == ast.REF_FIELD or gx.ref == ast.REF_SELF):
+                    gen_refs[gen_key(gx.s, gx.line, gx.col)] = -2 if gx.ref == ast.REF_FIELD else -3
+            return nt
         if k == ast.EX_UNARY:
             return check_unary(e, expected)
         if k == ast.EX_BINARY:
@@ -4471,6 +4503,8 @@ struct Checker:
                     tree.stmts[s].index_name = names[0]
                     tree.stmts[s].name = names[1]
                     tree.stmts[s].names = []
+                    if gen_fn >= 0 and fn_ == gen_fn:
+                        gen_enum["{tree.stmts[s].line}:{tree.stmts[s].col}"] = true
         if len(tree.stmts[s].names) > 1:
             x = tree.stmts[s]
             n_for += 1
@@ -4502,8 +4536,13 @@ struct Checker:
                 step = tree.args[itx.items[0]].value
         var t = ast.T_ERROR
         tree.stmts[s].iter_kind = ast.FOR_RANGE
+        recording = gen_fn >= 0 and fn_ == gen_fn
+        if recording:
+            gen_fors["{x.line}:{x.col}"] = -2
         if range < 0:
             it_t = check_expr(it, -1)
+            if recording:
+                gen_fors["{x.line}:{x.col}"] = it_t
             ik = tk(it_t)
             if ik == ast.TY_LIST:
                 tree.stmts[s].iter_kind = ast.FOR_LIST
@@ -4610,6 +4649,8 @@ struct Checker:
             for i in 0..len(x.items):
                 nl = check_if_cond(s, i)
                 tree.stmts[s].narrowed.append(nl)
+                if nl >= 0 and gen_fn >= 0 and fn_ == gen_fn:
+                    gen_narrow["{x.line}:{x.col}:{i}"] = nl
                 if nl >= 0:
                     push_scope()
                     locals.append(nl)
@@ -4637,6 +4678,15 @@ struct Checker:
             return
         if k == ast.ST_RETURN:
             check_return(s)
+            return
+        if k == ast.ST_YIELD:
+            if in_defer > 0:
+                err(x.line, x.col, "a deferred block can't yield")
+            if gen_elem < 0 or fn_ != gen_fn:
+                check_expr(x.a, -1)
+                return
+            check_expr(x.a, gen_elem)
+            expect_type(x.a, gen_elem, "yield")
             return
         if k == ast.ST_PASS:
             return
@@ -4707,6 +4757,11 @@ struct Checker:
                 t = ast.T_ERROR
             tree.fn_decls[fn_].rt = t
             return
+        if gen_fn >= 0 and fn_ == gen_fn and v >= 0:
+            vx = tree.exprs[v]
+            err(vx.line, vx.col, "a generator gives its values with yield; return (with no value) ends it")
+            check_expr(v, -1)
+            return
         ret = tree.fn_decls[fn_].rt if fn_ >= 0 and tree.fn_decls[fn_].rt >= 0 else ast.T_VOID
         core = elem(ret) if tk(ret) == ast.TY_RESULT else ret
         if v >= 0 and types.is_managed(tree, core):
@@ -4774,6 +4829,8 @@ struct Checker:
                     elif lo.type != es[i] and not widens(es[i], lo.type):
                         err(x.line, col, "'{name}' is {tn(lo.type)}, but this element is {tn(es[i])}")
                 tree.stmts[s].locals[i] = l
+                if gen_fn >= 0 and fn_ == gen_fn:
+                    gen_refs[gen_key(name, x.line, col)] = l
                 continue
             if r.ref == ast.REF_FIELD or r.ref == ast.REF_SELF:
                 err(x.line, col, "unpack into a local variable, then assign the field")
@@ -4974,7 +5031,7 @@ struct Checker:
         if s.exc >= 0:
             return true
         k = s.kind
-        if k == ast.ST_EXPR or k == ast.ST_LET or k == ast.ST_RETURN or k == ast.ST_RAISE:
+        if k == ast.ST_EXPR or k == ast.ST_LET or k == ast.ST_RETURN or k == ast.ST_RAISE or k == ast.ST_YIELD:
             return narrow_writes_expr(n, s.a)
         if k == ast.ST_ASSIGN:
             return narrow_rooted(n, s.a) or narrow_writes_expr(n, s.a) or narrow_writes_expr(n, s.b)
@@ -5023,6 +5080,13 @@ struct Checker:
             n.renamed += 1
             if not n.dry:
                 x = tree.exprs[e]
+                if gen_fn >= 0 and fn_ == gen_fn and x.kind == ast.EX_NAME:  # (for gen_build: what the name was)
+                    gen_alias[gen_key(x.s, x.line, x.col)] = gen_key(n.hidden, x.line, x.col)
+                    gl = find_local(x.s)
+                    if gl >= 0:
+                        gen_refs[gen_key(x.s, x.line, x.col)] = gl
+                    elif resolve(x.s).ref == ast.REF_FIELD:
+                        gen_refs[gen_key(x.s, x.line, x.col)] = -2
                 tree.exprs[e] = ast.Expr(ast.EX_NAME, x.line, x.col, s=n.hidden)
             return
         x = tree.exprs[e]
@@ -5084,7 +5148,7 @@ struct Checker:
     fn narrow_stmt(var n: Narrow, si: int):
         s = tree.stmts[si]
         k = s.kind
-        if k == ast.ST_EXPR or k == ast.ST_LET or k == ast.ST_UNPACK or k == ast.ST_RETURN or k == ast.ST_RAISE:
+        if k == ast.ST_EXPR or k == ast.ST_LET or k == ast.ST_UNPACK or k == ast.ST_RETURN or k == ast.ST_RAISE or k == ast.ST_YIELD:
             narrow_expr(n, s.a)
         elif k == ast.ST_ASSIGN:
             narrow_expr(n, s.b)
@@ -5516,7 +5580,7 @@ struct Checker:
         for i in 0..len(fs):
             if fs[i].boxed:
                 tree.structs[sd].fields[i].boxed = true
-        tree.structs[sd].is_managed = m
+        tree.structs[sd].is_managed = m or s.gen_fn >= 0  # (a generator's: known managed before its fields are)
         tree.structs[sd].visit = 2
 
     fn check_enum_layout(ed: int):
@@ -5614,6 +5678,8 @@ struct Checker:
                 if p.te < 0:
                     err(p.line, p.col, "parameter '{p.name}' needs a type in a function with type parameters")
             tree.fn_decls[f].is_generic = true
+            if fd.is_generator:
+                err(fd.line, fd.col, "generators can't have type parameters yet")
             return
         var untyped = false
         for pi in fd.params:
@@ -5630,6 +5696,8 @@ struct Checker:
                     err(p.line, p.col, "extern functions can't take var parameters")
         if untyped and fd.owner < 0:  # generic: each use gets its own checked copy
             tree.fn_decls[f].is_generic = true
+            if fd.is_generator:
+                err(fd.line, fd.col, "a generator's parameters need types (generic generators aren't supported yet)")
             for pi in fd.params:
                 p = tree.params[pi]
                 if p.default >= 0:
@@ -5655,7 +5723,10 @@ struct Checker:
             tree.fn_decls[f].local_count += 1
             tree.locals.append(ast.Local(p.name, p.line, p.col, type=t, is_var=p.is_var, is_param=true, by_ref=p.is_var or tk(t) == ast.TY_STRUCT, id=lid))
             tree.params[fd.params[i]].local = len(tree.locals) - 1
-        tree.fn_decls[f].rt = resolve_type(fd.ret) if fd.ret >= 0 else ast.T_VOID
+        if fd.is_generator:
+            tree.fn_decls[f].rt = gen_signature(f)
+        else:
+            tree.fn_decls[f].rt = resolve_type(fd.ret) if fd.ret >= 0 else ast.T_VOID
         rt = tree.fn_decls[f].rt
         if fd.is_extern:
             for pi in fd.params:
@@ -5677,6 +5748,10 @@ struct Checker:
                 err(fd.line, fd.col, "only extern functions can return raw pointers")
 
     fn check_fn_body(f: int):
+        if tree.fn_decls[f].is_generator and not tree.fn_decls[f].gen_built:
+            tree.fn_decls[f].gen_built = true
+            if not gen_build(f):
+                return
         fn_ = f
         unsafe_depth = 0  # unsafe never reaches into another function
         fd = tree.fn_decls[f]
@@ -6028,6 +6103,627 @@ struct Checker:
             dx = tree.stmts[v.decl]
             note(dx.line, dx.col, "values are copied, not shared; to change {pt}, write it back when done: {pt} = {name}")
 
+    # ---- generators: a function with yield in it, fn count(n: int) -> iter[int].
+    # It becomes a hidden struct holding where it stopped and its variables;
+    # the struct's __next__() runs on to the next yield (giving T?, none at the
+    # end), and count(n) makes one ----
+
+    fn gen_key(name: txt, line: int, col: int) -> txt:
+        return "{name}@{line}:{col}"
+
+    fn gen_signature(f: int) -> int:
+        """The generator's type: its struct, made now (its fields and code come
+        with the body: gen_build)."""
+        fd = tree.fn_decls[f]
+        var et = ast.T_ERROR
+        if fd.ret < 0:
+            err(fd.line, fd.col, "'{fd.name}' has yield in it, so it is a generator: say what it yields, e.g. -> iter[int]")
+        else:
+            te = tree.types[fd.ret]
+            if te.kind != ast.TE_NAME or te.name != "iter" or te.qualifier != "" or len(te.args) != 1:
+                err(te.line, te.col, "a generator returns iter[T], T being what it yields, e.g. -> iter[int]")
+            else:
+                et = resolve_value_type(te.args[0])
+        ot = et if is_error(et) else types.option_of(tree, et)
+        n_gen += 1
+        var nx = ast.Fn("__next__", fd.line, fd.col, mod=fd.mod)
+        nx.ret = tree.add_type(ast.TypeExpr(ast.TE_NAME, fd.line, fd.col, name="__resolved", resolved=ot))
+        nx.body = block_of([tree.add_stmt(ast.Stmt(ast.ST_RETURN, fd.line, fd.col, a=tree.add_expr(ast.Expr(ast.EX_NONE, fd.line, fd.col))))])  # (if the body has errors)
+        tree.structs.append(ast.StructDecl("__gen{n_gen}_{fd.name}", fd.line, fd.col, mod=fd.mod, gen_fn=f, stage=1, is_managed=true))
+        si = len(tree.structs) - 1
+        nx.owner = si
+        tree.structs[si].methods = [tree.add_fn(nx)]
+        tree.tys.append(ast.Type(ast.TY_STRUCT, "iter[{tn(et)}]", decl=si))
+        tree.structs[si].type = len(tree.tys) - 1
+        tree.fn_decls[f].gen_struct = si
+        insts.append(si)
+        if phase >= 2:
+            inst_signatures(si)
+        if phase > 3:
+            inst_layout(si)
+        if phase > 4:
+            inst_defaults(si)
+        return tree.structs[si].type
+
+    fn gen_build(f: int) -> bool:
+        """Checks the generator's body as written (its errors, and what each name
+        is), then builds the struct from a copy taken before: a field per
+        variable, a __next__() that goes from state to state, and the body
+        becomes return <the struct>(0, the parameters, zeros)."""
+        fd = tree.fn_decls[f]
+        si = fd.gen_struct
+        if si < 0:
+            return false
+        nxm = tree.structs[si].methods[0]
+        ot = tree.fn_decls[nxm].rt
+        e0 = len(tree.exprs)
+        pristine = tree.clone_block(fd.body)
+        e1 = len(tree.exprs)
+        l0 = len(tree.locals)
+        errors0 = diags.errors
+        rt = fd.rt
+        tree.fn_decls[f].rt = ast.T_VOID
+        gen_fn = f
+        gen_elem = ot if is_error(ot) else elem(ot)
+        gen_refs = {}
+        gen_fors = {}
+        gen_enum = {}
+        gen_narrow = {}
+        gen_alias = {}
+        check_fn_body(f)
+        gen_fn = -1
+        tree.fn_decls[f].rt = rt
+        tree.fn_decls[f].writes_self = false  # (the generator works on a copy of self)
+        tree.fn_decls[f].self_calls = []
+        if diags.errors > errors0 or is_error(ot):
+            return false
+        line = fd.line
+        col = fd.col
+        gen_decl = {}
+        for pi in fd.params:
+            gen_declared(tree.params[pi].local)
+        for l in l0..len(tree.locals):
+            gen_declared(l)
+        gen_local = {}
+        gen_vars = []
+        gen_saves = []
+        gen_bad = false
+        var args: list[int] = [gen_int(0, line, col)]
+        var self_var = ""
+        if fd.owner >= 0:  # a method: it works on a copy of self, taken at the call
+            self_var = gen_new_var(-1, "self", tree.structs[fd.owner].type)
+            args.append(mk_name("self", line, col))
+        for pi in fd.params:
+            p = tree.params[pi]
+            if p.is_var:
+                err(p.line, p.col, "a generator can't take var parameters: its code runs later, after the call")
+                gen_bad = true
+            gen_var_of(p.local)
+            args.append(mk_name(p.name, p.line, p.col))
+        gen_segs = [[], []]  # state 0: the start, 1: done
+        gen_cur = 0
+        gen_loops = []
+        gen_block(pristine)
+        gen_end(line, col)
+        if gen_bad:
+            return false
+        # the names: each variable is a local of __next__ now, renamed
+        for e in e0..e1:
+            x = tree.exprs[e]
+            if x.kind != ast.EX_NAME or x.module >= 0:
+                continue
+            key = gen_key(x.s, x.line, x.col)
+            if key in gen_alias and gen_alias[key] in gen_refs:  # narrowed: the unwrapped value, if it is a variable here
+                var al = gen_refs[gen_alias[key]]
+                while al >= 0 and not (al in gen_local) and tree.locals[al].narrowed_from >= 0:
+                    al = tree.locals[al].narrowed_from
+                if al >= 0 and al in gen_local:
+                    tree.exprs[e].s = gen_local[al]
+                    continue
+            var l = -1
+            if key in gen_refs:
+                l = gen_refs[key]
+            elif key in gen_decl:
+                l = gen_decl[key]
+            elif self_var != "" and (x.s == "self" or find_field(fd.owner, x.s) >= 0):
+                l = -3 if x.s == "self" else -2  # (a place narrowing renamed)
+            if l == -3:
+                tree.exprs[e].s = self_var
+                continue
+            if (l == -2 or l == -4) and self_var != "":  # a field or method of self: self_copy.name
+                tree.exprs[e] = ast.Expr(ast.EX_FIELD, x.line, x.col, a=mk_name(self_var, x.line, x.col), s=x.s)
+                continue
+            while l >= 0 and not (l in gen_local) and tree.locals[l].narrowed_from >= 0:
+                l = tree.locals[l].narrowed_from
+            if l >= 0 and l in gen_local:
+                tree.exprs[e].s = gen_local[l]
+        # the fields: where it stopped, then one per variable
+        var fields = [ast.Field("__state", line, col, type=ast.T_I64)]
+        var body: list[int] = []
+        for v in gen_vars:
+            lname, fname, t = v
+            fields.append(ast.Field(fname, line, col, type=t))
+            body.append(tree.add_stmt(ast.Stmt(ast.ST_LET, line, col, name=lname, name_line=line, name_col=col, is_var=true, a=mk_name(fname, line, col), synthetic=true)))
+            if types.is_managed(tree, t):  # taken out, so the code changes it in place
+                body.append(gen_assign(fname, gen_zero(t, line, col), line, col))
+        for sv in gen_saves:  # each yield keeps the variables first
+            b, ret = sv
+            var stmts: list[int] = []
+            for v in gen_vars:
+                lname, fname, t = v
+                stmts.append(gen_assign(fname, mk_name(lname, line, col), line, col))
+            stmts.append(ret)
+            tree.blocks[b] = stmts
+        tree.structs[si].fields = fields
+        tree.structs[si].visit = 0
+        mod = cur_mod
+        check_struct_layout(si)
+        enter_module(mod)
+        # __next__(): while true: if __state == 0: ... elif __state == 2: ... else: return none
+        var conds: list[int] = []
+        var blocks: list[int] = []
+        for k in 0..len(gen_segs):
+            if k == 1:
+                continue
+            conds.append(mk_binary(token.EQEQ, mk_name("__state", line, col), gen_int(k, line, col), line, col))
+            blocks.append(block_of(gen_segs[k]))
+        none_ret = tree.add_stmt(ast.Stmt(ast.ST_RETURN, line, col, a=tree.add_expr(ast.Expr(ast.EX_NONE, line, col))))
+        disp = tree.add_stmt(ast.Stmt(ast.ST_IF, line, col, items=conds, blocks=blocks, body=block_of([none_ret]), flag=true))
+        yes = tree.add_expr(ast.Expr(ast.EX_BOOL, line, col, flag=true))
+        body.append(tree.add_stmt(ast.Stmt(ast.ST_WHILE, line, col, a=yes, body=block_of([disp]))))
+        tree.fn_decls[nxm].body = block_of(body)
+        # the function itself: return <the struct>(0, its parameters, zeros)
+        for i in len(args)..len(fields):
+            args.append(gen_zero(fields[i].type, line, col))
+        var ais: list[int] = []
+        for a in args:
+            ais.append(tree.add_arg(ast.Arg(value=a, line=line, col=col)))
+        make = tree.add_expr(ast.Expr(ast.EX_CALL, line, col, a=mk_name(tree.structs[si].name, line, col), items=ais))
+        tree.fn_decls[f].body = block_of([tree.add_stmt(ast.Stmt(ast.ST_RETURN, line, col, a=make))])
+        gen_refs = {}
+        gen_decl = {}
+        gen_local = {}
+        gen_segs = []
+        return true
+
+    fn gen_declared(l: int):
+        if l < 0:
+            return
+        lo = tree.locals[l]
+        gen_decl[gen_key(lo.name, lo.line, lo.col)] = l
+
+    fn gen_new_var(l: int, name: txt, t: int) -> txt:
+        """A variable of __next__, kept in a field between calls."""
+        n_genv += 1
+        lname = "{name}__{n_genv}"
+        if l >= 0:
+            gen_local[l] = lname
+        gen_vars.append((lname, "__f{n_genv}", t))
+        return lname
+
+    fn gen_var_of(l: int) -> txt:
+        if l in gen_local:
+            return gen_local[l]
+        lo = tree.locals[l]
+        return gen_new_var(l, lo.name, lo.type)
+
+    fn gen_var_at(name: txt, line: int, col: int) -> txt:
+        """The variable for the one declared here ("" if none was)."""
+        key = gen_key(name, line, col)
+        if not (key in gen_decl):
+            return ""
+        return gen_var_of(gen_decl[key])
+
+    fn gen_int(v: int, line: int, col: int) -> int:
+        return tree.add_expr(ast.Expr(ast.EX_INT, line, col, ival=v))
+
+    fn gen_zero(t: int, line: int, col: int) -> int:
+        """A value of type t with nothing in it."""
+        k = tk(t)
+        if k == ast.TY_INT:
+            return gen_int(0, line, col)
+        if k == ast.TY_FLOAT:
+            return tree.add_expr(ast.Expr(ast.EX_FLOAT, line, col))
+        if k == ast.TY_BOOL:
+            return tree.add_expr(ast.Expr(ast.EX_BOOL, line, col))
+        if k == ast.TY_TXT:
+            return tree.add_expr(ast.Expr(ast.EX_STRING, line, col))
+        if k == ast.TY_LIST:
+            return tree.add_expr(ast.Expr(ast.EX_LIST, line, col))
+        if k == ast.TY_DICT:
+            return tree.add_expr(ast.Expr(ast.EX_DICT, line, col))
+        return tree.add_expr(ast.Expr(ast.EX_NONE, line, col, flag=k != ast.TY_OPTIONAL))
+
+    fn gen_assign(name: txt, v: int, line: int, col: int) -> int:
+        return tree.add_stmt(ast.Stmt(ast.ST_ASSIGN, line, col, a=mk_name(name, line, col), b=v, op=token.EQ))
+
+    fn gen_state(k: int, line: int, col: int) -> int:
+        return gen_assign("__state", gen_int(k, line, col), line, col)
+
+    fn gen_goto_stmts(k: int, line: int, col: int) -> list[int]:
+        return [gen_state(k, line, col), tree.add_stmt(ast.Stmt(ast.ST_CONTINUE, line, col))]
+
+    fn gen_add(s: int):
+        gen_segs[gen_cur].append(s)
+
+    fn gen_goto(k: int, line: int, col: int):
+        for s in gen_goto_stmts(k, line, col):
+            gen_add(s)
+
+    fn gen_end_stmts(line: int, col: int) -> list[int]:
+        none_v = tree.add_expr(ast.Expr(ast.EX_NONE, line, col))
+        return [gen_state(1, line, col), tree.add_stmt(ast.Stmt(ast.ST_RETURN, line, col, a=none_v))]
+
+    fn gen_end(line: int, col: int):
+        for s in gen_end_stmts(line, col):
+            gen_add(s)
+
+    fn gen_new_state() -> int:
+        gen_segs.append([])
+        return len(gen_segs) - 1
+
+    fn gen_if_not(cond: int, k: int, line: int, col: int):
+        """if not cond: go to state k"""
+        nc = tree.add_expr(ast.Expr(ast.EX_UNARY, line, col, op=token.NOT, a=cond))
+        gen_add(tree.add_stmt(ast.Stmt(ast.ST_IF, line, col, items=[nc], blocks=[block_of(gen_goto_stmts(k, line, col))])))
+
+    fn gen_yields(b: int) -> bool:
+        if b < 0:
+            return false
+        for s in tree.blocks[b]:
+            if gen_stmt_yields(s):
+                return true
+        return false
+
+    fn gen_stmt_yields(s: int) -> bool:
+        x = tree.stmts[s]
+        k = x.kind
+        if k == ast.ST_YIELD:
+            return true
+        if x.exc >= 0 and gen_yields(tree.excepts[x.exc].body):
+            return true
+        if k == ast.ST_IF:
+            for b in x.blocks:
+                if gen_yields(b):
+                    return true
+            return x.flag and gen_yields(x.body)
+        if k == ast.ST_WHILE or k == ast.ST_FOR or k == ast.ST_DEFER or k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+            return gen_yields(x.body)
+        if k == ast.ST_MATCH:
+            for ai in x.items:
+                if gen_yields(tree.arms[ai].body):
+                    return true
+        return false
+
+    fn gen_block(b: int):
+        for s in tree.blocks[b]:
+            gen_stmt(s)
+
+    fn gen_stmt(s: int):
+        x = tree.stmts[s]
+        k = x.kind
+        if not gen_stmt_yields(s):
+            gen_plain(s)
+            return
+        if x.exc >= 0:
+            err(x.line, x.col, "yield can't be inside an except block yet")
+            gen_bad = true
+        elif k == ast.ST_YIELD:
+            nk = gen_new_state()
+            gen_add(gen_state(nk, x.line, x.col))
+            b = block_of([])
+            gen_saves.append((b, tree.add_stmt(ast.Stmt(ast.ST_RETURN, x.line, x.col, a=x.a))))
+            yes = tree.add_expr(ast.Expr(ast.EX_BOOL, x.line, x.col, flag=true))
+            gen_add(tree.add_stmt(ast.Stmt(ast.ST_IF, x.line, x.col, items=[yes], blocks=[b])))
+            gen_cur = nk
+        elif k == ast.ST_IF:
+            gen_if(s)
+        elif k == ast.ST_WHILE:
+            gen_while(s)
+        elif k == ast.ST_FOR:
+            gen_for(s)
+        else:
+            what = "match" if k == ast.ST_MATCH else "defer" if k == ast.ST_DEFER else "'with arena'" if k == ast.ST_ARENA else "unsafe"
+            err(x.line, x.col, "yield can't be inside {what} yet")
+            gen_bad = true
+
+    fn gen_plain(s: int):
+        """A statement without yield, as it is (declarations become assignments
+        of __next__'s variables; break, continue and return go to states)."""
+        x = tree.stmts[s]
+        k = x.kind
+        if k == ast.ST_RETURN or k == ast.ST_BREAK or k == ast.ST_CONTINUE:
+            for j in gen_jump_stmts(s):
+                gen_add(j)
+            return
+        if k == ast.ST_LET:
+            v = gen_var_at(x.name, x.name_line, x.name_col)
+            if v != "":
+                val = x.a
+                reset_stmt(s, ast.ST_ASSIGN)
+                tree.stmts[s].a = mk_name(v, x.name_line, x.name_col)
+                tree.stmts[s].b = val
+                tree.stmts[s].op = token.EQ
+        elif k == ast.ST_ASSIGN and x.op == token.EQ and tree.exprs[x.a].kind == ast.EX_NAME:
+            tx = tree.exprs[x.a]
+            gen_var_at(tx.s, tx.line, tx.col)  # x = v declaring x (the name is renamed with the others)
+        elif k == ast.ST_UNPACK and len(x.items) == 0:
+            gen_unpack(s)
+            return
+        elif k == ast.ST_DEFER:
+            err(x.line, x.col, "a generator can't use defer yet")
+            gen_bad = true
+        gen_fix_jumps(s, false)
+        gen_add(s)
+
+    fn gen_unpack(s: int):
+        """a, b = value: into hidden names first (a field can't be unpacked into),
+        then each variable"""
+        x = tree.stmts[s]
+        var tmp: list[txt] = []
+        var sets: list[int] = []
+        for i in 0..len(x.names):
+            nm = x.names[i]
+            col = x.cols[i]
+            key = gen_key(nm, x.line, col)
+            var l = -1
+            if key in gen_decl:
+                l = gen_decl[key]
+            if key in gen_refs:
+                l = gen_refs[key]
+            if nm == "_" or l < 0:
+                tmp.append("_")
+                continue
+            n_genv += 1
+            h = "__u{n_genv}"
+            tmp.append(h)
+            sets.append(gen_assign(gen_var_of(l), mk_name(h, x.line, col), x.line, col))
+        tree.stmts[s].names = tmp
+        tree.stmts[s].is_var = false
+        tree.stmts[s].synthetic = true
+        gen_fix_jumps(s, false)
+        gen_add(s)
+        for a in sets:
+            gen_add(a)
+
+    fn gen_jump_stmts(s: int) -> list[int]:
+        """return (the end) / break / continue of a loop that became states"""
+        x = tree.stmts[s]
+        if x.kind == ast.ST_RETURN:
+            return gen_end_stmts(x.line, x.col)
+        if len(gen_loops) == 0:
+            return [s]
+        after, nxt = gen_loops[len(gen_loops) - 1]
+        return gen_goto_stmts(after if x.kind == ast.ST_BREAK else nxt, x.line, x.col)
+
+    fn gen_fix_block(b: int, in_loop: bool):
+        if b < 0:
+            return
+        var out: list[int] = []
+        for si in tree.blocks[b]:
+            k = tree.stmts[si].kind
+            if k == ast.ST_RETURN or (not in_loop and (k == ast.ST_BREAK or k == ast.ST_CONTINUE)):
+                for j in gen_jump_stmts(si):
+                    out.append(j)
+            else:
+                gen_fix_jumps(si, in_loop)
+                out.append(si)
+        tree.blocks[b] = out
+
+    fn gen_fix_jumps(s: int, in_loop: bool):
+        """In a statement kept as it is: return ends the generator, and break
+        and continue not of a loop inside it go to states."""
+        x = tree.stmts[s]
+        k = x.kind
+        if x.exc >= 0:
+            gen_fix_block(tree.excepts[x.exc].body, in_loop)
+        if k == ast.ST_IF:
+            for b in x.blocks:
+                gen_fix_block(b, in_loop)
+            if x.flag:
+                gen_fix_block(x.body, in_loop)
+        elif k == ast.ST_WHILE or k == ast.ST_FOR:
+            gen_fix_block(x.body, true)
+        elif k == ast.ST_ARENA or k == ast.ST_UNSAFE:
+            gen_fix_block(x.body, in_loop)
+        elif k == ast.ST_MATCH:
+            for ai in x.items:
+                gen_fix_block(tree.arms[ai].body, in_loop)
+
+    fn gen_if(s: int):
+        """An if with yield inside: each branch becomes states."""
+        x = tree.stmts[s]
+        line = x.line
+        col = x.col
+        j = gen_new_state()
+        var items = x.items
+        var targets: list[int] = []
+        var blocks: list[int] = []
+        for i in 0..len(x.items):
+            bi = gen_new_state()
+            targets.append(bi)
+            var pre: list[int] = []
+            key = "{line}:{col}:{i}"
+            if key in gen_narrow:  # if p: (p optional) unwraps p inside: p read first, the value kept
+                nl = gen_narrow[key]
+                cx = tree.exprs[x.items[i]]
+                var place = -1
+                if cx.kind == ast.EX_NAME or cx.kind == ast.EX_FIELD:
+                    place = x.items[i]
+                elif cx.kind == ast.EX_BINARY and cx.op == token.BANGEQ and tree.exprs[cx.b].kind == ast.EX_NONE:
+                    place = cx.a
+                if place >= 0:
+                    vt = tree.locals[nl].type
+                    pv = gen_new_var(-1, "__p", types.option_of(tree, vt))
+                    gen_add(gen_assign(pv, place, line, col))
+                    items[i] = mk_binary(token.BANGEQ, mk_name(pv, line, col), tree.add_expr(ast.Expr(ast.EX_NONE, line, col)), line, col)
+                    pre.append(gen_assign(gen_var_of(nl), mk_name(pv, line, col), line, col))  # (unwrapped in here)
+            for g in gen_goto_stmts(bi, line, col):
+                pre.append(g)
+            blocks.append(block_of(pre))
+        var els = j
+        if x.flag:
+            els = gen_new_state()
+        gen_add(tree.add_stmt(ast.Stmt(ast.ST_IF, line, col, items=items, blocks=blocks, body=block_of(gen_goto_stmts(els, line, col)), flag=true)))
+        for i in 0..len(x.items):
+            gen_cur = targets[i]
+            gen_block(x.blocks[i])
+            gen_goto(j, line, col)
+        if x.flag:
+            gen_cur = els
+            gen_block(x.body)
+            gen_goto(j, line, col)
+        gen_cur = j
+
+    fn gen_while(s: int):
+        x = tree.stmts[s]
+        line = x.line
+        col = x.col
+        top = gen_new_state()
+        after = gen_new_state()
+        gen_goto(top, line, col)
+        gen_cur = top
+        gen_if_not(x.a, after, line, col)
+        gen_loops.append((after, top))
+        gen_block(x.body)
+        gen_goto(top, line, col)
+        gen_loops.pop()
+        gen_cur = after
+
+    fn gen_for(s: int):
+        """A for loop with yield inside: its position kept in variables."""
+        x = tree.stmts[s]
+        line = x.line
+        col = x.col
+        key = "{line}:{col}"
+        if not (key in gen_fors):
+            err(line, col, "yield can't be inside this for loop yet")
+            gen_bad = true
+            return
+        it_t = gen_fors[key]
+        var names = x.names
+        if len(names) == 0:
+            names = [x.name]
+        var vs: list[txt] = []
+        for nm in names:
+            vs.append("" if nm == "_" else gen_var_at(nm, x.name_line, x.name_col))
+        top = gen_new_state()
+        after = gen_new_state()
+        var nxt = top  # where continue goes
+        var step_st: list[int] = []  # the statements of the step to the next round
+        if it_t == -2:  # a range: lo..hi, (lo..hi).step(s), range(...)
+            rewrite_range(x.a)
+            ix = tree.exprs[x.a]
+            var rng = x.a
+            var step = -1
+            if ix.kind == ast.EX_CALL:
+                rng = tree.exprs[ix.a].a
+                step = tree.args[ix.items[0]].value
+            rx = tree.exprs[rng]
+            vt = tree.locals[gen_decl[gen_key(names[0], x.name_line, x.name_col)]].type
+            i = gen_new_var(-1, "__i", vt)
+            hi = gen_new_var(-1, "__hi", vt)
+            gen_add(gen_assign(i, rx.a, line, col))
+            gen_add(gen_assign(hi, rx.b, line, col))
+            var by = -1
+            if step >= 0:
+                by = tree.add_expr(ast.Expr(ast.EX_NAME, line, col, s=gen_new_var(-1, "__by", vt)))
+                gen_add(gen_assign(tree.exprs[by].s, step, line, col))
+            gen_goto(top, line, col)
+            gen_cur = top
+            up = token.LE if rx.flag else token.LT
+            var cond = mk_binary(up, mk_name(i, line, col), mk_name(hi, line, col), line, col)
+            if by >= 0:  # (by > 0 and i < hi) or (by < 0 and i > hi)
+                down = token.GE if rx.flag else token.GT
+                pos = mk_binary(token.AND, mk_binary(token.GT, mk_name(tree.exprs[by].s, line, col), gen_int(0, line, col), line, col), cond, line, col)
+                dn = mk_binary(down, mk_name(i, line, col), mk_name(hi, line, col), line, col)
+                neg = mk_binary(token.AND, mk_binary(token.LT, mk_name(tree.exprs[by].s, line, col), gen_int(0, line, col), line, col), dn, line, col)
+                cond = mk_binary(token.OR, pos, neg, line, col)
+            gen_if_not(cond, after, line, col)
+            if vs[0] != "":
+                gen_add(gen_assign(vs[0], mk_name(i, line, col), line, col))
+            nxt = gen_new_state()
+            amount = mk_name(tree.exprs[by].s, line, col) if by >= 0 else gen_int(1, line, col)
+            step_st.append(tree.add_stmt(ast.Stmt(ast.ST_ASSIGN, line, col, a=mk_name(i, line, col), b=amount, op=token.PLUS_EQ)))
+        elif tk(it_t) == ast.TY_LIST or tk(it_t) == ast.TY_DICT or tk(it_t) == ast.TY_TXT:
+            var src = x.a
+            var lt = it_t
+            by_enum = key in gen_enum
+            if by_enum:  # for i, v in enumerate(xs)
+                src = tree.args[tree.exprs[x.a].items[0]].value
+            elif tk(it_t) != ast.TY_LIST:  # a dict's keys, a txt's characters: listed first
+                n_genv += 1
+                c = "__c{n_genv}"
+                cl = tree.add_clause(ast.Clause(name=c, line=line, col=col, expr=src))
+                src = tree.add_expr(ast.Expr(ast.EX_COMP, line, col, b=mk_name(c, line, col), items=[cl]))
+                lt = types.list_of(tree, tree.tys[it_t].key if tk(it_t) == ast.TY_DICT else ast.T_TXT)
+            xs = gen_new_var(-1, "__xs", lt)
+            i = gen_new_var(-1, "__i", ast.T_I64)
+            gen_add(gen_assign(xs, src, line, col))
+            gen_add(gen_assign(i, gen_int(0, line, col), line, col))
+            gen_goto(top, line, col)
+            gen_cur = top
+            ln = tree.add_expr(ast.Expr(ast.EX_CALL, line, col, a=mk_name("len", line, col), items=[tree.add_arg(ast.Arg(value=mk_name(xs, line, col), line=line, col=col))]))
+            gen_if_not(mk_binary(token.LT, mk_name(i, line, col), ln, line, col), after, line, col)
+            for k in 0..len(vs):
+                if vs[k] == "":
+                    continue
+                var v = tree.add_expr(ast.Expr(ast.EX_INDEX, line, col, a=mk_name(xs, line, col), b=mk_name(i, line, col)))
+                if by_enum:
+                    v = mk_name(i, line, col) if k == 0 else v
+                elif len(vs) > 1:
+                    v = tree.add_expr(ast.Expr(ast.EX_INDEX, line, col, a=v, b=gen_int(k, line, col)))
+                gen_add(gen_assign(vs[k], v, line, col))
+            nxt = gen_new_state()
+            step_st.append(tree.add_stmt(ast.Stmt(ast.ST_ASSIGN, line, col, a=mk_name(i, line, col), b=gen_int(1, line, col), op=token.PLUS_EQ)))
+        elif has_method(it_t, "__iter__") or has_method(it_t, "__next__"):
+            var src = x.a
+            var itype = it_t
+            if has_method(it_t, "__iter__"):
+                itype = tree.fn_decls[find_method(tree.tys[it_t].decl, "__iter__")].rt
+                src = method_call(x.a, "__iter__", [], line, col)
+            if not has_method(itype, "__next__"):
+                err(line, col, "{tn(itype)} has no __next__ method to loop with")
+                gen_bad = true
+                return
+            ot = tree.fn_decls[find_method(tree.tys[itype].decl, "__next__")].rt
+            if tk(ot) != ast.TY_OPTIONAL:
+                gen_bad = true
+                return
+            it = gen_new_var(-1, "__it", itype)
+            o = gen_new_var(-1, "__o", ot)
+            gen_add(gen_assign(it, src, line, col))
+            gen_goto(top, line, col)
+            gen_cur = top
+            gen_add(gen_assign(o, method_call(mk_name(it, line, col), "__next__", [], line, col), line, col))
+            body = gen_new_state()
+            var inner: list[int] = []
+            for k in 0..len(vs):
+                if vs[k] == "":
+                    continue
+                var v = mk_name(o, line, col)
+                if len(vs) > 1:
+                    v = tree.add_expr(ast.Expr(ast.EX_INDEX, line, col, a=v, b=gen_int(k, line, col)))
+                inner.append(gen_assign(vs[k], v, line, col))
+            for g in gen_goto_stmts(body, line, col):
+                inner.append(g)
+            gen_add(tree.add_stmt(ast.Stmt(ast.ST_IF, line, col, items=[mk_name(o, line, col)], blocks=[block_of(inner)])))
+            gen_goto(after, line, col)
+            gen_cur = body
+        else:
+            err(line, col, "yield can't be inside a for loop over {tn(it_t)} yet")
+            gen_bad = true
+            return
+        gen_loops.append((after, nxt))
+        gen_block(x.body)
+        gen_goto(nxt, line, col)
+        gen_loops.pop()
+        if nxt != top:
+            gen_cur = nxt
+            for st in step_st:
+                gen_add(st)
+            gen_goto(top, line, col)
+        gen_cur = after
     # ---- generic structs: struct Heap[T] is a pattern; each use with types
     # (Heap[int]) makes an instance that goes through the passes the
     # program's structs went through so far ----
@@ -6140,6 +6836,8 @@ struct Checker:
         nm.local_count = 0
         nm.is_mutating = false
         nm.writes_self = false
+        nm.gen_struct = -1
+        nm.gen_built = false
         return tree.add_fn(nm)
 
     fn instantiate_struct(g: int, tys: list[int]) -> int:

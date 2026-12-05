@@ -1,0 +1,141 @@
+# Generators keep any kind of variable between yields: structs, dicts,
+# optionals, tuples; and loops of every kind can hold a yield.
+
+struct Point:
+    x: int
+    y: int
+
+
+enum Shape:
+    Dot
+    Circle(r: int)
+
+
+fn walk(start: Point, steps: int) -> iter[Point]:
+    var p = start
+    for _ in 0..steps:
+        yield p
+        p = Point(p.x + 1, p.y * 2)
+
+
+fn tally(words: list[txt]) -> iter[(txt, int)]:
+    var seen: dict[txt, int] = {}
+    for w in words:
+        seen[w] = seen.get(w, 0) + 1
+        if seen[w] == 2:
+            yield (w, len(seen))
+    for k in seen:
+        yield (k, seen[k])
+
+
+fn stepped() -> iter[int]:
+    for i in (0..10).step(3):
+        yield i
+    for i in (10..0).step(-4):
+        yield i
+    for i in 1..=3:
+        yield i * 100
+
+
+fn firsts(groups: list[list[int]]) -> iter[int]:
+    for g in groups:
+        var best: int? = none
+        for v in g:
+            if best == none or v > best ?? 0:
+                best = v
+        if best:
+            yield best
+        else:
+            yield -1
+
+
+fn shapes(n: int) -> iter[Shape]:
+    var s = Shape.Dot
+    for i in 0..n:
+        yield s
+        s = Shape.Circle(i + 1)
+
+
+fn nested(n: int) -> iter[int]:
+    var i = 0
+    while true:
+        i += 1
+        if i > n:
+            return
+        var j = 0
+        while j < i:
+            j += 1
+            if j == 3:
+                break
+            yield i * 10 + j
+
+
+fn chars(s: txt) -> iter[txt]:
+    for c in s:
+        yield c.upper()
+
+
+struct Bag:
+    items: list[int]
+    scale: int
+    tag: txt? = none
+
+    fn doubled() -> iter[int]:
+        for x in items:
+            yield x * scale
+
+    fn __iter__() -> iter[int]:
+        for x in self.items:
+            if x > limit():
+                yield x
+        if tag:
+            yield len(tag)
+
+    fn limit() -> int:
+        return 1
+
+
+fn main():
+    var bag = Bag([1, 2, 3], 10, "four")
+    print([v for v in bag.doubled()])
+    var it = bag.__iter__()
+    bag.items.append(9)
+    print([v for v in bag], it.__next__())
+    for p in walk(Point(0, 1), 3):
+        print(p.x, p.y)
+    for t in tally(["a", "b", "a", "c", "b"]):
+        print(t)
+    print([x for x in stepped()])
+    print([x for x in firsts([[3, 9, 2], [], [5]])])
+    for s in shapes(3):
+        match s:
+            Shape.Dot:
+                print("dot")
+            Shape.Circle(r):
+                print("circle", r)
+    print([x for x in nested(4)])
+    print([c for c in chars("héllo")])
+    var g = walk(Point(5, 5), 2)
+    var a = g.__next__()
+    var b = g.__next__()
+    var c = g.__next__()
+    print(a != none, b != none, c == none, g.__next__() == none)
+
+# expect: [10, 20, 30]
+# expect: [2, 3, 9, 4] 2
+# expect: 0 1
+# expect: 1 2
+# expect: 2 4
+# expect: ("a", 2)
+# expect: ("b", 3)
+# expect: ("a", 2)
+# expect: ("b", 2)
+# expect: ("c", 1)
+# expect: [0, 3, 6, 9, 10, 6, 2, 100, 200, 300]
+# expect: [9, -1, 5]
+# expect: dot
+# expect: circle 1
+# expect: circle 2
+# expect: [11, 21, 22, 31, 32, 41, 42]
+# expect: ["H", "É", "L", "L", "O"]
+# expect: true true true true

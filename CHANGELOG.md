@@ -15,6 +15,11 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   `a.__add__(b)`, and `__eq__`, `__lt__`, `__getitem__`, `__setitem__`,
   `__contains__`, `__len__`, `__str__` and the rest (decision 205).
   `for x in a` works on a struct with `__iter__` or `__next__`.
+- Generators: a function (or method) with `yield` in it returns `iter[T]`,
+  and a `for` loop runs it to each `yield` in turn; `fn __iter__() -> iter[T]`
+  makes a struct loopable (decision 206).
+- `collections.Set[T]` and `set_of(xs)`: Python's set with its operators
+  (`|` `&` `-` `^` `<=` `<`), written in Messer on a dict.
 - `tools/selfhost.msr` gives each command its own scratch files, so
   `make -j test` works.
 

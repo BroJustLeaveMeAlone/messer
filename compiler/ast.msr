@@ -54,6 +54,7 @@ const ST_UNPACK = 13
 const ST_DEFER = 14
 const ST_ARENA = 15
 const ST_UNSAFE = 16
+const ST_YIELD = 17
 
 # type syntax kinds (TypeExprKind)
 const TE_NAME = 0
@@ -443,6 +444,9 @@ struct Fn:
     has_doc: bool = false
     type_params: list[txt] = []
     decorators: list[txt] = []
+    is_generator: bool = false  # its body has yield
+    gen_struct: int = -1   # a generator's struct
+    gen_built: bool = false
     # set by the checker
     is_lambda: bool = false
     tbindings: list[int] = []
@@ -487,6 +491,7 @@ struct StructDecl:
     instance_id: int = 0
     instances: list[int] = []
     stage: int = 0
+    gen_fn: int = -1       # the generator this struct is the state of
 
 
 struct Variant:
@@ -735,7 +740,7 @@ struct Tree:
         var c = stmts[s]
         c.exc = clone_except(c.exc)
         k = c.kind
-        if k == ST_EXPR or k == ST_RETURN or k == ST_RAISE:
+        if k == ST_EXPR or k == ST_RETURN or k == ST_RAISE or k == ST_YIELD:
             c.a = clone_expr(c.a)
         elif k == ST_LET:
             c.te = clone_type(c.te)
@@ -1107,8 +1112,8 @@ struct Dumper:
             out += "(continue)\n"
         elif k == ST_PASS:
             out += "(pass)\n"
-        elif k == ST_RETURN:
-            out += "(return "
+        elif k == ST_RETURN or k == ST_YIELD:
+            out += "(return " if k == ST_RETURN else "(yield "
             expr(s.a)
             out += ")\n"
         elif k == ST_COMP_PUSH:

@@ -100,6 +100,7 @@ struct Parser:
     pos: int = 0
     panicking: bool = false
     fn_depth: int = 0
+    yields: int = 0          # yield statements seen (a function with one is a generator)
     block_ended: bool = false  # a match value's cases just ended the statement's line
     nest: int = 0              # > 0 inside brackets, arguments, a lambda body or a return value: `except` there belongs to the expression
     last_ellipsis: int = -1    # the latest `...` statement
@@ -861,6 +862,15 @@ struct Parser:
                 v = parse_value()
                 nest -= 1
             return tree.add_stmt(ast.Stmt(ast.ST_RETURN, tk.line, tk.col, a=v))
+        if k == token.YIELD:
+            advance()
+            if fn_depth == 0:
+                error_tok(tk, "yield is only for inside a function (a generator: fn count(n: int) -> iter[int]:)")
+            yields += 1
+            nest += 1
+            v = parse_value()
+            nest -= 1
+            return tree.add_stmt(ast.Stmt(ast.ST_YIELD, tk.line, tk.col, a=v))
         if k == token.VAR:
             return parse_let(true)
         if k == token.RAISE:
@@ -1347,7 +1357,9 @@ struct Parser:
         body = tree.new_block()
         f.body = body
         fn_depth += 1
+        y0 = yields
         parse_block(body)
+        f.is_generator = yields > y0
         fn_depth -= 1
         bl = tree.blocks[body]
         if f.ret >= 0 and len(bl) == 1 and bl[0] == last_ellipsis:

@@ -23,6 +23,7 @@ compiler: when a feature lands, it lands here too.
 | `messer build file.msr --native` | Generate x86-64 machine code directly (no C compiler step; phase 6, see §20c). |
 | `messer build file.msr --native --emit-asm` | Also keep the generated assembly (`file.asm`). |
 | `messer build file.msr --explain` | Build, and print what the compiler decided about memory and speed (see §20b). |
+| `messer build file.msr --debug` | Build for a debugger: gdb, lldb and VS Code step through the `.msr` lines (see §18a). Also `messer run file.msr --debug`. |
 | `messer explain file.msr` | Only the `--explain` report (no C compiler needed). |
 | `messer audit file.msr [--all]` | Security report: shell commands and programs to run built from data, files read or changed at paths from data, `random` used for secrets, `unsafe:`, `extern`, secrets in the source, certificate checks off, servers (exit code 1 if any high or medium; see SECURITY.md). |
 | `messer ide file.msr [--stdin]` | Every name in the file with its kind, type, definition and docs, as JSON (what the VS Code extension uses; `--stdin` reads unsaved text). |
@@ -900,6 +901,48 @@ v += a                                  # v = v + a
   `b < a`), both sides having side effects is an error rather than a change
   of order: define the method, or compute a side first.
 
+### Generators — `yield`
+
+A function with `yield` in it is a generator: calling it runs nothing yet,
+it gives an iterator, and each round of a `for` loop runs the function on
+to its next `yield`.
+
+```msr
+fn count_up(n: int) -> iter[int]:
+    var i = 0
+    while i < n:
+        yield i
+        i += 1
+
+fn evens(xs: list[int]) -> iter[int]:
+    for x in xs:
+        if x % 2 == 0:
+            yield x
+
+for i in count_up(3):
+    print(i)                            # 0, then 1, then 2
+print([x for x in evens([1, 2, 3, 4])]) # [2, 4]
+
+var g = count_up(2)
+print(g.__next__(), g.__next__(), g.__next__())   # 0 1 none
+```
+
+- The return type says what it yields: `-> iter[T]`. `return` (with no
+  value) ends it early.
+- A method can yield too, `fn __iter__() -> iter[T]:`, so `for x in thing`
+  works on your own collections. It works on a copy of `self` taken at the
+  call.
+- `yield` can be in `if`, `while` and `for` (over ranges, lists, dicts, txt
+  and other iterators), and an infinite generator is fine: `while true:
+  yield ...`.
+- Each generator is its own type, so `iter[T]` is written only as a
+  generator's return type. To take any iterator, leave the parameter's type
+  out (`fn total(it):`).
+- Not yet: `yield` inside `match`, `try`/`except`, `defer`, `with arena` or
+  `unsafe`; generators with type parameters; `var` parameters.
+- It is fast: the variables live in a small struct and the loop calls
+  `__next__()` directly (no thread, no heap allocation per value).
+
 ---
 
 ## 15b. Threads — `spawn` and `wait()`
@@ -1272,6 +1315,7 @@ print("{datetime.days_between(now, xmas)} days to go")
 
 | Name | Result |
 |---|---|
+| `set_of(xs)` / `Set[T]()` | a set (Python's `set`): `add(x)`, `remove(x)` (panics if missing), `discard(x)`, `update(xs)`, `clear()`, `is_empty()`, `to_list()`; `x in s`, `len(s)`, `for x in s` (first-added order), `print(s)`; `a | b`, `a & b`, `a - b`, `a ^ b`, `==`, `a <= b` (subset), `a < b` |
 | `Deque[T]()` | a queue for both ends: `push_back(x)`, `push_front(x)`, `pop_front()`, `pop_back()` (panic when empty), `first()`, `last()`, `size()`, `is_empty()`, `clear()`, `to_list()` |
 | `count(xs)` | `dict[T, int]`: how often each element appears (Python's `Counter`) |
 | `most_common(counts, n)` | `list[(T, int)]`: the n highest, highest first |
@@ -1284,7 +1328,10 @@ print("{datetime.days_between(now, xmas)} days to go")
 
 ```msr
 import collections
-from collections import Deque
+from collections import Deque, set_of
+var seen = set_of([start])
+if n not in seen:
+    seen.add(n)
 var q = Deque[int]()
 q.push_back(start)
 while not q.is_empty():
@@ -1845,8 +1892,33 @@ evaluated once, as usual).
 **Float division by zero doesn't panic:** `1.0 / 0.0` is `inf`, as in IEEE
 754 (integer division by zero does panic).
 
----
+## 18a. Debugging with gdb, lldb or VS Code (`--debug`)
 
+`messer build app.msr --debug` makes an executable a debugger understands:
+every line of the generated C says which `.msr` line it came from, and it is
+built with `-g` and no optimization. Breakpoints, stepping and backtraces
+then use your `.msr` file and its line numbers.
+
+``
+messer build app.msr --debug
+gdb ./app
+(gdb) break app.msr:12          # stop at line 12
+(gdb) run
+(gdb) bt                        # the calls that led here, with .msr lines
+(gdb) next                      # the next line; step goes into calls
+(gdb) print v_total             # a variable: its name with v_ in front
+(gdb) info locals
+``
+
+- A variable `total` is `v_total`, a function `area` is `fn_area`, a
+  method `Circle.area` is `S_Circle__area`.
+- An unwrapped optional (`if p:`) is `v_p__N`; `info locals` lists them.
+- In VS Code, the C/C++ extension's debugger (`cppdbg`) works the same way:
+  point `program` at the executable and set breakpoints in the `.msr` file.
+- `--debug` works through C, not with `--native`. It doesn't keep the
+  build cache (each build is fresh).
+
+---
 ## 19. Testing your programs (`messer test`)
 
 **Test functions.** Write functions named `test_...` that take nothing (and
@@ -2239,7 +2311,7 @@ The C backend stays the default.
 
 `and as break const continue defer elif else enum except extern false fn for from if
 import in interface match none not or pass raise return spawn struct true try unsafe
-var while with`
+var while with yield`
 
 (`with` is used by `with arena`; `unsafe:` opens an unsafe block, §20a.)
 

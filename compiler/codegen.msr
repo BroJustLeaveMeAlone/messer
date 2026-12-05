@@ -156,6 +156,9 @@ struct Gen:
     tree: ast.Tree
     overflow_checks: bool = true
     source_name: txt = ""
+    debug_lines: bool = false      # --debug: #line before each C line, for gdb
+    debug_line: int = 0            # the .msr line being generated (0: none)
+    debug_quoted: txt = ""         # its file, as a C string
     out: txt = ""
     indent: int = 0
     tmp: int = 0
@@ -199,6 +202,8 @@ struct Gen:
     # ---- output helpers ----
 
     fn emit(line: txt):
+        if debug_line > 0:  # --debug: every C line says which .msr line it is (#line counts on otherwise)
+            out += "#line {debug_line} {debug_quoted}\n"
         out += "    " * indent + line + "\n"
 
     # ---- --explain ----
@@ -2061,6 +2066,13 @@ struct Gen:
                 b = i + 1
         return bytes_of(p, b, n)
 
+    fn debug_file(f: int) -> txt:
+        """The path of the function's .msr file, for #line."""
+        fd = tree.fn_decls[f]
+        if fd.mod >= 0 and tree.modules[fd.mod].src >= 0 and tree.modules[fd.mod].src < len(src_paths):
+            return src_paths[tree.modules[fd.mod].src]
+        return src_paths[0] if len(src_paths) > 0 else source_name
+
     fn emit_frame(f: int):
         """A function's stack-trace frame (not with --release): its name and
         file; its statements then record their lines in it."""
@@ -2236,8 +2248,8 @@ struct Gen:
             return val(float_literal(x.fval, x.type), true)
         if k == ast.EX_BOOL:
             return val("true" if x.flag else "false", true)
-        if k == ast.EX_NONE:
-            return val("(({opt_name(x.type)}){{0})", true)
+        if k == ast.EX_NONE:  # (a typed zero, made by the checker for a generator's fields, when not optional)
+            return val("(({opt_name(x.type)}){{0})" if tk(x.type) == ast.TY_OPTIONAL else "(({ctype(x.type)}){{0})", true)
         if k == ast.EX_SPAWN:
             return gen_spawn(e)
         if k == ast.EX_TRY:
@@ -3689,10 +3701,14 @@ struct Gen:
 
     fn gen_stmt(s: int):
         line = tree.stmts[s].line
+        before = debug_line
+        if debug_lines and line > 0:
+            debug_line = line
         if framed and line > 0:
             emit("msr_fr.line = {line};")
         fixed = len(fixed_now)
         gen_stmt_inner(s)
+        debug_line = before
         while len(fixed_now) > fixed:
             fixed_now.pop()
 
@@ -3924,6 +3940,9 @@ struct Gen:
                 sep = ", " if q > 0 else ""
                 ts += sep + tree.tys[tree.locals[tree.params[fd.params[q]].local].type].name
             note(fd.line, "generic '{fd.name}' compiled for ({ts}): a specialized copy, no boxing")
+        if debug_lines:
+            debug_quoted = c_string(debug_file(f))
+            debug_line = fd.line
         emit("static {fn_signature(f)} {{")
         indent += 1
         emit_frame(f)
@@ -3946,6 +3965,7 @@ struct Gen:
             emit("msr_panic(\"reached the end of {fd.name} without returning\", {fd.line});")
         indent -= 1
         emit("}")
+        debug_line = 0
         emit("")
         framed = false
 
@@ -5817,10 +5837,10 @@ fn hexu(m: u64) -> txt:
     return out
 
 
-fn codegen_c(var tree: ast.Tree, release: bool, source_name: txt, src_paths: list[txt], src_orders: list[int], runtime: txt, explain: bool) -> (txt, txt):
+fn codegen_c(var tree: ast.Tree, release: bool, source_name: txt, src_paths: list[txt], src_orders: list[int], runtime: txt, explain: bool, debug: bool = false) -> (txt, txt):
     """The whole program as one C file (the runtime embedded), and with explain,
     the --explain report ("" without)."""
-    var g = Gen(tree, overflow_checks=not release, source_name=source_name, src_paths=src_paths, explain=explain, src_orders=src_orders)
+    var g = Gen(tree, overflow_checks=not release, source_name=source_name, src_paths=src_paths, explain=explain, src_orders=src_orders, debug_lines=debug)
     out = g.program(runtime)
     tree = g.tree
     return (out, g.report() if explain else "")

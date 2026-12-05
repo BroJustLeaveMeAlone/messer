@@ -1,0 +1,37 @@
+fn no_type(n: int):
+    yield n
+
+
+fn wrong_type(n: int) -> list[int]:
+    yield n
+
+
+fn gives(n: int) -> iter[int]:
+    yield "x"
+    return 5
+
+
+fn takes(it: iter[int]) -> int:
+    return 0
+
+
+fn in_match(n: int) -> iter[int]:
+    match n:
+        0:
+            yield 1
+        _:
+            pass
+
+
+fn bad_var(var n: int) -> iter[int]:
+    yield n
+
+
+
+# expect-error: 'no_type' has yield in it, so it is a generator: say what it yields, e.g. -> iter[int]
+# expect-error: a generator returns iter[T], T being what it yields, e.g. -> iter[int]
+# expect-error: yield: expected int, got txt
+# expect-error: a generator gives its values with yield; return (with no value) ends it
+# expect-error: iter[T] is only for what a generator returns (each generator is its own type); to take any iterator, leave the parameter's type out
+# expect-error: yield can't be inside match yet
+# expect-error: a generator can't take var parameters: its code runs later, after the call

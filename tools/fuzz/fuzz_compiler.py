@@ -23,7 +23,7 @@ TIMEOUT = 20
 
 PIECES = [
     "fn", "struct", "enum", "match", "if", "elif", "else", "for", "while", "return", "raise", "try", "except",
-    "var", "const", "import", "from", "spawn", "defer", "with arena:", "unsafe:", "interface", "none", "true",
+    "var", "const", "import", "from", "spawn", "defer", "yield", "with arena:", "unsafe:", "interface", "none", "true",
     "(", ")", "[", "]", "{", "}", ":", ",", ".", "..", "..=", "?", "??", "?.", "!", "->", "=>", "=", "==", "+=",
     "+", "-", "*", "**", "/", "//", "%", "+%", "&", "|", "^", "<<", ">>", "~", "not", "and", "or", "in", "is",
     '"', "'", '"""', 'r"', '"{x}"', '"{', "}\"", "\\", "#", "\n", "\n    ", "\n        ", "\t", " ",

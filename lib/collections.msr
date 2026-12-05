@@ -1,5 +1,8 @@
-# collections: a double-ended queue, counting, and list helpers.
+# collections: sets, a double-ended queue, counting, and list helpers.
 #   import collections
+#   var s = collections.set_of([3, 1, 3])        # {3, 1}
+#   s.add(2)
+#   print(2 in s, len(s), s | collections.set_of([9]))
 #   var q = collections.Deque[int]()
 #   q.push_back(1)
 #   q.push_front(0)
@@ -7,6 +10,118 @@
 #   counts = collections.count(["a", "b", "a"])  # {"a": 2, "b": 1}
 #   top = collections.most_common(counts, 1)     # [("a", 2)]
 #   collections.chunks([1, 2, 3, 4, 5], 2)       # [[1, 2], [3, 4], [5]]
+
+# A set: each element once, in the order first added. Adding, removing and
+# `in` are O(1) on average (it is a dict underneath). The operators are
+# Python's: | union, & intersection, - difference, ^ symmetric difference,
+# <= subset, < proper subset.
+struct Set[T]:
+    _d: dict[T, bool] = {}
+
+    fn add(x: T):
+        _d[x] = true
+
+    # take x out (panics if it isn't there, like Python's remove)
+    fn remove(x: T):
+        assert x in _d, "Set.remove: the element isn't in the set (discard() takes out what may not be there)"
+        _d.remove(x)
+
+    # take x out if it is there
+    fn discard(x: T):
+        if x in _d:
+            _d.remove(x)
+
+    # add every element of xs
+    fn update(xs: list[T]):
+        for x in xs:
+            _d[x] = true
+
+    fn clear():
+        _d.clear()
+
+    fn is_empty() -> bool:
+        return len(_d) == 0
+
+    fn to_list() -> list[T]:
+        return _d.keys()
+
+    fn __contains__(x: T) -> bool:
+        return x in _d
+
+    fn __len__() -> int:
+        return len(_d)
+
+    fn __iter__() -> iter[T]:
+        for x in _d:
+            yield x
+
+    fn __or__(o: Set[T]) -> Set[T]:
+        var r = Set[T](_d)
+        for x in o._d:
+            r._d[x] = true
+        return r
+
+    fn __and__(o: Set[T]) -> Set[T]:
+        var r = Set[T]()
+        for x in _d:
+            if x in o._d:
+                r._d[x] = true
+        return r
+
+    fn __sub__(o: Set[T]) -> Set[T]:
+        var r = Set[T]()
+        for x in _d:
+            if not (x in o._d):
+                r._d[x] = true
+        return r
+
+    fn __xor__(o: Set[T]) -> Set[T]:
+        var r = Set[T]()
+        for x in _d:
+            if not (x in o._d):
+                r._d[x] = true
+        for x in o._d:
+            if not (x in _d):
+                r._d[x] = true
+        return r
+
+    # the same elements (in any order)
+    fn __eq__(o: Set[T]) -> bool:
+        return len(_d) == len(o._d) and self <= o
+
+    # every element of this set is in o
+    fn __le__(o: Set[T]) -> bool:
+        for x in _d:
+            if not (x in o._d):
+                return false
+        return true
+
+    fn __lt__(o: Set[T]) -> bool:
+        return len(_d) < len(o._d) and self <= o
+
+    fn __ge__(o: Set[T]) -> bool:
+        return o <= self
+
+    fn __gt__(o: Set[T]) -> bool:
+        return o < self
+
+    fn __str__() -> txt:
+        if len(_d) == 0:
+            return "set()"
+        var out = "{"
+        var first = true
+        for x in _d:
+            if not first:
+                out += ", "
+            first = false
+            shown = "{[x]}"  # as inside a list: text quoted
+            out += shown[1..len(shown) - 1]
+        return out + "}"
+
+# a set of the elements of xs
+fn set_of(xs):
+    d = {x: true for x in xs}
+    return Set(d)
 
 # A queue you can add to and take from at both ends, each in O(1) on
 # average: the front half is kept reversed, so both ends are list ends.
