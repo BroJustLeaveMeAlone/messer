@@ -1,0 +1,16 @@
+# messer run --profile: the program reports, as it ends, the time spent in
+# each function (make test-bench checks the report names them).
+
+fn fib(n: int) -> int:
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+
+fn squares(n: int) -> int:
+    var s = 0
+    for i in 0..n:
+        s += i * i
+    return s
+
+
+fn main():
+    print(fib(22), squares(1000))

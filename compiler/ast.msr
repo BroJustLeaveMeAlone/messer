@@ -585,6 +585,7 @@ struct Tree:
     instances: list[int] = []     # specialized copies of generic functions
     uses_threads: bool = false
     tests: list[int] = []
+    bench: bool = false           # messer bench: tests holds the bench_ functions
     list_types: list[int] = []    # each kind of made type, in the order made
     option_types: list[int] = []
     result_types: list[int] = []

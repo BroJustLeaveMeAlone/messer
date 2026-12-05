@@ -294,7 +294,10 @@ Found a bug or something confusing? [Open an issue](https://github.com/BroJustLe
 | `messer explain app.msr` | what the compiler decided about memory, line by line |
 | `messer audit app.msr` | security report: shell commands and paths built from data, guessable random secrets, `unsafe:`, secrets in the source |
 | `messer test folder` | run test programs (`# expect:` comments) |
+| `messer doc lib -o docs/api` | documentation as Markdown, from the comments and docstrings (one file: to stdout) |
 | `--native` (with run/build) | Messer's own x86-64 code generator instead of C (Windows, Linux, Intel Macs) |
+| `messer bench bench.msr` | time the `bench_` functions, optimized |
+| `--profile` (with run/build) | when the program ends: the time spent in each function |
 | `--debug` (with run/build) | for gdb, lldb or VS Code: breakpoints and stepping on `.msr` lines |
 
 ## Documentation

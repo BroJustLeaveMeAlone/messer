@@ -159,6 +159,7 @@ struct Gen:
     debug_lines: bool = false      # --debug: #line before each C line, for gdb
     debug_line: int = 0            # the .msr line being generated (0: none)
     debug_quoted: txt = ""         # its file, as a C string
+    profile: bool = false          # --profile: each function's time, reported at exit
     out: txt = ""
     indent: int = 0
     tmp: int = 0
@@ -2077,6 +2078,10 @@ struct Gen:
         """A function's stack-trace frame (not with --release): its name and
         file; its statements then record their lines in it."""
         framed = false
+        if profile:
+            pn = trace_name(f)
+            emit("static msr_pf_fn msr_pfi = {{{c_string(pn)}, {c_string(trace_file(f))}, {tree.fn_decls[f].line}}};")
+            emit("MSR_PROF(msr_pfi);")
         if not overflow_checks:
             return
         var name = trace_name(f)
@@ -5527,6 +5532,8 @@ struct Gen:
             head += "#define MSR_SQLITE 1\n"
         if uses_lib("msr_crypto_"):
             head += "#define MSR_CRYPTO 1\n"
+        if profile:
+            head += "#define MSR_PROFILE 1\n"
         head += "#define MSR_SOURCE_FILE {c_string(source_name)}\n\n"
         head += runtime
         head += "\n/* ---- program ---- */\n\n"
@@ -5750,6 +5757,22 @@ struct Gen:
         indent -= 1
         emit("}")
         emit("")
+        # messer bench: each bench_ function wrapped to be called through a pointer
+        if tree.bench:
+            for i in 0..len(tree.tests):
+                t = tree.tests[i]
+                emit("static void msr_bench_{i}(void) {{")
+                indent += 1
+                if tk(tree.fn_decls[t].rt) != ast.TY_RESULT:
+                    emit("{fn_name(t)}();")
+                elif flagged(t):
+                    emit("{fn_name(t)}();")
+                    emit("if (MSR_FAILING()) msr_fail_exit(msr_take_err(), 0);")
+                else:
+                    emit("R_void r = {fn_name(t)}();")
+                    emit("if (!r.ok) msr_fail_exit(r.err, 0);")
+                indent -= 1
+                emit("}")
         # entry point
         emit("int main(int argc, char **argv) {{")
         indent += 1
@@ -5764,7 +5787,9 @@ struct Gen:
                 tn = c_string(tree.fn_decls[t].name)
                 emit("{els}if (msr_test_is({tn})) {{")
                 indent += 1
-                if tk(tree.fn_decls[t].rt) != ast.TY_RESULT:
+                if tree.bench:
+                    emit("msr_bench_run({tn}, msr_bench_{i});")
+                elif tk(tree.fn_decls[t].rt) != ast.TY_RESULT:
                     emit("{fn_name(t)}();")
                 elif flagged(t):
                     emit("{fn_name(t)}();")
@@ -5837,10 +5862,10 @@ fn hexu(m: u64) -> txt:
     return out
 
 
-fn codegen_c(var tree: ast.Tree, release: bool, source_name: txt, src_paths: list[txt], src_orders: list[int], runtime: txt, explain: bool, debug: bool = false) -> (txt, txt):
+fn codegen_c(var tree: ast.Tree, release: bool, source_name: txt, src_paths: list[txt], src_orders: list[int], runtime: txt, explain: bool, debug: bool = false, profile: bool = false) -> (txt, txt):
     """The whole program as one C file (the runtime embedded), and with explain,
     the --explain report ("" without)."""
-    var g = Gen(tree, overflow_checks=not release, source_name=source_name, src_paths=src_paths, explain=explain, src_orders=src_orders, debug_lines=debug)
+    var g = Gen(tree, overflow_checks=not release, source_name=source_name, src_paths=src_paths, explain=explain, src_orders=src_orders, debug_lines=debug, profile=profile)
     out = g.program(runtime)
     tree = g.tree
     return (out, g.report() if explain else "")

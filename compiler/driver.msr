@@ -188,14 +188,15 @@ struct Compiled:
     tests: list[txt] = []      # the main file's test functions (messer test)
 
 
-fn is_test_fn(tree: ast.Tree, f: int) -> bool:
-    """fn test_name() (or -> !) at the top level of the main file, taking nothing."""
+fn is_test_fn(tree: ast.Tree, f: int, prefix: txt = "test_") -> bool:
+    """fn test_name() (or -> !) at the top level of the main file, taking
+    nothing (messer bench: bench_name)."""
     fd = tree.fn_decls[f]
     if fd.mod < 0 or not tree.modules[fd.mod].is_root:
         return false
     if fd.owner >= 0 or fd.is_lambda or fd.is_extern or fd.is_script or fd.generic_of >= 0 or fd.is_generic:
         return false
-    if len(fd.params) != 0 or not fd.name.starts_with("test_"):
+    if len(fd.params) != 0 or not fd.name.starts_with(prefix):
         return false
     k = tree.tys[fd.rt].kind
     return k == ast.TY_VOID or (k == ast.TY_RESULT and tree.tys[tree.tys[fd.rt].elem].kind == ast.TY_VOID)
@@ -216,7 +217,7 @@ fn native_target() -> int:
     return native.NT_MACOS if macos() else native.NT_LINUX
 
 
-fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, native_: bool = false, debug: bool = false) -> Compiled:
+fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, native_: bool = false, debug: bool = false, bench: bool = false, profile: bool = false) -> Compiled:
     """Source -> C (with native_, NASM assembly). With want_tests, main runs
     the test function argv[1] names."""
     var r = Compiled()
@@ -237,8 +238,9 @@ fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, nativ
     if diags.warnings > 0:
         r.diag = diags.render()
     if want_tests:
+        tree.bench = bench
         for f in tree.fns:
-            if is_test_fn(tree, f):
+            if is_test_fn(tree, f, "bench_" if bench else "test_"):
                 tree.tests.append(f)
                 r.tests.append(tree.fn_decls[f].name)
     var paths: list[txt] = []
@@ -263,7 +265,7 @@ fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, nativ
     if rt == "":
         r.diag += "messer: can't find the runtime (runtime/messer_rt.h, next to lib/); reinstall Messer or set MESSER_LIB\n"
         return r
-    c, report = codegen.codegen_c(tree, release, base_name(path), paths, orders, rt, explain, debug)
+    c, report = codegen.codegen_c(tree, release, base_name(path), paths, orders, rt, explain, debug, profile)
     r.c = c
     r.report = report
     r.ok = true
@@ -703,6 +705,7 @@ struct BuildArgs:
     explain: bool = false
     native: bool = false
     debug: bool = false
+    profile: bool = false
     run: bool = false
     run_args: list[txt] = []
 
@@ -713,7 +716,10 @@ fn cmd_build(a: BuildArgs) -> int:
     if a.debug and a.native:
         diag.eprint("messer: --debug works through C (gcc's -g); leave out --native\n")
         return 1
-    r = compile_to_c(a.input, a.release, a.explain, false, a.native, a.debug)
+    if a.profile and a.native:
+        diag.eprint("messer: --profile works through C; leave out --native\n")
+        return 1
+    r = compile_to_c(a.input, a.release, a.explain, false, a.native, a.debug, false, a.profile)
     if r.diag != "":
         diag.eprint(r.diag)
     if not r.ok:
@@ -1112,6 +1118,44 @@ fn run_test_fns(path: txt, filter: txt, native_: bool) -> (int, int):
     remove(exe)
     remove(log)
     return (failed, count)
+
+
+fn cmd_bench(path: txt, filter: txt) -> int:
+    """messer bench: the file's bench_ functions, optimized (as --release),
+    each timed in a process of its own."""
+    if path == "" or os.is_dir(path):
+        diag.eprint("usage: messer bench <file.msr> [filter]   (it runs the file's fn bench_...() functions)\n")
+        return 1
+    r = compile_to_c(path, true, false, true, false, false, true)
+    if r.diag != "":
+        diag.eprint(r.diag)
+    if not r.ok:
+        return 1
+    if len(r.tests) == 0:
+        diag.eprint("messer: {path} has no bench functions: fn bench_name(): with the code to time, run many times\n")
+        return 1
+    c_path = temp_path(".c")
+    exe = temp_path(exe_suffix())
+    log = temp_path(".log")
+    fs.write(c_path, r.c) except:
+        diag.eprint("messer: cannot write '{c_path}'\n")
+        return 1
+    if not compile_c(c_path, exe, true, log, r.c):
+        diag.eprint("messer: the C compiler failed on the generated code. This is a bug in Messer.\n")
+        diag.eprint(read_normalized(log))
+        remove(log)
+        return 1
+    var failed = 0
+    for name in r.tests:
+        if filter != "" and not (filter in name):
+            continue
+        code = run_process([exe, name], "", "")
+        if code != 0:
+            failed += 1
+    remove(c_path)
+    remove(exe)
+    remove(log)
+    return 0 if failed == 0 else 1
 
 
 fn find_test_files(dir: txt, var out: list[txt], depth: int):

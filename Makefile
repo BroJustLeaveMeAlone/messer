@@ -49,7 +49,7 @@ else
     SHELL_BOOT0  = build/boot0$(EXE)
 endif
 
-.PHONY: all bootstrap test test-programs test-native test-examples test-examples-c test-audit test-fmt test-selfhost test-selfhost-native test-bootstrap install uninstall clean
+.PHONY: all bootstrap test test-programs test-native test-examples test-examples-c test-audit test-fmt test-doc test-bench test-selfhost test-selfhost-native test-bootstrap install uninstall clean
 
 # the native runtime is hardened like the programs that link it (see compile_c in compiler/driver.msr)
 RT_HARDEN = -fstack-protector-strong -D_FORTIFY_SOURCE=2
@@ -170,10 +170,10 @@ build/native_rt_mt_release.o: runtime/native_rt.c runtime/messer_rt.h | build
 # --- tests -------------------------------------------------------------------
 
 ifeq ($(NATIVE_TESTS),yes)
-test: test-programs test-native test-examples test-audit test-fmt test-selfhost test-selfhost-native test-bootstrap
+test: test-programs test-native test-examples test-audit test-fmt test-doc test-bench test-selfhost test-selfhost-native test-bootstrap
 else
 # ARM: the C backend only (the native one makes x86-64 code)
-test: test-programs test-examples-c test-audit test-fmt test-selfhost test-bootstrap
+test: test-programs test-examples-c test-audit test-fmt test-doc test-bench test-selfhost test-bootstrap
 endif
 
 test-programs: $(MESSER) $(TLS_LIB) $(SQL_LIB)
@@ -194,6 +194,19 @@ test-fmt: $(MESSER)
 	$(SHELL_MESSER) run tools/same.msr -- tests/fmt/hang.txt build/fmt3.out build/fmt4.out
 	$(SHELL_MESSER) fmt --stdout tests/fmt/bom.txt > build/fmt5.out
 	$(SHELL_MESSER) run tools/same.msr -- tests/fmt/bom.txt build/fmt5.out
+
+# messer doc: a module with one of each kind of declaration comes out as tests/doc/sample.md.
+test-doc: $(MESSER)
+	$(SHELL_MESSER) doc tests/doc/sample.msr -o build/doc.out
+	$(SHELL_MESSER) run tools/same.msr -- tests/doc/sample.md build/doc.out
+
+# messer bench runs each bench_ function; run --profile reports each function's time.
+test-bench: $(MESSER)
+	$(SHELL_MESSER) bench tests/bench/sample.msr > build/bench.out
+	grep -q 'bench_sort .* per call' build/bench.out
+	$(SHELL_MESSER) run tests/bench/profile.msr --profile > build/profile.out 2> build/profile.err
+	grep -q '17711 332833500' build/profile.out
+	grep -q 'fib (profile.msr:4)' build/profile.err
 
 # messer audit on a program with one of everything it reports (exit code 1 is expected).
 test-audit: $(MESSER)

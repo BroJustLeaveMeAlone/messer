@@ -6141,6 +6141,143 @@ static __attribute__((unused)) void msr_test_missing(void) {
     exit(2);
 }
 
+/* ---- a clock for measuring: nanoseconds from an arbitrary start ---- */
+
+#ifdef _WIN32
+__declspec(dllimport) int __stdcall QueryPerformanceCounter(long long *);
+__declspec(dllimport) int __stdcall QueryPerformanceFrequency(long long *);
+#endif
+static __attribute__((unused)) int64_t msr_clock_ns(void) {
+#ifdef _WIN32
+    static long long freq;
+    long long c;
+    if (!freq) QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&c);
+    return (int64_t)((double)c * (1e9 / (double)freq));
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+#endif
+}
+
+static __attribute__((unused)) void msr_print_duration(FILE *to, double ns) {
+    if (ns < 1e3) fprintf(to, "%7.1f ns", ns);
+    else if (ns < 1e6) fprintf(to, "%7.2f us", ns / 1e3);
+    else if (ns < 1e9) fprintf(to, "%7.2f ms", ns / 1e6);
+    else fprintf(to, "%7.3f s ", ns / 1e9);
+}
+
+/* ---- messer bench: a bench_ function run many times, timed ---- */
+
+/* Runs f in rounds of n calls, n grown until a round takes 50 ms or more;
+   then 5 rounds of that size, and prints the best round's time per call
+   (the least disturbed by the rest of the computer). */
+static __attribute__((unused)) void msr_bench_run(const char *name, void (*f)(void)) {
+    void (*volatile call)(void) = f; /* called through a pointer the optimizer can't see through */
+    int64_t n = 1;
+    for (;;) {
+        int64_t t = msr_clock_ns();
+        for (int64_t i = 0; i < n; i++) call();
+        int64_t dt = msr_clock_ns() - t;
+        if (dt >= 50000000 || n >= ((int64_t)1 << 40)) break;
+        n *= dt < 5000000 ? 10 : 2;
+    }
+    double best = 1e300;
+    for (int r = 0; r < 5; r++) {
+        int64_t t = msr_clock_ns();
+        for (int64_t i = 0; i < n; i++) call();
+        double per = (double)(msr_clock_ns() - t) / (double)n;
+        if (per < best) best = per;
+    }
+    printf("%-32s ", name);
+    msr_print_duration(stdout, best);
+    printf(" per call   (%" PRId64 " calls a round, best of 5)\n", n);
+    fflush(stdout);
+}
+
+/* ---- --profile: the time spent in each function ---- */
+
+#ifdef MSR_PROFILE
+typedef struct msr_pf_fn {
+    const char *name, *file;
+    int64_t line;
+    int64_t calls, self, total;  /* total: counted for the outermost call of a recursion */
+    int64_t depth;
+    struct msr_pf_fn *next;
+    int listed;
+} msr_pf_fn;
+typedef struct msr_pf_frame {
+    msr_pf_fn *fn;
+    int64_t start, child;
+    struct msr_pf_frame *up;
+} msr_pf_frame;
+static msr_pf_fn *msr_pf_all;
+static int64_t msr_pf_start;
+static _Thread_local msr_pf_frame *msr_pf_cur;
+static int msr_pf_cmp(const void *a, const void *b) {
+    int64_t x = (*(msr_pf_fn *const *)a)->self, y = (*(msr_pf_fn *const *)b)->self;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+static void msr_pf_report(void) {
+    double all = (double)(msr_clock_ns() - msr_pf_start);
+    int n = 0;
+    for (msr_pf_fn *p = msr_pf_all; p; p = p->next) n++;
+    msr_pf_fn **v = malloc(sizeof *v * (size_t)(n ? n : 1));
+    int i = 0;
+    for (msr_pf_fn *p = msr_pf_all; p; p = p->next) v[i++] = p;
+    qsort(v, (size_t)n, sizeof *v, msr_pf_cmp);
+    fflush(stdout);
+    fprintf(stderr, "\n--profile: ");
+    msr_print_duration(stderr, all);
+    fprintf(stderr, " in all; the functions by the time spent in their own code\n");
+    fprintf(stderr, "        self     %%         total        calls  function\n");
+    for (i = 0; i < n && i < 40; i++) {
+        msr_pf_fn *p = v[i];
+        fprintf(stderr, "  ");
+        msr_print_duration(stderr, (double)p->self);
+        fprintf(stderr, " %5.1f%%  ", all > 0 ? 100.0 * (double)p->self / all : 0.0);
+        msr_print_duration(stderr, (double)p->total);
+        fprintf(stderr, " %12" PRId64 "  %s (%s:%" PRId64 ")\n", p->calls, p->name, p->file, p->line);
+    }
+    if (n > 40) fprintf(stderr, "  ... and %d more\n", n - 40);
+    free(v);
+}
+static msr_pf_frame msr_pf_enter(msr_pf_fn *fn) {
+    if (!__atomic_load_n(&fn->listed, __ATOMIC_ACQUIRE)) {
+        static int lock;
+        while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {}
+        if (!fn->listed) {
+            if (!msr_pf_all && !msr_pf_start) {
+                msr_pf_start = msr_clock_ns();
+                atexit(msr_pf_report);
+            }
+            fn->next = msr_pf_all;
+            msr_pf_all = fn;
+            __atomic_store_n(&fn->listed, 1, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+    }
+    __atomic_add_fetch(&fn->calls, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&fn->depth, 1, __ATOMIC_RELAXED);
+    msr_pf_frame f = {fn, 0, 0, msr_pf_cur};
+    f.start = msr_clock_ns();
+    return f;
+}
+static void msr_pf_leave(msr_pf_frame *f) {
+    int64_t dt = msr_clock_ns() - f->start;
+    __atomic_add_fetch(&f->fn->self, dt - f->child, __ATOMIC_RELAXED);
+    if (__atomic_sub_fetch(&f->fn->depth, 1, __ATOMIC_RELAXED) == 0)
+        __atomic_add_fetch(&f->fn->total, dt, __ATOMIC_RELAXED);
+    if (f->up) f->up->child += dt;
+    msr_pf_cur = f->up;
+}
+/* first in a function: its time, counted however the function ends */
+#define MSR_PROF(info) \
+    msr_pf_frame msr_pf __attribute__((cleanup(msr_pf_leave))) = msr_pf_enter(&(info)); \
+    msr_pf_cur = &msr_pf
+#endif
+
 MSR_FN void msr_rt_init(int argc, char **argv) {
     MSR_EB_INIT();
 #if !defined(_WIN32) && !defined(__APPLE__)

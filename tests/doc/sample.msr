@@ -1,0 +1,53 @@
+# shapes: a sample module for messer doc.
+#
+#   import shapes
+#   s = shapes.Square(2.0)
+#   print(s.area())
+
+extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
+
+# how many sides a square has
+const SIDES = 4
+const _HIDDEN = 1
+
+# Anything with an area.
+interface Shape:
+    fn area() -> float  # in square units
+
+
+# A square.
+struct Square:
+    side: float         # the length of one side
+    _cache: float = 0.0
+
+    fn area() -> float:
+        """side * side"""
+        return side * side
+
+    fn _helper():
+        pass
+
+    fn __eq__(o: Square) -> bool:
+        return side == o.side
+
+
+struct Pair[T]:
+    """Two of the same thing."""
+    a: T
+    b: T
+
+
+enum Color:
+    Red                 # warm
+    Rgb(r: int, g: int, b: int)
+
+
+# Scales a square by k, which must be positive:
+#   scale(Square(1.0), 2.0)   # Square(2.0)
+fn scale(s: Square,
+         k: float) -> Square:
+    return Square(s.side * k)
+
+
+fn _private() -> int:
+    return 1

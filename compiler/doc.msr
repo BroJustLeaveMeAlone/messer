@@ -1,0 +1,507 @@
+# messer doc <file | dir> [-o <out>]: a module's documentation as Markdown.
+#
+# It only parses (nothing is checked or compiled), so it works on code that
+# doesn't build yet. For each public name (not starting with _) it shows the
+# declaration as written and its documentation: the `#` comment lines right
+# above it, a `#` comment at the end of its line, or a """docstring""".
+# The `#` comment at the top of the file is the module's introduction; its
+# lines indented by two or more spaces are shown as code.
+#
+#   messer doc lib/collections.msr              Markdown on stdout
+#   messer doc lib/collections.msr -o c.md      into a file
+#   messer doc lib -o docs/lib                  one .md per module, and index.md
+
+import fs
+import os
+import ast
+import diag
+import loader
+import fmt
+import ide
+
+extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
+extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
+extern "msr_bytes_get_int" fn _get(data: txt, pos: int, size: int, big: bool, signed: bool) -> int
+extern "msr_txt_find_byte" fn bfind(s: txt, sub: txt, start: int) -> int
+extern "msr_io_write_raw" fn write_raw(s: txt)
+
+
+fn byte_at(s: txt, i: int) -> int:
+    return _get(s, i, 1, false, false)
+
+
+fn code_part(line: txt) -> txt:
+    """The line without a `#` comment at its end, and without the spaces
+    around it."""
+    n = byte_len(line)
+    var q = 0  # the quote we're inside (0: none)
+    var i = 0
+    while i < n:
+        c = byte_at(line, i)
+        if q != 0:
+            if c == 92:
+                i += 1
+            elif c == q:
+                q = 0
+        elif c == 34 or c == 39:
+            q = c
+        elif c == 35:
+            return bytes_of(line, 0, i).trim()
+        i += 1
+    return line.trim()
+
+
+fn comment_part(line: txt) -> txt:
+    """The `#` comment at the end of a line of code ("": none)."""
+    code = code_part(line)
+    s = line.trim()
+    if byte_len(code) >= byte_len(s):
+        return ""
+    var rest = bytes_of(s, byte_len(code), byte_len(s)).trim()
+    if rest.starts_with("#"):
+        rest = bytes_of(rest, 1, byte_len(rest)).trim()
+    return rest
+
+
+fn is_comment(line: txt) -> bool:
+    return line.trim().starts_with("#")
+
+
+fn comment_text(line: txt) -> txt:
+    """`#  text` -> ` text` with one space after the # taken off (the rest of
+    the indentation kept: it marks code)."""
+    s = line.trim()
+    var t = bytes_of(s, 1, byte_len(s))
+    if t.starts_with(" "):
+        t = bytes_of(t, 1, byte_len(t))
+    return t
+
+
+fn depth_change(code: txt) -> int:
+    """How many more brackets the code opens than it closes (outside strings)."""
+    n = byte_len(code)
+    var d = 0
+    var q = 0
+    var i = 0
+    while i < n:
+        c = byte_at(code, i)
+        if q != 0:
+            if c == 92:
+                i += 1
+            elif c == q:
+                q = 0
+        elif c == 34 or c == 39:
+            q = c
+        elif c == 40 or c == 91 or c == 123:
+            d += 1
+        elif c == 41 or c == 93 or c == 125:
+            d -= 1
+        i += 1
+    return d
+
+
+struct Doc:
+    lines: list[txt]
+    out: txt = ""
+
+    fn line(k: int) -> txt:
+        """Line k (1-based) of the source, "" past the end."""
+        return lines[k - 1] if k >= 1 and k <= len(lines) else ""
+
+    fn header(k: int) -> txt:
+        """The declaration starting on line k, as written: its lines up to
+        where its brackets close, without comments, the `:` that opens its
+        block, or an extern's C name."""
+        var s = code_part(line(k))
+        var d = depth_change(s)
+        var j = k + 1
+        while d > 0 and j <= len(lines):
+            more = code_part(line(j))
+            if s.ends_with("(") or s.ends_with("["):
+                s += more
+            else:
+                s += " " + more
+            d += depth_change(more)
+            j += 1
+        if s.ends_with(":"):
+            s = bytes_of(s, 0, byte_len(s) - 1).trim()
+        if s.starts_with("extern "):
+            at = bfind(s, " fn ", 0)
+            if at >= 0:
+                s = bytes_of(s, at + 1, byte_len(s))
+        return s
+
+    fn above(k: int) -> txt:
+        """The `#` lines right above line k (decorators skipped), and the
+        comment at the end of line k."""
+        var j = k - 1
+        while j >= 1 and line(j).trim().starts_with("@"):
+            j -= 1
+        var first_ = j + 1
+        while j >= 1 and is_comment(line(j)):
+            first_ = j
+            j -= 1
+        var parts: list[txt] = []
+        for i in first_..k:
+            if is_comment(line(i)):
+                parts.append(comment_text(line(i)))
+        end = comment_part(line(k))
+        if end != "":
+            parts.append(end)
+        return join(parts, "\n")
+
+    fn doc_of(k: int, has_doc: bool, docstring: txt) -> txt:
+        d = above(k)
+        if has_doc:
+            ds = ide.cleandoc(docstring).trim()
+            return "{ds}\n{d}" if d != "" else ds
+        return d
+
+    fn put(s: txt):
+        out += s
+
+    fn text(doc: txt):
+        """Documentation as Markdown: runs of lines indented by two or more
+        spaces are code (their common indentation taken off), the others
+        paragraphs."""
+        if doc == "":
+            return
+        ls = split_lines(doc)
+        var i = 0
+        var any = false
+        while i < len(ls):
+            if not ls[i].starts_with("  "):
+                put(ls[i] + "\n")
+                any = ls[i].trim() != ""
+                i += 1
+                continue
+            # a code block: up to the last indented line before a plain one
+            var j = i
+            var last = i
+            while j < len(ls) and (ls[j].starts_with("  ") or ls[j].trim() == ""):
+                if ls[j].trim() != "":
+                    last = j
+                j += 1
+            var ind = 1000
+            for k in i..last + 1:
+                if ls[k].trim() != "":
+                    n = indent_of(ls[k])
+                    if n < ind:
+                        ind = n
+            put("\n```messer\n" if any else "```messer\n")
+            for k in i..last + 1:
+                l = ls[k]
+                put((bytes_of(l, ind, byte_len(l)) if byte_len(l) >= ind else "") + "\n")
+            put("```\n")
+            any = false
+            i = last + 1
+            while i < len(ls) and ls[i].trim() == "":
+                i += 1
+            if i < len(ls):
+                put("\n")
+        put("\n")
+
+
+fn indent_of(l: txt) -> int:
+    var n = 0
+    while n < byte_len(l) and byte_at(l, n) == 32:
+        n += 1
+    return n
+
+fn split_lines(s: txt) -> list[txt]:
+    var out: list[txt] = []
+    var at = 0
+    while true:
+        nl = bfind(s, "\n", at)
+        if nl < 0:
+            out.append(bytes_of(s, at, byte_len(s)))
+            return out
+        out.append(bytes_of(s, at, nl))
+        at = nl + 1
+
+
+fn join(parts: list[txt], sep: txt) -> txt:
+    var out = ""
+    for i in 0..len(parts):
+        if i > 0:
+            out += sep
+        out += parts[i]
+    return out
+
+
+fn public(name: txt) -> bool:
+    return not name.starts_with("_") or (name.starts_with("__") and name.ends_with("__"))
+
+
+fn intro_of(lines: list[txt]) -> txt:
+    """The comment at the top of the file (before any code or blank line),
+    or its docstring."""
+    var parts: list[txt] = []
+    var i = 0
+    if len(lines) > 0 and lines[0].starts_with("#!"):
+        i = 1
+    if i < len(lines) and (lines[i].starts_with("\"\"\"") or lines[i].starts_with("r\"\"\"")):
+        var s = lines[i]
+        s = bytes_of(s, 4 if s.starts_with("r") else 3, byte_len(s))
+        var j = i
+        while true:
+            end = bfind(s, "\"\"\"", 0)
+            if end >= 0:
+                parts.append(bytes_of(s, 0, end))
+                break
+            parts.append(s)
+            j += 1
+            if j >= len(lines):
+                break
+            s = lines[j]
+        return ide.cleandoc(join(parts, "\n")).trim()
+    while i < len(lines):
+        l = lines[i]
+        if not is_comment(l):
+            break
+        parts.append(comment_text(l))
+        i += 1
+    return join(parts, "\n")
+
+
+fn first_sentence(intro: txt) -> txt:
+    """The intro's first sentence (up to a period that ends a line, or a
+    blank line), on one line, for the index."""
+    var out = ""
+    for l in split_lines(intro):
+        s = l.trim()
+        if s == "" or l.starts_with("  "):
+            break
+        out += (" " if out != "" else "") + s
+        if s.ends_with("."):
+            break
+    return out
+
+fn module_doc(tree: ast.Tree, sources: list[diag.Source], m: int) -> txt:
+    """Markdown for module m of the tree."""
+    mi = tree.modules[m]
+    text = sources[mi.src].text
+    var lines = split_lines(text)
+    for i in 0..len(lines):
+        if lines[i].ends_with("\r"):
+            lines[i] = bytes_of(lines[i], 0, byte_len(lines[i]) - 1)
+    if len(lines) > 0 and lines[0].starts_with("\u{feff}"):
+        lines[0] = bytes_of(lines[0], 3, byte_len(lines[0]))
+    var D = Doc(lines)
+    D.put("# {mi.name}\n\n")
+    intro = intro_of(lines)
+    D.text(intro)
+
+    var consts: list[int] = []
+    for i in 0..len(tree.consts):
+        if tree.consts[i].mod == m and public(tree.consts[i].name):
+            consts.append(i)
+    var structs: list[int] = []
+    for i in 0..len(tree.structs):
+        sd = tree.structs[i]
+        if sd.mod == m and public(sd.name) and sd.generic_of < 0 and sd.gen_fn < 0:
+            structs.append(i)
+    var enums: list[int] = []
+    for i in 0..len(tree.enums):
+        if tree.enums[i].mod == m and public(tree.enums[i].name):
+            enums.append(i)
+    var ifaces: list[int] = []
+    for i in 0..len(tree.ifaces):
+        if tree.ifaces[i].mod == m and public(tree.ifaces[i].name):
+            ifaces.append(i)
+    var in_iface: dict[int, bool] = {}
+    for idl in tree.ifaces:
+        for fi in idl.methods:
+            in_iface[fi] = true
+    var fns: list[int] = []
+    for i in 0..len(tree.fn_decls):
+        if i in in_iface:
+            continue
+        fd = tree.fn_decls[i]
+        if fd.mod == m and fd.owner < 0 and not fd.is_script and fd.generic_of < 0 and public(fd.name) and fd.line > 0:
+            fns.append(i)
+
+    if len(consts) + len(structs) + len(enums) + len(ifaces) + len(fns) == 0:
+        D.put("(Nothing public.)\n")
+        return D.out
+
+    # the contents: every public name, linked to its section
+    D.put("**Contents:** ")
+    var names: list[txt] = []
+    for i in structs:
+        names.append(tree.structs[i].name)
+    for i in enums:
+        names.append(tree.enums[i].name)
+    for i in ifaces:
+        names.append(tree.ifaces[i].name)
+    for i in fns:
+        names.append(tree.fn_decls[i].name)
+    for i in consts:
+        names.append(tree.consts[i].name)
+    var links: list[txt] = []
+    var seen: dict[txt, int] = {mi.name.lower(): 1}  # the page's title is a heading too
+    for n in names:
+        var a = n.lower()
+        if a in seen:  # GitHub numbers a repeated heading: request, request-1
+            seen[a] += 1
+            a = "{a}-{seen[a] - 1}"
+        else:
+            seen[a] = 1
+        links.append("[`{n}`](#{a})")
+    D.put(join(links, ", ") + "\n\n")
+
+    if len(structs) > 0:
+        D.put("## Structs\n\n")
+        for i in structs:
+            sd = tree.structs[i]
+            D.put("### `{sd.name}`\n\n```messer\n{D.header(sd.line)}\n```\n\n")
+            D.text(D.doc_of(sd.line, sd.has_doc, sd.doc))
+            var shown = 0
+            for f in sd.fields:
+                if public(f.name):
+                    if shown == 0:
+                        D.put("Fields:\n\n")
+                    shown += 1
+                    d = D.above(f.line)
+                    D.put("- `{D.header(f.line)}`" + (" — " + one_line(d) if d != "" else "") + "\n")
+            if shown > 0:
+                D.put("\n")
+            for fi in sd.methods:
+                fd = tree.fn_decls[fi]
+                if not public(fd.name) or fd.line <= 0:
+                    continue
+                D.put("#### `{sd.name}.{fd.name}`\n\n```messer\n{D.header(fd.line)}\n```\n\n")
+                D.text(D.doc_of(fd.line, fd.has_doc, fd.doc))
+
+    if len(enums) > 0:
+        D.put("## Enums\n\n")
+        for i in enums:
+            ed = tree.enums[i]
+            D.put("### `{ed.name}`\n\n```messer\n{D.header(ed.line)}\n```\n\n")
+            D.text(D.doc_of(ed.line, false, ""))
+            for v in ed.variants:
+                d = D.above(v.line)
+                D.put("- `{D.header(v.line)}`" + (" — " + one_line(d) if d != "" else "") + "\n")
+            if len(ed.variants) > 0:
+                D.put("\n")
+
+    if len(ifaces) > 0:
+        D.put("## Interfaces\n\n")
+        for i in ifaces:
+            idl = tree.ifaces[i]
+            D.put("### `{idl.name}`\n\n```messer\n{D.header(idl.line)}\n```\n\n")
+            D.text(D.doc_of(idl.line, false, ""))
+            for fi in idl.methods:
+                fd = tree.fn_decls[fi]
+                d = D.doc_of(fd.line, fd.has_doc, fd.doc)
+                D.put("- `{D.header(fd.line)}`" + (" — " + one_line(d) if d != "" else "") + "\n")
+            if len(idl.methods) > 0:
+                D.put("\n")
+
+    if len(fns) > 0:
+        D.put("## Functions\n\n")
+        for i in fns:
+            fd = tree.fn_decls[i]
+            D.put("### `{fd.name}`\n\n```messer\n{D.header(fd.line)}\n```\n\n")
+            D.text(D.doc_of(fd.line, fd.has_doc, fd.doc))
+
+    if len(consts) > 0:
+        D.put("## Constants\n\n")
+        for i in consts:
+            cd = tree.consts[i]
+            D.put("### `{cd.name}`\n\n```messer\n{D.header(cd.line)}\n```\n\n")
+            D.text(D.doc_of(cd.line, false, ""))
+    return D.out
+
+
+fn one_line(d: txt) -> txt:
+    return join(split_lines(d), " ")
+
+
+struct Page:
+    md: txt = ""
+    name: txt = ""
+    summary: txt = ""   # the first line of its introduction
+    ok: bool = false
+
+
+fn doc_file(path: txt) -> Page:
+    """The Markdown for one .msr file."""
+    L, _ = loader.load_program(path)
+    var root = -1
+    for i in 0..len(L.tree.modules):
+        if L.tree.modules[i].is_root:
+            root = i
+    if root < 0:
+        diag.eprint("messer doc: can't read {path}\n")
+        return Page()
+    if L.diags.errors > 0:
+        diag.eprint(L.diags.render())
+        return Page()
+    mi = L.tree.modules[root]
+    intro = intro_of(split_lines(L.diags.sources[mi.src].text))
+    return Page(module_doc(L.tree, L.diags.sources, root), mi.name, first_sentence(intro), true)
+
+
+fn write_file(path: txt, text: txt) -> bool:
+    fs.write(path, text) except e:
+        diag.eprint("messer doc: can't write {path}: {e}\n")
+        return false
+    return true
+
+
+fn doc_cmd(args: list[txt]) -> int:
+    var target = ""
+    var out = ""
+    var i = 0
+    while i < len(args):
+        if args[i] == "-o" and i + 1 < len(args):
+            i += 1
+            out = args[i]
+        elif target == "":
+            target = args[i]
+        else:
+            diag.eprint("messer doc: unexpected '{args[i]}' (messer doc <file | dir> [-o <out>])\n")
+            return 1
+        i += 1
+    if target == "":
+        diag.eprint("usage: messer doc <file.msr | dir> [-o <out>]\n")
+        return 1
+    if not os.is_dir(target):
+        p = doc_file(target)
+        if not p.ok:
+            return 1
+        if out == "":
+            write_raw(p.md)
+            return 0
+        return 0 if write_file(out, p.md) else 1
+    if out == "":
+        diag.eprint("messer doc: a folder needs -o <folder> for its .md files\n")
+        return 1
+    var files: list[txt] = []
+    fmt.find_msr(target, files, 0)
+    files.sort()
+    os.make_dirs(out) except e:
+        diag.eprint("messer doc: can't make {out}: {e}\n")
+        return 1
+    var index = "# Modules\n\n"
+    var bad = 0
+    var used: dict[txt, bool] = {}
+    for f in files:
+        p = doc_file(f)
+        if not p.ok:
+            bad += 1
+            continue
+        var file = p.name
+        var n = 2
+        while file in used:
+            file = "{p.name}_{n}"
+            n += 1
+        used[file] = true
+        if not write_file("{out}/{file}.md", p.md):
+            return 1
+        index += "- [{p.name}]({file}.md)" + (" — " + p.summary if p.summary != "" else "") + "\n"
+    if not write_file("{out}/index.md", index):
+        return 1
+    print("messer doc: {len(used)} module(s) into {out}" + (", {bad} with errors" if bad > 0 else ""))
+    return 0 if bad == 0 else 1

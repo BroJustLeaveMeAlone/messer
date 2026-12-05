@@ -20,6 +20,13 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   makes a struct loopable (decision 206).
 - `collections.Set[T]` and `set_of(xs)`: Python's set with its operators
   (`|` `&` `-` `^` `<=` `<`), written in Messer on a dict.
+- `--debug` (with `run` or `build`): gdb, lldb and VS Code stop on `.msr`
+  lines and show Messer's variables (`#line` in the C, `-O0 -g`).
+- `messer doc`: a module's (or a folder's) documentation as Markdown, from
+  its comments and docstrings.
+- `messer bench`: a file's `bench_` functions, optimized, each called in
+  rounds and timed. `--profile` (with `run` or `build`): the program
+  prints each function's own time, total time and calls as it ends.
 - `tools/selfhost.msr` gives each command its own scratch files, so
   `make -j test` works.
 

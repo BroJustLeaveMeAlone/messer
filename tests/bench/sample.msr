@@ -1,0 +1,27 @@
+# messer bench: each fn bench_...() is called many times and timed.
+# (make test-bench runs this; the times vary, so only success is checked)
+
+fn fib(n: int) -> int:
+    return n if n < 2 else fib(n - 1) + fib(n - 2)
+
+
+fn bench_fib():
+    assert fib(15) == 610
+
+
+fn bench_join():
+    var s = ""
+    for i in 0..100:
+        s += txt(i)
+    assert len(s) == 190
+
+
+fn bench_sort() -> !:
+    var xs = [(i * 7919) % 1000 for i in 0..1000]
+    xs.sort()
+    if xs[0] != 0:
+        raise "not sorted"
+
+
+fn main():
+    print(fib(15))
