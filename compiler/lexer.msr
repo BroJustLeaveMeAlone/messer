@@ -36,6 +36,16 @@ struct Interp:
     nesting: int           # bracket nesting just inside the '{'
 
 
+struct Frame:
+    """A match that gives a value inside brackets, as in print(match x: ...):
+    its indented cases are lexed like statements (newlines and indentation
+    count), and the brackets resume when the indentation comes back to the
+    line that opened it, or when the bracket closes on the last case's line."""
+    nesting: int           # the bracket nesting around the match
+    depth: int             # len(indent_stack) on the line that opened it
+    open: list[Open]       # the open brackets then (the cases reuse their slots)
+
+
 fn is_digit(c: int) -> bool:
     return c >= 48 and c <= 57
 
@@ -79,6 +89,9 @@ struct Lexer:
     interp: list[Interp] = []
     errors: list[LexError] = []
     error_count: int = 0
+    frames: list[Frame] = []   # matches with cases inside brackets, innermost last
+    match_at: int = -1         # the bracket nesting of a 'match' inside brackets, until its ':'
+    queued: list[Token] = []   # tokens already decided (leaving a frame makes several at once)
 
     # -------------------------------------------------------------- helpers
 
@@ -132,6 +145,8 @@ struct Lexer:
             error_at(l, col, "unmatched '{ascii(c)}'")
             return
         nesting -= 1
+        if nesting < match_at:
+            match_at = -1
         if nesting < MAX_OPEN:
             o = open[nesting]
             want = 41 if o.ch == 40 else 93 if o.ch == 91 else 125
@@ -145,6 +160,37 @@ struct Lexer:
             error_at(o.line, o.col, "'{ascii(o.ch)}' was never closed")
         else:
             error_at(line, col_of(cur), "a bracket was never closed")
+
+    # -------------------------------------------------------------- match cases inside brackets
+
+    fn rest_blank(p: int) -> bool:
+        """Is the line empty (or only a comment) from p on?"""
+        var q = p
+        while q < n and (b[q] == 32 or b[q] == 9 or b[q] == 13):
+            q += 1
+        return q >= n or b[q] == 10 or b[q] == 35
+
+    fn enter_frame():
+        """After the ':' of a match inside brackets, at the end of its line:
+        the cases that follow are lines and blocks again."""
+        frames.append(Frame(nesting, len(indent_stack), open))
+        nesting = 0
+        match_at = -1
+
+    fn leave_frame(dedents: int, p: int, l: int, col: int):
+        """The cases are over: queue a DEDENT for each level they opened (the
+        last one has length 1, which tells the parser the brackets go on) and
+        go back to the brackets."""
+        f = frames.pop()
+        nesting = f.nesting
+        open = f.open
+        for i in 0..dedents:
+            queued.append(Token(token.DEDENT, p, 1 if i == dedents - 1 else 0, l, col))
+
+    fn take_queued() -> Token?:
+        if len(queued) == 0:
+            return none
+        return queued.pop(0)
 
     fn starts_statement(p: int) -> bool:
         """Does the text at p (a line start) begin with a word that starts a
@@ -221,10 +267,15 @@ struct Lexer:
                 indent_stack.append(width)
                 return Token(token.INDENT, p, 0, l, col)
             if width < top:
+                floor = frames[len(frames) - 1].depth if len(frames) > 0 else 1
                 var dedents = 0
-                while len(indent_stack) > 1 and indent_stack[len(indent_stack) - 1] > width:
+                while len(indent_stack) > floor and indent_stack[len(indent_stack) - 1] > width:
                     indent_stack.pop()
                     dedents += 1
+                if len(frames) > 0 and len(indent_stack) == floor:
+                    # back to the line that opened the match: its brackets resume
+                    leave_frame(dedents, p, l, col)
+                    return take_queued()
                 if indent_stack[len(indent_stack) - 1] != width:
                     error_at(l, col, "dedent does not match any outer indentation level")
                 pending_dedents = dedents - 1
@@ -425,6 +476,8 @@ struct Lexer:
 
     fn next() -> Token:
         """The next token; EOF forever once the input is done."""
+        if len(queued) > 0:
+            return queued.pop(0)
         if pending_dedents > 0:
             pending_dedents -= 1
             return Token(token.DEDENT, cur, 0, line, col_of(cur))
@@ -442,6 +495,10 @@ struct Lexer:
                     error_at(l, col, "unterminated string interpolation at end of file")
                     interp = []
                     nesting = 0
+                if len(frames) > 0:  # a match's cases ran to the end: its brackets were never closed
+                    nesting = frames[0].nesting
+                    open = frames[0].open
+                    frames = []
                 if nesting > 0:
                     report_unclosed()
                     nesting = 0
@@ -471,7 +528,10 @@ struct Lexer:
             if is_alpha(c):
                 while is_alnum(peek()):
                     cur += 1
-                return tok(keyword_kind(start, cur - start), start, l, col)
+                kw = keyword_kind(start, cur - start)
+                if kw == token.MATCH and nesting > 0 and len(interp) == 0:
+                    match_at = nesting
+                return tok(kw, start, l, col)
             if is_digit(c):
                 return lex_number(start, l, col)
             if c == 34 or c == 39:
@@ -491,8 +551,23 @@ struct Lexer:
                     if peek() != 125:
                         error_at(l, col, "format spec must end with '}'")
                     return emit(token.FORMAT_SPEC, spec, cur, l, col)
+            if (c == 41 or c == 93 or c == 125) and nesting == 0 and len(frames) > 0:
+                # the bracket around a match closes on its last case's line:
+                # that line ends, then the cases, then the bracket
+                if line_has_tokens:
+                    line_has_tokens = false
+                    queued.append(Token(token.NEWLINE, start, 0, l, col))
+                var dedents = 0
+                while len(indent_stack) > frames[len(frames) - 1].depth:
+                    indent_stack.pop()
+                    dedents += 1
+                leave_frame(dedents, start, l, col)
+                queued.append(tok(punct(c), start, l, col))
+                return queued.pop(0)
             k = punct(c)
             if k >= 0:
+                if k == token.COLON and match_at == nesting and nesting > 0 and len(interp) == 0 and rest_blank(cur):
+                    enter_frame()
                 return tok(k, start, l, col)
             if c >= 32 and c < 127:
                 error_at(l, col, "unexpected character '{ascii(c)}'")

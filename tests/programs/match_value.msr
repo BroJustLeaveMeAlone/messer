@@ -1,5 +1,5 @@
 # match as a value: x = match c: with one value per case (on the same
-# line). It ends the statement's line, so it can't sit inside brackets.
+# line). Inside brackets too: see match_value_inside.msr.
 
 enum Shape:
     Circle(r: float)

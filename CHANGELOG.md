@@ -3,6 +3,17 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
+## Unreleased (0.4.0)
+
+- The compiler is much faster: `messer check` on the compiler's own 34,000
+  lines takes 0.24 s instead of 8.5 s, and `emit-c` 0.47 s instead of 8.8 s
+  (the same output). Constant folding copied the whole program tree once per
+  constant (decision 203). `tools/compile_speed.ps1` times the compiler.
+- `match` gives a value inside brackets: `print(match x:` with the cases on
+  the lines below, and a match as a case's value (decision 204).
+- `tools/selfhost.msr` gives each command its own scratch files, so
+  `make -j test` works.
+
 ## Phase 7: the compiler in Messer
 
 - Release 0.3.0: the compiler rewritten in Messer, stage by stage, and the

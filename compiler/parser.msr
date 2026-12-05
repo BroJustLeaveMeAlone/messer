@@ -1102,13 +1102,17 @@ struct Parser:
         return -1
 
     fn parse_match_value() -> int:
-        """x = match c: with a value for each case."""
+        """x = match c: with a value for each case. Inside brackets
+        (print(match c: ...)) the brackets go on after the cases; anywhere
+        else the cases end the statement's line."""
         tk = cur()
         saved = nest
         nest = 0
         m = parse_match_cases(true)
         nest = saved
-        block_ended = true
+        p = prev()
+        if not (p.kind == token.DEDENT and p.length == 1):  # the lexer marks the cases' end inside brackets
+            block_ended = true
         return tree.add_expr(ast.Expr(ast.EX_COMP, tk.line, tk.col, value=true, match_stmt=m))
 
     fn parse_match_cases(values: bool) -> int:
@@ -1116,7 +1120,7 @@ struct Parser:
         subject = parse_expr()
         if not expect(token.COLON, "':' after the value to match"):
             return -1
-        what = "a new line after 'match ...:' (a match that gives a value ends its line)" if values else "a new line after 'match ...:'"
+        what = "a new line after 'match ...:' (a match that gives a value has its cases on the lines below)" if values else "a new line after 'match ...:'"
         if not expect(token.NEWLINE, what):
             return -1
         if not expect(token.INDENT, "indented cases"):
@@ -1154,6 +1158,9 @@ struct Parser:
                     tree.blocks[body].append(v)
                     if vt.kind == token.NEWLINE:
                         diags.note(vt.line, vt.col, "in a match that gives a value, each case is one value on the same line: Red: 1")
+                    elif block_ended:  # the value was a match: its cases ended the line
+                        block_ended = false
+                        arms.append(tree.add_arm(ast.Arm(pats, body, c.line, c.col)))
                     elif not panicking and expect(token.NEWLINE, "end of line after the case's value"):
                         arms.append(tree.add_arm(ast.Arm(pats, body, c.line, c.col)))
                 else:

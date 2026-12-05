@@ -705,9 +705,22 @@ size = match n:
     _: raise "too many"           # a case can raise instead
 ```
 
-- It works after `=`, `var x =` and `return`, and ends the line: it can't
-  sit inside brackets (`print(match ...)`). The value's type comes from the
-  expected type, else from the first case (ints and floats mixed give floats).
+- It works anywhere a value goes. After `=`, `var x =` and `return` it ends
+  the line. Inside brackets the cases sit on the lines below, and the
+  brackets go on after them, on a line of their own or on the last case's:
+
+```msr
+print(match k:
+    1: "one"
+    _: "many"
+)
+label = "k is " + f(match k:
+    1: "one"
+    _: "many")
+```
+
+- The value's type comes from the expected type, else from the first case
+  (ints and floats mixed give floats).
 
 - A `match` must handle every variant (or have `_`); duplicates and unreachable
   cases are errors. A match on numbers or txt needs `_`.
@@ -2192,5 +2205,4 @@ var while with`
 | Native backend for ARM (Apple silicon, ARM Linux): it writes x86-64 code | later |
 | Compressed HTTP bodies (gzip) | later |
 | The compiler written in Messer | done: `messer` is the compiler in `compiler/`, built from the last release's `messer-bootstrap.c` (phase 7) |
-| `match` that gives a value inside brackets (`print(match x: ...)`); write `v = match x:` first | later |
 | Lambdas changing the variables they capture (by design: they copy them) | not planned |
