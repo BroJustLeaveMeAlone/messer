@@ -220,12 +220,14 @@ fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, nativ
     """Source -> C (with native_, NASM assembly). With want_tests, main runs
     the test function argv[1] names."""
     var r = Compiled()
-    L, loaded = loader.load_program(path)
+    var L, loaded = loader.load_program(path)
     if len(L.tree.modules) == 0:
         r.diag = cannot_read(path)
         return r
     var tree = L.tree
     var diags = L.diags
+    L.tree = ast.Tree()  # now the only references: growing them doesn't copy
+    L.diags = diag.Diags()
     var ok = loaded
     if loaded:
         ok = check.check(tree, diags)
@@ -779,12 +781,14 @@ fn cmd_build(a: BuildArgs) -> int:
 
 fn cmd_audit(path: txt, all: bool, release: bool) -> int:
     """messer audit: the security-relevant spots in a program that compiles."""
-    L, loaded = loader.load_program(path)
+    var L, loaded = loader.load_program(path)
     if len(L.tree.modules) == 0:
         diag.eprint(cannot_read(path))
         return 1
     var tree = L.tree
     var diags = L.diags
+    L.tree = ast.Tree()  # now the only references: growing them doesn't copy
+    L.diags = diag.Diags()
     var ok = loaded
     if ok:
         ok = check.check(tree, diags)
@@ -806,12 +810,14 @@ extern "msr_io_read_stdin" fn read_stdin() -> txt
 fn cmd_ide(path: txt, from_stdin: bool) -> int:
     """messer ide: the checked program's names as JSON on stdout, errors on stderr."""
     text = read_stdin() if from_stdin else ""
-    L, loaded = loader.load_program_text(path, from_stdin, text)
+    var L, loaded = loader.load_program_text(path, from_stdin, text)
     if len(L.tree.modules) == 0:
         diag.eprint(cannot_read(path))
         return 1
     var tree = L.tree
     var diags = L.diags
+    L.tree = ast.Tree()  # now the only references: growing them doesn't copy
+    L.diags = diag.Diags()
     var ok = loaded
     if ok:
         ok = check.check(tree, diags)

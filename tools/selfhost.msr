@@ -38,10 +38,14 @@ fn main() -> int:
         for f in found:
             if f.ends_with(".msr"):
                 files.append(f)
+    # scratch files of this command's own, so make -j can run several at once
+    var tag = ""
+    for c in cmd:
+        tag += c if (c >= "a" and c <= "z") or (c >= "0" and c <= "9") else "_"
     var bad = 0
     for f in files:
-        ca, oa, ea = run(args[1], cmd, f, "build/selfhost_a")
-        cb, ob, eb = run(args[2], cmd, f, "build/selfhost_b")
+        ca, oa, ea = run(args[1], cmd, f, "build/selfhost_{tag}_a")
+        cb, ob, eb = run(args[2], cmd, f, "build/selfhost_{tag}_b")
         if ca != cb or oa != ob or ea != eb:
             bad += 1
             if bad <= 10:

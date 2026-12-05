@@ -101,12 +101,14 @@ fn cmd_parse(path: txt) -> int:
 
 
 fn cmd_check(path: txt, dump: bool) -> int:
-    L, loaded = loader.load_program(path)
+    var L, loaded = loader.load_program(path)
     if len(L.tree.modules) == 0:
         diag.eprint(driver.cannot_read(path))
         return 1
     var tree = L.tree
     var diags = L.diags
+    L.tree = ast.Tree()  # now the only references: growing them doesn't copy
+    L.diags = diag.Diags()
     var ok = loaded
     if loaded:
         ok = check.check(tree, diags)

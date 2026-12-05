@@ -1158,10 +1158,17 @@ fn eval_consts(var tree: ast.Tree, var diags: diag.Diags) -> bool:
     for i in 0..len(tree.consts):
         var ev = Eval(tree, done=done, lists=lists)
         tree = ast.Tree()
+        done = []
+        lists = []
         v = ev.eval_const(i)
         tree = ev.tree
         done = ev.done
         lists = ev.lists
+        # taken, not shared: ev lives on to the end of the pass, and a shared
+        # list is copied whole by the next append (the tree's: every expression)
+        ev.tree = ast.Tree()
+        ev.done = []
+        ev.lists = []
         cd = tree.consts[i]
         diags.cur = tree.modules[cd.mod].src
         if ev.failed:
@@ -1177,8 +1184,11 @@ fn eval_consts(var tree: ast.Tree, var diags: diag.Diags) -> bool:
             continue
         var ev2 = Eval(tree, lists=lists)
         tree = ast.Tree()
+        lists = []
         folded = ev2.to_expr(v, cd.type, cd.line, cd.col)
         tree = ev2.tree
         lists = ev2.lists
+        ev2.tree = ast.Tree()
+        ev2.lists = []
         tree.consts[i].folded = folded
     return ok
