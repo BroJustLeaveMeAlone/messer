@@ -1,0 +1,60 @@
+# A for loop works on any struct with __iter__ or __next__ (Python's
+# names). __next__ gives T? and the loop stops at none.
+
+struct Countdown:
+    n: int
+
+    fn __next__() -> int?:
+        if n == 0:
+            return none
+        n -= 1
+        return n + 1
+
+
+struct Range2:
+    lo: int
+    hi: int
+
+    fn __iter__() -> Countdown:
+        return Countdown(hi - lo)
+
+
+struct Words:
+    text: txt
+    pos: int
+
+    fn __next__() -> txt?:
+        while pos < len(text) and text[pos] == " ":
+            pos += 1
+        if pos >= len(text):
+            return none
+        var start = pos
+        while pos < len(text) and text[pos] != " ":
+            pos += 1
+        return text[start..pos]
+
+
+fn main():
+    for k in Countdown(3):
+        print(k)
+    var total = 0
+    for k in Range2(10, 14):
+        total += k
+    print(total)
+    var out: list[txt] = []
+    for w in Words("  hello  big world ", 0):
+        if w == "big":
+            continue
+        out.append(w)
+    print(out)
+    for w in Words("a b c", 0):
+        if w == "b":
+            break
+        print(w)
+
+# expect: 3
+# expect: 2
+# expect: 1
+# expect: 10
+# expect: ["hello", "world"]
+# expect: a

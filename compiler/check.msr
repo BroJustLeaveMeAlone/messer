@@ -1024,6 +1024,128 @@ struct Checker:
 
     # ---- operators ----
 
+    # Operators on your own structs are their methods, with Python's names:
+    # a + b is a.__add__(b). The checker turns the operator into the call, so
+    # the backends only ever see method calls.
+
+    fn op_method(op: int) -> txt:
+        """The method an operator calls on a struct ("" if none)."""
+        if op == token.PLUS:
+            return "__add__"
+        if op == token.MINUS:
+            return "__sub__"
+        if op == token.STAR:
+            return "__mul__"
+        if op == token.SLASH:
+            return "__truediv__"
+        if op == token.SLASHSLASH:
+            return "__floordiv__"
+        if op == token.PERCENT:
+            return "__mod__"
+        if op == token.STARSTAR:
+            return "__pow__"
+        if op == token.AMP:
+            return "__and__"
+        if op == token.PIPE:
+            return "__or__"
+        if op == token.CARET:
+            return "__xor__"
+        if op == token.SHL:
+            return "__lshift__"
+        if op == token.SHR:
+            return "__rshift__"
+        if op == token.EQEQ:
+            return "__eq__"
+        if op == token.BANGEQ:
+            return "__ne__"
+        if op == token.LT:
+            return "__lt__"
+        if op == token.LE:
+            return "__le__"
+        if op == token.GT:
+            return "__gt__"
+        if op == token.GE:
+            return "__ge__"
+        return ""
+
+    fn has_method(t: int, name: txt) -> bool:
+        """Is t a struct with a method of this name?"""
+        return t >= 0 and tk(t) == ast.TY_STRUCT and find_method(tree.tys[t].decl, name) >= 0
+
+    fn method_call(recv: int, name: txt, args: list[int], line: int, col: int) -> int:
+        """A new expression: recv.name(args...)."""
+        callee = tree.add_expr(ast.Expr(ast.EX_FIELD, line, col, a=recv, s=name))
+        var ais: list[int] = []
+        for a in args:
+            ax = tree.exprs[a]
+            ais.append(tree.add_arg(ast.Arg(value=a, line=ax.line, col=ax.col)))
+        return tree.add_expr(ast.Expr(ast.EX_CALL, line, col, a=callee, items=ais))
+
+    fn become_call(e: int, recv: int, name: txt, args: list[int], negate: bool, expected: int) -> int:
+        """Turn e into recv.name(args...) (or not recv.name(args...)) and check it."""
+        x = tree.exprs[e]
+        c = method_call(recv, name, args, x.line, x.col)
+        if negate:
+            reset_expr(e, ast.EX_UNARY)
+            tree.exprs[e].op = token.NOT
+            tree.exprs[e].a = c
+        else:
+            cx = tree.exprs[c]
+            reset_expr(e, ast.EX_CALL)
+            tree.exprs[e].a = cx.a
+            tree.exprs[e].items = cx.items
+        return check_expr_inner(e, expected)
+
+    fn operator_call(e: int, op: int, l: int, r: int, lt: int, expected: int) -> int:
+        """a OP b where a is a struct: its method, or -2 when it has none (the
+        operator then means what it means for any struct)."""
+        x = tree.exprs[e]
+        name = op_method(op)
+        if name == "":
+            return -2
+        if has_method(lt, name):
+            return become_call(e, l, name, [r], false, expected)
+        if op == token.BANGEQ and has_method(lt, "__eq__"):
+            return become_call(e, l, "__eq__", [r], true, expected)
+        is_cmp = op == token.LT or op == token.LE or op == token.GT or op == token.GE
+        if not is_cmp or not has_method(lt, "__lt__"):
+            if is_cmp or (op != token.EQEQ and op != token.BANGEQ):
+                sd = tree.tys[lt].decl
+                err(x.line, x.col, "{tree.structs[sd].name} has no {name} method, so '{op_text(op)}' doesn't work on it")
+                return set(e, ast.T_ERROR)
+            return -2
+        # the other comparisons from __lt__: a > b is b < a, a <= b is not b < a,
+        # a >= b is not a < b
+        if op == token.GE:
+            return become_call(e, l, "__lt__", [r], true, expected)
+        if not repeatable_in(l, true) and not repeatable_in(r, true):
+            err(x.line, x.col, "'{op_text(op)}' here would compute the right side first (it is b.__lt__(a)); define {name}, or compute one side into a variable first")
+            return set(e, ast.T_ERROR)
+        return become_call(e, r, "__lt__", [l], op == token.LE, expected)
+
+    fn pure_place(e: int) -> bool:
+        """Can this place be computed twice with the same result (names, fields,
+        and indexes by values without calls)?"""
+        x = tree.exprs[e]
+        if x.kind == ast.EX_FIELD:
+            return pure_place(x.a)
+        if x.kind == ast.EX_INDEX:
+            return pure_place(x.a) and repeatable_in(x.b, true)
+        return repeatable_in(e, true)
+
+    fn str_call(e: int) -> int:
+        """e is a struct with __str__: a new expression e.__str__(), checked;
+        -1 when e isn't one."""
+        t = tree.exprs[e].type
+        if not has_method(t, "__str__"):
+            return -1
+        x = tree.exprs[e]
+        c = method_call(e, "__str__", [], x.line, x.col)
+        st = check_expr(c, -1)
+        if not is_error(st) and st != ast.T_TXT:
+            err(x.line, x.col, "__str__ must give txt, not {tn(st)}")
+        return c
+
     fn is_printable(t: int) -> bool:
         k = tk(t)
         return k == ast.TY_BOOL or k == ast.TY_INT or k == ast.TY_FLOAT or k == ast.TY_TXT or k == ast.TY_STRUCT or k == ast.TY_ERROR or k == ast.TY_LIST or k == ast.TY_ENUM or k == ast.TY_OPTIONAL or k == ast.TY_ERRVAL or k == ast.TY_DICT or k == ast.TY_INTERFACE or k == ast.TY_TUPLE or k == ast.TY_FN
@@ -1223,7 +1345,12 @@ struct Checker:
         if b == ast.BI_PRINT:
             check_args_count(e, 0, 1000, "print")
             for i in 0..n:
+                before = diags.errors
                 t = arg_type(e, i, -1)
+                sc = str_call(arg_value(e, i)) if diags.errors == before else -1  # a struct with __str__ prints what it gives
+                if sc >= 0:
+                    tree.args[tree.exprs[e].items[i]].value = sc
+                    continue
                 if not is_printable(t):
                     a = tree.exprs[arg_value(e, i)]
                     err(a.line, a.col, "can't print a value of type {tn(t)}")
@@ -1240,6 +1367,8 @@ struct Checker:
         if b == ast.BI_LEN:
             check_args_count(e, 1, 1, "len")
             t = arg_type(e, 0, -1)
+            if n == 1 and has_method(t, "__len__"):  # len(s): s.__len__()
+                return become_call(e, arg_value(e, 0), "__len__", [], false, -1)
             if n == 1 and not is_error(t) and tk(t) != ast.TY_TXT and tk(t) != ast.TY_LIST and tk(t) != ast.TY_DICT:
                 a = tree.exprs[arg_value(e, 0)]
                 err(a.line, a.col, "len() works on txt, lists and dicts, got {tn(t)}")
@@ -1480,11 +1609,16 @@ struct Checker:
             return to
         x = tree.exprs[e]
         a = arg_value(e, 0)
+        before = diags.errors
         got = check_expr(a, -1 if tk(to) == ast.TY_TXT else to)
         if is_error(got):
             return to
         ax = tree.exprs[a]
         if tk(to) == ast.TY_TXT:
+            sc = str_call(a) if diags.errors == before else -1  # txt(v): v.__str__()
+            if sc >= 0:
+                tree.args[tree.exprs[e].items[0]].value = sc
+                return to
             if not is_printable(got):
                 err(ax.line, ax.col, "can't turn {tn(got)} into txt")
             return to
@@ -3125,7 +3259,12 @@ struct Checker:
                 p = tree.parts[pi]
                 if p.expr < 0:
                     continue
-                t = check_expr(p.expr, -1)
+                before = diags.errors
+                var t = check_expr(p.expr, -1)
+                sc = str_call(p.expr) if diags.errors == before else -1  # "{v}": v.__str__()
+                if sc >= 0:
+                    tree.parts[pi].expr = sc
+                    t = ast.T_TXT
                 if not is_printable(t):
                     px = tree.exprs[p.expr]
                     err(px.line, px.col, "can't put a value of type {tn(t)} into text")
@@ -3262,6 +3401,9 @@ struct Checker:
             t = check_expr(xo, expected)
             if is_error(t):
                 return set(e, t)
+            un = "__neg__" if x.op == token.MINUS else "__pos__"
+            if has_method(t, un):  # -v: v.__neg__()
+                return become_call(e, xo, un, [], false, expected)
             if not types.is_numeric(tree, t):
                 sym = "-" if x.op == token.MINUS else "+"
                 err(x.line, x.col, "'{sym}' needs a number, got {tn(t)}")
@@ -3292,6 +3434,8 @@ struct Checker:
             return set(e, ast.T_BOOL)
         if x.op == token.TILDE:
             t = check_expr(xo, expected)
+            if has_method(t, "__invert__"):
+                return become_call(e, xo, "__invert__", [], false, expected)
             if not is_error(t) and not types.is_int(tree, t):
                 err(x.line, x.col, "'~' needs an integer, got {tn(t)}")
                 return set(e, ast.T_ERROR)
@@ -3315,6 +3459,10 @@ struct Checker:
         if op == token.AND or op == token.OR:
             hint = ast.T_BOOL
         lt = check_expr(l, hint)
+        if tk(lt) == ast.TY_STRUCT and op != token.AND and op != token.OR and op != token.IN and op != token.QQ:
+            oc = operator_call(e, op, l, r, lt, expected)  # a + b: a.__add__(b)
+            if oc != -2:
+                return oc
         var rhint = hint
         if rhint < 0 and types.is_numeric(tree, lt) and op != token.SHL and op != token.SHR and not is_untyped(l):
             rhint = lt
@@ -3324,6 +3472,15 @@ struct Checker:
             rhint = elem(lt) if op == token.QQ else lt  # p == none, p ?? 0
         check_expr(r, rhint)
         rt = tree.exprs[r].type
+        if tk(rt) == ast.TY_STRUCT and not is_error(lt):
+            if op == token.IN and has_method(rt, "__contains__"):  # x in s: s.__contains__(x)
+                return become_call(e, r, "__contains__", [l], false, expected)
+            rname = "__r" + op_method(op)[2..] if arith or op == token.SLASH else ""
+            if rname != "" and has_method(rt, rname):  # 2 * v: v.__rmul__(2)
+                if not repeatable_in(l, true) and not repeatable_in(r, true):
+                    err(x.line, x.col, "'{op_text(op)}' here would compute the right side first (it is b.{rname}(a)); compute one side into a variable first")
+                    return set(e, ast.T_ERROR)
+                return become_call(e, r, rname, [l], false, expected)
         if (op == token.LT or op == token.LE or op == token.GT or op == token.GE) and tk(lt) == ast.TY_TUPLE and rt == lt:
             tr = tuple_compare(e, op, l, r)
             if tr == 1:
@@ -3488,6 +3645,8 @@ struct Checker:
             check_expr(ix, key)
             expect_type(ix, key, "dict key")
             return set(e, elem(ot))
+        if has_method(ot, "__getitem__"):  # m[i]: m.__getitem__(i), a slice m[a..b] too
+            return become_call(e, x.a, "__getitem__", [ix], false, -1)
         if ok != ast.TY_LIST and ok != ast.TY_TXT:
             err(x.line, x.col, "{tn(ot)} can't be indexed with [...]")
             return set(e, ast.T_ERROR)
@@ -4128,6 +4287,20 @@ struct Checker:
                 err(tx.line, tx.col, "'{tx.s}' is already a {what}; pick another name for the variable")
                 check_expr(value, -1)
                 return
+        if tx.kind == ast.EX_INDEX and has_method(check_expr(tx.a, -1), "__setitem__"):
+            # m[i] = v: m.__setitem__(i, v); m[i] += v: m.__setitem__(i, m[i] + v)
+            var v = value
+            if op != token.EQ:
+                if not repeatable_in(tx.b, true):
+                    err(x.line, x.col, "'{op_text(compound_op(op))}=' here would compute the index twice; put it in a variable first")
+                    check_expr(value, -1)
+                    return
+                v = tree.add_expr(ast.Expr(ast.EX_BINARY, x.line, x.col, op=compound_op(op), a=tree.clone_expr(target), b=value))
+            c = method_call(tx.a, "__setitem__", [tx.b, v], tx.line, tx.col)
+            reset_stmt(s, ast.ST_EXPR)
+            tree.stmts[s].a = c
+            check_expr(c, -1)
+            return
         tt = check_expr(target, -1)
         tx2 = tree.exprs[target]
         if tx2.kind == ast.EX_INDEX and not is_error(tt):
@@ -4169,6 +4342,16 @@ struct Checker:
             err(x.line, x.col, "'except' can't be used with {op_text(op)}; assign the value first")
         # compound: x += v is x = x + v, and the result must still fit x's type
         bin = compound_op(op)
+        if has_method(tt, op_method(bin)):  # v += w on a struct: v = v.__add__(w)
+            if not pure_place(target):
+                err(x.line, x.col, "'{op_text(bin)}=' on {tn(tt)} would compute its target twice here; put the place in a variable, or write t = t {op_text(bin)} ...")
+                check_expr(value, -1)
+                return
+            tree.stmts[s].b = tree.add_expr(ast.Expr(ast.EX_BINARY, x.line, x.col, op=bin, a=tree.clone_expr(target), b=value))
+            tree.stmts[s].op = token.EQ
+            check_expr(tree.stmts[s].b, tt)
+            expect_type(tree.stmts[s].b, tt, "'{pl.name}'" if pl.has_name else "assignment")
+            return
         check_expr(value, -1 if bin == token.SHL or bin == token.SHR else tt)
         if is_error(tt) or is_error(tree.exprs[value].type):
             return
@@ -4207,6 +4390,35 @@ struct Checker:
         reset_stmt(s, ast.ST_WHILE)
         tree.stmts[s].a = yes
         tree.stmts[s].body = block_of([let, iff])
+        check_stmt(s)
+
+    fn for_iter(s: int, it_t: int):
+        """for v in it, it a struct with __iter__ (or an iterator itself, with
+        __next__): values until __next__ gives none, checked as
+            if true:
+                var __itN = it.__iter__()      (or a copy of it)
+                while true:
+                    v = __itN.__next__()
+                    if v: <body>
+                    else: break"""
+        x = tree.stmts[s]
+        line = x.line
+        col = x.col
+        n_for += 1
+        hidden = "__it{n_for}"
+        ix = tree.exprs[x.a]
+        src = method_call(x.a, "__iter__", [], ix.line, ix.col) if has_method(it_t, "__iter__") else x.a
+        let_it = tree.add_stmt(ast.Stmt(ast.ST_LET, line, col, name=hidden, name_line=line, name_col=col, is_var=true, a=src, synthetic=true))
+        nxt = method_call(mk_name(hidden, ix.line, ix.col), "__next__", [], ix.line, ix.col)
+        let_v = tree.add_stmt(ast.Stmt(ast.ST_LET, x.name_line, x.name_col, name=x.name, name_line=x.name_line, name_col=x.name_col, a=nxt))
+        has = mk_name(x.name, x.name_line, x.name_col)
+        brk = tree.add_stmt(ast.Stmt(ast.ST_BREAK, line, col))
+        iff = tree.add_stmt(ast.Stmt(ast.ST_IF, line, col, items=[has], blocks=[x.body], body=block_of([brk]), flag=true))
+        loop = tree.add_stmt(ast.Stmt(ast.ST_WHILE, line, col, a=tree.add_expr(ast.Expr(ast.EX_BOOL, line, col, flag=true)), body=block_of([let_v, iff])))
+        reset_stmt(s, ast.ST_IF)
+        tree.stmts[s].items = [tree.add_expr(ast.Expr(ast.EX_BOOL, line, col, flag=true))]
+        tree.stmts[s].blocks = [block_of([let_it, loop])]
+        tree.stmts[s].body = -1
         check_stmt(s)
 
     fn rewrite_range(e: int):
@@ -4305,8 +4517,11 @@ struct Checker:
             elif ik == ast.TY_CHAN:
                 for_channel(s)
                 return
+            elif has_method(it_t, "__iter__") or has_method(it_t, "__next__"):
+                for_iter(s, it_t)
+                return
             elif not is_error(it_t):
-                err(itx.line, itx.col, "for loops go over ranges (0..n), lists, dicts or txt, not {tn(it_t)}")
+                err(itx.line, itx.col, "for loops go over ranges (0..n), lists, dicts, txt, channels and iterators (a struct with __iter__ or __next__), not {tn(it_t)}")
         if range >= 0:
             rx = tree.exprs[range]
             if rx.a < 0 or rx.b < 0:

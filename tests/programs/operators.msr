@@ -1,0 +1,138 @@
+# Operators on your own structs: Python's method names. a + b calls
+# a.__add__(b), and so on.
+
+struct Vec:
+    x: float
+    y: float
+
+    fn __add__(o: Vec) -> Vec:
+        return Vec(x + o.x, y + o.y)
+
+    fn __sub__(o: Vec) -> Vec:
+        return Vec(x - o.x, y - o.y)
+
+    fn __mul__(k: float) -> Vec:
+        return Vec(x * k, y * k)
+
+    fn __rmul__(k: float) -> Vec:
+        return Vec(x * k, y * k)
+
+    fn __neg__() -> Vec:
+        return Vec(-x, -y)
+
+    fn __eq__(o: Vec) -> bool:
+        return x == o.x and y == o.y
+
+    fn __str__() -> txt:
+        return "<{x}, {y}>"
+
+
+struct Money:
+    cents: int
+
+    fn __lt__(o: Money) -> bool:
+        return cents < o.cents
+
+    fn __add__(o: Money) -> Money:
+        return Money(cents + o.cents)
+
+    fn __truediv__(n: int) -> Money:
+        return Money(cents // n)
+
+
+struct Grid:
+    w: int
+    cells: list[int]
+
+    fn __getitem__(p: (int, int)) -> int:
+        return cells[p[1] * w + p[0]]
+
+    fn __setitem__(p: (int, int), v: int):
+        cells[p[1] * w + p[0]] = v
+
+    fn __len__() -> int:
+        return len(cells)
+
+    fn __contains__(v: int) -> bool:
+        return v in cells
+
+
+struct Bits:
+    n: int
+
+    fn __and__(o: Bits) -> Bits:
+        return Bits(n & o.n)
+
+    fn __or__(o: Bits) -> Bits:
+        return Bits(n | o.n)
+
+    fn __invert__() -> Bits:
+        return Bits(~n & 255)
+
+    fn __lshift__(k: int) -> Bits:
+        return Bits((n << k) & 255)
+
+
+struct Plain:
+    a: int
+
+
+fn add(p, q):
+    return p + q
+
+
+fn main():
+    a = Vec(1.0, 2.0)
+    b = Vec(3.0, 4.0)
+    print(a + b)
+    print(b - a, -a)
+    print(a * 2.0, 3.0 * a)
+    print(a + b * 2.0)
+    print(a == Vec(1.0, 2.0), a != b)
+    print("sum is {a + b}")
+    print(txt(a), [a, b])
+    var v = a
+    v += b
+    v -= Vec(0.5, 0.5)
+    print(v)
+
+    var prices = [Money(500), Money(120), Money(999)]
+    cheap = Money(200)
+    print(prices[1] < cheap, prices[0] > cheap, prices[0] <= Money(500), prices[2] >= cheap)
+    var total = Money(0)
+    for p in prices:
+        total += p
+    print(total.cents, (total / 3).cents)
+
+    var g = Grid(3, [0] * 9)
+    g[(1, 2)] = 7
+    g[(1, 2)] += 1
+    print(g[(1, 2)], len(g), 8 in g, 5 in g, 5 not in g)
+
+    x = Bits(12)
+    y = Bits(10)
+    print((x & y).n, (x | y).n, (~x).n, (x << 4).n)
+
+    print(Plain(1) == Plain(1), Plain(1) != Plain(2))
+    print(add(1, 2), add(a, b), add(Money(1), Money(2)).cents)
+    var vs = [a, b]
+    var k = 1
+    vs[k] += a
+    vs[0] -= a
+    print(vs[0], vs[1])
+
+# expect: <4.0, 6.0>
+# expect: <2.0, 2.0> <-1.0, -2.0>
+# expect: <2.0, 4.0> <3.0, 6.0>
+# expect: <7.0, 10.0>
+# expect: true true
+# expect: sum is <4.0, 6.0>
+# expect: <1.0, 2.0> [Vec(x=1.0, y=2.0), Vec(x=3.0, y=4.0)]
+# expect: <3.5, 5.5>
+# expect: true true true true
+# expect: 1619 539
+# expect: 8 9 true false true
+# expect: 8 14 243 192
+# expect: true true
+# expect: 3 <4.0, 6.0> 3
+# expect: <0.0, 0.0> <4.0, 6.0>

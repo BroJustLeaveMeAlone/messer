@@ -854,6 +854,54 @@ c = Shape(Circle(3.0))                              # or explicitly
 
 ---
 
+## 15a. Operators on your own types
+
+A struct method with Python's name gives an operator its meaning:
+
+```msr
+struct Vec:
+    x: float
+    y: float
+    fn __add__(o: Vec) -> Vec:
+        return Vec(x + o.x, y + o.y)
+    fn __mul__(k: float) -> Vec:
+        return Vec(x * k, y * k)
+    fn __rmul__(k: float) -> Vec:      # 2.0 * v (the struct on the right)
+        return Vec(x * k, y * k)
+    fn __str__() -> txt:
+        return "<{x}, {y}>"
+
+a = Vec(1.0, 2.0)
+print(a + a * 2.0, 3.0 * a)           # <3.0, 6.0> <3.0, 6.0>
+var v = a
+v += a                                  # v = v + a
+```
+
+| Write | Calls |
+|---|---|
+| `a + b` `a - b` `a * b` `a / b` `a // b` `a % b` `a ** b` | `__add__` `__sub__` `__mul__` `__truediv__` `__floordiv__` `__mod__` `__pow__` |
+| `a & b` `a \| b` `a ^ b` `a << b` `a >> b` | `__and__` `__or__` `__xor__` `__lshift__` `__rshift__` |
+| `x * a` (a struct only on the right) | `a.__rmul__(x)` (likewise `__radd__`, `__rsub__`...) |
+| `-a` `+a` `~a` | `__neg__` `__pos__` `__invert__` |
+| `a == b` / `a != b` | `__eq__` / `__ne__`, else `not __eq__`; without either, the fields are compared |
+| `a < b` `a <= b` `a > b` `a >= b` | `__lt__` `__le__` `__gt__` `__ge__`; any of them missing comes from `__lt__` |
+| `a += b` (any operator) | `a = a + b` |
+| `x in a` / `x not in a` | `__contains__` |
+| `a[i]` / `a[i] = v` | `__getitem__` / `__setitem__` (a method that changes `a`: `a` must be `var`) |
+| `len(a)` | `__len__` |
+| `print(a)`, `"{a}"`, `txt(a)` | `__str__` (it must give `txt`) |
+| `for x in a:` | `a.__iter__()` if it has one, then `__next__()` (giving `T?`) until `none` |
+
+- The methods are ordinary methods: any parameter and return types, and
+  generic functions use them too (`fn add(p, q): return p + q`).
+- Inside a list, dict or another struct a value prints with its fields, as
+  in Python (where containers show `__repr__`, not `__str__`).
+- When a comparison comes from `__lt__` by swapping the sides (`a > b` is
+  `b < a`), both sides having side effects is an error rather than a change
+  of order: define the method, or compute a side first.
+
+---
+
 ## 15b. Threads — `spawn` and `wait()`
 
 ```msr
