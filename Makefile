@@ -184,7 +184,8 @@ test-native: $(MESSER) $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB)
 
 # messer fmt: a messy file comes out as tests/fmt/tidy.txt, which stays as it is;
 # a comment hanging under a block's first line stays put when formatted again;
-# a file that starts with a byte order mark and a string.
+# a file that starts with a byte order mark and a string; a raw string over
+# several lines inside brackets.
 test-fmt: $(MESSER)
 	$(SHELL_MESSER) fmt --stdout tests/fmt/messy.txt > build/fmt1.out
 	$(SHELL_MESSER) fmt --stdout tests/fmt/tidy.txt > build/fmt2.out
@@ -194,6 +195,8 @@ test-fmt: $(MESSER)
 	$(SHELL_MESSER) run tools/same.msr -- tests/fmt/hang.txt build/fmt3.out build/fmt4.out
 	$(SHELL_MESSER) fmt --stdout tests/fmt/bom.txt > build/fmt5.out
 	$(SHELL_MESSER) run tools/same.msr -- tests/fmt/bom.txt build/fmt5.out
+	$(SHELL_MESSER) fmt --stdout tests/fmt/raw.txt > build/fmt6.out
+	$(SHELL_MESSER) run tools/same.msr -- tests/fmt/raw.txt build/fmt6.out
 
 # messer doc: a module with one of each kind of declaration comes out as tests/doc/sample.md.
 test-doc: $(MESSER)
@@ -275,7 +278,7 @@ install: $(MESSER) $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB)
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/messer/lib $(DESTDIR)$(PREFIX)/share/messer/runtime
 	install -m 755 $(MESSER) $(DESTDIR)$(PREFIX)/bin/messer
 	install -m 644 lib/*.msr $(DESTDIR)$(PREFIX)/share/messer/lib/
-	install -m 644 runtime/messer_rt.h $(DESTDIR)$(PREFIX)/share/messer/runtime/
+	install -m 644 runtime/messer_rt.h runtime/messer_window.c $(DESTDIR)$(PREFIX)/share/messer/runtime/
 	for o in $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB); do install -m 644 $$o $(DESTDIR)$(PREFIX)/share/messer/; done
 
 uninstall:

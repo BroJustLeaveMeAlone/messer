@@ -1,0 +1,69 @@
+# template: values, filters, if / elif / else, for loops, escaping.
+import template
+import json
+
+
+struct Item:
+    name: txt
+    price: float
+    tags: list[txt]
+
+
+struct Page:
+    title: txt
+    user: txt
+    role: txt
+    items: list[Item]
+
+
+fn main() -> !:
+    page = Page("Shop & more", "  dana  ", "admin", [Item("<pen>", 1.5, ["blue", "cheap"]), Item("book", 12.0, [])])
+    t = try template.compile(r"""<h1>{{ title }}</h1>
+<p>Hi {{ user | trim | upper }}!</p>
+{% if role == "admin" %}
+<a href="/admin">admin</a>
+{% elif role == "staff" %}
+staff
+{% else %}
+guest
+{% end %}
+<ul>
+{% for it in items %}
+  <li>{{ loop.index }}/{{ loop.length }} {{ it.name }} {{ it.price }}{% if it.tags %} [{{ it.tags | join(", ") }}]{% end %}{% if loop.last %} (last){% end %}</li>
+{% end %}
+</ul>
+{# a comment, gone #}
+{{ missing | default("none") }} {{ items.1.name }} {{ items | length }} {{ title | raw }}
+""")
+    print(try t.render(json.encode(page)))
+    print(try template.render(r"{% for x in xs %}{{ x }}{% if not loop.last %}, {% end %}{% else %}empty{% end %}", json.encode({"xs": [1, 2, 3]})))
+    print(try template.render(r"{% for x in xs %}{{ x }}{% else %}empty{% end %}", json.encode({"xs": [0][0..0]})))
+    var data = json.object()
+    data.set("a", json.of_txt("<x>"))
+    var b = json.object()
+    b.set("c", json.of_bool(true))
+    data.set("b", b)
+    print(try template.render(r"{{ a }} & {{ b.c }}", data))
+    for bad in [r"{% if x %}open", r"{{ a b }}", r"{% for x %}{% end %}", r"{% end %}", r"{{ x | shout }}", r"{{ x"]:
+        r = template.render(bad, json.object()) except e:
+            print(e.message)
+            ""
+
+# expect: <h1>Shop &amp; more</h1>
+# expect: <p>Hi DANA!</p>
+# expect: <a href="/admin">admin</a>
+# expect: <ul>
+# expect:   <li>1/2 &lt;pen&gt; 1.5 [blue, cheap]</li>
+# expect:   <li>2/2 book 12 (last)</li>
+# expect: </ul>
+# expect: none book 2 Shop & more
+# expect:
+# expect: 1, 2, 3
+# expect: empty
+# expect: <x> & true
+# expect: template: the {% if %} isn't closed with {% end %}
+# expect: template line 1: '{{ a b }}' should name a value: {{ name }} or {{ user.name }}
+# expect: template line 1: write {% for name in list %}
+# expect: template line 1: {% end %} without an {% if %} or {% for %} before it
+# expect: template line 1: there's no filter 'shout' (upper lower trim length raw escape default join)
+# expect: template line 1: '{{' isn't closed with '}}'

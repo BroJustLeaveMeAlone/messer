@@ -1,0 +1,355 @@
+# bigint: whole numbers of any size, with Python's operators.
+#   import bigint
+#   from bigint import BigInt
+#   a = try bigint.parse("123456789012345678901234567890")
+#   b = bigint.of(10).pow(30)
+#   print(a * b + a, a // bigint.of(7), a % bigint.of(7))
+#   print(bigint.factorial(30))                # 265252859812191058636308480000000
+#   n = try (a // b).to_int()                  # back to int (an error if it doesn't fit)
+# // and % round toward minus infinity, as in Python: -7 // 2 is -4, -7 % 2 is 1.
+
+const BASE = 1000000000   # each limb holds 9 decimal digits
+
+# A whole number of any size: its sign, and its digits in base 10^9, least
+# significant first (zero: no limbs, not negative).
+struct BigInt:
+    neg: bool = false
+    d: list[int] = []
+
+    fn __add__(o: BigInt) -> BigInt:
+        if neg == o.neg:
+            return _make(neg, _add(d, o.d))
+        c = _cmp(d, o.d)
+        if c == 0:
+            return BigInt()
+        if c > 0:
+            return _make(neg, _sub(d, o.d))
+        return _make(o.neg, _sub(o.d, d))
+
+    fn __sub__(o: BigInt) -> BigInt:
+        return self + (-o)
+
+    fn __neg__() -> BigInt:
+        return _make(not neg, d)
+
+    fn __mul__(o: BigInt) -> BigInt:
+        return _make(neg != o.neg, _mul(d, o.d))
+
+    # floor division, as Python's // (panics on division by zero)
+    fn __floordiv__(o: BigInt) -> BigInt:
+        q, _ = divmod(o)
+        return q
+
+    # the remainder of floor division: it has o's sign, as in Python
+    fn __mod__(o: BigInt) -> BigInt:
+        _, r = divmod(o)
+        return r
+
+    # self to the power e (e must be 0 or more and fit in an int)
+    fn __pow__(e: BigInt) -> BigInt:
+        assert not e.neg, "bigint: a negative power isn't a whole number"
+        return pow(e.to_int() except: 0)
+
+    # (self // o, self % o)
+    fn divmod(o: BigInt) -> (BigInt, BigInt):
+        assert len(o.d) > 0, "bigint: division by zero"
+        qm, rm = _divmod(d, o.d)
+        var q = _make(neg != o.neg, qm)
+        var r = _make(neg, rm)
+        if len(rm) > 0 and neg != o.neg:  # floor: one further down, and the remainder takes o's sign
+            q = q - of(1)
+            r = r + o
+        return (q, r)
+
+    fn pow(e: int) -> BigInt:
+        assert e >= 0, "bigint: a negative power isn't a whole number"
+        var result = of(1)
+        var b = self
+        var n = e
+        while n > 0:
+            if n % 2 == 1:
+                result = result * b
+            n = n // 2
+            if n > 0:
+                b = b * b
+        return result
+
+    fn __eq__(o: BigInt) -> bool:
+        return neg == o.neg and _cmp(d, o.d) == 0
+
+    fn __lt__(o: BigInt) -> bool:
+        if neg != o.neg:
+            return neg
+        c = _cmp(d, o.d)
+        return c > 0 if neg else c < 0
+
+    fn __le__(o: BigInt) -> bool:
+        return not (o < self)
+
+    fn __gt__(o: BigInt) -> bool:
+        return o < self
+
+    fn __ge__(o: BigInt) -> bool:
+        return not (self < o)
+
+    # -1, 0 or 1
+    fn sign() -> int:
+        return 0 if len(d) == 0 else -1 if neg else 1
+
+    fn is_zero() -> bool:
+        return len(d) == 0
+
+    fn abs() -> BigInt:
+        return _make(false, d)
+
+    fn is_even() -> bool:
+        return len(d) == 0 or d[0] % 2 == 0
+
+    # the value as an int, or an error when it doesn't fit in 64 bits
+    fn to_int() -> int!:
+        if len(d) > 3 or (len(d) == 3 and d[2] > 9):
+            raise "bigint: {self} doesn't fit in an int"
+        var m = 0
+        var i = len(d) - 1
+        while i >= 0:
+            if m > (9223372036854775807 - d[i]) // BASE:
+                if neg and _cmp(d, _MIN_MAG) == 0:
+                    return -9223372036854775807 - 1
+                raise "bigint: {self} doesn't fit in an int"
+            m = m * BASE + d[i]
+            i -= 1
+        return -m if neg else m
+
+    # the number of decimal digits (1 for zero)
+    fn digits() -> int:
+        if len(d) == 0:
+            return 1
+        return (len(d) - 1) * 9 + len(txt(d[len(d) - 1]))
+
+    fn __str__() -> txt:
+        if len(d) == 0:
+            return "0"
+        var out = "-" if neg else ""
+        out += txt(d[len(d) - 1])
+        var i = len(d) - 2
+        while i >= 0:
+            s = txt(d[i])
+            out += "0" * (9 - len(s)) + s
+            i -= 1
+        return out
+
+
+const _MIN_MAG = [854775808, 223372036, 9]   # 9223372036854775808
+
+
+# a BigInt with the value of n
+fn of(n: int) -> BigInt:
+    if n == -9223372036854775807 - 1:
+        return BigInt(true, _MIN_MAG)
+    var m = -n if n < 0 else n
+    var d: list[int] = []
+    while m > 0:
+        d.append(m % BASE)
+        m = m // BASE
+    return BigInt(n < 0, d)
+
+
+# the number written in s: decimal digits, a sign in front if you like, and
+# _ between digits (an error for anything else)
+fn parse(s: txt) -> BigInt!:
+    var digits: list[int] = []
+    var neg = false
+    var i = 0
+    var prev_digit = false
+    for c in s:
+        k = ord(c)
+        if i == 0 and (c == "-" or c == "+"):
+            neg = c == "-"
+        elif k >= 48 and k <= 57:
+            digits.append(k - 48)
+            prev_digit = true
+        elif c == "_" and prev_digit:
+            prev_digit = false
+        else:
+            raise "bigint: '{s}' isn't a whole number"
+        i += 1
+    if len(digits) == 0 or not prev_digit:
+        raise "bigint: '{s}' isn't a whole number"
+    var d: list[int] = []
+    var end = len(digits)
+    while end > 0:
+        start = end - 9 if end > 9 else 0
+        var limb = 0
+        for j in start..end:
+            limb = limb * 10 + digits[j]
+        d.append(limb)
+        end = start
+    return _make(neg, d)
+
+
+# n! = 1 * 2 * ... * n
+fn factorial(n: int) -> BigInt:
+    var d = [1]
+    for k in 2..n + 1:
+        d = _mul_small(d, k)
+    return BigInt(false, d)
+
+
+# the greatest common divisor (not negative)
+fn gcd(a: BigInt, b: BigInt) -> BigInt:
+    var x = a.abs()
+    var y = b.abs()
+    while not y.is_zero():
+        _, r = x.divmod(y)
+        x = y
+        y = r
+    return x
+
+
+# ---- the digits (magnitudes: lists of limbs, least significant first) ----
+
+fn _make(neg: bool, d: list[int]) -> BigInt:
+    var t = d
+    while len(t) > 0 and t[len(t) - 1] == 0:
+        t.pop()
+    return BigInt(neg and len(t) > 0, t)
+
+
+fn _cmp(a: list[int], b: list[int]) -> int:
+    if len(a) != len(b):
+        return -1 if len(a) < len(b) else 1
+    var i = len(a) - 1
+    while i >= 0:
+        if a[i] != b[i]:
+            return -1 if a[i] < b[i] else 1
+        i -= 1
+    return 0
+
+
+fn _add(a: list[int], b: list[int]) -> list[int]:
+    n = len(a) if len(a) > len(b) else len(b)
+    var r: list[int] = []
+    var carry = 0
+    for i in 0..n:
+        var t = carry
+        if i < len(a):
+            t += a[i]
+        if i < len(b):
+            t += b[i]
+        if t >= BASE:
+            r.append(t - BASE)
+            carry = 1
+        else:
+            r.append(t)
+            carry = 0
+    if carry > 0:
+        r.append(carry)
+    return r
+
+
+# a - b, for a >= b
+fn _sub(a: list[int], b: list[int]) -> list[int]:
+    var r: list[int] = []
+    var borrow = 0
+    for i in 0..len(a):
+        var t = a[i] - borrow
+        if i < len(b):
+            t -= b[i]
+        if t < 0:
+            r.append(t + BASE)
+            borrow = 1
+        else:
+            r.append(t)
+            borrow = 0
+    while len(r) > 0 and r[len(r) - 1] == 0:
+        r.pop()
+    return r
+
+
+fn _mul(a: list[int], b: list[int]) -> list[int]:
+    if len(a) == 0 or len(b) == 0:
+        return []
+    var r = [0] * (len(a) + len(b))
+    for i in 0..len(a):
+        ai = a[i]
+        if ai == 0:
+            continue
+        var carry = 0
+        for j in 0..len(b):
+            t = r[i + j] + ai * b[j] + carry
+            carry = t // BASE
+            r[i + j] = t % BASE
+        var k = i + len(b)
+        while carry > 0:
+            t = r[k] + carry
+            carry = t // BASE
+            r[k] = t % BASE
+            k += 1
+    while len(r) > 0 and r[len(r) - 1] == 0:
+        r.pop()
+    return r
+
+
+# a * m, for 0 <= m < BASE
+fn _mul_small(a: list[int], m: int) -> list[int]:
+    if m == 0:
+        return []
+    var r: list[int] = []
+    var carry = 0
+    for x in a:
+        t = x * m + carry
+        r.append(t % BASE)
+        carry = t // BASE
+    while carry > 0:
+        r.append(carry % BASE)
+        carry = carry // BASE
+    return r
+
+
+# (a // b, a % b) of magnitudes, b not zero: long division, one limb of the
+# quotient at a time (each found by bisection)
+fn _divmod(a: list[int], b: list[int]) -> (list[int], list[int]):
+    if _cmp(a, b) < 0:
+        return ([], a)
+    if len(b) == 1:
+        m = b[0]
+        var q = [0] * len(a)
+        var rem = 0
+        var i = len(a) - 1
+        while i >= 0:
+            t = rem * BASE + a[i]
+            q[i] = t // m
+            rem = t % m
+            i -= 1
+        while len(q) > 0 and q[len(q) - 1] == 0:
+            q.pop()
+        return (q, [rem] if rem > 0 else [])
+    var q = [0] * len(a)
+    var r: list[int] = []
+    top = b[len(b) - 1]
+    var i = len(a) - 1
+    while i >= 0:
+        r.insert(0, a[i])  # r = r * BASE + a[i]
+        while len(r) > 0 and r[len(r) - 1] == 0:
+            r.pop()
+        if _cmp(r, b) >= 0:
+            # the quotient limb lies between these, from r's top limbs over b's top limb
+            var rt = r[len(r) - 1]
+            if len(r) > len(b):
+                rt = rt * BASE + r[len(r) - 2]
+            var lo = rt // (top + 1)
+            var hi = rt // top
+            if hi >= BASE:
+                hi = BASE - 1
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if _cmp(_mul_small(b, mid), r) <= 0:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            q[i] = lo
+            r = _sub(r, _mul_small(b, lo))
+        i -= 1
+    while len(q) > 0 and q[len(q) - 1] == 0:
+        q.pop()
+    return (q, r)

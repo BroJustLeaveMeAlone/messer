@@ -1148,7 +1148,7 @@ Errors point Python habits at the Messer spelling: `s.split(",")` suggests
 ## 17b. Standard library
 
 `import name` finds `name.msr` next to your file first, then in the standard
-library (`lib/` next to the compiler, or ``). The library is written
+library (`lib/` next to the compiler, or the folder `MESSER_LIB` names). The library is written
 in Messer itself; read `lib/*.msr` to see exactly what a function does.
 
 ### `math`
@@ -1855,6 +1855,121 @@ straight into a struct.
 
 ---
 
+### `bigint` (whole numbers of any size)
+
+```python
+import bigint
+from bigint import BigInt, of
+a = try bigint.parse("123456789012345678901234567890")
+b = of(2) ** of(100)                 # or of(2).pow(100)
+print(a * b, a // of(7), a % of(7))  # // and % round down, as in Python
+q, r = a.divmod(of(7))
+n = try (a // b).to_int()            # an error if it doesn't fit in an int
+print(bigint.factorial(30), bigint.gcd(a, b))
+```
+
+| Name | Result |
+|---|---|
+| `of(n)`, `parse(s)` | a `BigInt` from an int / `BigInt!` from text (sign and `_` allowed) |
+| `+ - * // % **`, `-x`, `== < <= > >=` | Python's meaning; `//` and `%` floor |
+| `x.divmod(y)`, `x.pow(n)` | `(q, r)` / `x` to an int power |
+| `x.to_int()` | `int!` |
+| `x.sign()`, `x.abs()`, `x.is_zero()`, `x.is_even()`, `x.digits()` | `-1/0/1`, ..., decimal digits |
+| `factorial(n)`, `gcd(a, b)` | |
+
+### `decimal` (exact decimal fractions, for money)
+
+```python
+import decimal
+from decimal import Decimal, of
+price = try decimal.parse("19.99")
+total = price * of(3) + try decimal.parse("0.10")   # 60.07 exactly
+print(total.round(1), of(1) / of(3))                 # 60.1 0.3333333333333333333333333333
+share = total.div(of(7), 2)                          # 8.58
+```
+
+| Name | Result |
+|---|---|
+| `of(n)`, `parse(s)` | a `Decimal` / `Decimal!` from `"12"`, `"-3.50"`, `"1_000.25"` |
+| `+ - *`, `-x`, comparisons | exact; the scale is kept (`1.50` prints as `1.50`; `1.50 == 1.5`) |
+| `a / b` | 28 significant digits, no trailing zeros |
+| `a.div(b, places, half_up=false)` | rounded to `places` digits after the point |
+| `x.round(places, half_up=false)` | half to even (banker's) unless `half_up` |
+| `x.normalized()`, `x.trunc()`, `x.to_float()`, `x.abs()`, `x.sign()` | `1.500 → 1.5`, the whole part (`BigInt`), ... |
+| `total(xs)` | the sum of a list |
+
+### `template` (text with values filled in)
+
+```python
+import template
+import json
+page = try template.compile(r"""<h1>{{ title }}</h1>
+{% for item in items %}
+<li>{{ loop.index }}. {{ item.name | upper }}{% if item.sold %} (sold){% end %}</li>
+{% end %}""")
+html = try page.render(json.encode(shop))        # any struct, list or dict, through json
+```
+
+| Syntax | Meaning |
+|---|---|
+| `{{ a.b.c }}`, `{{ xs.0 }}` | a value (missing: empty); `compile` escapes it for HTML, `compile_text` doesn't |
+| `{{ x \| upper }}` | filters: `upper lower trim length raw escape default("text") join(", ")` |
+| `{% if x %}` `{% elif y %}` `{% else %}` `{% end %}` | false: null, false, 0, `""`, empty; also `not x`, `x == "text"`, `x != 3` |
+| `{% for x in xs %}` ... `{% else %}` ... `{% end %}` | `loop.index` (from 1), `index0`, `first`, `last`, `length`; `else` when empty |
+| `{# comment #}` | nothing; a line holding only a `{% %}` or `{# #}` tag leaves no blank line |
+| `render(src, data)`, `render_html(src, data)` | compile and render in one step |
+
+Write templates as raw strings (`r"..."`): in a normal string `{` starts an interpolation.
+
+### `image` (pictures, PNG)
+
+```python
+import image
+var img = image.new(320, 200, image.rgb(255, 255, 255))
+img.fill_rect(10, 10, 100, 50, image.rgb(200, 30, 30))
+img.line(0, 199, 319, 0, image.rgba(0, 0, 255, 128))   # blended: half see-through
+img.circle(160, 100, 40, image.rgb(0, 160, 0))
+try img.save_png("out.png")
+pic = try image.load_png("photo.png")
+print(pic.width, image.red(pic.get(0, 0)))
+```
+
+| Name | Result |
+|---|---|
+| `new(w, h, color)`, `Image.px` | a picture; its pixels, row by row (`px[y * width + x]`) |
+| `rgb(r, g, b)`, `rgba(r, g, b, a)`, `red green blue alpha(c)` | a color is one int, `0xRRGGBBAA` |
+| `get(x, y)`, `set(x, y, c)`, `fill(c)`, `fill_rect`, `line`, `circle`, `draw(src, x, y)` | drawing; `set` blends by alpha |
+| `crop(x, y, w, h)`, `scaled(w, h)` | new pictures |
+| `to_png()`, `save_png(path)`, `decode_png(bytes)`, `load_png(path)` | PNG: every color type and depth loads (not interlaced); saving writes 8-bit RGBA |
+### `window` (a window that shows pictures, with keys and mouse)
+
+```python
+import window
+import image
+var win = try window.open("Bounce", 320, 200, scale=2)   # each pixel 2 x 2 on screen
+var img = image.new(320, 200)
+while win.is_open():               # reads the keys and mouse: once a frame
+    if win.pressed("escape"):
+        break
+    if win.key("right"): ...
+    mx, my = win.mouse()
+    img.fill(image.rgb(20, 20, 40))
+    win.show(img)
+    win.wait_frame(60)             # at most 60 frames a second
+win.close()
+```
+
+| Name | Result |
+|---|---|
+| `open(title, w, h, scale=1)` | `Window!`: one window at a time |
+| `win.is_open()` | false once closed; also takes in what happened since the last frame |
+| `win.show(img)` | shows a `w x h` `image.Image` |
+| `win.key(name)`, `win.pressed(name)` | held now / pressed since the last frame: `"a".."z" "0".."9" space left right up down escape enter shift ctrl tab backspace` |
+| `win.mouse()`, `win.mouse_down(button=1)` | `(x, y)` in picture pixels; 1 left, 2 right, 3 middle |
+| `win.wait_frame(fps)`, `win.set_title(t)`, `win.close()` | |
+
+Windows (Win32) and Linux (X11, loaded when the window opens: nothing to
+install to build). Built through C, not `--native`. See `examples/bounce`.
 ## 18. Panics (bugs that stop the program, exit code 101)
 
 | Message | Cause |

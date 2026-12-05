@@ -1,0 +1,128 @@
+# window: a window on the screen that shows an image.Image, with the keyboard
+# and the mouse, for games, simulations and tools that draw.
+#   import window
+#   import image
+#   var win = try window.open("Bounce", 320, 200, scale=2)   # 640 x 400 on screen
+#   var img = image.new(320, 200)
+#   var x = 0
+#   while win.is_open():                     # also reads what happened since the last frame
+#       if win.key("right"):
+#           x += 2
+#       if win.pressed("escape"):
+#           break
+#       img.fill(image.rgb(20, 20, 40))
+#       img.circle(x, 100, 10, image.rgb(250, 200, 0))
+#       win.show(img)
+#       win.wait_frame(60)                   # at most 60 frames a second
+#   win.close()
+#
+# Keys by name: "a".."z", "0".."9", "space", "left", "right", "up", "down",
+# "escape", "enter", "shift", "ctrl", "tab", "backspace".
+# Windows (Win32) and Linux (X11, found when the window opens); one window at
+# a time; programs built through C (not --native).
+
+import image
+import time
+from image import Image
+
+extern "msr_win_open" fn _open(title: txt, w: int, h: int, scale: int) -> bool
+extern "msr_win_poll" fn _poll() -> bool
+extern "msr_win_present" fn _present(px: ptr[u32], w: int, h: int)
+extern "msr_win_set_title" fn _set_title(title: txt)
+extern "msr_win_close" fn _close()
+extern "msr_win_key" fn _key(k: int) -> bool
+extern "msr_win_key_hit" fn _key_hit(k: int) -> bool
+extern "msr_win_mouse_x" fn _mouse_x() -> int
+extern "msr_win_mouse_y" fn _mouse_y() -> int
+extern "msr_win_mouse_buttons" fn _mouse_buttons() -> int
+extern "msr_native_ok" fn _ok() -> bool
+extern "msr_native_error" fn _error() -> txt
+
+# The open window: width x height picture pixels, each shown as scale x
+# scale screen pixels.
+struct Window:
+    width: int
+    height: int
+    scale: int = 1
+    _open: bool = true
+    _frame: float = 0.0     # when the last wait_frame ended
+
+    # false once the window is closed (its close button, or close()); reads
+    # the keys and the mouse, so call it once a frame
+    fn is_open() -> bool:
+        if _open:
+            _open = _poll()
+        return _open
+
+    # show the picture (it must be width x height)
+    fn show(img: Image):
+        assert img.width == width and img.height == height, "window.show: the picture is {img.width} x {img.height}, the window {width} x {height}"
+        n = width * height
+        unsafe:
+            buf = alloc[u32](n)
+            for i in 0..n:
+                buf[i] = u32((img.px[i] >> 8) & 0xffffff)
+            _present(buf, width, height)
+            free(buf)
+
+    # is the key held down now?
+    fn key(name: txt) -> bool:
+        return _key(key_code(name))
+
+    # was the key pressed since the last frame?
+    fn pressed(name: txt) -> bool:
+        return _key_hit(key_code(name))
+
+    # where the mouse is, in picture pixels
+    fn mouse() -> (int, int):
+        return (_mouse_x(), _mouse_y())
+
+    # is the button held down? 1: left, 2: right, 3: middle
+    fn mouse_down(button: int = 1) -> bool:
+        bit = 1 if button == 1 else 2 if button == 2 else 4
+        return _mouse_buttons() & bit != 0
+
+    fn set_title(title: txt):
+        _set_title(title)
+
+    # sleep so that frames come at most fps times a second
+    fn wait_frame(fps: int):
+        now = time.now()
+        wait = 1.0 / float(fps) - (now - _frame)
+        if wait > 0.0 and _frame > 0.0:
+            time.sleep(wait)
+        _frame = time.now()
+
+    fn close():
+        if _open:
+            _close()
+        _open = false
+
+
+# a window titled title, showing width x height pictures (scale: each picture
+# pixel as scale x scale on the screen)
+fn open(title: txt, width: int, height: int, scale: int = 1) -> Window!:
+    if width <= 0 or height <= 0 or scale <= 0 or width * scale > 16384 or height * scale > 16384:
+        raise "window: a {width} x {height} window at scale {scale} can't be made"
+    if not _open(title, width, height, scale):
+        raise _error()
+    return Window(width, height, scale)
+
+
+# the number the system side uses for a key name (panics on an unknown name)
+fn key_code(name: txt) -> int:
+    n = name.lower()
+    if len(n) == 1:
+        c = ord(n)
+        if c >= 97 and c <= 122:
+            return c - 32
+        if c >= 48 and c <= 57:
+            return c
+    names = ["left", "right", "up", "down", "escape", "enter", "shift", "ctrl", "tab", "backspace"]
+    for i in 0..len(names):
+        if n == names[i]:
+            return 256 + i
+    if n == "space":
+        return 32
+    assert false, "window: no key named '{name}' (a..z, 0..9, space, left, right, up, down, escape, enter, shift, ctrl, tab, backspace)"
+    return -1

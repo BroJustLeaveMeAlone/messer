@@ -143,6 +143,17 @@ fn runtime_text() -> txt:
     return ""
 
 
+fn runtime_source(name: txt) -> (txt, bool):
+    """A file of the runtime's sources (runtime/name), found as messer_rt.h is."""
+    lib = loader.find_lib_dir()
+    dir = exe_dir()
+    for p in [lib + "/../runtime", dir + "/../runtime", dir + "/runtime", dir + "/../share/messer/runtime"]:
+        f = p + "/" + name
+        if fs.exists(f):
+            return (f, true)
+    return (name, false)
+
+
 fn cannot_read(path: txt) -> txt:
     """Why path couldn't be read, as `messer` says it."""
     if os.is_dir(path):
@@ -359,6 +370,13 @@ fn compile_c(c_path: txt, exe: txt, release: bool, log: txt, ctext: txt, debug: 
         return false
     if sql and not add_sqlite_libs(argv):
         return false
+    if "\n#define MSR_WINDOW 1\n" in ctext:  # import window: its system side, and the system's libraries
+        win, has_win = runtime_source("messer_window.c")
+        if not has_win:
+            diag.eprint("messer: the window library's '{win}' is missing; reinstall Messer\n")
+            return false
+        argv.append(win)
+        argv += ["-lgdi32", "-luser32"] if windows() else ["-ldl"]
     argv.append("-lm")
     # the main thread's stack: 64 MB (Linux: the runtime raises the limit as it starts)
     argv.append("-Wl,--stack,67108864" if windows() else "-Wl,-stack_size,0x4000000" if macos() else "-lm")

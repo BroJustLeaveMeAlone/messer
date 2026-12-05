@@ -100,7 +100,9 @@ New to Messer? Start with **[Getting started](docs/GETTING_STARTED.md)**.
   `random`, `math`, `collections`, `heap`, `log`, `text`, `scan`, `net` (TCP, UDP,
   TLS), `http` (client and server, HTTPS), `websocket`, `url`, `base64`, `hash`
   (SHA-2/3, HMAC), `crypto` (password hashing, AES-GCM encryption), `uuid`,
-  `bytes`, `term` (colors, keys), `toml`, `sqlite`, `gzip` and `zip`.
+  `bytes`, `term` (colors, keys), `toml`, `sqlite`, `gzip`, `zip`, `bigint`,
+  `decimal` (exact money math), `template` (Jinja-style), `image` (PNG) and `window` (a window to draw in,
+  with keys and mouse).
 - **Projects and packages.** `messer new`, `messer add <git url>` (pinned in
   `messer.lock`), `messer test` (test functions, each in its own process),
   `messer fmt`, and stack traces on every panic.

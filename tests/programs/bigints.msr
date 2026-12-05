@@ -1,0 +1,53 @@
+# bigint: whole numbers of any size (checked against Python).
+import bigint
+from bigint import BigInt, of
+
+
+fn main() -> !:
+    a = try bigint.parse("123456789012345678901234567890")
+    b = of(10).pow(30)
+    print(a * b + a)
+    a1 = a + of(1)
+    seven = of(7)
+    print(a1 // seven, a1 % seven, -a1 // seven, -a1 % seven)
+    print(a1 // -seven, a1 % -seven, -a1 // -seven, -a1 % -seven)
+    print(bigint.factorial(30))
+    p = of(2) ** of(200)
+    print(p)
+    q, r = p.divmod(of(3).pow(50))
+    print(q, r)
+    x = bigint.factorial(40)
+    y = bigint.factorial(25) + of(12345)
+    print(x // y, x % y)
+    assert ((x - x % y) % y).is_zero()   # assert (a).b(): the whole line is the condition
+    assert (of(2) + of(3)) == of(5)
+    print(bigint.gcd(of(2).pow(100) * of(3).pow(20), of(6).pow(40)))
+    m = of(-9223372036854775807 - 1)
+    print(m - of(1), try m.to_int(), try of(12345678901234).to_int())
+    big = (m - of(1)).to_int() except e:
+        print(e.message)
+        0
+    print(of(5) < of(7), of(-5) < of(-7), of(-1) < of(0), of(3) >= of(3), of(0) == -of(0))
+    print(try bigint.parse("-1_000_000"), of(0), p.digits(), of(0).digits(), of(-42).sign())
+    bad = bigint.parse("12a") except e:
+        print(e.message)
+        of(0)
+    var total = of(0)
+    for i in 0..100:
+        total = total + of(i).pow(10)
+    print(total)
+
+# expect: 123456789012345678901234567890123456789012345678901234567890
+# expect: 17636684144620811271604938270 1 -17636684144620811271604938271 6
+# expect: -17636684144620811271604938271 -6 17636684144620811271604938270 -1
+# expect: 265252859812191058636308480000000
+# expect: 1606938044258990275541962092341162602522202993782792835301376
+# expect: 2238393297946874000179418290327143433 249667313308346329176559
+# expect: 52601652673686724607958 2103419563238796042758490
+# expect: 3833759992447475122176
+# expect: -9223372036854775809 -9223372036854775808 12345678901234
+# expect: bigint: -9223372036854775809 doesn't fit in an int
+# expect: true false true true true
+# expect: -1000000 0 61 1 -1
+# expect: bigint: '12a' isn't a whole number
+# expect: 859924142434241924250

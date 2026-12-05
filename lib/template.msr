@@ -1,0 +1,452 @@
+# template: text with {{ values }} filled in, {% if %} and {% for %} blocks,
+# for web pages, emails, reports and generated code.
+#   import template
+#   import json
+#   struct User:
+#       name: txt
+#       admin: bool
+#   page = try template.compile(r"<h1>Hi {{ user.name }}</h1>{% if user.admin %} <a href=/admin>admin</a>{% end %}")
+#   html = try page.render(json.encode({"user": User("Dana <3", true)}))
+#   text = try template.render(r"{% for x in xs %}{{ loop.index }}. {{ x }} {% end %}", json.encode({"xs": ["a", "b"]}))
+#
+# The syntax:
+#   {{ a.b.c }}                 a value: a name, its fields with dots, list elements by number (xs.0)
+#   {{ name | upper }}          filters: upper lower trim length raw escape default("text") join(", ")
+#   {% if x %} {% elif y %} {% else %} {% end %}      x is false for null, false, 0, "" and empty lists
+#   {% if x == "admin" %}       == and != with a "text" or number; not x
+#   {% for x in xs %} ... {% else %} (when empty) ... {% end %}
+#                               inside: loop.index (from 1), loop.index0, loop.first, loop.last, loop.length
+#   {# a comment #}
+# compile() escapes & < > " ' in values for HTML (raw turns it off for one value);
+# compile_text() leaves values as they are. A line holding only a {% %} or {# #}
+# tag leaves no blank line behind. Write templates as raw strings (r"..."): in a
+# normal string { starts an interpolation.
+
+import json
+import text
+from json import Json
+
+const _TEXT = 0
+const _VALUE = 1
+const _IF = 2
+const _FOR = 3
+
+struct _Node:
+    kind: int
+    s: txt = ""              # the text, or the value's path
+    filters: list[txt] = []
+    args: list[txt] = []     # each filter's argument ("" for none)
+    neg: bool = false        # if not x
+    op: txt = ""             # if x == lit / x != lit
+    lit: Json = Json()
+    name: txt = ""           # for name in ...
+    body: list[int] = []
+    other: list[int] = []    # if: the else part (an elif is an if in it); for: when empty
+    line: int = 0
+
+
+# A compiled template: compile once, render as often as you like.
+struct Template:
+    nodes: list[_Node] = []
+    top: list[int] = []
+    html: bool = true
+
+    # the text with data's values filled in (an error for a value that can't
+    # be shown, such as a whole object in {{ }})
+    fn render(data: Json) -> txt!:
+        var scope = _Scope()
+        scope.names.append("")
+        scope.values.append(data)
+        var out = ""
+        try _run(top, scope, out)
+        return out
+
+    fn _run(ids: list[int], var scope: _Scope, var out: txt) -> !:
+        for id in ids:
+            n = nodes[id]
+            if n.kind == _TEXT:
+                out += n.s
+            elif n.kind == _VALUE:
+                out += try _show(n, scope)
+            elif n.kind == _IF:
+                if _test(n, scope):
+                    try _run(n.body, scope, out)
+                else:
+                    try _run(n.other, scope, out)
+            else:
+                xs = scope.find(n.s)
+                if xs.kind != json.ARR and xs.kind != json.NULL:
+                    raise "template line {n.line}: '{n.s}' isn't a list, so {{% for %}} can't go through it"
+                count = len(xs.items)
+                if count == 0:
+                    try _run(n.other, scope, out)
+                for i in 0..count:
+                    var loop = json.object()
+                    loop.set("index", json.of_int(i + 1))
+                    loop.set("index0", json.of_int(i))
+                    loop.set("first", json.of_bool(i == 0))
+                    loop.set("last", json.of_bool(i == count - 1))
+                    loop.set("length", json.of_int(count))
+                    scope.names.append("loop")
+                    scope.values.append(loop)
+                    scope.names.append(n.name)
+                    scope.values.append(xs.items[i])
+                    try _run(n.body, scope, out)
+                    scope.names.pop()
+                    scope.values.pop()
+                    scope.names.pop()
+                    scope.values.pop()
+
+    fn _show(n: _Node, scope: _Scope) -> txt!:
+        var v = scope.find(n.s)
+        var raw = not html
+        var done = false   # a filter already made text of it
+        var s = ""
+        for i in 0..len(n.filters):
+            f = n.filters[i]
+            a = n.args[i]
+            if f == "raw":
+                raw = true
+                continue
+            if f == "escape":
+                raw = false
+                continue
+            if f == "default":
+                if not _truthy(v):
+                    v = json.of_txt(a)
+                    done = false
+                continue
+            if f == "length":
+                v = json.of_int(len(v.items) if v.kind == json.ARR else len(v.fields) if v.kind == json.OBJ else len(v.s) if v.kind == json.STR else 0)
+                continue
+            if f == "join":
+                if v.kind != json.ARR:
+                    raise "template line {n.line}: join needs a list, and '{n.s}' isn't one"
+                var parts: list[txt] = []
+                for x in v.items:
+                    parts.append(try _plain(x, n))
+                v = json.of_txt(text.join(parts, a))
+                continue
+            t = try _plain(v, n)
+            if f == "upper":
+                v = json.of_txt(t.upper())
+            elif f == "lower":
+                v = json.of_txt(t.lower())
+            elif f == "trim":
+                v = json.of_txt(t.trim())
+            else:
+                raise "template line {n.line}: there's no filter '{f}' (upper lower trim length raw escape default join)"
+        s = try _plain(v, n)
+        return s if raw else escape(s)
+
+    fn _test(n: _Node, scope: _Scope) -> bool:
+        v = scope.find(n.s)
+        var r = false
+        if n.op == "":
+            r = _truthy(v)
+        else:
+            same = v.kind == n.lit.kind and v.s == n.lit.s and v.n == n.lit.n and v.b == n.lit.b
+            r = same if n.op == "==" else not same
+        return not r if n.neg else r
+
+
+struct _Scope:
+    names: list[txt] = []
+    values: list[Json] = []
+
+    # the value at a dotted path: its first part is the innermost name with
+    # that name (or a field of the data); a missing one is null
+    fn find(path: txt) -> Json:
+        parts = text.split(path, ".")
+        var v = Json()
+        var found = false
+        var i = len(names) - 1
+        while i >= 1:
+            if names[i] == parts[0]:
+                v = values[i]
+                found = true
+                break
+            i -= 1
+        if not found:
+            v = values[0].get(parts[0])
+        for k in 1..len(parts):
+            p = parts[k]
+            if v.kind == json.ARR:
+                idx = text.parse_int(p) except: -1
+                v = v.at(idx)
+            else:
+                v = v.get(p)
+        return v
+
+
+fn _truthy(v: Json) -> bool:
+    k = v.kind
+    if k == json.NULL:
+        return false
+    if k == json.BOOL:
+        return v.b
+    if k == json.NUM:
+        return v.n != 0.0
+    if k == json.STR:
+        return v.s != ""
+    if k == json.ARR:
+        return len(v.items) > 0
+    return len(v.fields) > 0
+
+
+fn _plain(v: Json, n: _Node) -> txt!:
+    k = v.kind
+    if k == json.NULL:
+        return ""
+    if k == json.STR:
+        return v.s
+    if k == json.BOOL or k == json.NUM:
+        return json.dump(v)
+    what = "list" if k == json.ARR else "object"
+    raise "template line {n.line}: '{n.s}' is a whole {what}; show its parts ({{% for %}} or a field)"
+
+
+# s with & < > " ' written as HTML entities
+fn escape(s: txt) -> txt:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+
+
+# a template for HTML: values are escaped
+fn compile(src: txt) -> Template!:
+    return try _compile(src, true)
+
+
+# a template for plain text: values go in as they are
+fn compile_text(src: txt) -> Template!:
+    return try _compile(src, false)
+
+
+# compile_text(src), rendered with data
+fn render(src: txt, data: Json) -> txt!:
+    t = try compile_text(src)
+    return try t.render(data)
+
+
+# compile(src) (escaping for HTML), rendered with data
+fn render_html(src: txt, data: Json) -> txt!:
+    t = try compile(src)
+    return try t.render(data)
+
+
+# ---- compiling ----
+
+struct _Piece:
+    kind: int      # 0 text, 1 {{ }}, 2 {% %}
+    s: txt
+    line: int
+
+
+fn _sub(cs: list[txt], a: int, b: int) -> txt:
+    return text.join(cs[a..b], "")
+
+
+# the template cut into text and tags (comments dropped, and a line holding
+# only a block tag or comment removed with its newline)
+fn _pieces(src: txt) -> list[_Piece]!:
+    cs = [c for c in src]
+    n = len(cs)
+    var out: list[_Piece] = []
+    var start = 0       # where the current text began
+    var line = 1
+    var i = 0
+    while i < n:
+        if cs[i] == "\n":
+            line += 1
+            i += 1
+            continue
+        if cs[i] != "{" or i + 1 >= n or not (cs[i + 1] == "{" or cs[i + 1] == "%" or cs[i + 1] == "#"):
+            i += 1
+            continue
+        open = cs[i + 1]
+        close = "}" if open == "{" else open
+        var j = i + 2
+        while j + 1 < n and not (cs[j] == close and cs[j + 1] == "}"):
+            j += 1
+        if j + 1 >= n:
+            raise "template line {line}: '{{{open}' isn't closed with '{close}}}'"
+        inner = _sub(cs, i + 2, j).trim()
+        tag_line = line
+        for k in i..j:
+            if cs[k] == "\n":
+                line += 1
+        var end = j + 2
+        var text_end = i
+        if open != "{":
+            # alone on its line: drop the indentation before and the newline after
+            var a = i
+            while a > start and (cs[a - 1] == " " or cs[a - 1] == "\t"):
+                a -= 1
+            var b = end
+            while b < n and (cs[b] == " " or cs[b] == "\t" or cs[b] == "\r"):
+                b += 1
+            if (a == 0 or cs[a - 1] == "\n") and (b >= n or cs[b] == "\n"):
+                text_end = a
+                if b < n:
+                    end = b + 1
+                    line += 1
+                else:
+                    end = b
+        if text_end > start:
+            out.append(_Piece(0, _sub(cs, start, text_end), tag_line))
+        if open == "{":
+            out.append(_Piece(1, inner, tag_line))
+        elif open == "%":
+            out.append(_Piece(2, inner, tag_line))
+        start = end
+        i = end
+    if n > start:
+        out.append(_Piece(0, _sub(cs, start, n), line))
+    return out
+
+
+struct _Parser:
+    ps: list[_Piece]
+    pos: int = 0
+    t: Template = Template()
+
+    fn add(n: _Node) -> int:
+        t.nodes.append(n)
+        return len(t.nodes) - 1
+
+    # nodes up to a tag that ends this block (end, else, elif): returns them and that tag
+    fn block(inside: txt) -> (list[int], txt)!:
+        var ids: list[int] = []
+        while pos < len(ps):
+            p = ps[pos]
+            pos += 1
+            if p.kind == 0:
+                ids.append(add(_Node(_TEXT, s=p.s, line=p.line)))
+            elif p.kind == 1:
+                ids.append(try value(p))
+            else:
+                w = text.words(p.s)
+                if len(w) == 0:
+                    raise "template line {p.line}: an empty {{% %}}"
+                kw = w[0]
+                if kw == "end" or kw == "endif" or kw == "endfor" or kw == "else" or kw == "elif":
+                    if inside == "":
+                        raise "template line {p.line}: {{% {kw} %}} without an {{% if %}} or {{% for %}} before it"
+                    pos -= 1
+                    return (ids, kw)
+                if kw == "if":
+                    ids.append(try if_(p, w))
+                elif kw == "for":
+                    ids.append(try for_(p, w))
+                else:
+                    raise "template line {p.line}: unknown tag {{% {kw} %}} (if, elif, else, for, end)"
+        if inside != "":
+            raise "template: the {{% {inside} %}} isn't closed with {{% end %}}"
+        return (ids, "")
+
+    fn value(p: _Piece) -> int!:
+        parts = text.split(p.s, "|")
+        path = parts[0].trim()
+        if path == "" or path.contains(" "):
+            raise "template line {p.line}: '{{{{ {p.s} }}}}' should name a value: {{{{ name }}}} or {{{{ user.name }}}}"
+        var n = _Node(_VALUE, s=path, line=p.line)
+        for k in 1..len(parts):
+            f = parts[k].trim()
+            paren = text.find(f, "(")
+            if paren == none:
+                n.filters.append(f)
+                n.args.append("")
+            else:
+                at = paren ?? 0
+                name = f[0..at].trim()
+                inner = f[at + 1..len(f) - 1].trim() if f.ends_with(")") else ""
+                if not f.ends_with(")"):
+                    raise "template line {p.line}: the filter '{f}' needs a closing )"
+                lit = try _literal(inner, p.line)
+                n.filters.append(name)
+                n.args.append(lit.s if lit.kind == json.STR else json.dump(lit))
+        return add(n)
+
+    fn if_(p: _Piece, w: list[txt]) -> int!:
+        var n = _Node(_IF, line=p.line)
+        try condition(p, w, n)
+        body, kw = try block("if")
+        n.body = body
+        id = add(n)
+        try close_if(id, kw)
+        return id
+
+    # after an if's (or elif's) body: the else part and the end
+    fn close_if(id: int, kw: txt) -> !:
+        p = ps[pos]
+        pos += 1
+        if kw == "elif":
+            var e = _Node(_IF, line=p.line)
+            try condition(p, text.words(p.s), e)
+            body, kw2 = try block("if")
+            e.body = body
+            eid = add(e)
+            t.nodes[id].other = [eid]
+            try close_if(eid, kw2)
+        elif kw == "else":
+            other, kw2 = try block("if")
+            t.nodes[id].other = other
+            if kw2 != "end" and kw2 != "endif":
+                raise "template line {ps[pos].line}: {{% {kw2} %}} after {{% else %}}; close the if with {{% end %}}"
+            pos += 1
+        elif kw == "endfor":
+            raise "template line {p.line}: {{% endfor %}} closes an {{% if %}}; use {{% end %}}"
+
+    fn condition(p: _Piece, w: list[txt], var n: _Node) -> !:
+        rest = p.s.trim()[len(w[0])..].trim()  # after if / elif
+        var c = rest
+        if c.starts_with("not "):
+            n.neg = true
+            c = c[4..].trim()
+        for op in ["==", "!="]:
+            at = text.find(c, op)
+            if at != none:
+                k = at
+                n.s = c[0..k].trim()
+                n.op = op
+                n.lit = try _literal(c[k + 2..].trim(), p.line)
+                return
+        if c == "" or c.contains(" "):
+            raise "template line {p.line}: '{{% {p.s} %}}': the condition should be a value, not x, or x == \"text\""
+        n.s = c
+
+    fn for_(p: _Piece, w: list[txt]) -> int!:
+        if len(w) != 4 or w[2] != "in":
+            raise "template line {p.line}: write {{% for name in list %}}"
+        var n = _Node(_FOR, name=w[1], s=w[3], line=p.line)
+        body, kw = try block("for")
+        n.body = body
+        if kw == "else":
+            pos += 1
+            other, kw2 = try block("for")
+            n.other = other
+            if kw2 != "end" and kw2 != "endfor":
+                raise "template line {p.line}: the {{% for %}}'s {{% else %}} should end with {{% end %}}"
+        elif kw == "elif":
+            raise "template line {ps[pos].line}: {{% elif %}} inside a {{% for %}} needs an {{% if %}} first"
+        pos += 1
+        return add(n)
+
+
+# "text" or a number
+fn _literal(s: txt, line: int) -> Json!:
+    if len(s) >= 2 and ((s.starts_with("\"") and s.ends_with("\"")) or (s.starts_with("'") and s.ends_with("'"))):
+        return json.of_txt(s[1..len(s) - 1])
+    if s == "true" or s == "false":
+        return json.of_bool(s == "true")
+    f = text.parse_float(s) except:
+        raise "template line {line}: '{s}' should be \"text\", a number, true or false"
+    return json.of_num(f)
+
+
+fn _compile(src: txt, html: bool) -> Template!:
+    ps = try _pieces(src)
+    var p = _Parser(ps)
+    p.t.html = html
+    top, kw = try p.block("")
+    p.t.top = top
+    return p.t

@@ -1,0 +1,31 @@
+# decimal: exact decimal fractions (checked against Python's decimal module).
+import decimal
+from decimal import Decimal, of
+
+
+fn d(s: txt) -> Decimal:
+    return decimal.parse(s) except: of(0)
+
+
+fn main():
+    p = d("19.99")
+    t = p * of(3) + d("0.10")
+    print(t, t.round(1), t > p)
+    print(of(1) / of(3), of(2) / of(3), of(10) / of(4), of(-1) / of(7))
+    print(t.div(of(7), 2), d("2.675").round(2), d("2.665").round(2), d("2.665").round(2, half_up=true))
+    print(d("-3.50") + d("1.25"), d("0.1") + d("0.2") == d("0.3"), d("1.50") == d("1.5"), d("0.001") * d("-2.5"))
+    print(d("123456789.123456789") / d("0.0003"))
+    print(d("1_000.25") - d("0.5"), d("-.05"), d("1.500").normalized(), d("7.9").trunc(), d("-7.9").trunc())
+    print(decimal.total([d("0.1"), d("0.2"), d("0.3")]), d("2.5").to_float() * 2.0, d("3").round(2))
+    bad = decimal.parse("1.2.3") except e:
+        print(e.message)
+        of(0)
+
+# expect: 60.07 60.1 true
+# expect: 0.3333333333333333333333333333 0.6666666666666666666666666667 2.5 -0.1428571428571428571428571429
+# expect: 8.58 2.68 2.66 2.67
+# expect: -2.25 true true -0.0025
+# expect: 411522630411.52263
+# expect: 999.75 -0.05 1.5 7 -7
+# expect: 0.6 5.0 3.00
+# expect: decimal: '1.2.3' isn't a number

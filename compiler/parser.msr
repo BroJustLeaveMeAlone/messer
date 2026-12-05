@@ -895,7 +895,24 @@ struct Parser:
                 if peek(j).kind == token.IDENT and (peek(j + 1).kind == token.EQ or peek(j + 1).kind == token.NEWLINE):
                     return parse_unpack(false)
             nk = peek(1).kind
-            if text_of(tk) == "assert" and nk != token.LPAREN and nk != token.NEWLINE and nk != token.DOT and nk != token.LBRACKET and not is_assign_op(nk) and infix_prec(nk) == PREC_NONE:
+            var assert_parens = false  # assert (a).b() or assert (a) == b: a statement, as in Python
+            if text_of(tk) == "assert" and nk == token.LPAREN:
+                var j = 1
+                var depth = 0
+                while true:
+                    pk = peek(j).kind
+                    if pk == token.EOF:
+                        break
+                    if pk == token.LPAREN or pk == token.LBRACKET or pk == token.LBRACE:
+                        depth += 1
+                    elif pk == token.RPAREN or pk == token.RBRACKET or pk == token.RBRACE:
+                        depth -= 1
+                        if depth == 0:
+                            ak = peek(j + 1).kind
+                            assert_parens = ak != token.NEWLINE and ak != token.EOF and ak != token.EQ and not is_assign_op(ak)
+                            break
+                    j += 1
+            if text_of(tk) == "assert" and (nk != token.LPAREN or assert_parens) and nk != token.NEWLINE and nk != token.DOT and nk != token.LBRACKET and not is_assign_op(nk) and infix_prec(nk) == PREC_NONE:
                 # assert cond   /   assert cond, "message": the call assert(cond, "message")
                 advance()
                 callee = tree.add_expr(ast.Expr(ast.EX_NAME, tk.line, tk.col, s="assert"))

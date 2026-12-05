@@ -27,6 +27,15 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 - `messer bench`: a file's `bench_` functions, optimized, each called in
   rounds and timed. `--profile` (with `run` or `build`): the program
   prints each function's own time, total time and calls as it ends.
+- New libraries: `bigint` (whole numbers of any size), `decimal` (exact
+  decimal fractions), `template` (`{{ }}`, `{% if %}`, `{% for %}`, HTML
+  escaping), `image` (drawing; PNG of every color type in, RGBA out) and
+  `window` (a window showing an image, with keys and mouse; Win32 on Windows,
+  X11 loaded at run time on Linux). `examples/bounce` uses it.
+- `assert (a).b()` is the statement with the whole line as its condition, as
+  in Python (it was the call `assert(a)` followed by `.b()`).
+- Fixed: after a raw string over several lines, the lexer put the next tokens
+  one column too far right, so `messer fmt` refused such files inside brackets.
 - `tools/selfhost.msr` gives each command its own scratch files, so
   `make -j test` works.
 

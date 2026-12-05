@@ -3734,6 +3734,9 @@ struct N:
             return none_
         if fd.is_extern:
             c = fd.c_name
+            if c.starts_with("msr_win_"):
+                unsupported(x.line, "programs with windows (import window builds through C)")
+                return none_
             if c == "sqrt" and n == 1:  # one instruction, same result as the C function
                 gen_flt(args[0])
                 emit("sqrtsd xmm0, xmm0")

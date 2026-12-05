@@ -1,0 +1,69 @@
+# image: drawing, PNG out and back in, and PNGs of other color types and
+# depths (made by Python's zlib, as base64).
+import image
+import base64
+from image import Image, rgb, rgba
+
+
+fn show(c: int) -> txt:
+    return "{image.red(c)},{image.green(c)},{image.blue(c)},{image.alpha(c)}"
+
+
+fn row(img: Image, y: int) -> txt:
+    var parts: list[txt] = []
+    for x in 0..img.width:
+        parts.append(show(img.get(x, y)))
+    return _join(parts)
+
+
+fn _join(parts: list[txt]) -> txt:
+    var out = ""
+    for p in parts:
+        out += ("" if out == "" else " ") + p
+    return out
+
+
+fn load(b64: txt) -> Image:
+    data = base64.decode(b64) except: ""
+    img = image.decode_png(data) except e:
+        print(e.message)
+        image.new(0, 0)
+    return img
+
+
+fn main() -> !:
+    var img = image.new(64, 40, rgb(255, 255, 255))
+    img.fill_rect(4, 4, 20, 10, rgb(200, 30, 30))
+    img.line(0, 39, 63, 0, rgb(0, 0, 255))
+    img.circle(40, 20, 8, rgba(0, 255, 0, 128))
+    img.set(1, 1, rgb(1, 2, 3))
+    png = img.to_png()
+    back = try image.decode_png(png)
+    var same = back.width == img.width and back.height == img.height
+    for i in 0..len(img.px):
+        if back.px[i] != img.px[i]:
+            same = false
+    print(same, show(back.get(1, 1)), show(back.get(10, 8)), show(back.get(40, 20)), show(back.get(0, 39)))
+    print(show(img.crop(0, 0, 8, 8).get(1, 1)), img.scaled(32, 20).width, show(img.scaled(32, 20).get(5, 3)))
+    g1 = load("iVBORw0KGgoAAAANSUhEUgAAAAMAAAACAQAAAAC1D1u3AAAADElEQVR4nGNYwOAAAAIkAOFz6zvyAAAAAElFTkSuQmCC")
+    print(row(g1, 0))
+    print(row(g1, 1))
+    print(row(load("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABAgMAAACJTJcZAAAABlBMVEX/AAAA/wDSh+9xAAAAAnRSTlP/gAgPs2oAAAAKSURBVHicYxAAAAASABGlVsdOAAAAAElFTkSuQmCC"), 0))
+    print(row(load("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABEAIAAADA54+dAAAAD0lEQVR4nGMQMll99v9/AAmHA73lDHcFAAAAAElFTkSuQmCC"), 0))
+    print(row(load("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAQAAABeK7cBAAAADUlEQVR4nGPgEjnxHwAC+AHmXJDsqwAAAABJRU5ErkJggg=="), 0))
+    bad = image.decode_png("not a png") except e:
+        print(e.message)
+        image.new(0, 0)
+    broken2 = image.decode_png(png.replace("IDAT", "IDAX")) except e:
+        print(e.message)
+        image.new(0, 0)
+
+# expect: true 1,2,3,255 200,30,30,255 127,255,127,255 0,0,255,255
+# expect: 1,2,3,255 32 200,30,30,255
+# expect: 255,255,255,255 0,0,0,255 255,255,255,255
+# expect: 0,0,0,255 255,255,255,255 0,0,0,255
+# expect: 255,0,0,255 0,255,0,128
+# expect: 18,171,255,255
+# expect: 10,10,10,20 200,200,200,255
+# expect: image: not a PNG file
+# expect: image: the PNG file is damaged (a IDAX chunk's checksum is wrong)

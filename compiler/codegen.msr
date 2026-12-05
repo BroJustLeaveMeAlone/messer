@@ -5530,6 +5530,8 @@ struct Gen:
             head += "#define MSR_ZIP 1\n"
         if uses_lib("msr_sqlite_"):
             head += "#define MSR_SQLITE 1\n"
+        if uses_lib("msr_win_"):
+            head += "#define MSR_WINDOW 1\n"
         if uses_lib("msr_crypto_"):
             head += "#define MSR_CRYPTO 1\n"
         if profile:

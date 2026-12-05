@@ -1,0 +1,56 @@
+# A ball that bounces; the arrow keys push it, space adds a ball, escape quits.
+#   messer run examples/bounce/bounce.msr
+import window
+import image
+import random
+
+struct Ball:
+    x: float
+    y: float
+    vx: float
+    vy: float
+    color: int
+
+
+fn new_ball() -> Ball:
+    c = image.rgb(random.between(80, 255), random.between(80, 255), random.between(80, 255))
+    return Ball(160.0, 60.0, random.uniform(-2.0, 2.0), 0.0, c)
+
+
+fn main() -> !:
+    var win = try window.open("Bounce (arrows push, space adds a ball, escape quits)", 320, 200, scale=3)
+    var img = image.new(320, 200)
+    var balls = [new_ball()]
+    while win.is_open():
+        if win.pressed("escape"):
+            break
+        if win.pressed("space"):
+            balls.append(new_ball())
+        push = 0.3
+        for i in 0..len(balls):
+            var b = balls[i]
+            if win.key("left"):
+                b.vx -= push
+            if win.key("right"):
+                b.vx += push
+            if win.key("up"):
+                b.vy -= push * 2.0
+            b.vy += 0.25                        # gravity
+            b.x += b.vx
+            b.y += b.vy
+            if b.y > 185.0:
+                b.y = 185.0
+                b.vy = -b.vy * 0.85
+            if b.x < 8.0 or b.x > 312.0:
+                b.vx = -b.vx
+                b.x = 8.0 if b.x < 8.0 else 312.0
+            balls[i] = b
+        img.fill(image.rgb(18, 20, 38))
+        img.fill_rect(0, 193, 320, 7, image.rgb(40, 150, 70))
+        for b in balls:
+            img.circle(int(b.x), int(b.y), 7, b.color)
+        mx, my = win.mouse()
+        img.circle(mx, my, 2, image.rgba(255, 255, 255, 160))
+        win.show(img)
+        win.wait_frame(60)
+    win.close()

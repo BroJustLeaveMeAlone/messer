@@ -1,0 +1,5 @@
+fn main():
+    t = len(r"""<h1>{{ title }}</h1>
+{% if x %}
+""")
+    print(t, len(r"a"))

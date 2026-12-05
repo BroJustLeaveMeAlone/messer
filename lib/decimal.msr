@@ -1,0 +1,213 @@
+# decimal: exact decimal fractions, for money and anything else where
+# 0.1 + 0.2 must be 0.3.
+#   import decimal
+#   from decimal import Decimal
+#   price = try decimal.parse("19.99")
+#   total = price * decimal.of(3) + try decimal.parse("0.10")   # 60.07, exactly
+#   print(total, total.round(1), total > price)
+#   third = decimal.of(1) / decimal.of(3)     # 0.3333333333333333333333333333 (28 digits)
+#   share = total.div(decimal.of(7), 2)       # 8.58: two places, rounded half to even
+# + - * are exact; / gives 28 significant digits, div(x, places) as many places as
+# you ask for. Rounding is half to even (banker's rounding) unless you ask for
+# half up.
+
+import bigint
+from bigint import BigInt
+
+const PRECISION = 28   # significant digits of a / b
+
+# A decimal number: digits / 10^scale (scale is the number of digits after
+# the point, kept as written: 1.50 stays 1.50).
+struct Decimal:
+    digits: BigInt = BigInt()
+    scale: int = 0
+
+    fn __add__(o: Decimal) -> Decimal:
+        a, b, s = _align(self, o)
+        return Decimal(a + b, s)
+
+    fn __sub__(o: Decimal) -> Decimal:
+        a, b, s = _align(self, o)
+        return Decimal(a - b, s)
+
+    fn __neg__() -> Decimal:
+        return Decimal(-digits, scale)
+
+    fn __mul__(o: Decimal) -> Decimal:
+        return Decimal(digits * o.digits, scale + o.scale)
+
+    # self / o to 28 significant digits, without trailing zeros
+    # (panics on division by zero)
+    fn __truediv__(o: Decimal) -> Decimal:
+        assert not o.digits.is_zero(), "decimal: division by zero"
+        if digits.is_zero():
+            return Decimal()
+        whole_a = digits.digits() - scale    # digits before the point (may be < 1)
+        whole_b = o.digits.digits() - o.scale
+        var places = PRECISION - (whole_a - whole_b) + 1
+        if places < 0:
+            places = 0
+        q = self.div(o, places)
+        return q.round_significant(PRECISION).normalized()
+
+    # self / o rounded to `places` digits after the point
+    fn div(o: Decimal, places: int, half_up: bool = false) -> Decimal:
+        assert not o.digits.is_zero(), "decimal: division by zero"
+        k = places + o.scale - scale
+        var n = digits.abs()
+        var d = o.digits.abs()
+        if k >= 0:
+            n = n * _ten(k)
+        else:
+            d = d * _ten(-k)
+        var q = _round_div(n, d, half_up)
+        if digits.neg != o.digits.neg:
+            q = -q
+        return Decimal(q, places)
+
+    # rounded to `places` digits after the point (half to even, or half up:
+    # away from zero); more places than it has adds zeros
+    fn round(places: int, half_up: bool = false) -> Decimal:
+        if places >= scale:
+            return Decimal(digits * _ten(places - scale), places)
+        var q = _round_div(digits.abs(), _ten(scale - places), half_up)
+        if digits.neg:
+            q = -q
+        return Decimal(q, places)
+
+    # rounded to n significant digits (whole digits are kept)
+    fn round_significant(n: int) -> Decimal:
+        extra = digits.digits() - n
+        if extra <= 0 or scale == 0:
+            return self
+        return self.round(scale - extra if extra < scale else 0)
+
+    # the same value without trailing zeros after the point: 1.500 -> 1.5
+    fn normalized() -> Decimal:
+        var c = digits
+        var s = scale
+        ten = bigint.of(10)
+        while s > 0 and not c.is_zero():
+            q, r = c.divmod(ten)
+            if not r.is_zero():
+                break
+            c = q
+            s -= 1
+        if c.is_zero():
+            s = 0
+        return Decimal(c, s)
+
+    # the whole part, rounded toward zero
+    fn trunc() -> BigInt:
+        q, _ = digits.abs().divmod(_ten(scale))
+        return -q if digits.neg else q
+
+    fn sign() -> int:
+        return digits.sign()
+
+    fn is_zero() -> bool:
+        return digits.is_zero()
+
+    fn abs() -> Decimal:
+        return Decimal(digits.abs(), scale)
+
+    fn __eq__(o: Decimal) -> bool:
+        a, b, _ = _align(self, o)
+        return a == b
+
+    fn __lt__(o: Decimal) -> bool:
+        a, b, _ = _align(self, o)
+        return a < b
+
+    fn __le__(o: Decimal) -> bool:
+        return not (o < self)
+
+    fn __gt__(o: Decimal) -> bool:
+        return o < self
+
+    fn __ge__(o: Decimal) -> bool:
+        return not (self < o)
+
+    # the nearest float
+    fn to_float() -> float:
+        var f = 0.0
+        for ch in txt(digits.abs()):
+            f = f * 10.0 + float(ord(ch) - 48)
+        for _ in 0..scale:
+            f = f / 10.0
+        return -f if digits.neg else f
+
+    fn __str__() -> txt:
+        s = txt(digits.abs())
+        minus = "-" if digits.neg else ""
+        if scale == 0:
+            return minus + s
+        var padded = s
+        if len(padded) <= scale:
+            padded = "0" * (scale - len(padded) + 1) + padded
+        cut = len(padded) - scale
+        return minus + padded[0..cut] + "." + padded[cut..]
+
+
+# a Decimal with the value of n
+fn of(n: int) -> Decimal:
+    return Decimal(bigint.of(n), 0)
+
+
+# the number written in s: 12, -3.50, +0.001, 1_000.25 (an error for anything else)
+fn parse(s: txt) -> Decimal!:
+    var whole = ""
+    var frac = ""
+    var seen_point = false
+    var i = 0
+    var lead = ""
+    for ch in s:
+        if i == 0 and (ch == "-" or ch == "+"):
+            lead = ch
+        elif ch == "." and not seen_point:
+            seen_point = true
+        elif seen_point:
+            frac += ch
+        else:
+            whole += ch
+        i += 1
+    if whole == "" and frac == "":
+        raise "decimal: '{s}' isn't a number"
+    if seen_point and frac == "":
+        raise "decimal: '{s}' isn't a number (no digits after the point)"
+    for ch in frac:
+        if ch == "_":
+            raise "decimal: '{s}' isn't a number"
+    c = bigint.parse(lead + (whole if whole != "" else "0") + frac) except:
+        raise "decimal: '{s}' isn't a number"
+    return Decimal(c, len(frac))
+
+
+# the sum of a list of decimals
+fn total(xs: list[Decimal]) -> Decimal:
+    var t = Decimal()
+    for x in xs:
+        t = t + x
+    return t
+
+
+fn _ten(n: int) -> BigInt:
+    return bigint.of(10).pow(n)
+
+
+# both digit counts at the larger scale
+fn _align(a: Decimal, b: Decimal) -> (BigInt, BigInt, int):
+    if a.scale == b.scale:
+        return (a.digits, b.digits, a.scale)
+    if a.scale < b.scale:
+        return (a.digits * _ten(b.scale - a.scale), b.digits, b.scale)
+    return (a.digits, b.digits * _ten(a.scale - b.scale), a.scale)
+
+
+# n / d rounded to a whole number, for n >= 0 and d > 0
+fn _round_div(n: BigInt, d: BigInt, half_up: bool) -> BigInt:
+    q, r = n.divmod(d)
+    twice = r + r
+    if twice > d or (twice == d and (half_up or not q.is_even())):
+        return q + bigint.of(1)
+    return q

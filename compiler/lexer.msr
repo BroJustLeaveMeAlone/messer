@@ -455,9 +455,9 @@ struct Lexer:
                 stop = cur
                 cur += 3 if triple else 1
                 return emit(token.RAW_STRING, start, stop, l, col)
-            if b[cur] == 10:
-                new_line()
             cur += 1
+            if b[cur - 1] == 10:
+                new_line()         # (after stepping over it: the next line starts here)
         return emit(token.RAW_STRING, start, cur, l, col)
 
     fn lex_string(quote: int, l: int, col: int) -> Token:

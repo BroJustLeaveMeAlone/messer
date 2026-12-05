@@ -1,0 +1,415 @@
+# image: pictures in memory, drawn on pixel by pixel, saved and loaded as PNG.
+#   import image
+#   var img = image.new(320, 200, image.rgb(255, 255, 255))     # white
+#   img.fill_rect(10, 10, 100, 50, image.rgb(200, 30, 30))
+#   img.line(0, 199, 319, 0, image.rgba(0, 0, 255, 128))       # half see-through blue
+#   img.set(5, 5, image.rgb(0, 0, 0))
+#   try img.save_png("out.png")
+#   pic = try image.load_png("photo.png")
+#   print(pic.width, pic.height, image.red(pic.get(0, 0)))
+#
+# A color is one int, 0xRRGGBBAA: red, green, blue and alpha (255: opaque).
+# PNG files of every color type and bit depth load (not interlaced ones yet);
+# saving writes 8-bit RGBA, each row filtered the way that compresses best.
+
+import fs
+import gzip
+import bytes
+
+extern "msr_bytes_put_int" fn _put(v: int, size: int, big: bool) -> txt
+extern "msr_bytes_get_int" fn _get(data: txt, pos: int, size: int, big: bool, signed: bool) -> int
+extern "msr_txt_byte_len" fn _blen(s: txt) -> int
+extern "msr_txt_bytes" fn _bytes(s: txt, a: int, b: int) -> txt
+
+# A picture: width x height pixels, row by row from the top left, each a
+# color 0xRRGGBBAA.
+struct Image:
+    width: int
+    height: int
+    px: list[int] = []
+
+    # the color at (x, y) (0 outside the picture)
+    fn get(x: int, y: int) -> int:
+        if x < 0 or y < 0 or x >= width or y >= height:
+            return 0
+        return px[y * width + x]
+
+    # paint (x, y) with c, blended over what's there by c's alpha (nothing
+    # happens outside the picture)
+    fn set(x: int, y: int, c: int):
+        if x < 0 or y < 0 or x >= width or y >= height:
+            return
+        a = c & 255
+        if a == 255:
+            px[y * width + x] = c
+        elif a > 0:
+            px[y * width + x] = blend(px[y * width + x], c)
+
+    # every pixel c (alpha not blended)
+    fn fill(c: int):
+        for i in 0..len(px):
+            px[i] = c
+
+    fn fill_rect(x: int, y: int, w: int, h: int, c: int):
+        x0 = x if x > 0 else 0
+        y0 = y if y > 0 else 0
+        x1 = x + w if x + w < width else width
+        y1 = y + h if y + h < height else height
+        for yy in y0..y1:
+            for xx in x0..x1:
+                set(xx, yy, c)
+
+    # a one-pixel line from (x0, y0) to (x1, y1), both ends included
+    fn line(x0: int, y0: int, x1: int, y1: int, c: int):
+        dx = x1 - x0 if x1 > x0 else x0 - x1
+        dy = -(y1 - y0 if y1 > y0 else y0 - y1)
+        sx = 1 if x0 < x1 else -1
+        sy = 1 if y0 < y1 else -1
+        var err = dx + dy
+        var x = x0
+        var y = y0
+        while true:
+            set(x, y, c)
+            if x == x1 and y == y1:
+                break
+            e2 = 2 * err
+            if e2 >= dy:
+                err += dy
+                x += sx
+            if e2 <= dx:
+                err += dx
+                y += sy
+
+    # a filled circle around (cx, cy)
+    fn circle(cx: int, cy: int, r: int, c: int):
+        for y in cy - r..cy + r + 1:
+            for x in cx - r..cx + r + 1:
+                if (x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r:
+                    set(x, y, c)
+
+    # another picture painted with its top left at (x, y), blended by alpha
+    fn draw(src: Image, x: int, y: int):
+        for sy in 0..src.height:
+            for sx in 0..src.width:
+                set(x + sx, y + sy, src.px[sy * src.width + sx])
+
+    # the part w x h with its top left at (x, y) (pixels outside: 0)
+    fn crop(x: int, y: int, w: int, h: int) -> Image:
+        var out = new(w, h, 0)
+        for yy in 0..h:
+            for xx in 0..w:
+                out.px[yy * w + xx] = get(x + xx, y + yy)
+        return out
+
+    # resized to w x h, each pixel taken from the nearest one
+    fn scaled(w: int, h: int) -> Image:
+        var out = new(w, h, 0)
+        for yy in 0..h:
+            sy = yy * height // h
+            for xx in 0..w:
+                out.px[yy * w + xx] = px[sy * width + xx * width // w]
+        return out
+
+    # the picture as a PNG file's bytes
+    fn to_png() -> txt:
+        return encode_png(self)
+
+    fn save_png(path: txt) -> !:
+        fs.write(path, encode_png(self)) except e:
+            raise "image: can't write {path}: {e.message}"
+
+
+# a w x h picture, every pixel c (default: opaque black)
+fn new(w: int, h: int, c: int = 255) -> Image:
+    assert w >= 0 and h >= 0, "image.new: a size can't be negative"
+    return Image(w, h, [c] * (w * h))
+
+
+fn rgb(r: int, g: int, b: int) -> int:
+    return ((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | 255
+
+
+fn rgba(r: int, g: int, b: int, a: int) -> int:
+    return ((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255)
+
+
+fn red(c: int) -> int:
+    return (c >> 24) & 255
+
+
+fn green(c: int) -> int:
+    return (c >> 16) & 255
+
+
+fn blue(c: int) -> int:
+    return (c >> 8) & 255
+
+
+fn alpha(c: int) -> int:
+    return c & 255
+
+
+# c painted over the color under it (both 0xRRGGBBAA)
+fn blend(under: int, c: int) -> int:
+    a = c & 255
+    if a == 255:
+        return c
+    if a == 0:
+        return under
+    ua = under & 255
+    out_a = a + ua * (255 - a) // 255
+    if out_a == 0:
+        return 0
+    var r = 0
+    var g = 0
+    var b = 0
+    r = (red(c) * a + red(under) * ua * (255 - a) // 255) // out_a
+    g = (green(c) * a + green(under) * ua * (255 - a) // 255) // out_a
+    b = (blue(c) * a + blue(under) * ua * (255 - a) // 255) // out_a
+    return rgba(r, g, b, out_a)
+
+
+# ---- PNG ----
+
+fn _signature() -> txt:
+    return _put(0x89504e47, 4, true) + _put(0x0d0a1a0a, 4, true)
+
+
+fn _crc_table() -> list[int]:
+    var t = [0] * 256
+    for n in 0..256:
+        var c = n
+        for _ in 0..8:
+            c = (0xedb88320 ^ (c >> 1)) if c & 1 == 1 else c >> 1
+        t[n] = c
+    return t
+
+
+fn _crc(table: list[int], data: txt) -> int:
+    var c = 0xffffffff
+    for i in 0..len_bytes(data):
+        c = table[(c ^ _get(data, i, 1, false, false)) & 255] ^ (c >> 8)
+    return c ^ 0xffffffff
+
+
+fn len_bytes(s: txt) -> int:
+    return _blen(s)
+
+
+fn _chunk(table: list[int], kind: txt, data: txt) -> txt:
+    return _put(_blen(data), 4, true) + kind + data + _put(_crc(table, kind + data), 4, true)
+
+
+fn _abs(x: int) -> int:
+    return -x if x < 0 else x
+
+
+fn _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = _abs(p - a)
+    pb = _abs(p - b)
+    pc = _abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+# the bytes of a list of byte values, four at a time
+fn _pack(var out: txt, xs: list[int]):
+    n = len(xs)
+    var i = 0
+    while i + 4 <= n:
+        out += _put((xs[i] << 24) | (xs[i + 1] << 16) | (xs[i + 2] << 8) | xs[i + 3], 4, true)
+        i += 4
+    while i < n:
+        out += _put(xs[i], 1, true)
+        i += 1
+
+
+# the picture as PNG bytes: 8-bit RGBA, each row with the filter whose
+# result has the smallest sum (as libpng chooses)
+fn encode_png(img: Image) -> txt:
+    w = img.width
+    h = img.height
+    stride = w * 4
+    var raw = ""
+    var prev = [0] * stride
+    var cur = [0] * stride
+    var best = [0] * (stride + 1)
+    var trial = [0] * (stride + 1)
+    for y in 0..h:
+        for x in 0..w:
+            c = img.px[y * w + x]
+            cur[x * 4] = (c >> 24) & 255
+            cur[x * 4 + 1] = (c >> 16) & 255
+            cur[x * 4 + 2] = (c >> 8) & 255
+            cur[x * 4 + 3] = c & 255
+        var best_sum = -1
+        for f in 0..5:
+            trial[0] = f
+            var sum = 0
+            for i in 0..stride:
+                a = cur[i - 4] if i >= 4 else 0
+                b = prev[i]
+                cc = prev[i - 4] if i >= 4 else 0
+                var v = cur[i]
+                if f == 1:
+                    v -= a
+                elif f == 2:
+                    v -= b
+                elif f == 3:
+                    v -= (a + b) // 2
+                elif f == 4:
+                    v -= _paeth(a, b, cc)
+                v = v & 255
+                trial[i + 1] = v
+                sum += v if v < 128 else 256 - v
+            if best_sum < 0 or sum < best_sum:
+                best_sum = sum
+                for i in 0..stride + 1:
+                    best[i] = trial[i]
+        _pack(raw, best)
+        for i in 0..stride:
+            prev[i] = cur[i]
+    table = _crc_table()
+    ihdr = _put(w, 4, true) + _put(h, 4, true) + _put(8, 1, true) + _put(6, 1, true) + _put(0, 1, true) + _put(0, 1, true) + _put(0, 1, true)
+    return _signature() + _chunk(table, "IHDR", ihdr) + _chunk(table, "IDAT", gzip.zlib_compress(raw, 6)) + _chunk(table, "IEND", "")
+
+
+fn load_png(path: txt) -> Image!:
+    data = fs.read(path) except e:
+        raise "image: can't read {path}: {e.message}"
+    return try decode_png(data)
+
+
+# a picture from PNG bytes (an error for a damaged file or an interlaced one)
+fn decode_png(data: txt) -> Image!:
+    n = _blen(data)
+    if n < 8 or _bytes(data, 0, 8) != _signature():
+        raise "image: not a PNG file"
+    var pos = 8
+    var w = 0
+    var h = 0
+    var depth = 0
+    var ctype = 0
+    var idat = ""
+    var palette: list[int] = []
+    var trns = ""
+    var seen_header = false
+    table = _crc_table()
+    while pos + 8 <= n:
+        size = _get(data, pos, 4, true, false)
+        kind = _bytes(data, pos + 4, pos + 8)
+        if size < 0 or pos + 12 + size > n:
+            raise "image: the PNG file is cut short"
+        body = _bytes(data, pos + 8, pos + 8 + size)
+        if _get(data, pos + 8 + size, 4, true, false) != _crc(table, kind + body):
+            raise "image: the PNG file is damaged (a {kind} chunk's checksum is wrong)"
+        pos += 12 + size
+        if kind == "IHDR":
+            if size != 13:
+                raise "image: a bad PNG header"
+            w = _get(body, 0, 4, true, false)
+            h = _get(body, 4, 4, true, false)
+            depth = _get(body, 8, 1, false, false)
+            ctype = _get(body, 9, 1, false, false)
+            if _get(body, 12, 1, false, false) != 0:
+                raise "image: interlaced PNGs aren't supported yet"
+            seen_header = true
+        elif kind == "PLTE":
+            for i in 0..size // 3:
+                palette.append(rgb(_get(body, i * 3, 1, false, false), _get(body, i * 3 + 1, 1, false, false), _get(body, i * 3 + 2, 1, false, false)))
+        elif kind == "tRNS":
+            trns = body
+        elif kind == "IDAT":
+            idat += body
+        elif kind == "IEND":
+            break
+    if not seen_header:
+        raise "image: the PNG file has no header"
+    if w <= 0 or h <= 0 or w > 100000 or h > 100000 or w * h > 400000000:
+        raise "image: a PNG of {w} x {h} pixels is too big"
+    var channels = 0
+    if ctype == 0 or ctype == 3:
+        channels = 1
+    elif ctype == 2:
+        channels = 3
+    elif ctype == 4:
+        channels = 2
+    elif ctype == 6:
+        channels = 4
+    else:
+        raise "image: unknown PNG color type {ctype}"
+    if not (depth == 1 or depth == 2 or depth == 4 or depth == 8 or depth == 16):
+        raise "image: unknown PNG bit depth {depth}"
+    bits = channels * depth
+    stride = (w * bits + 7) // 8
+    bpp = (bits + 7) // 8           # bytes per pixel, at least 1 (for the filters)
+    raw = gzip.zlib_decompress(idat, (stride + 1) * h + 1) except e:
+        raise "image: the PNG's pixel data is damaged ({e.message})"
+    if _blen(raw) < (stride + 1) * h:
+        raise "image: the PNG's pixel data is cut short"
+    for i in 0..len(palette):
+        if i < _blen(trns):
+            palette[i] = (palette[i] & -256) | _get(trns, i, 1, false, false)
+    # the key color that is fully transparent, for gray and RGB
+    var key = -1
+    if ctype == 0 and _blen(trns) >= 2:
+        key = _get(trns, 0, 2, true, false)
+    elif ctype == 2 and _blen(trns) >= 6:
+        key = (_get(trns, 0, 2, true, false) << 32) | (_get(trns, 2, 2, true, false) << 16) | _get(trns, 4, 2, true, false)
+    var img = new(w, h, 0)
+    var prev = [0] * stride
+    var cur = [0] * stride
+    maxv = (1 << depth) - 1
+    for y in 0..h:
+        base = y * (stride + 1)
+        f = _get(raw, base, 1, false, false)
+        if f > 4:
+            raise "image: the PNG's row {y} has an unknown filter {f}"
+        for i in 0..stride:
+            x = _get(raw, base + 1 + i, 1, false, false)
+            a = cur[i - bpp] if i >= bpp else 0
+            b = prev[i]
+            c = prev[i - bpp] if i >= bpp else 0
+            var v = x
+            if f == 1:
+                v = x + a
+            elif f == 2:
+                v = x + b
+            elif f == 3:
+                v = x + (a + b) // 2
+            elif f == 4:
+                v = x + _paeth(a, b, c)
+            cur[i] = v & 255
+        for px in 0..w:
+            var s = [0, 0, 0, 0]   # the samples, at the file's depth
+            for ch in 0..channels:
+                if depth == 8:
+                    s[ch] = cur[px * channels + ch]
+                elif depth == 16:
+                    k = (px * channels + ch) * 2
+                    s[ch] = (cur[k] << 8) | cur[k + 1]
+                else:
+                    bit = (px * channels + ch) * depth
+                    s[ch] = (cur[bit // 8] >> (8 - depth - bit % 8)) & maxv
+            var col = 0
+            if ctype == 3:
+                col = palette[s[0]] if s[0] < len(palette) else 255
+            else:
+                var ss = [0, 0, 0, 255]
+                for ch in 0..channels:
+                    ss[ch] = s[ch] * 255 // maxv if depth != 16 else s[ch] >> 8
+                if ctype == 0:
+                    col = rgba(ss[0], ss[0], ss[0], 0 if s[0] == key else 255)
+                elif ctype == 4:
+                    col = rgba(ss[0], ss[0], ss[0], ss[1])
+                elif ctype == 2:
+                    k3 = (s[0] << 32) | (s[1] << 16) | s[2]
+                    col = rgba(ss[0], ss[1], ss[2], 0 if k3 == key else 255)
+                else:
+                    col = rgba(ss[0], ss[1], ss[2], ss[3])
+            img.px[y * w + px] = col
+        for i in 0..stride:
+            prev[i] = cur[i]
+    return img

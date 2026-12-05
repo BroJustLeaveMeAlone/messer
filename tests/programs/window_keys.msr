@@ -1,0 +1,15 @@
+# window: key names, and a size that can't be opened (no window appears: the
+# test runs where there may be no screen). Building it links the system side.
+import window
+
+
+fn main():
+    print(window.key_code("a"), window.key_code("Z"), window.key_code("7"), window.key_code("space"))
+    print(window.key_code("left"), window.key_code("escape"), window.key_code("backspace"))
+    w = window.open("never", 0, 10) except e:
+        print(e.message)
+        return
+
+# expect: 65 90 55 32
+# expect: 256 260 265
+# expect: window: a 0 x 10 window at scale 1 can't be made
