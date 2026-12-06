@@ -3,7 +3,7 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
-## Unreleased (0.4.0)
+## 0.4.0 (2026-12-06)
 
 - VS Code extension 0.6.0: rename (F2) across the folder's files, find
   references in every file, signature help as you type a call, the types
