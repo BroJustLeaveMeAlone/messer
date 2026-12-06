@@ -15,7 +15,22 @@ Everything comes from the compiler itself (`messer ide`), checked as you type:
   a module's functions (`json.`), and the methods of text, lists and dicts; anywhere
   else, your names, modules, built-ins and keywords.
 - **Go to definition** (F12, Ctrl+click), also into library modules;
-  **highlight every use** of the name under the cursor; **find references**.
+  **highlight every use** of the name under the cursor; **find references**
+  (Shift+F12) in every `.msr` file of the folder.
+- **Rename** (F2) a variable, function, struct, field, enum or parameter
+  everywhere it is used: other files, `from m import X`, `m.X`, types like
+  `list[X]`, and keyword arguments (`f(amount=3)`, `Point(x=1)`). Names from
+  the standard library stay as they are.
+- **Signature help** while you type a call: the parameters, with the one
+  you're at in bold (also for structs, methods and keyword arguments).
+- **Type hints**: `total = price * n` shows `total: int` where the type isn't
+  written (turn off with `messer.inlayHints.types`).
+- **Quick fixes** (Ctrl+.) for errors that say what to write instead: a
+  misspelled name (`Change to 'count'`), a module used without importing it,
+  Python habits (`True`, `str`, `def`, `class`, `strip()`, `f"..."`,
+  `-> None`), `==` where `=` was meant, `()` on a variant that carries no data.
+- **Go to symbol in workspace** (Ctrl+T): every function, method, struct,
+  enum and constant in the folder.
 - **Outline** (and breadcrumbs): constants, structs with their fields and
   methods, functions.
 - **Colors by meaning**: functions, methods, parameters, fields, types,

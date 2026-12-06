@@ -1743,7 +1743,14 @@ symbol entry:
   is the declaration itself.
 - What it walks: constants, enums and their variants, interfaces, structs
   with fields and methods, functions (generic ones through their instances,
-  which hold the types), and the script `main`. Names the checker made up
+  which hold the types), and the script `main`. Also the names in written
+  types (`p: Point`, `-> list[shapes.Circle]`, looked up as the checker
+  would: this module, `from` imports, `module.Type`), the names in
+  `from m import a, b` (as what they are in m), and keyword arguments: the
+  checker puts them in parameter order and clears `Arg.name`, keeping it in
+  `Arg.kw`, so `f(amount=3)` is reported as the parameter and `Point(x=1)`
+  as the field. That way every place a name is written is in the report,
+  which renaming relies on. Names the checker made up
   (`__h1`, `__n2`) are left out; positions come from the tokens, lengths from
   the source text.
 - Docs: the run of `#` lines right above a declaration, a `#` comment at the
@@ -1753,8 +1760,14 @@ symbol entry:
   (`loader_set_override`), so analysis runs as you type.
 - The VS Code extension (`editors/vscode/extension.js`) runs it after each
   pause in typing and turns the entries into hover text, go to definition,
-  highlights, references, the outline and semantic tokens. The editor keeps the
-  first entry for a position (checker rewrites can visit a name twice).
+  highlights, the outline, semantic tokens, type hints (a declaration without a
+  written type) and signature help. The editor keeps the first entry for a
+  position (checker rewrites can visit a name twice). References and rename
+  look at every `.msr` file in the folder that contains the name as a word,
+  running `messer ide` on each (four at a time, kept until the file changes),
+  and match entries by their definition (`df`/`dl`/`dc`); a local variable
+  stays in its own file. Quick fixes read the error and its notes.
+  `editors/vscode/test/test.js` (`make test-vscode`) runs it all under Node.
 ## 8. Runtime (`runtime/messer_rt.h`)
 
 - Failures (C backend): a function that can fail (`T!`) and is called by

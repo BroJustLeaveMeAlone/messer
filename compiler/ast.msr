@@ -328,6 +328,7 @@ struct Arg:
     line: int = 0
     col: int = 0
     is_default: bool = false
+    kw: txt = ""           # the keyword it was given with, after the checker put it in its parameter's place
 
 
 struct Param:

@@ -30,6 +30,9 @@ jobs:
       - name: Test (both backends, examples, audit)
         shell: pwsh
         run: mingw32-make test
+      - name: Test the VS Code extension
+        shell: pwsh
+        run: mingw32-make test-vscode
       - name: Fuzz the compiler (short run)
         shell: pwsh
         run: python tools/fuzz/fuzz_compiler.py 200 ${{ github.run_number }}
@@ -57,6 +60,9 @@ jobs:
         run: make
       - name: Test
         run: make test
+      - name: Test the VS Code extension
+        if: runner.os == 'Linux'
+        run: make test-vscode
       - name: Install and run from PATH
         run: |
           make install PREFIX="$HOME/.local"

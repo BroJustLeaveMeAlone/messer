@@ -60,7 +60,10 @@ files and you get:
 - colors, and errors underlined as you type;
 - hover over any name to see its type and docs;
 - **Ctrl+F5** to run the file you're in;
-- completion after a `.` (try `"text".` or `json.`).
+- completion after a `.` (try `"text".` or `json.`);
+- **F2** to rename a name everywhere, **F12** to jump to where it's defined;
+- the types Messer works out, shown after your variables (`x = 3` shows `x: int`);
+- **Ctrl+.** on an error for a quick fix (a misspelled name, a missing import).
 
 If VS Code says *Restricted Mode*, click it and trust the folder.
 

@@ -3,7 +3,10 @@
 // its kind, type, definition and docs. From that come: errors and warnings,
 // hover ("(variable) name: txt"), go to definition, highlighting of every
 // use of a name, the outline, and semantic colors (functions, parameters,
-// fields, types... each their own color). Plain JavaScript, no dependencies.
+// fields, types... each their own color); across the folder's files: find
+// references, rename and workspace symbols; and signature help, type hints
+// and quick fixes. Plain JavaScript, no dependencies (test/test.js tests it
+// under Node).
 const vscode = require("vscode");
 const cp = require("child_process");
 const path = require("path");
@@ -65,45 +68,63 @@ function parseDiagnostics(output, cwd) {
 
 let warnedMissing = false;
 
+// `messer ide <file>` (with the editor's text on stdin when text is given):
+// resolves to { out, err } once it exits, or null if it couldn't start
+function runIde(file, text) {
+    return new Promise(resolve => {
+        const cwd = path.dirname(file);
+        let out = "", err = "", child;
+        try {
+            child = cp.spawn(compiler(), text === undefined ? ["ide", file] : ["ide", file, "--stdin"], { cwd });
+        } catch (e) {
+            resolve(null);
+            return;
+        }
+        child.on("error", e => {
+            if (e.code === "ENOENT" && !warnedMissing) {
+                warnedMissing = true;
+                vscode.window.showWarningMessage(
+                    "Messer: can't find the compiler. Set 'messer.compilerPath' to the messer program (messer.exe on Windows).", "Open Settings")
+                    .then(c => { if (c) vscode.commands.executeCommand("workbench.action.openSettings", "messer.compilerPath"); });
+            }
+            resolve(null);
+        });
+        child.stdout.on("data", d => out += d);
+        child.stderr.on("data", d => err += d);
+        child.on("close", () => resolve({ out, err }));
+        child.stdin.on("error", () => {});
+        child.stdin.end(text === undefined ? "" : text);
+    });
+}
+
+// the report's names, one per place, with their definitions' paths made absolute
+function parseReport(out, cwd) {
+    let report;
+    try { report = JSON.parse(out); } catch (e) { return null; }
+    if (Array.isArray(report)) report = { symbols: report, types: {}, modules: {} };
+    const seen = new Set();
+    const symbols = (report.symbols || []).filter(s => { const k = s.l + ":" + s.c; if (seen.has(k)) return false; seen.add(k); return true; });
+    for (const s of symbols) if (s.df) s.df = path.resolve(cwd, s.df);
+    return { symbols, types: report.types || {}, modules: report.modules || {} };
+}
+
 function analyze(doc) {
     if (doc.languageId !== "messer" || doc.uri.scheme !== "file") return;
     if (!vscode.workspace.isTrusted) return; // Restricted Mode: no compiler runs until the folder is trusted
     const file = doc.uri.fsPath;
     const cwd = path.dirname(file);
     const version = doc.version;
-    let out = "", err = "";
-    let child;
-    try {
-        child = cp.spawn(compiler(), ["ide", file, "--stdin"], { cwd });
-    } catch (e) {
-        return;
-    }
-    child.on("error", e => {
-        if (e.code === "ENOENT" && !warnedMissing) {
-            warnedMissing = true;
-            vscode.window.showWarningMessage(
-                "Messer: can't find the compiler. Set 'messer.compilerPath' to the messer program (messer.exe on Windows).", "Open Settings")
-                .then(c => { if (c) vscode.commands.executeCommand("workbench.action.openSettings", "messer.compilerPath"); });
-        }
-    });
-    child.stdout.on("data", d => out += d);
-    child.stderr.on("data", d => err += d);
-    child.on("close", () => {
-        if (doc.version !== version) return; // edited meanwhile: a newer run follows
+    return runIde(file, doc.getText()).then(r => {
+        if (!r || doc.version !== version) return; // edited meanwhile: a newer run follows
         diagnostics.delete(doc.uri);
-        for (const [f, list] of parseDiagnostics(err, cwd)) diagnostics.set(vscode.Uri.file(f), list);
-        let report;
-        try { report = JSON.parse(out); } catch (e) { return; } // keep the last good names while the file doesn't parse
-        if (Array.isArray(report)) report = { symbols: report, types: {}, modules: {} };
-        let symbols = report.symbols || [];
-        if (symbols.length === 0 && infos.has(doc.uri.toString())) return;
-        const seen = new Set();
-        symbols = symbols.filter(s => { const k = s.l + ":" + s.c; if (seen.has(k)) return false; seen.add(k); return true; });
-        for (const s of symbols) if (s.df) s.df = path.resolve(cwd, s.df);
-        infos.set(doc.uri.toString(), { symbols, types: report.types || {}, modules: report.modules || {} });
+        for (const [f, list] of parseDiagnostics(r.err, cwd)) diagnostics.set(vscode.Uri.file(f), list);
+        const info = parseReport(r.out, cwd);
+        if (!info) return; // keep the last good names while the file doesn't parse
+        if (info.symbols.length === 0 && infos.has(doc.uri.toString())) return;
+        infos.set(doc.uri.toString(), info);
+        fileInfos.delete(samePath(file));
         semanticChanged.fire();
     });
-    child.stdin.end(doc.getText());
 }
 
 function schedule(doc, delay) {
@@ -122,7 +143,9 @@ function symbolAt(doc, pos) {
     return null;
 }
 
-const sameThing = (a, b) => a.df && b.df && a.df === b.df && a.dl === b.dl && a.dc === b.dc;
+// paths compared as the file system does (Windows ignores case)
+const samePath = p => process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
+const sameThing = (a, b) => a.df && b.df && samePath(a.df) === samePath(b.df) && a.dl === b.dl && a.dc === b.dc;
 
 const BUILTIN_DOCS = {
     print: "print(a, b, ...): the values separated by spaces, then a new line.",
@@ -194,12 +217,153 @@ function highlights(doc, pos) {
         o.decl ? vscode.DocumentHighlightKind.Write : vscode.DocumentHighlightKind.Read));
 }
 
+// ---- the whole workspace: references, rename, symbols ----
+
+const SKIP_DIRS = "{**/build/**,**/.messer/**,**/node_modules/**,**/.git/**,**/dist/**}";
+const fileInfos = new Map();   // samePath(file) -> { mtime, info } for files not open in an editor
+
+function workspaceFiles() {
+    return Promise.resolve(vscode.workspace.findFiles("**/*.msr", SKIP_DIRS)).then(uris => uris.map(u => u.fsPath));
+}
+
+function inWorkspace(file) {
+    const f = samePath(file);
+    return (vscode.workspace.workspaceFolders || []).some(w => {
+        const root = samePath(w.uri.fsPath);
+        return f === root || f.startsWith(root + path.sep);
+    });
+}
+
+function openDoc(file) {
+    return vscode.workspace.textDocuments.find(d => d.uri.scheme === "file" && samePath(d.uri.fsPath) === samePath(file));
+}
+
+// the names in a file: an open editor's latest analysis, else `messer ide` on the file as saved
+function infoOf(file) {
+    const d = openDoc(file);
+    if (d && infos.has(d.uri.toString())) return Promise.resolve(infos.get(d.uri.toString()));
+    let mtime = 0;
+    try { mtime = fs.statSync(file).mtimeMs; } catch (e) { return Promise.resolve(null); }
+    const key = samePath(file);
+    const kept = fileInfos.get(key);
+    if (kept && kept.mtime === mtime) return Promise.resolve(kept.info);
+    return runIde(file, d ? d.getText() : undefined).then(r => {
+        const info = r ? parseReport(r.out, path.dirname(file)) : null;
+        if (info) fileInfos.set(key, { mtime, info });
+        return info;
+    });
+}
+
+function textOf(file) {
+    const d = openDoc(file);
+    if (d) return d.getText();
+    try { return fs.readFileSync(file, "utf8"); } catch (e) { return ""; }
+}
+
+// a few at a time, so a large folder doesn't start hundreds of compilers at once
+function eachLimited(items, n, fn) {
+    let i = 0;
+    const next = () => i < items.length ? Promise.resolve(fn(items[i++])).then(next) : Promise.resolve();
+    const runners = [];
+    for (let k = 0; k < Math.min(n, items.length); k++) runners.push(next());
+    return Promise.all(runners);
+}
+
+// a local variable is only seen in its own file; everything else may be used from other files
+const isLocal = s => s.k === "variable" || s.k === "var" || s.k === "self";
+
+// every place that names the same thing as s (seen in file `from`): [{ file, sym }]
+function placesOf(s, from) {
+    const here = [];
+    const fromInfo = infos.get(vscode.Uri.file(from).toString());
+    if (!s.df || isLocal(s)) {
+        for (const o of (fromInfo ? fromInfo.symbols : [])) if (o === s || sameThing(o, s)) here.push({ file: from, sym: o });
+        return Promise.resolve(here);
+    }
+    const word = new RegExp("\\b" + s.name + "\\b");
+    return workspaceFiles().then(files => {
+        const want = new Set([samePath(from), samePath(s.df)]);
+        const todo = files.filter(f => want.has(samePath(f)) || word.test(textOf(f)));
+        if (!todo.some(f => samePath(f) === samePath(from))) todo.push(from);
+        const found = [];
+        return eachLimited(todo, 4, f => infoOf(f).then(info => {
+            if (!info) return;
+            for (const o of info.symbols) if (sameThing(o, s)) found.push({ file: f, sym: o });
+        })).then(() => found);
+    });
+}
+
+const rangeOf = o => new vscode.Range(o.l - 1, o.c - 1, o.l - 1, o.c - 1 + o.n);
+
 function references(doc, pos) {
     const s = symbolAt(doc, pos);
     if (!s) return [];
-    const info = infos.get(doc.uri.toString());
-    return info.symbols.filter(o => o === s || sameThing(o, s))
-        .map(o => new vscode.Location(doc.uri, new vscode.Range(o.l - 1, o.c - 1, o.l - 1, o.c - 1 + o.n)));
+    return placesOf(s, doc.uri.fsPath).then(ps => ps.map(p => new vscode.Location(vscode.Uri.file(p.file), rangeOf(p.sym))));
+}
+
+const KEYWORD_SET = new Set();   // filled from KEYWORDS below
+
+function renameable(s) {
+    if (!s || !s.df) return "Only names defined in your own code can be renamed.";
+    if (["builtin", "type", "module", "self"].includes(s.k)) return `Can't rename ${s.k === "builtin" ? "a built-in" : "this"}.`;
+    if (!inWorkspace(s.df)) return `'${s.name}' is defined in ${path.basename(s.df)}, outside this folder (the standard library?): it can't be renamed from here.`;
+    return null;
+}
+
+function prepareRename(doc, pos) {
+    const s = symbolAt(doc, pos);
+    const why = renameable(s);
+    if (why) throw new Error(why);
+    return { range: rangeOf(s), placeholder: s.name };
+}
+
+function rename(doc, pos, newName) {
+    const s = symbolAt(doc, pos);
+    const why = renameable(s);
+    if (why) throw new Error(why);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(newName)) throw new Error(`'${newName}' isn't a name: letters, digits and _, not starting with a digit.`);
+    if (KEYWORD_SET.has(newName)) throw new Error(`'${newName}' is a keyword.`);
+    return placesOf(s, doc.uri.fsPath).then(ps => {
+        const edit = new vscode.WorkspaceEdit();
+        const lines = new Map();
+        for (const p of ps) {
+            if (!lines.has(p.file)) lines.set(p.file, textOf(p.file).split(/\r?\n/));
+            const text = lines.get(p.file)[p.sym.l - 1] || "";
+            // only where the file still says the old name (an analysis can be a moment behind the text)
+            if (text.substr(p.sym.c - 1, p.sym.n) !== s.name) continue;
+            edit.replace(vscode.Uri.file(p.file), rangeOf(p.sym), newName);
+        }
+        return edit;
+    });
+}
+
+// Ctrl+T: declarations in every .msr file of the workspace, read from the text (no compiler needed)
+const DECL = /^(\s*)(fn|struct|enum|interface|const)\s+([A-Za-z_]\w*)/;
+const DECL_KIND = { fn: vscode.SymbolKind.Function, struct: vscode.SymbolKind.Struct, enum: vscode.SymbolKind.Enum,
+    interface: vscode.SymbolKind.Interface, const: vscode.SymbolKind.Constant };
+
+function workspaceSymbols(query) {
+    const q = (query || "").toLowerCase();
+    return workspaceFiles().then(files => {
+        const out = [];
+        for (const f of files) {
+            let owner = "";
+            textOf(f).split(/\r?\n/).forEach((line, i) => {
+                const m = DECL.exec(line);
+                if (!m) return;
+                const indented = m[1].length > 0;
+                if (!indented) owner = m[2] === "struct" || m[2] === "interface" ? m[3] : "";
+                if (m[2] === "fn" && indented && !owner) return; // a function inside a function
+                if (q && !m[3].toLowerCase().includes(q)) return;
+                const kind = m[2] === "fn" && indented ? vscode.SymbolKind.Method : DECL_KIND[m[2]];
+                const at = line.indexOf(m[3], m[1].length + m[2].length);
+                out.push(new vscode.SymbolInformation(m[3], kind, indented ? owner : path.basename(f),
+                    new vscode.Location(vscode.Uri.file(f), new vscode.Range(i, at, i, at + m[3].length))));
+            });
+            if (out.length > 2000) break;
+        }
+        return out;
+    });
 }
 
 const OUTLINE_KIND = {
@@ -297,6 +461,7 @@ const BUILTIN_MEMBERS = {
 const KEYWORDS = ["and", "as", "break", "const", "continue", "defer", "elif", "else", "enum", "except", "extern", "false", "fn",
     "for", "from", "if", "import", "in", "interface", "match", "none", "not", "or", "pass", "raise", "return", "spawn",
     "struct", "true", "try", "unsafe", "var", "while", "with", "yield"];
+for (const k of KEYWORDS) KEYWORD_SET.add(k);
 const BUILTINS = ["print", "input", "len", "abs", "min", "max", "sum", "enumerate", "zip", "range", "sorted", "ord", "chr",
     "assert", "txt", "int", "float", "bool"];
 const ITEM_KIND = {
@@ -379,6 +544,246 @@ function complete(doc, pos) {
     return out;
 }
 
+// ---- signature help: the parameters of the call being typed ----
+
+const BUILTIN_SIGS = {
+    print: "print(values...)", input: "input(prompt: txt) -> txt", len: "len(x) -> int", abs: "abs(x)",
+    min: "min(a, b)", max: "max(a, b)", sum: "sum(xs)", enumerate: "enumerate(xs)", zip: "zip(xs, ys)",
+    range: "range(start, stop, step)", sorted: "sorted(xs, key, reverse)", ord: "ord(ch: txt) -> int",
+    chr: "chr(n: int) -> txt", assert: "assert(cond: bool, msg: txt)",
+};
+
+// the parameters inside a signature's brackets, as [start, end] offsets into it
+function paramSpans(sig) {
+    const open = sig.indexOf("(");
+    if (open < 0) return [];
+    const spans = [];
+    let depth = 0, start = open + 1;
+    for (let i = open + 1; i < sig.length; i++) {
+        const ch = sig[i];
+        if (ch === "(" || ch === "[" || ch === "{") depth++;
+        else if ((ch === ")" || ch === "]" || ch === "}") && depth > 0) depth--;
+        else if ((ch === "," || ch === ")") && depth === 0) {
+            let a = start, b = i;
+            while (a < b && sig[a] === " ") a++;
+            while (b > a && sig[b - 1] === " ") b--;
+            if (b > a) spans.push([a, b]);
+            start = i + 1;
+            if (ch === ")") break;
+        }
+    }
+    return spans;
+}
+
+// the innermost unclosed "(" before the cursor (strings and comments skipped):
+// { at: its offset in text, commas: how many arguments came before, current: the argument's text so far }
+function openCall(text) {
+    const stack = [];
+    let quote = null;
+    for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        if (quote) {
+            if (ch === "\\") i++;
+            else if (ch === quote) quote = null;
+            else if (ch === "\n") quote = null;
+            continue;
+        }
+        if (ch === '"' || ch === "'") quote = ch;
+        else if (ch === "#") { const nl = text.indexOf("\n", i); if (nl < 0) break; i = nl; }
+        else if (ch === "(" || ch === "[" || ch === "{") stack.push({ ch, at: i, commas: 0, last: i + 1 });
+        else if (ch === ")" || ch === "]" || ch === "}") stack.pop();
+        else if (ch === "," && stack.length) { stack[stack.length - 1].commas++; stack[stack.length - 1].last = i + 1; }
+    }
+    for (let k = stack.length - 1; k >= 0; k--) {
+        if (stack[k].ch !== "(") continue;
+        const top = stack[k];
+        return { at: top.at, commas: top.commas, current: text.slice(top.last) };
+    }
+    return null;
+}
+
+function signatureOf(info, doc, namePos, name, qualifier) {
+    const s = symbolAt(doc, namePos);
+    if (s && s.name === name) {
+        if (s.sig && s.sig.includes("(")) return { label: s.sig, doc: s.doc };
+        if (s.k === "struct") return structSignature(info, s.t || s.name, s.doc);
+        if (s.k === "builtin" && BUILTIN_SIGS[name]) return { label: BUILTIN_SIGS[name], doc: BUILTIN_DOCS[name] };
+    }
+    // the analysis is a moment behind the typing: look the name up instead
+    if (qualifier && info.modules[qualifier]) {
+        const m = info.modules[qualifier].find(x => x.name === name);
+        if (m && m.sig) return { label: m.sig, doc: m.doc };
+        if (m && m.k === "struct") return structSignature(info, name, m.doc);
+    }
+    if (info.types[name] && info.types[name].fields) return structSignature(info, name, "");
+    const any = info.symbols.find(o => o.name === name && o.sig && o.sig.includes("("));
+    if (any) return { label: any.sig, doc: any.doc };
+    for (const t of Object.values(info.types)) {
+        const m = (t.methods || []).find(x => x.name === name);
+        if (m) return { label: m.sig, doc: m.doc };
+    }
+    if (!qualifier && BUILTIN_SIGS[name]) return { label: BUILTIN_SIGS[name], doc: BUILTIN_DOCS[name] };
+    return null;
+}
+
+function structSignature(info, t, doc) {
+    const ty = info.types[t];
+    if (!ty || !ty.fields) return null;
+    return { label: `${t}(${ty.fields.map(f => f.t ? `${f.name}: ${f.t}` : f.name).join(", ")})`, doc };
+}
+
+function signatureHelp(doc, pos) {
+    const info = infos.get(doc.uri.toString());
+    if (!info) return null;
+    const first = Math.max(0, pos.line - 30);
+    const base = doc.offsetAt(new vscode.Position(first, 0));
+    const text = doc.getText(new vscode.Range(new vscode.Position(first, 0), pos));
+    const call = openCall(text);
+    if (!call) return null;
+    const m = /(?:([A-Za-z_]\w*)\.)?([A-Za-z_]\w*)\s*$/.exec(text.slice(0, call.at));
+    if (!m) return null;
+    const name = m[2];
+    const namePos = doc.positionAt(base + call.at - (text.slice(0, call.at).length - text.slice(0, call.at).trimEnd().length) - name.length);
+    const sig = signatureOf(info, doc, namePos, name, m[1]);
+    if (!sig) return null;
+    const spans = paramSpans(sig.label);
+    const si = new vscode.SignatureInformation(sig.label, sig.doc ? new vscode.MarkdownString(sig.doc) : undefined);
+    si.parameters = spans.map(sp => new vscode.ParameterInformation(sp));
+    let active = call.commas;
+    const kw = /^\s*([A-Za-z_]\w*)\s*=(?!=)/.exec(call.current);
+    if (kw) {
+        const k = spans.findIndex(sp => sig.label.slice(sp[0], sp[1]).replace(/^var /, "").split(/[:= ]/)[0] === kw[1]);
+        if (k >= 0) active = k;
+    }
+    const variadic = spans.length && sig.label.slice(spans[spans.length - 1][0], spans[spans.length - 1][1]).endsWith("...");
+    if (active >= spans.length && variadic) active = spans.length - 1;
+    const help = new vscode.SignatureHelp();
+    help.signatures = [si];
+    help.activeSignature = 0;
+    help.activeParameter = active;
+    return help;
+}
+
+// ---- inlay hints: the types Messer worked out for you ----
+
+function inlayHints(doc, range) {
+    if (!vscode.workspace.getConfiguration("messer").get("inlayHints.types", true)) return [];
+    const info = infos.get(doc.uri.toString());
+    if (!info || !vscode.InlayHint) return [];
+    const out = [];
+    for (const s of info.symbols) {
+        if (!s.decl || !(s.k === "variable" || s.k === "var") || !s.t) continue;
+        if (s.l - 1 < range.start.line || s.l - 1 > range.end.line) continue;
+        const line = doc.lineAt(s.l - 1).text;
+        if (line.substr(s.c - 1, s.n) !== s.name) continue;   // the text moved since the analysis
+        const after = line.slice(s.c - 1 + s.n);
+        if (/^\s*:/.test(after)) continue;                     // its type is written already
+        if (!/^\s*(=|,|\bin\b|\))/.test(after) && !/^\s*$/.test(after)) continue;
+        const h = new vscode.InlayHint(new vscode.Position(s.l - 1, s.c - 1 + s.n), ": " + s.t, vscode.InlayHintKind.Type);
+        out.push(h);
+    }
+    return out;
+}
+
+// ---- quick fixes for errors that say what to write instead ----
+
+function editDistance(a, b) {
+    const d = [];
+    for (let i = 0; i <= a.length; i++) d.push([i]);
+    for (let j = 1; j <= b.length; j++) d[0][j] = j;
+    for (let i = 1; i <= a.length; i++)
+        for (let j = 1; j <= b.length; j++) {
+            d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+            if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) d[i][j] = Math.min(d[i][j], d[i - 2][j - 2] + 1); // two letters swapped
+        }
+    return d[a.length][b.length];
+}
+
+function fix(title, doc, diag, edits, preferred) {
+    const a = new vscode.CodeAction(title, vscode.CodeActionKind.QuickFix);
+    a.diagnostics = [diag];
+    a.edit = new vscode.WorkspaceEdit();
+    for (const [range, text] of edits) a.edit.replace(doc.uri, range, text);
+    if (preferred) a.isPreferred = true;
+    return a;
+}
+
+function wordAt(doc, pos) {
+    return doc.getWordRangeAtPosition(pos, /[A-Za-z_][A-Za-z0-9_]*/);
+}
+
+const SWAPS = [
+    [/true and false in lowercase/, { True: "true", False: "false", None: "none" }],
+    [/text type is 'txt'/, { str: "txt", string: "txt" }],
+    [/has struct, not class/, { class: "struct" }],
+    [/functions start with fn/, { def: "fn" }],
+];
+
+function fixesFor(doc, d) {
+    // the error and its notes (Messer's hints often come as a note)
+    const msg = [d.message].concat((d.relatedInformation || []).map(r => r.message)).join("\n");
+    const pos = d.range.start;
+    const line = doc.lineAt(pos.line).text;
+    const out = [];
+    const w = wordAt(doc, pos);
+    const word = w ? doc.getText(w) : "";
+    for (const [re, map] of SWAPS)
+        if (re.test(msg) && w && map[word]) out.push(fix(`Change to '${map[word]}'`, doc, d, [[w, map[word]]], true));
+    let m;
+    if ((m = /Messer calls it (\w+)\(\)/.exec(msg)) && w) out.push(fix(`Change to '${m[1]}'`, doc, d, [[w, m[1]]], true));
+    if (/every Messer string is an f-string already/.test(msg)) {
+        const i = line.slice(0, pos.character + 2).search(/[fF](?=["'])/);
+        if (i >= 0) out.push(fix("Remove the 'f'", doc, d, [[new vscode.Range(pos.line, i, pos.line, i + 1), ""]], true));
+    }
+    if (/did you mean '=' to assign/.test(msg)) {
+        const i = line.indexOf("==", Math.max(0, pos.character - 1));
+        if (i >= 0) out.push(fix("Change '==' to '='", doc, d, [[new vscode.Range(pos.line, i, pos.line, i + 2), "="]], true));
+    }
+    if ((m = /carries no data; write (?:\w+\.)?(\w+) without \(\)/.exec(msg)) || (m = /carries no data; write just (\w+)/.exec(msg))) {
+        const i = line.indexOf(m[1] + "()", Math.max(0, pos.character - 1));
+        if (i >= 0) out.push(fix("Remove the ()", doc, d, [[new vscode.Range(pos.line, i + m[1].length, pos.line, i + m[1].length + 2), ""]], true));
+    }
+    if (/returns nothing has no '->'/.test(msg)) {
+        const r = /\s*->\s*[^:#]*?(?=\s*:\s*(#.*)?$)/.exec(line);
+        if (r) out.push(fix("Remove the '->' part", doc, d, [[new vscode.Range(pos.line, r.index, pos.line, r.index + r[0].length), ""]], true));
+    }
+    if ((m = /unknown module '(\w+)'/.exec(msg))) {
+        const lines = doc.getText().split(/\r?\n/);
+        let at = 0;
+        for (let i = 0; i < lines.length; i++) if (/^(import|from)\s/.test(lines[i])) at = i + 1;
+        out.push(fix(`Add 'import ${m[1]}'`, doc, d, [[new vscode.Range(at, 0, at, 0), `import ${m[1]}\n`]], true));
+    }
+    if ((m = /undefined name '(\w+)'/.exec(msg)) && w && line.slice(w.end.character).startsWith(".")) {
+        // a module used without importing it
+        const lines = doc.getText().split(/\r?\n/);
+        let at = 0;
+        for (let i = 0; i < lines.length; i++) if (/^(import|from)\s/.test(lines[i])) at = i + 1;
+        out.push(fix(`Add 'import ${m[1]}'`, doc, d, [[new vscode.Range(at, 0, at, 0), `import ${m[1]}\n`]], false));
+    }
+    if ((m = /undefined name '(\w+)'/.exec(msg)) && w) {
+        const info = infos.get(doc.uri.toString());
+        // the names around: the last analysis (a file with errors has none) and the file's own words
+        const names = new Set(BUILTINS);
+        for (const x of doc.getText().match(/[A-Za-z_]\w*/g) || []) if (!KEYWORD_SET.has(x)) names.add(x);
+        if (info) {
+            for (const s of info.symbols) if (s.decl || s.k === "function" || s.k === "struct" || s.k === "constant") names.add(s.name);
+            for (const k of Object.keys(info.modules)) names.add(k);
+        }
+        const near = [...names].filter(n => n !== m[1])
+            .map(n => [n, editDistance(n.toLowerCase(), m[1].toLowerCase())])
+            .filter(([n, dist]) => dist <= Math.max(1, Math.min(2, Math.floor(m[1].length / 3))))
+            .sort((a, b) => a[1] - b[1]).slice(0, 3);
+        near.forEach(([n], i) => out.push(fix(`Change to '${n}'`, doc, d, [[w, n]], i === 0)));
+    }
+    return out;
+}
+
+function codeActions(doc, range, context) {
+    const out = [];
+    for (const d of context.diagnostics) if (d.source === "messer") out.push(...fixesFor(doc, d));
+    return out;
+}
+
 // ---- commands ----
 
 function askTrust() {
@@ -442,6 +847,12 @@ function activate(context) {
         vscode.languages.registerDefinitionProvider(sel, { provideDefinition: definition }),
         vscode.languages.registerDocumentHighlightProvider(sel, { provideDocumentHighlights: highlights }),
         vscode.languages.registerReferenceProvider(sel, { provideReferences: references }),
+        vscode.languages.registerRenameProvider(sel, { provideRenameEdits: rename, prepareRename }),
+        vscode.languages.registerWorkspaceSymbolProvider({ provideWorkspaceSymbols: workspaceSymbols }),
+        vscode.languages.registerSignatureHelpProvider(sel, { provideSignatureHelp: signatureHelp },
+            { triggerCharacters: ["(", ","], retriggerCharacters: [")"] }),
+        vscode.languages.registerCodeActionsProvider(sel, { provideCodeActions: codeActions },
+            { providedCodeActionKinds: [vscode.CodeActionKind.QuickFix] }),
         vscode.languages.registerDocumentSymbolProvider(sel, { provideDocumentSymbols: outline }),
         vscode.languages.registerDocumentSemanticTokensProvider(sel, semantic, legend),
         vscode.languages.registerCompletionItemProvider(sel, { provideCompletionItems: complete }, "."),
@@ -454,6 +865,9 @@ function activate(context) {
         }),
         vscode.commands.registerCommand("messer.explain", () => runTask("explain", f => ["explain", f]))
     );
+    if (vscode.languages.registerInlayHintsProvider)
+        context.subscriptions.push(vscode.languages.registerInlayHintsProvider(sel,
+            { provideInlayHints: inlayHints, onDidChangeInlayHints: semanticChanged.event }));
     if (vscode.workspace.onDidGrantWorkspaceTrust)
         context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(() => {
             for (const d of vscode.workspace.textDocuments) schedule(d, 0);
@@ -464,4 +878,4 @@ function activate(context) {
 
 function deactivate() {}
 
-module.exports = { activate, deactivate };
+module.exports = { activate, deactivate, _test: { analyze } };

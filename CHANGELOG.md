@@ -5,6 +5,13 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Unreleased (0.4.0)
 
+- VS Code extension 0.6.0: rename (F2) across the folder's files, find
+  references in every file, signature help as you type a call, the types
+  Messer works out shown after variables, quick fixes (a misspelled name, a
+  missing import, Python habits such as `True`, `str`, `def`, `strip()`), and
+  Ctrl+T for every declaration in the folder. `messer ide` now also reports
+  type names in annotations, names in `from m import ...` and keyword
+  arguments (decision 212). `make test-vscode` tests the extension under Node.
 - Faster `--native` programs: lists of structs are freed in one pass, a
   struct a function returns is built where the caller wants it, and so are
   structs made by calls in a list literal; float fields are paired more often.

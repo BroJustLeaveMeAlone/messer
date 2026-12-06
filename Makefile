@@ -211,6 +211,11 @@ test-bench: $(MESSER)
 	grep -q '17711 332833500' build/profile.out
 	grep -q 'fib (profile.msr:4)' build/profile.err
 
+# The VS Code extension's hover, rename, signature help, hints and quick fixes,
+# under Node with a stand-in for VS Code (CI runs it; needs Node.js).
+test-vscode: $(MESSER)
+	node editors/vscode/test/test.js $(MESSER)
+
 # messer audit on a program with one of everything it reports (exit code 1 is expected).
 test-audit: $(MESSER)
 	-$(SHELL_MESSER) audit tests/audit/sample.msr --all > build/audit.out

@@ -300,12 +300,98 @@ struct Ide:
             walk_expr(c)
             if x.receiver >= 0:
                 walk_expr(x.receiver)
+        named_args(e)
         walk_args(e)
+
+    fn named_args(e: int):
+        """The names of keyword arguments, f(a=1) and Point(x=1): the parameter
+        or field each one stands for (so renaming one finds them too)."""
+        x = tree.exprs[e]
+        for ai in x.items:
+            a = tree.args[ai]
+            nm = a.name if a.name != "" else a.kw
+            if nm == "" or a.is_default:
+                continue
+            if (x.call_kind == ast.CALL_FN or x.call_kind == ast.CALL_METHOD) and x.func >= 0:
+                fd = tree.fn_decls[x.func]
+                g = fd.generic_of if fd.generic_of >= 0 else x.func
+                gd = tree.fn_decls[g]
+                for pi in gd.params:
+                    p = tree.params[pi]
+                    if p.name == nm:
+                        var pl = p.line
+                        var pc = p.col
+                        if p.local >= 0:
+                            pl = tree.locals[p.local].line
+                            pc = tree.locals[p.local].col
+                        emit(a.line, a.col, "parameter", p.name, tname(tree.exprs[a.value].type), "", "", gd.mod, pl, pc, false)
+                        break
+            elif x.call_kind == ast.CALL_CONSTRUCT and x.strukt >= 0:
+                sd = tree.structs[x.strukt]
+                for fi in 0..len(sd.fields):
+                    if sd.fields[fi].name == nm:
+                        emit_field(a.line, a.col, x.strukt, fi)
+                        break
+
+    fn type_decl(name: txt, qualifier: txt) -> list[int]:
+        """What a written type name means: [0, struct], [1, enum] or
+        [2, interface], or [] (a built-in type, a type parameter)."""
+        var mods: list[int] = []
+        var want = name
+        if qualifier != "":
+            for im in tree.modules[cur].imports:
+                if not im.is_from and im.alias == qualifier and im.target >= 0:
+                    mods.append(im.target)
+        else:
+            mods.append(cur)
+            for im in tree.modules[cur].imports:
+                if im.is_from and im.target >= 0:
+                    if im.star:
+                        mods.append(im.target)
+                    for n in 0..len(im.locals):
+                        if im.locals[n] == name and n < len(im.names):
+                            want = im.names[n]
+                            mods.append(im.target)
+        for m in mods:
+            nm = name if m == cur else want
+            for s in 0..len(tree.structs):
+                sd = tree.structs[s]
+                if sd.generic_of < 0 and sd.mod == m and sd.name == nm:
+                    return [0, s]
+            for e in 0..len(tree.enums):
+                if tree.enums[e].mod == m and tree.enums[e].name == nm:
+                    return [1, e]
+            for i in 0..len(tree.ifaces):
+                if tree.ifaces[i].mod == m and tree.ifaces[i].name == nm:
+                    return [2, i]
+        return []
+
+    fn walk_type(t: int):
+        """The names in a written type (p: Point, -> list[shapes.Circle])."""
+        if t < 0:
+            return
+        te = tree.types[t]
+        if te.kind == ast.TE_NAME:
+            d = type_decl(te.name, te.qualifier)
+            col = te.col + byte_len(te.qualifier) + 1 if te.qualifier != "" else te.col
+            if len(d) == 2 and d[0] == 0:
+                sd = tree.structs[d[1]]
+                emit(te.line, col, "struct", sd.name, "", "", struct_doc(d[1]), sd.mod, sd.line, sd.col, false)
+            elif len(d) == 2 and d[0] == 1:
+                ed = tree.enums[d[1]]
+                emit(te.line, col, "enum", ed.name, "", "", doc_at(ed.mod, ed.line), ed.mod, ed.line, ed.col, false)
+            elif len(d) == 2:
+                idd = tree.ifaces[d[1]]
+                emit(te.line, col, "interface", idd.name, "", "", doc_at(idd.mod, idd.line), idd.mod, idd.line, idd.col, false)
+        for a in te.args:
+            walk_type(a)
+        walk_type(te.inner)
 
     fn walk_expr(e: int):
         if e < 0:
             return
         x = tree.exprs[e]
+        walk_type(x.te)
         k = x.kind
         if k == ast.EX_NAME:
             r = x.ref
@@ -329,7 +415,12 @@ struct Ide:
             elif r == ast.REF_MODULE:
                 emit(x.line, x.col, "module", x.s, "", "", doc_at(x.module, 1), x.module, 1, 1, false)
             elif r == ast.REF_ENUM:
-                emit(x.line, x.col, "enum", x.s, tname(x.type), "", "", -1, 0, 0, false)
+                d = type_decl(x.s, "")
+                if len(d) == 2 and d[0] == 1:
+                    ed = tree.enums[d[1]]
+                    emit(x.line, x.col, "enum", ed.name, tname(x.type), "", doc_at(ed.mod, ed.line), ed.mod, ed.line, ed.col, false)
+                else:
+                    emit(x.line, x.col, "enum", x.s, tname(x.type), "", "", -1, 0, 0, false)
             elif r == ast.REF_TYPE:
                 emit(x.line, x.col, "type", x.s, "", "", "", -1, 0, 0, false)
             elif r == ast.REF_BUILTIN:
@@ -395,6 +486,7 @@ struct Ide:
             walk_expr(s.a)
         elif k == ast.ST_LET:
             emit_local(s.name_line, s.name_col, s.local, -1, true)
+            walk_type(s.te)
             walk_expr(s.a)
         elif k == ast.ST_ASSIGN:
             if s.declares >= 0 and tree.exprs[s.a].kind == ast.EX_NAME:
@@ -460,7 +552,9 @@ struct Ide:
                 p = tree.params[pi]
                 if p.local >= 0:
                     emit_local(p.line, p.col, p.local, -1, true)
+                walk_type(p.te)
                 walk_expr(p.default)
+            walk_type(fd.ret)
         if body and not fd.is_generic:
             walk_block(fd.body)
 
@@ -475,6 +569,8 @@ struct Ide:
             f = sd.fields[i]
             cur = gs.mod
             emit_field(f.line, f.col, s, i)
+            if i < len(gs.fields):
+                walk_type(gs.fields[i].te)
             walk_expr(f.default)
         for m in sd.methods:
             walk_fn(m, true)
@@ -491,13 +587,56 @@ struct Ide:
             out += ", \"doc\": " + js(doc)
         out += "}"
 
+    fn walk_imports():
+        """The names in `from m import a, b`: what each one is in m (so renaming
+        it in m changes the import too)."""
+        if len(tree.modules) == 0:
+            return
+        cur = 0
+        fn_ = -1
+        for im in tree.modules[0].imports:
+            if not im.is_from or im.target < 0:
+                continue
+            t = im.target
+            for n in 0..len(im.names):
+                if n >= len(im.name_cols):
+                    break
+                nm = im.names[n]
+                col = im.name_cols[n]
+                var done = false
+                for f in tree.fns:
+                    fd = tree.fn_decls[f]
+                    if not done and fd.mod == t and fd.owner < 0 and not fd.is_lambda and fd.name == nm:
+                        emit_fn_ref(im.line, col, f)
+                        done = true
+                for cd in tree.consts:
+                    if not done and cd.mod == t and cd.name == nm:
+                        emit(im.line, col, "constant", cd.name, tname(cd.type), "", doc_at(cd.mod, cd.line), cd.mod, cd.line, cd.col, false)
+                        done = true
+                if not done:
+                    save = cur
+                    cur = t
+                    d = type_decl(nm, "")
+                    cur = save
+                    if len(d) == 2 and d[0] == 0:
+                        sd = tree.structs[d[1]]
+                        emit(im.line, col, "struct", sd.name, "", "", struct_doc(d[1]), sd.mod, sd.line, sd.col, false)
+                    elif len(d) == 2 and d[0] == 1:
+                        ed = tree.enums[d[1]]
+                        emit(im.line, col, "enum", ed.name, "", "", doc_at(ed.mod, ed.line), ed.mod, ed.line, ed.col, false)
+                    elif len(d) == 2:
+                        idd = tree.ifaces[d[1]]
+                        emit(im.line, col, "interface", idd.name, "", "", doc_at(idd.mod, idd.line), idd.mod, idd.line, idd.col, false)
+
     fn report() -> txt:
         out = "{{\"symbols\": ["
+        walk_imports()
         for k in 0..len(tree.consts):
             cd = tree.consts[k]
             cur = cd.mod
             fn_ = -1
             emit(cd.line, cd.col, "constant", cd.name, tname(cd.type), "", doc_at(cd.mod, cd.line), cd.mod, cd.line, cd.col, true)
+            walk_type(cd.ann)
             walk_expr(cd.value)
         for ed in tree.enums:
             cur = ed.mod

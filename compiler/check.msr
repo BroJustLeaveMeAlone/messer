@@ -1726,6 +1726,7 @@ struct Checker:
                 ok = false
             else:
                 var s = a
+                s.kw = a.name
                 s.name = ""
                 slots[k] = s
                 given[k] = true
