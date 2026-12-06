@@ -278,7 +278,7 @@ install: $(MESSER) $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB)
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/messer/lib $(DESTDIR)$(PREFIX)/share/messer/runtime
 	install -m 755 $(MESSER) $(DESTDIR)$(PREFIX)/bin/messer
 	install -m 644 lib/*.msr $(DESTDIR)$(PREFIX)/share/messer/lib/
-	install -m 644 runtime/messer_rt.h runtime/messer_window.c $(DESTDIR)$(PREFIX)/share/messer/runtime/
+	install -m 644 runtime/messer_rt.h runtime/messer_window.c runtime/messer_wasi.mjs $(DESTDIR)$(PREFIX)/share/messer/runtime/
 	for o in $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB); do install -m 644 $$o $(DESTDIR)$(PREFIX)/share/messer/; done
 
 uninstall:

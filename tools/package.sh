@@ -25,7 +25,7 @@ for o in build/native_rt*.o build/messer_tls.o build/libmesser_mbedtls.a build/s
 done
 cp lib/*.msr "$OUT/lib/"
 mkdir -p "$OUT/runtime"
-cp runtime/messer_rt.h runtime/messer_window.c "$OUT/runtime/" # the runtime the C backend puts into every program
+cp runtime/messer_rt.h runtime/messer_window.c runtime/messer_wasi.mjs "$OUT/runtime/" # the runtime the C backend puts into every program
 # only files the repository holds (no local experiments)
 git ls-files examples docs | while IFS= read -r f; do
     mkdir -p "$OUT/$(dirname "$f")"

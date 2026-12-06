@@ -22,6 +22,9 @@
 #include <string.h>
 #include <time.h>
 #include <wctype.h>
+#ifdef __wasi__
+#include <unistd.h> /* getentropy */
+#endif
 
 #ifndef MSR_OVERFLOW_CHECKS
 #define MSR_OVERFLOW_CHECKS 1
@@ -1034,6 +1037,8 @@ static void msr_os_random(void *p, size_t n) {
         rand_s(&r);
         for (size_t k = 0; k < 4 && i + k < n; k++) b[i + k] = (unsigned char)(r >> (8 * k));
     }
+#elif defined(__wasi__)
+    for (size_t i = 0; i < n; i += 256) getentropy(b + i, n - i < 256 ? n - i : 256); /* the host's random source */
 #else
     FILE *f = fopen("/dev/urandom", "rb");
     size_t got = f ? fread(b, 1, n, f) : 0;
@@ -2064,6 +2069,9 @@ static void msr_secure_fill(unsigned char *buf, size_t n) {
     }
 #elif defined(__APPLE__)
     arc4random_buf(buf, n);
+#elif defined(__wasi__)
+    for (size_t i = 0; i < n; i += 256)
+        if (getentropy(buf + i, n - i < 256 ? n - i : 256) != 0) msr_panic("the system's secure random generator failed", 0);
 #else
     FILE *f = fopen("/dev/urandom", "rb");
     size_t got = f ? fread(buf, 1, n, f) : 0;
@@ -2197,7 +2205,7 @@ __declspec(dllimport) int __stdcall SetConsoleMode(void *, unsigned long);
 __declspec(dllimport) int __stdcall GetConsoleScreenBufferInfo(void *, msr_csbi *);
 int __cdecl _isatty(int);
 unsigned short __cdecl _getwch(void);
-#else
+#elif !defined(__wasi__) /* WebAssembly (WASI) has no terminal control */
 #include <sys/ioctl.h>
 #include <termios.h>
 #endif
@@ -2228,6 +2236,9 @@ MSR_FN int64_t msr_term_size(bool rows) {
     msr_csbi i;
     if (!GetConsoleScreenBufferInfo(GetStdHandle((unsigned long)-11), &i)) return 0;
     return rows ? i.bottom - i.top + 1 : i.right - i.left + 1;
+#elif defined(__wasi__)
+    (void)rows;
+    return 0;
 #else
     struct winsize w;
     if (ioctl(1, TIOCGWINSZ, &w) != 0) return 0;
@@ -2265,6 +2276,13 @@ MSR_FN msr_txt msr_term_read_key(void) {
     int n = c < 0x80 ? (u[0] = (char)c, 1) : c < 0x800 ? (u[0] = (char)(0xC0 | c >> 6), u[1] = (char)(0x80 | (c & 63)), 2)
                                                         : (u[0] = (char)(0xE0 | c >> 12), u[1] = (char)(0x80 | ((c >> 6) & 63)), u[2] = (char)(0x80 | (c & 63)), 3);
     return msr_txt_from(u, n);
+#elif defined(__wasi__) /* no raw mode: one character as it comes */
+    unsigned char b[4];
+    if (read(0, b, 1) != 1) return MSR_LIT("", 0);
+    if (b[0] < 32 || b[0] == 127) return msr_key_ctrl(b[0]);
+    int more = b[0] >= 0xF0 ? 3 : b[0] >= 0xE0 ? 2 : b[0] >= 0xC0 ? 1 : 0, n = 1;
+    while (more-- > 0 && read(0, b + n, 1) == 1) n++;
+    return msr_txt_from((const char *)b, n);
 #else
     struct termios old, raw;
     bool tty = tcgetattr(0, &old) == 0;
@@ -2936,7 +2954,11 @@ struct msr_tls_api *msr_tls_hook; /* the TLS library fills it in too (unused wit
 #endif
 static bool msr_crypto_ready(void) {
     if (msr_crypto_hook) return true;
+#ifdef __wasi__
+    msr_native_fail("hashing and encryption aren't available in WebAssembly builds yet");
+#else
     msr_native_fail("hashing and encryption aren't available: this program was linked without Messer's crypto library");
+#endif
     return false;
 }
 static const char *const msr_crypto_names[] = {"MD5", "SHA-1", "SHA-224", "SHA-256", "SHA-384", "SHA-512", "SHA3-256", "SHA3-512"};
@@ -4088,7 +4110,7 @@ MSR_FN int64_t msr_time_offset(double t) {
 
 #include <sys/stat.h>
 #include <dirent.h>
-#if !defined(_WIN32) && !defined(__APPLE__)
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__wasi__)
 #include <sys/resource.h> /* the stack limit (msr_rt_init) */
 #endif
 #ifdef _WIN32
@@ -4281,10 +4303,15 @@ MSR_FN void msr_os_chdir(msr_txt path) {
 MSR_FN int64_t msr_os_run(msr_txt cmd) {
     fflush(stdout);
     fflush(stderr);
+#ifdef __wasi__ /* WebAssembly programs can't start others */
+    (void)cmd;
+    int r = -1;
+#else
     char *c = msr_cstr(cmd);
     int r = system(c);
     msr_free(c);
-#ifndef _WIN32
+#endif
+#if !defined(_WIN32) && !defined(__wasi__)
     if (r != -1 && WIFEXITED(r)) r = WEXITSTATUS(r);
 #endif
     return r;
@@ -4295,7 +4322,10 @@ MSR_FN msr_txt msr_os_output(msr_txt cmd) {
     msr_native_failed = false;
     fflush(stdout);
     char *c = msr_cstr(cmd);
-#ifdef _WIN32
+#ifdef __wasi__
+    FILE *f = NULL;
+    errno = ENOTSUP; /* WebAssembly programs can't start others */
+#elif defined(_WIN32)
     FILE *f = _popen(c, "rb");
 #else
     FILE *f = popen(c, "r");
@@ -4311,6 +4341,8 @@ MSR_FN msr_txt msr_os_output(msr_txt cmd) {
     while ((n = fread(buf, 1, sizeof buf, f)) > 0) msr_sb_putn(&sb, buf, (int64_t)n);
 #ifdef _WIN32
     _pclose(f);
+#elif defined(__wasi__)
+    fclose(f);
 #else
     pclose(f);
 #endif
@@ -4402,7 +4434,7 @@ static wchar_t *msr_find_program(const wchar_t *name) {
     free(path);
     return found;
 }
-#else
+#elif !defined(__wasi__)
 #include <fcntl.h>
 #include <sys/wait.h>
 #endif
@@ -4502,6 +4534,11 @@ static int64_t msr_run_argv_to(msr_txt joined, msr_sb *out, const char *const *t
     for (int i = 0; i < k; i++) free(wargv[i]);
     free(wargv);
     return code;
+#elif defined(__wasi__)
+    (void)out;
+    (void)to;
+    snprintf(msr_run_refused, sizeof msr_run_refused, "can't start '%.*s': WebAssembly programs can't start others", (int)(joined.len > 60 ? 60 : joined.len), joined.ptr);
+    return -1;
 #else
     int argc = 1;
     for (int64_t i = 0; i < joined.len; i++) argc += joined.ptr[i] == '\0';
@@ -4611,6 +4648,9 @@ MSR_FN msr_txt msr_os_temp_path(msr_txt suffix) {
     unsigned long n = GetTempPathA(sizeof dir, dir);
     if (n == 0 || n >= sizeof dir) strcpy(dir, ".\\");
     snprintf(buf, sizeof buf, "%smesser-%lu-%d%s", dir, GetCurrentProcessId(), ++counter, sfx);
+#elif defined(__wasi__) /* no private folders: TMPDIR (or the current folder), named by the time */
+    const char *dir = getenv("TMPDIR");
+    snprintf(buf, sizeof buf, "%s/messer-%lld-%d%s", dir && *dir ? dir : ".", (long long)time(NULL), ++counter, sfx);
 #else
     if (!msr_private_tmp) {
         const char *dir = getenv("TMPDIR");
@@ -4743,6 +4783,13 @@ static void msr_install_crash_handler(void) {
     unsigned long reserve = 64 * 1024; /* stack kept free for the handler after an overflow */
     SetThreadStackGuarantee(&reserve);
     AddVectoredExceptionHandler(1, msr_on_exception);
+}
+#elif defined(__wasi__)
+static void msr_install_crash_handler(void) {} /* WebAssembly traps on bad memory by itself */
+/* for the runner after a trap: what the program printed, still in the buffers */
+__attribute__((export_name("msr_flush"))) void msr_wasi_flush(void) {
+    fflush(stdout);
+    fflush(stderr);
 }
 #else
 #include <signal.h>
@@ -5839,6 +5886,9 @@ MSR_FN msr_txt msr_net_random(int64_t n) {
     msr_txt t = msr_txt_new(n, &p);
 #ifdef _WIN32
     if (!SystemFunction036(p, (unsigned long)n)) msr_panic("the system gave no random numbers", 0);
+#elif defined(__wasi__)
+    for (int64_t i = 0; i < n; i += 256)
+        if (getentropy(p + i, (size_t)(n - i < 256 ? n - i : 256)) != 0) msr_panic("the system gave no random numbers", 0);
 #else
     FILE *f = fopen("/dev/urandom", "rb");
     if (!f || fread(p, 1, (size_t)n, f) != (size_t)n) msr_panic("the system gave no random numbers", 0);
@@ -6315,7 +6365,7 @@ static void msr_pf_leave(msr_pf_frame *f) {
 
 MSR_FN void msr_rt_init(int argc, char **argv) {
     MSR_EB_INIT();
-#if !defined(_WIN32) && !defined(__APPLE__)
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(__wasi__)
     { /* 64 MB of stack for deep recursion, as on Windows and macOS (where the
          linker sets it): Linux grows the main stack up to the limit at the
          time it grows, so raising it now is enough */

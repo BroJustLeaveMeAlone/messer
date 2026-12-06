@@ -1,3 +1,4 @@
+# skip with --wasm: hashing goes through mbedTLS, not built for WebAssembly yet
 # hash, crypto and uuid: known test vectors, round trips, and the failures
 # that must fail.
 import hash

@@ -22,6 +22,7 @@ compiler: when a feature lands, it lands here too.
 | `messer build file.msr --emit-c` | Also keep the generated C (`file.c`), to read or debug. |
 | `messer build file.msr --native` | Generate x86-64 machine code directly (no C compiler step; phase 6, see §20c). |
 | `messer build file.msr --native --emit-asm` | Also keep the generated assembly (`file.asm`). |
+| `messer build file.msr --wasm` | WebAssembly: `file.wasm`, for any WASI runtime (Node.js, wasmtime, browsers with a WASI shim). `messer run file.msr --wasm` builds and runs it. See §20d. |
 | `messer build file.msr --explain` | Build, and print what the compiler decided about memory and speed (see §20b). |
 | `messer doc file.msr` | The module's documentation as Markdown on stdout: each public name (not starting with `_`) as declared, with the `#` comment lines right above it, a comment at the end of its line, or its `"""docstring"""`. The comment at the top of the file is the introduction (lines indented two or more spaces are code). `-o out.md` writes a file; `messer doc folder -o out` writes one `.md` per module and an `index.md`. It only parses, so it works on code that doesn't build yet. |
 | `messer bench file.msr [filter]` | Times each `fn bench_name():` in the file: built optimized (as `--release`), called in rounds until a round takes 50 ms, then the best of 5 rounds is printed per call (ns, us, ms). Use the result (`assert`, or check it) so the optimizer can't drop the work. |
@@ -33,6 +34,7 @@ compiler: when a feature lands, it lands here too.
 | `messer check file.msr` | Report errors only; don't compile. Fast. |
 | `messer test dir [filter]` | Run every `.msr` in `dir` against its `# expect` comments (see §19). |
 | `messer test dir --native` | The same with the native backend; programs it can't compile yet are skipped. |
+| `messer test dir --wasm` | The same as WebAssembly, run with Node.js; programs that use what WebAssembly builds lack are skipped. |
 | `messer lex file.msr` | Show the tokens (debugging the lexer). |
 | `messer parse file.msr` | Show the syntax tree (debugging the parser). |
 | `messer version` / `messer help` | Version / usage. |
@@ -2422,6 +2424,44 @@ computed once before it; a value written twice in a body is computed once.
 Nothing moves that could panic sooner or out of order (see `MESSER_NO_HOIST=1`
 to compare). Boxed fields (`left: Node?`) are read and counted inline.
 The C backend stays the default.
+
+## 20d. `--wasm`: WebAssembly
+
+```bash
+messer build app.msr --wasm            # app.wasm
+messer run app.msr --wasm -- a b       # build it and run it with Node.js
+messer test tests --wasm               # the tests, as WebAssembly
+node runtime/messer_wasi.mjs app.wasm  # run one yourself (Node.js 20 or newer)
+wasmtime --dir=. app.wasm              # or with wasmtime
+```
+
+The program goes through C, as usual, to clang targeting WASI (preview 1):
+one `.wasm` file that runs the same on every system and in any WASI runtime.
+It reads its arguments, the environment, stdin and files (those the runtime
+lets it see: `messer run` gives it the current folder and, by absolute path,
+the whole disk), prints, and exits with its exit code. Panics, overflow checks
+and the leak check work as in other builds; a trap (the 64 MB stack running
+out, a bad pointer in `unsafe:`) prints `panic:` and exits with 101.
+
+**What you need:** clang with the wasm32 target, `wasm-ld`, and wasi-libc.
+On Debian and Ubuntu: `sudo apt install clang lld wasi-libc libclang-rt-dev-wasm32`
+(Messer finds them by itself). Elsewhere: the WASI SDK
+(github.com/WebAssembly/wasi-sdk), with `WASI_SDK_PATH` set to where it is.
+`MESSER_WASM_CC` names another compiler; `MESSER_WASM_RUN` another runner for
+`messer run --wasm` and `messer test --wasm` (it gets the `.wasm` file and the
+arguments), e.g. `wasmtime`.
+
+**Not in WebAssembly yet:** `spawn` (threads), `net`/`http`, `sqlite` and
+`window`; a program that uses one stops with a clear message
+(`WebAssembly builds can't use the network (net, http) yet; build without
+--wasm`). `crypto`'s hashes and encryption fail with an error (`gzip`, `zip`
+and `image` work). `os.run` and `os.output` can't start other programs (they
+fail as when the program isn't found), and `term` has no raw keys or terminal
+size. Node.js on Windows can't list folders for WebAssembly (`os.list_dir`
+fails there; on Linux and macOS it works).
+
+A test file that can't run as WebAssembly says so, and `messer test --wasm`
+skips it: `# skip with --wasm: <why>` (or `# skip with --wasm on windows: <why>`).
 
 ---
 

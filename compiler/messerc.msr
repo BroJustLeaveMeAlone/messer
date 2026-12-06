@@ -144,7 +144,7 @@ fn usage() -> txt:
     return ("Messer {driver.VERSION} - write like Python, run like C\n" +
         "\n" +
         "usage:\n" +
-        "  messer run <file.msr> [--release] [--native] [--debug] [--profile] [args...]\n" +
+        "  messer run <file.msr> [--release] [--native] [--wasm] [--debug] [--profile] [args...]\n" +
         "                                     compile and run a program\n" +
         "  messer build <file.msr> [options]  compile to an executable\n" +
         "      -o <path>      output file (default: next to the source)\n" +
@@ -153,6 +153,8 @@ fn usage() -> txt:
         "      --native       generate x86-64 assembly instead of C (needs NASM;\n" +
         "                     Windows, Linux and Intel Macs)\n" +
         "      --emit-asm     with --native: keep the assembly (<output>.asm)\n" +
+        "      --wasm         WebAssembly (WASI): <output>.wasm, through clang and wasi-libc;\n" +
+        "                     run runs it with Node.js (or MESSER_WASM_RUN, e.g. wasmtime)\n" +
         "      --explain      report memory and performance decisions\n" +
         "      --debug        for a debugger (gdb, lldb, VS Code): .msr lines, no optimization\n" +
         "      --profile      the program reports, as it ends, the time spent in each function\n" +
@@ -173,7 +175,7 @@ fn usage() -> txt:
         "  messer install                     fetch the packages messer.lock names\n" +
         "  messer update [name]               move packages to their newest commit\n" +
         "  messer run / build                 in a project: its main file\n" +
-        "  messer test [dir | file] [filter] [--native]\n" +
+        "  messer test [dir | file] [filter] [--native | --wasm]\n" +
         "                                     run the test_ functions of test files (each on its own),\n" +
         "                                     and programs with # expect: comments; no dir: the test\n" +
         "                                     files (test_*.msr, *_test.msr) under this folder\n" +
@@ -239,14 +241,20 @@ fn main() -> int:
         var target = ""
         var filter = ""
         var native_ = false
+        var wasm = false
         for i in 1..len(args):
             if args[i] == "--native":
                 native_ = true
+            elif args[i] == "--wasm":
+                wasm = true
             elif target == "":
                 target = args[i]
             else:
                 filter = args[i]
-        return driver.cmd_test(target, filter, native_)
+        if native_ and wasm:
+            diag.eprint("messer: test with --native or with --wasm, not both\n")
+            return 1
+        return driver.cmd_test(target, filter, native_, wasm)
     if len(args) >= 1 and args[0] == "bench":
         return driver.cmd_bench(args[1] if len(args) > 1 else "", args[2] if len(args) > 2 else "")
     if len(args) < 2:
@@ -299,9 +307,11 @@ fn main() -> int:
         var a = driver.BuildArgs(args[1], run=args[0] == "run")
         var i = 2
         if a.run:
-            while i < len(args) and (args[i] == "--release" or args[i] == "--native" or args[i] == "--debug" or args[i] == "--profile"):
+            while i < len(args) and (args[i] == "--release" or args[i] == "--native" or args[i] == "--wasm" or args[i] == "--debug" or args[i] == "--profile"):
                 if args[i] == "--release":
                     a.release = true
+                elif args[i] == "--wasm":
+                    a.wasm = true
                 elif args[i] == "--debug":
                     a.debug = true
                 elif args[i] == "--profile":
@@ -323,6 +333,8 @@ fn main() -> int:
                     a.emit_c = true
                 elif o == "--native":
                     a.native = true
+                elif o == "--wasm":
+                    a.wasm = true
                 elif o == "--explain":
                     a.explain = true
                 elif o == "--debug":

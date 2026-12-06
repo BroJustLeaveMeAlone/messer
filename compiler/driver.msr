@@ -228,9 +228,10 @@ fn native_target() -> int:
     return native.NT_MACOS if macos() else native.NT_LINUX
 
 
-fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, native_: bool = false, debug: bool = false, bench: bool = false, profile: bool = false) -> Compiled:
+fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, native_: bool = false, debug: bool = false, bench: bool = false, profile: bool = false, wasm: bool = false) -> Compiled:
     """Source -> C (with native_, NASM assembly). With want_tests, main runs
-    the test function argv[1] names."""
+    the test function argv[1] names. With wasm, a program that uses what
+    WebAssembly builds lack comes back not_yet."""
     var r = Compiled()
     var L, loaded = loader.load_program(path)
     if len(L.tree.modules) == 0:
@@ -277,6 +278,12 @@ fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, nativ
         r.diag += "messer: can't find the runtime (runtime/messer_rt.h, next to lib/); reinstall Messer or set MESSER_LIB\n"
         return r
     c, report = codegen.codegen_c(tree, release, base_name(path), paths, orders, rt, explain, debug, profile)
+    if wasm:
+        what = wasm_missing(c)
+        if what != "":
+            r.diag += "messer: WebAssembly builds can't use {what} yet; build without --wasm\n"
+            r.not_yet = true
+            return r
     r.c = c
     r.report = report
     r.ok = true
@@ -512,11 +519,86 @@ fn assemble(asm_path: txt, exe: txt, release: bool, log: txt) -> bool:
     return ok
 
 
-fn build_exe(native_: bool, path: txt, exe: txt, release: bool, log: txt, text: txt, debug: bool = false) -> bool:
-    """Generated code -> executable: the assembler and linker, or the C compiler."""
+fn build_exe(native_: bool, path: txt, exe: txt, release: bool, log: txt, text: txt, debug: bool = false, wasm: bool = false) -> bool:
+    """Generated code -> executable: the assembler and linker, or the C
+    compiler (with wasm, one that makes WebAssembly)."""
     if native_:
         return assemble(path, exe, release, log)
+    if wasm:
+        return compile_wasm(path, exe, release, log, debug)
     return compile_c(path, exe, release, log, text, debug)
+
+
+# ---- WebAssembly (--wasm): through C, to WASI (preview 1) ----
+
+fn wasm_cc() -> list[txt]:
+    """The C compiler that makes WebAssembly: MESSER_WASM_CC, the WASI SDK's
+    clang (WASI_SDK_PATH), or clang, with the system's wasi-libc where Debian
+    and Ubuntu put it (apt install clang lld wasi-libc libclang-rt-dev-wasm32)."""
+    cc = env("MESSER_WASM_CC")
+    if cc != "":
+        return [cc]
+    sdk = env("WASI_SDK_PATH")
+    if sdk != "":
+        return ["{sdk}/bin/clang", "--sysroot={sdk}/share/wasi-sysroot"]
+    if not windows() and fs.exists("/usr/lib/wasm32-wasi/libc.a"):
+        return ["clang", "--sysroot=/usr"]
+    return ["clang"]
+
+
+fn wasm_missing(c: txt) -> txt:
+    """What the program uses that WebAssembly builds don't have yet ("": nothing).
+    crypto is let through (gzip, zip and image import it): its calls fail
+    with an error, as the hook to mbedTLS stays empty."""
+    if "\n#define MSR_THREADS 1 " in c:
+        return "spawn (threads)"
+    if "\n#define MSR_NET 1\n" in c:
+        return "the network (net, http)"
+    if "\n#define MSR_SQLITE 1\n" in c:
+        return "sqlite"
+    if "\n#define MSR_WINDOW 1\n" in c:
+        return "window"
+    return ""
+
+
+fn compile_wasm(c_path: txt, out: txt, release: bool, log: txt, debug: bool) -> bool:
+    """C file -> .wasm, with 64 MB of stack as the other builds have."""
+    var argv = wasm_cc()
+    cc = argv[0]
+    argv += ["--target=wasm32-wasi", "-std=gnu11", "-O0" if debug else "-O3" if release else "-O1", "-w"]
+    if debug:
+        argv.append("-g")
+    # the stack below the data: running out of it traps at once instead of
+    # writing over the program's globals; its pointer exported, so the
+    # runner can reset it after a trap and flush what was printed
+    argv += ["-o", out, c_path, "-lm", "-Wl,-z,stack-size=67108864", "-Wl,--stack-first", "-Wl,--export=__stack_pointer"]
+    code = run_process(argv, log, log)
+    if code == -1:
+        diag.eprint("messer: couldn't run '{cc}' to make WebAssembly. Install clang, lld and wasi-libc (or the WASI SDK, and set WASI_SDK_PATH), or set MESSER_WASM_CC.\n")
+        return false
+    return code == 0
+
+
+fn run_built(exe: txt, args: list[txt], wasm: bool, out_path: txt, err_path: txt) -> int:
+    """Run a program that was built: a .wasm one with MESSER_WASM_RUN (say,
+    wasmtime) or else Node.js and runtime/messer_wasi.mjs."""
+    var argv: list[txt] = []
+    if wasm:
+        runner = env("MESSER_WASM_RUN")
+        if runner != "":
+            argv.append(runner)
+        else:
+            js, has_js = runtime_source("messer_wasi.mjs")
+            if not has_js:
+                diag.eprint("messer: the WebAssembly runner '{js}' is missing; reinstall Messer\n")
+                return -1
+            argv += ["node", "--no-warnings", js]
+    argv.append(exe)
+    argv += args
+    code = run_process(argv, out_path, err_path)
+    if code == -1 and wasm:
+        diag.eprint("messer: couldn't run '{argv[0]}' for the WebAssembly program; install Node.js or set MESSER_WASM_RUN (e.g. to wasmtime)\n")
+    return code
 
 
 fn cpu_arch() -> txt:
@@ -722,6 +804,7 @@ struct BuildArgs:
     emit_c: bool = false
     explain: bool = false
     native: bool = false
+    wasm: bool = false       # WebAssembly (WASI): a .wasm file
     debug: bool = false
     profile: bool = false
     run: bool = false
@@ -737,7 +820,10 @@ fn cmd_build(a: BuildArgs) -> int:
     if a.profile and a.native:
         diag.eprint("messer: --profile works through C; leave out --native\n")
         return 1
-    r = compile_to_c(a.input, a.release, a.explain, false, a.native, a.debug, false, a.profile)
+    if a.wasm and a.native:
+        diag.eprint("messer: --wasm makes WebAssembly through C; leave out --native\n")
+        return 1
+    r = compile_to_c(a.input, a.release, a.explain, false, a.native, a.debug, false, a.profile, a.wasm)
     if r.diag != "":
         diag.eprint(r.diag)
     if not r.ok:
@@ -748,15 +834,16 @@ fn cmd_build(a: BuildArgs) -> int:
     var c_path = replace_ext(a.output if a.output != "" else a.input, ext) if a.emit_c else temp_path(ext)
     var keep_c = a.emit_c
     var exe = ""
+    suffix = ".wasm" if a.wasm else exe_suffix()
     if a.run:
-        exe = temp_path(exe_suffix())
+        exe = temp_path(suffix)
     elif a.output != "":
         exe = a.output
     else:
-        exe = replace_ext(a.input, exe_suffix())
+        exe = replace_ext(a.input, suffix)
     log = temp_path(".log")
     var rc = 1
-    dir = "" if a.emit_c or a.debug else cache_dir()
+    dir = "" if a.emit_c or a.debug or a.wasm else cache_dir()
     cached = cache_path(dir, r.c, a.native, a.release) if dir != "" else ""
     var have = false       # an executable to run (or kept, for build)
     var exe_cached = false  # exe is the kept executable itself
@@ -773,7 +860,7 @@ fn cmd_build(a: BuildArgs) -> int:
         fs.write(c_path, r.c) except:
             diag.eprint("messer: cannot write '{c_path}'\n")
             finished = true
-        if not finished and not build_exe(a.native, c_path, exe, a.release, log, r.c, a.debug):
+        if not finished and not build_exe(a.native, c_path, exe, a.release, log, r.c, a.debug, a.wasm):
             finished = true
             msg = fs.read(log) except: ""
             if not explain_extern_failure(msg):
@@ -800,9 +887,7 @@ fn cmd_build(a: BuildArgs) -> int:
             have = true
     if have and not finished:
         if a.run:
-            var argv = [exe]
-            argv += a.run_args
-            rc = run_process(argv, "", "")
+            rc = run_built(exe, a.run_args, a.wasm, "", "")
             if not exe_cached:
                 remove(exe)  # a temporary; a kept one stays
         else:
@@ -882,6 +967,8 @@ fn cmd_explain(path: txt, release: bool) -> int:
 #   # expect-stderr: <text>   the program's errors must hold this
 #   # expect-explain: <text>  the --explain report must hold this
 #   # expect-exit: <n>        the exit code when it doesn't panic (default 0)
+#   # skip with --wasm: <why>  not run as WebAssembly (it starts programs, say);
+#   # skip with --wasm on windows: <why>   only there (Node.js lists no folders)
 
 struct Expectations:
     out: txt = ""
@@ -891,6 +978,7 @@ struct Expectations:
     stderr_has: list[txt] = []
     explain_has: list[txt] = []
     exit_code: int = 0
+    skip_wasm: bool = false
 
 
 fn atoi(s: txt) -> int:
@@ -941,6 +1029,10 @@ fn read_expectations(text: txt) -> Expectations:
             ex.explain_has.append(bytes_of(rest, 16, byte_len(rest)))
         elif rest.starts_with("expect-exit: "):
             ex.exit_code = atoi(bytes_of(rest, 13, byte_len(rest)))
+        elif rest.starts_with("skip with --wasm on windows:"):
+            ex.skip_wasm = ex.skip_wasm or windows()
+        elif rest.starts_with("skip with --wasm:"):
+            ex.skip_wasm = true
     return ex
 
 
@@ -968,7 +1060,7 @@ struct Outcome:
     skipped: bool = false      # native: not supported by the native backend yet
 
 
-fn run_one_test(path: txt, native_: bool) -> Outcome:
+fn run_one_test(path: txt, native_: bool, wasm: bool = false) -> Outcome:
     """A program checked against its # expect comments."""
     var o = Outcome()
     text = fs.read(path) except:
@@ -976,9 +1068,12 @@ fn run_one_test(path: txt, native_: bool) -> Outcome:
         o.fail = "cannot read file"
         return o
     var ex = read_expectations(text)
+    if wasm and ex.skip_wasm:
+        o.skipped = true
+        return o
     if native_:
         ex.explain_has = []  # --explain reports come from the C backend; the output is still checked
-    r = compile_to_c(path, false, len(ex.explain_has) > 0, false, native_)
+    r = compile_to_c(path, false, len(ex.explain_has) > 0, false, native_, false, false, false, wasm)
     for e in ex.explain_has:
         if r.ok and not o.failed and not (e in r.report):
             o.failed = true
@@ -1016,7 +1111,7 @@ fn run_one_test(path: txt, native_: bool) -> Outcome:
         o.got = diag_text
         return o
     c_path = temp_path(".asm" if native_ else ".c")
-    exe = temp_path(exe_suffix())
+    exe = temp_path(".wasm" if wasm else exe_suffix())
     log = temp_path(".log")
     out_path = temp_path(".out")
     err_path = temp_path(".err")
@@ -1024,14 +1119,14 @@ fn run_one_test(path: txt, native_: bool) -> Outcome:
     fs.write(c_path, r.c) except:
         built = false
     if built:
-        built = build_exe(native_, c_path, exe, false, log, r.c)
+        built = build_exe(native_, c_path, exe, false, log, r.c, false, wasm)
     if not built:
         o.failed = true
         o.fail = "assembling or linking failed" if native_ else "the C compiler failed on the generated code"
         o.has_got = true
         o.got = read_normalized(log)
     else:
-        code = run_process([exe], out_path, err_path)
+        code = run_built(exe, [], wasm, out_path, err_path)
         out = read_normalized(out_path)
         err = read_normalized(err_path)
         if len(ex.panics) > 0:
@@ -1081,13 +1176,16 @@ fn has_test_fns(path: txt) -> bool:
     return text.starts_with("fn test_") or "\nfn test_" in text
 
 
-fn run_test_fns(path: txt, filter: txt, native_: bool) -> (int, int):
+fn run_test_fns(path: txt, filter: txt, native_: bool, wasm: bool = false) -> (int, int):
     """A file of test functions: built once, then each test runs in a process
     of its own. Prints a line per test; returns the failures (-1 when the file
-    has no test functions after all) and the tests run."""
-    r = compile_to_c(path, false, false, true, native_)
+    has no test functions after all, -2 when it was skipped) and the tests run."""
+    r = compile_to_c(path, false, false, true, native_, false, false, false, wasm)
     diag_text = r.diag.replace("\r\n", "\n")
     base = base_name(path)
+    if r.not_yet:  # --native / --wasm: uses what that build lacks
+        print("skip  {base}")
+        return (-2, 0)
     if r.ok and len(r.tests) == 0:
         return (-1, 0)
     if not r.ok:
@@ -1097,13 +1195,13 @@ fn run_test_fns(path: txt, filter: txt, native_: bool) -> (int, int):
     var failed = 0
     var count = 0
     c_path = temp_path(".asm" if native_ else ".c")
-    exe = temp_path(exe_suffix())
+    exe = temp_path(".wasm" if wasm else exe_suffix())
     log = temp_path(".log")
     var built = true
     fs.write(c_path, r.c) except:
         built = false
     if built:
-        built = build_exe(native_, c_path, exe, false, log, r.c)
+        built = build_exe(native_, c_path, exe, false, log, r.c, false, wasm)
     if not built:
         count = 1
         failed = 1
@@ -1118,7 +1216,7 @@ fn run_test_fns(path: txt, filter: txt, native_: bool) -> (int, int):
             count += 1
             out_path = temp_path(".out")
             err_path = temp_path(".err")
-            code = run_process([exe, name], out_path, err_path)
+            code = run_built(exe, [name], wasm, out_path, err_path)
             if code == 0:
                 print("ok    {base}: {name}")
             else:
@@ -1194,7 +1292,7 @@ fn find_test_files(dir: txt, var out: list[txt], depth: int):
             out.append(p)
 
 
-fn cmd_test(target: txt, filter: txt, native_: bool) -> int:
+fn cmd_test(target: txt, filter: txt, native_: bool, wasm: bool = false) -> int:
     """messer test [folder | file] [filter]: every .msr file in the folder (or
     the one file): a file with test functions runs each of them; any other is
     a program checked against its # expect comments. With no folder: the test
@@ -1229,7 +1327,11 @@ fn cmd_test(target: txt, filter: txt, native_: bool) -> int:
     var total = 0
     for f in files:
         if has_test_fns(f):
-            nf, n = run_test_fns(f, filter, native_)
+            nf, n = run_test_fns(f, filter, native_, wasm)
+            if nf == -2:
+                skipped += 1
+                total += 1
+                continue
             if nf >= 0:
                 failed += nf
                 total += n
@@ -1237,7 +1339,7 @@ fn cmd_test(target: txt, filter: txt, native_: bool) -> int:
         if filter != "" and not (filter in base_name(f)):
             continue
         total += 1
-        o = run_one_test(f, native_)
+        o = run_one_test(f, native_, wasm)
         if o.skipped:
             skipped += 1
             print("skip  {base_name(f)}")
@@ -1251,7 +1353,8 @@ fn cmd_test(target: txt, filter: txt, native_: bool) -> int:
         else:
             print("ok    {base_name(f)}")
     if skipped > 0:
-        print("\n{total - failed - skipped}/{total - skipped} tests passed, {skipped} skipped (not supported by the native backend yet)")
+        backend = "WebAssembly builds" if wasm else "the native backend"
+        print("\n{total - failed - skipped}/{total - skipped} tests passed, {skipped} skipped (not supported by {backend} yet)")
     else:
         print("\n{total - failed}/{total} tests passed")
     return 1 if failed > 0 else 0

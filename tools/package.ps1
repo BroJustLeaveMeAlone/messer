@@ -28,7 +28,7 @@ Copy-Item build\messer_tls.o, build\libmesser_mbedtls.a "$out\bin\"  # TLS, for 
 Copy-Item build\sqlite3.o, build\messer_sqlite.o "$out\bin\"  # SQLite, for programs that use sqlite
 Copy-Item $toolchain "$out\toolchain" -Recurse
 New-Item -ItemType Directory -Force "$out\runtime" | Out-Null
-Copy-Item runtime\messer_rt.h, runtime\messer_window.c "$out\runtime\"  # the runtime the C backend puts into every program
+Copy-Item runtime\messer_rt.h, runtime\messer_window.c, runtime\messer_wasi.mjs "$out\runtime\"  # the runtime the C backend puts into every program
 # only what the repository holds (not local scratch files next to the examples)
 foreach ($f in git ls-files examples lib docs) {
     $dst = Join-Path $out ($f -replace "/", "\")

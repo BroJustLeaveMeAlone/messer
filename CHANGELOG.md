@@ -5,6 +5,11 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Unreleased (0.4.0)
 
+- WebAssembly: `--wasm` (with `build`, `run` and `test`) makes a `.wasm`
+  file for WASI runtimes through clang and wasi-libc; `run` uses Node.js
+  (`runtime/messer_wasi.mjs`) or `MESSER_WASM_RUN`. Not yet: threads, the
+  network, crypto, sqlite and window (decision 210). Test files can say
+  `# skip with --wasm: <why>`.
 - The compiler is much faster: `messer check` on the compiler's own 34,000
   lines takes 0.24 s instead of 8.5 s, and `emit-c` 0.47 s instead of 8.8 s
   (the same output). Constant folding copied the whole program tree once per
