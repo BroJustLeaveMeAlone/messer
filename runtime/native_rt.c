@@ -569,6 +569,12 @@ static NL *nl_copy(int64_t kind, const char *src, int64_t n, int64_t cap) {
     return r;
 }
 
+/* a list buffer whose elements the generated code already released (its LX<n> stub) */
+MSRN void msrn_list_free(NL *b) {
+    msr_free(b);
+    MSR_LIVE(-1);
+}
+
 MSRN void msrn_list_retain(NL **l) {
     if (*l) MSR_RC_INC((*l)->rc);
 }

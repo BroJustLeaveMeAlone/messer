@@ -67,6 +67,7 @@ const TV_LOCAL = 0
 const TV_PARAM = 1
 const TV_STATIC = 2
 const TV_TEMP = 3
+const TV_INSIDE = 4  # a slot in the list buffer temporary k points to, at disp (a call's result written in place)
 
 # Value kinds, as the runtime numbers list elements (runtime/native_rt.c).
 const EK_INT = 0
@@ -376,7 +377,7 @@ fn runtime_fns() -> list[txt]:
         "msrn_int_from_u64", "msrn_int_from_f64", "msrn_pow_int", "msrn_div_u64", "msrn_u64_to_f64", "msrn_u64_to_f32",
         "msrn_floordiv_f32", "msrn_mod_f32", "msrn_pow_f32", "msrn_list_sum_int", "msrn_list_sum_f32", "msrn_region_begin", "msrn_region_end", "msrn_list_new", "msrn_dict_take_at", "msrn_finish_on",
         "msrn_rbox_new", "msrn_rbox_get", "msrn_rbox_set", "msrn_rbox_free", "msrn_rbox_last", "msrn_rbox_take", "msrn_rbox_unshare",
-        "msrn_test_is", "msrn_test_missing"]
+        "msrn_test_is", "msrn_test_missing", "msrn_list_free"]
 
 
 fn pp_space(c: int) -> bool:
@@ -576,6 +577,7 @@ struct N:
     fast_on: list[int] = []         # indices into vlists
     ptags: list[PTag] = []
     ploads: list[int] = []
+    psplit: list[int] = []     # pair_plan: offsets whose 16-byte loads go in two 8-byte halves
     quiets: list[Quiet] = []
     vlists: list[VList] = []        # every VList made (C: malloc'd), never removed
     regions: list[NRegion] = []     # every NRegion made
@@ -1407,6 +1409,20 @@ struct N:
                 a += "    jmp .done\n.v{v}:\n    mov rax, qword [rbx]\n"
         a += ".done:\n    add rsp, 32\n    pop rbx\n    ret\n"
 
+    fn list_free_stub(t: int) -> int:
+        """For a list of counted structs (tuples, enums, optionals) that have
+        release stubs: the element's id, so the list can be freed by an LX
+        stub of its own; else -1."""
+        if t < 0 or tree.tys[t].kind != ast.TY_LIST:
+            return -1
+        ek = elem_kind(tree.tys[t].elem)
+        if ek < EK_STRUCT:
+            return -1
+        j = ek - EK_STRUCT
+        if j >= len(sts) or sts[j].state != 1 or not sts[j].managed:
+            return -1
+        return j
+
     fn release_name(mk: int) -> txt:
         if mk >= MK_STRUCT:
             return "SX{mk - MK_STRUCT}"
@@ -1694,6 +1710,10 @@ struct N:
             return
         if v.kind == TV_STATIC:
             emit("lea {reg}, [rel TS{v.k}]")
+            return
+        if v.kind == TV_INSIDE:
+            emit("mov {reg}, qword {temp_addr(v.k)}")
+            emit("add {reg}, {v.disp}")
             return
         emit("lea {reg}, {temp_addr_d(v.k, v.disp)}")
 
@@ -3026,6 +3046,10 @@ struct N:
             o = ex.op
             var l = ex.a
             var r = ex.b
+            if o == token.STAR and (is_two(l) or is_two(r)):  # 2*x is x+x, exactly: no constant to load
+                x = flt_some(r if is_two(l) else l, d)
+                emit("addsd xmm{x}, xmm{x}")
+                return x
             if (o == token.PLUS or o == token.STAR) and dying_reg(r) >= 0 and dying_reg(l) < 0:  # the dying side works in place
                 t = l
                 l = r
@@ -3058,6 +3082,14 @@ struct N:
                 tmp -= 1
             return x
         return d
+
+    fn is_two(e: int) -> bool:
+        """A literal 2 or 2.0 in a float expression."""
+        x = tree.exprs[e]
+        if x.kind == ast.EX_FLOAT:
+            return x.fval == 2.0
+        var v = 0
+        return is_intlike(x.type) and lit_int(e, v) and v == 2
 
     fn flt_into(e: int, d: int):
         x = flt_some(e, d)
@@ -5977,7 +6009,28 @@ struct N:
             for i in 0..n:
                 if why != "":
                     break
-                var ev = elem_value(x.items[i], eel)
+                it = x.items[i]
+                var ev = ElemVal(ek=ek)
+                if call_in_place(it, ek):
+                    # [f(a), g(b)]: each call writes its result into its slot
+                    # itself, instead of into a temporary copied over and
+                    # emptied (it can't fail, so the slot is filled when it
+                    # returns; the list is new, so nothing else sees it)
+                    out_into = it
+                    out_tv = TV(kind=TV_INSIDE, off=0, k=t.k, owned=false, mk=ek_mk(ek), disp=32 + i * sz, mv=false)
+                    out_used = false
+                    rv = gen_as_mk(it, ek_mk(ek))
+                    out_into = -1
+                    if why != "":
+                        break
+                    if out_used:
+                        emit("mov rax, qword {temp_addr(t.k)}")
+                        emit("mov qword [rax+8], {i + 1}")
+                        continue
+                    ev.tv = rv
+                    own_tv(ev.tv)
+                else:
+                    ev = elem_value(it, eel)
                 emit("mov rax, qword {temp_addr(t.k)}")
                 emit("mov qword [rax+8], {i + 1}")
                 emit("add rax, {32 + i * sz}")
@@ -6492,7 +6545,13 @@ struct N:
             return none_
         id = struct_id(st)
         sd = tree.tys[st].decl
-        t = new_temp(MK_STRUCT + id)
+        var t = TV()
+        if out_into == e:  # return S(...): built in the caller's result (gen_return)
+            t = out_tv
+            out_into = -1
+            out_used = true
+        else:
+            t = new_temp(MK_STRUCT + id)
         nf = len(tree.structs[sd].fields)
         for f in 0..nf:
             if why != "":
@@ -6501,12 +6560,66 @@ struct N:
             fvals = x.field_values
             v = fvals[f] if f < len(fvals) and fvals[f] >= 0 else fd.default
             var ev = elem_value(v, fd.type)
-            emit("lea rax, {temp_addr_d(t.k, sts[id].off[f])}")
+            var at = t
+            at.disp = t.disp + sts[id].off[f]
+            tv_addr(at, "rax")
             if fd.boxed:
                 put_boxed(ev, fd)
             else:
                 put_elem(ev)
         return t
+
+    fn call_in_place(e: int, ek: int) -> bool:
+        """Can the list element e, of kind ek, be a call that writes its result
+        straight into the list's slot? A plain call of ours returning that kind
+        that can't fail, and isn't inlined (its body writes the result itself)."""
+        x = tree.exprs[e]
+        mk = ek_mk(ek)
+        if mk == 0 or x.kind != ast.EX_CALL or (x.call_kind != ast.CALL_FN and x.call_kind != ast.CALL_METHOD) or x.func < 0:
+            return false
+        fd = tree.fn_decls[x.func]
+        return not fd.is_extern and not can_fail(x.func) and not inl_marked(e) and mkind(x.type) == mk and mkind(ret_of(x.func)) == mk
+
+    fn sure_value(e: int) -> bool:
+        """Is e computed without failing or leaving the function half way (no
+        try, no except that can return)? Anything not known to be is not.
+        Calls are fine when they can't fail; a panic ends the program anyway."""
+        if e < 0:
+            return true
+        ex = tree.exprs[e]
+        k = ex.kind
+        if k == ast.EX_INT or k == ast.EX_FLOAT or k == ast.EX_BOOL or k == ast.EX_STRING or k == ast.EX_NONE or k == ast.EX_NAME:
+            return true
+        if k == ast.EX_FIELD or k == ast.EX_UNARY:
+            return sure_value(ex.a)
+        if k == ast.EX_BINARY or k == ast.EX_INDEX:
+            return sure_value(ex.a) and sure_value(ex.b)
+        if k == ast.EX_COND:
+            return sure_value(ex.a) and sure_value(ex.b) and sure_value(ex.c)
+        if k == ast.EX_LIST or k == ast.EX_TUPLE:
+            for it in ex.items:
+                if not sure_value(it):
+                    return false
+            return true
+        if k != ast.EX_CALL:
+            return false
+        ck = ex.call_kind
+        if ck == ast.CALL_CONSTRUCT:
+            for v in ex.field_values:
+                if not sure_value(v):
+                    return false
+            return true
+        if ck == ast.CALL_FN or ck == ast.CALL_METHOD:
+            if ex.func < 0 or can_fail(ex.func):
+                return false
+        elif ck != ast.CALL_BUILTIN and ck != ast.CALL_CONVERT:
+            return false
+        if not sure_value(ex.receiver):
+            return false
+        for a in ex.items:
+            if not sure_value(tree.args[a].value):
+                return false
+        return true
 
     # ==== Tuples, structs and assignment ====
     fn gen_tuple(e: int) -> TV:
@@ -7922,7 +8035,7 @@ struct N:
         var da = 0
         va = pfield(a, da)
         if va >= 0:
-            emit("movupd {R}, {fast_mem(va, da)}")
+            pload(R, va, da)
             return
         ha = pvar(a)
         if ha != -1:
@@ -7971,6 +8084,16 @@ struct N:
                 pair_to(ar, br, d + 1, "")
                 emit("{vins(o, true)} {R}, xmm{d + 1}")
             return
+
+    fn pload(R: txt, v: int, d: int):
+        """The field pair at d of the fast place v into R: one 16-byte load, or
+        two 8-byte ones where a half was just stored on its own (pair_plan),
+        so each half takes its value from that store instead of waiting."""
+        if d in psplit:
+            emit("movsd {R}, {fast_mem(v, d)}")
+            emit("movhpd {R}, {fast_mem(v, d + 8)}")
+        else:
+            emit("movupd {R}, {fast_mem(v, d)}")
 
     fn pair_into(a: int, b: int, d: int):
         pair_to(a, b, d, "")
@@ -8056,7 +8179,7 @@ struct N:
             ploads.append(d1)
             if not go:
                 return true
-            emit("movupd xmm0, {fast_mem(f1, d1)}")
+            pload("xmm0", f1, d1)
             op = pair_operand(v1, v2)
             if op != "":
                 emit("{vins(c, true)} xmm0, {op}")
@@ -8088,10 +8211,13 @@ struct N:
         """Which statements of a block start a pair (empty: none). A 16-byte load
         that overlaps a field stored on its own (or by a pair at another offset)
         can't take the value from the store and waits for it to reach the cache,
-        costing far more than the pair saves; so a pair whose loads overlap any
-        such store in the block (in this pass or the next) is left as two
-        statements. Only blocks of plain assignments are paired. (C: a bool *
-        of n + 1 entries, or NULL.)"""
+        costing far more than the pair saves. Where every such store is 8 or 16
+        bytes on an 8-byte boundary, the load goes in two 8-byte halves instead
+        (psplit), each inside one store, as gcc does (vy -= g; x += vx * t;
+        y += vy * t); otherwise the pair is left as two statements. Only blocks
+        of plain assignments are paired. (C: a bool * of n + 1 entries, or
+        NULL.)"""
+        psplit = []
         items = tree.blocks[b]
         n = len(items)
         for k in 0..n:
@@ -8142,18 +8268,30 @@ struct N:
                     continue
                 gen_pair(items[k], items[k + 1], false)
                 var bad = false
+                var splits: list[int] = []
                 var i = 0
                 while i < len(ploads) and not bad:
+                    a = ploads[i]
                     var j = 0
                     while j < len(st) and not bad:
-                        a = ploads[i]
                         sp = st[j]
-                        bad = sp.lo < a + 16 and a < sp.hi and not (sp.wide and sp.lo == a)
+                        if sp.lo < a + 16 and a < sp.hi and not (sp.wide and sp.lo == a):
+                            # halves of 8 fit inside an aligned 8- or 16-byte store
+                            w = sp.hi - sp.lo
+                            if (w == 8 or w == 16) and (sp.lo - a) % 8 == 0:
+                                if not (a in splits):
+                                    splits.append(a)
+                            else:
+                                bad = true
                         j += 1
                     i += 1
                 if bad:
                     pair[k] = false
                     changed = true
+                else:
+                    for a in splits:
+                        if not (a in psplit):
+                            psplit.append(a)
                 k += 2
         return pair
 
@@ -8579,7 +8717,11 @@ struct N:
             c = xv.a if xv.kind == ast.EX_TRY else v
             xc = tree.exprs[c]
             mk = mkind(rt)
-            direct = xc.kind == ast.EX_CALL and (xc.call_kind == ast.CALL_FN or xc.call_kind == ast.CALL_METHOD) and xc.func >= 0 and not tree.fn_decls[xc.func].is_extern and mkind(xv.type) == mk and mkind(ret_of(xc.func)) == mk
+            var direct = xc.kind == ast.EX_CALL and (xc.call_kind == ast.CALL_FN or xc.call_kind == ast.CALL_METHOD) and xc.func >= 0 and not tree.fn_decls[xc.func].is_extern and mkind(xv.type) == mk and mkind(ret_of(xc.func)) == mk
+            # return S(...): the fields go straight into the caller's result,
+            # when none can fail or leave half way (the result stays empty then)
+            if not direct and c == v and xc.kind == ast.EX_CALL and xc.call_kind == ast.CALL_CONSTRUCT and mk >= MK_STRUCT and mkind(xv.type) == mk:
+                direct = sure_value(v)
             if direct:
                 out_into = c
                 out_tv = TV(kind=TV_PARAM, off=out_off, k=0, owned=false, mk=mk, disp=0, mv=false)
@@ -11207,6 +11349,7 @@ struct N:
                         if vs[v].fields[fi].boxed:
                             struct_id(vs[v].fields[fi].type)
         # per struct: stubs that retain / release one (rcx = its address)
+        var lx_need: list[int] = []  # LX<j> stubs the release stubs jump to
         i = 0
         while i < len(sts):
             si = sts[i]
@@ -11220,6 +11363,7 @@ struct N:
             var nrc = 0  # a struct or tuple with one counted field: that field's own code, no frame
             var foff = 0
             var ek = 0
+            var fty = -1
             if si.form == FORM_STRUCT or si.form == FORM_TUPLE:
                 nfl = len(tree.structs[tree.tys[si.t].decl].fields) if si.form == FORM_STRUCT else len(tree.tys[si.t].elems)
                 for fi in 0..nfl:
@@ -11228,13 +11372,20 @@ struct N:
                         nrc += 1
                         foff = si.off[fi]
                         ek = fk
+                        fty = tree.structs[tree.tys[si.t].decl].fields[fi].type if si.form == FORM_STRUCT else tree.tys[si.t].elems[fi]
             if nrc == 1 and ek == EK_LIST:
                 a += "\nSR{i}:\n    mov rax, qword [rcx+{foff}]\n    test rax, rax\n    jz .n\n"
                 txt_inc(a, threads, 0)
                 a += ".n:\n    ret\n"
                 a += "SX{i}:\n    mov rax, qword [rcx+{foff}]\n    test rax, rax\n    jz .n\n    cmp qword [rax], 1\n    je .last\n"
                 txt_dec(a, threads, 0, ".last", -1)
-                a += ".n:\n    ret\n.last:\n    add rcx, {foff}\n    jmp msrn_list_release\n"
+                lx = list_free_stub(fty)
+                if lx >= 0:  # a list of counted structs: freed by its own code (a tree's nodes)
+                    a += ".n:\n    ret\n.last:\n    mov rcx, rax\n    jmp LX{lx}\n"
+                    if not (lx in lx_need):
+                        lx_need.append(lx)
+                else:
+                    a += ".n:\n    ret\n.last:\n    add rcx, {foff}\n    jmp msrn_list_release\n"
             elif nrc == 1 and ek < EK_STRUCT and ek != EK_FN and ek != EK_BOX and ek != EK_RBOX:
                 mk = ek_mk(ek)
                 var rn = "msrn_txt_retain"
@@ -11253,6 +11404,14 @@ struct N:
                 stub_rc(a, i, true)
                 stub_rc(a, i, false)
             i += 1
+        # LX<j>: a list of counted struct j whose last reference is gone (rcx =
+        # its buffer): each element released by SX<j>, then the buffer freed.
+        # The runtime's msrn_list_release finds the same from the descriptor
+        # on every call; this knows it
+        for j in lx_need:
+            a += "\nLX{j}:\n    push rbx\n    push rsi\n    push rdi\n    sub rsp, 32\n    mov rbx, rcx\n    mov rsi, qword [rcx+8]\n    lea rdi, [rcx+32]\n    test rsi, rsi\n    jz .free\n"
+            a += ".next:\n    mov rcx, rdi\n    call SX{j}\n    add rdi, {sts[j].size}\n    sub rsi, 1\n    jnz .next\n"
+            a += ".free:\n    mov rcx, rbx\n    add rsp, 32\n    pop rdi\n    pop rsi\n    pop rbx\n    jmp msrn_list_free\n"
 
         # descriptors for the runtime: size, form, field count, whether it
         # holds references, name; then per field its offset, kind, name. An

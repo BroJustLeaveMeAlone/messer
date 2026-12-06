@@ -5,6 +5,11 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 
 ## Unreleased (0.4.0)
 
+- Faster `--native` programs: lists of structs are freed in one pass, a
+  struct a function returns is built where the caller wants it, and so are
+  structs made by calls in a list literal; float fields are paired more often.
+  binarytrees now takes 1.04x the C backend's time (was 1.35x), particles
+  1.12x hand-written C's (was 1.33x) (decision 211).
 - WebAssembly: `--wasm` (with `build`, `run` and `test`) makes a `.wasm`
   file for WASI runtimes through clang and wasi-libc; `run` uses Node.js
   (`runtime/messer_wasi.mjs`) or `MESSER_WASM_RUN`. Not yet: threads, the
