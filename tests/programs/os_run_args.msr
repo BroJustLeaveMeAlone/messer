@@ -16,7 +16,9 @@ fn main():
     print(lines(safe), lines(shell))      # one line: one command ran; two: the & started a second one
     print(os.run_args(["no_such_program_xyz"]), os.output_args(["no_such_program_xyz"]) except e: "{e}")
     print(os.run_args(["cmd", "/c", "exit 3"]) if win else os.run_args(["sh", "-c", "exit 3"]))
+    print((os.output("echo hi") except: "").trim(), os.run("exit 3"))
 
 # expect: 1 2
 # expect: -1 can't run 'no_such_program_xyz'
 # expect: 3
+# expect: hi 3

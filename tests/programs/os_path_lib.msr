@@ -24,7 +24,7 @@ fn main():
     print((os.modified(path.join(base, "c.txt")) except: 0.0) > 1_000_000_000.0)
     os.remove_tree(base) except e: print(e)
     print(os.exists(base), os.list_dir(base) except: ["gone"])
-    print((os.output("echo hi") except: "").trim(), os.run("exit 3"), os.name() != "")
+    print(os.name() != "")
 
 # expect: data/log.txt a/b /abs x/y/z.md
 # expect: c.txt a/b true /
@@ -37,4 +37,4 @@ fn main():
 # expect: true false
 # expect: true
 # expect: false ["gone"]
-# expect: hi 3 true
+# expect: true
