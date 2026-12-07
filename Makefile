@@ -11,8 +11,8 @@
 CC     = gcc
 CFLAGS = -O2
 
-BOOTSTRAP_TAG    = v0.4.0
-BOOTSTRAP_SHA256 = 51b7d9a628b9639ac2b98b661971f46f46773ce2fe0e137cbc9c0da084b1ef5d
+BOOTSTRAP_TAG    = v0.5.0
+BOOTSTRAP_SHA256 = 53ca318320535871ee290496abbc7feaf87cfd229f4e4f13fe9c0226fa16fb26
 BOOTSTRAP_URL    = https://github.com/BroJustLeaveMeAlone/messer/releases/download/$(BOOTSTRAP_TAG)/messer-bootstrap.c
 
 # generated C: gnu11, hardened like the programs messer builds
