@@ -25,7 +25,7 @@ for o in build/native_rt*.o build/messer_tls.o build/libmesser_mbedtls.a build/s
 done
 cp lib/*.msr "$OUT/lib/"
 mkdir -p "$OUT/runtime"
-cp runtime/messer_rt.h runtime/messer_window.c runtime/native_window.c runtime/messer_wasi.mjs runtime/messer_wasi_net.h "$OUT/runtime/" # the runtime the C backend puts into every program
+cp runtime/messer_rt.h runtime/messer_window.c runtime/messer_window_mac.c runtime/native_window.c runtime/messer_wasi.mjs runtime/messer_wasi_net.h "$OUT/runtime/" # the runtime the C backend puts into every program
 # crypto and SQLite as WebAssembly (make wasm-libs), for --wasm programs
 for d in wasm wasm-mt; do
     if [ -f "build/$d/messer_tls.o" ]; then mkdir -p "$OUT/bin/$d" && cp "build/$d/"*.o "build/$d/"*.a "$OUT/bin/$d/"; fi

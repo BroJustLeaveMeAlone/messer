@@ -3,6 +3,16 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
+## Unreleased
+
+- `window` opens several windows at once (up to 16), each with its own
+  picture, keys and mouse (decision 216); with `--wasm` each is a page of
+  its own.
+- `window` on macOS, through AppKit loaded when the first window opens:
+  nothing to install to build, as with X11 on Linux.
+- The note "'f()' changes the T" now names the file `f` is in (it named the
+  program's file even when `f` was in a library), right after its error.
+
 ## 0.5.0 (2026-12-07)
 
 - `messer lsp`: a language server for any editor that speaks the Language

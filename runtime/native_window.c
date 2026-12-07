@@ -31,26 +31,26 @@ static char *msrnw_cstr(const msrnw_txt *t) {
     return s;
 }
 
-MSRN bool msrn_lib_win_open(const msrnw_txt *title, int64_t w, int64_t h, int64_t scale) {
+MSRN int64_t msrn_lib_win_open(const msrnw_txt *title, int64_t w, int64_t h, int64_t scale) {
     char *t = msrnw_cstr(title), err[256], msg[300];
-    int ok = t && msrw_open(t, (int)w, (int)h, (int)scale, err, (int)sizeof err);
-    free(t);
-    if (!ok) {
+    int id = t ? msrw_open(t, (int)w, (int)h, (int)scale, err, (int)sizeof err) : -1;
+    if (id < 0) {
         snprintf(msg, sizeof msg, "window: %s", t ? err : "out of memory");
         msrn_window_failed(msg);
     }
-    return ok != 0;
+    free(t);
+    return id;
 }
-MSRN bool msrn_lib_win_poll(void) { return msrw_poll() != 0; }
-MSRN void msrn_lib_win_present(uint32_t *px, int64_t w, int64_t h) { msrw_present(px, (int)w, (int)h); }
-MSRN void msrn_lib_win_set_title(const msrnw_txt *title) {
+MSRN bool msrn_lib_win_poll(int64_t id) { return msrw_poll((int)id) != 0; }
+MSRN void msrn_lib_win_present(int64_t id, uint32_t *px, int64_t w, int64_t h) { msrw_present((int)id, px, (int)w, (int)h); }
+MSRN void msrn_lib_win_set_title(int64_t id, const msrnw_txt *title) {
     char *t = msrnw_cstr(title);
-    if (t) msrw_set_title(t);
+    if (t) msrw_set_title((int)id, t);
     free(t);
 }
-MSRN void msrn_lib_win_close(void) { msrw_close(); }
-MSRN bool msrn_lib_win_key(int64_t k) { return msrw_key((int)k) != 0; }
-MSRN bool msrn_lib_win_key_hit(int64_t k) { return msrw_key_hit((int)k) != 0; }
-MSRN int64_t msrn_lib_win_mouse_x(void) { return msrw_mouse_x(); }
-MSRN int64_t msrn_lib_win_mouse_y(void) { return msrw_mouse_y(); }
-MSRN int64_t msrn_lib_win_mouse_buttons(void) { return msrw_mouse_buttons(); }
+MSRN void msrn_lib_win_close(int64_t id) { msrw_close((int)id); }
+MSRN bool msrn_lib_win_key(int64_t id, int64_t k) { return msrw_key((int)id, (int)k) != 0; }
+MSRN bool msrn_lib_win_key_hit(int64_t id, int64_t k) { return msrw_key_hit((int)id, (int)k) != 0; }
+MSRN int64_t msrn_lib_win_mouse_x(int64_t id) { return msrw_mouse_x((int)id); }
+MSRN int64_t msrn_lib_win_mouse_y(int64_t id) { return msrw_mouse_y((int)id); }
+MSRN int64_t msrn_lib_win_mouse_buttons(int64_t id) { return msrw_mouse_buttons((int)id); }

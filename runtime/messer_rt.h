@@ -6453,35 +6453,36 @@ static __attribute__((unused)) void msr_bench_run(const char *name, void (*f)(vo
 
 #ifdef MSR_WINDOW
 int msrw_open(const char *title, int w, int h, int scale, char *err, int errn);
-int msrw_poll(void);
-void msrw_present(const uint32_t *px, int w, int h);
-void msrw_set_title(const char *title);
-void msrw_close(void);
-int msrw_key(int k);
-int msrw_key_hit(int k);
-int msrw_mouse_x(void);
-int msrw_mouse_y(void);
-int msrw_mouse_buttons(void);
-MSR_FN bool msr_win_open(msr_txt title, int64_t w, int64_t h, int64_t scale) {
+int msrw_poll(int id);
+void msrw_present(int id, const uint32_t *px, int w, int h);
+void msrw_set_title(int id, const char *title);
+void msrw_close(int id);
+int msrw_key(int id, int k);
+int msrw_key_hit(int id, int k);
+int msrw_mouse_x(int id);
+int msrw_mouse_y(int id);
+int msrw_mouse_buttons(int id);
+/* the new window's number, or -1 (and the error for msr_native_error) */
+MSR_FN int64_t msr_win_open(msr_txt title, int64_t w, int64_t h, int64_t scale) {
     char *t = msr_cstr(title), err[256];
-    int ok = msrw_open(t, (int)w, (int)h, (int)scale, err, (int)sizeof err);
+    int id = msrw_open(t, (int)w, (int)h, (int)scale, err, (int)sizeof err);
     msr_free(t);
-    if (!ok) msr_native_fail("window: %s", err);
-    return ok != 0;
+    if (id < 0) msr_native_fail("window: %s", err);
+    return id;
 }
-MSR_FN bool msr_win_poll(void) { return msrw_poll() != 0; }
-MSR_FN void msr_win_present(uint32_t *px, int64_t w, int64_t h) { msrw_present(px, (int)w, (int)h); }
-MSR_FN void msr_win_set_title(msr_txt title) {
+MSR_FN bool msr_win_poll(int64_t id) { return msrw_poll((int)id) != 0; }
+MSR_FN void msr_win_present(int64_t id, uint32_t *px, int64_t w, int64_t h) { msrw_present((int)id, px, (int)w, (int)h); }
+MSR_FN void msr_win_set_title(int64_t id, msr_txt title) {
     char *t = msr_cstr(title);
-    msrw_set_title(t);
+    msrw_set_title((int)id, t);
     msr_free(t);
 }
-MSR_FN void msr_win_close(void) { msrw_close(); }
-MSR_FN bool msr_win_key(int64_t k) { return msrw_key((int)k) != 0; }
-MSR_FN bool msr_win_key_hit(int64_t k) { return msrw_key_hit((int)k) != 0; }
-MSR_FN int64_t msr_win_mouse_x(void) { return msrw_mouse_x(); }
-MSR_FN int64_t msr_win_mouse_y(void) { return msrw_mouse_y(); }
-MSR_FN int64_t msr_win_mouse_buttons(void) { return msrw_mouse_buttons(); }
+MSR_FN void msr_win_close(int64_t id) { msrw_close((int)id); }
+MSR_FN bool msr_win_key(int64_t id, int64_t k) { return msrw_key((int)id, (int)k) != 0; }
+MSR_FN bool msr_win_key_hit(int64_t id, int64_t k) { return msrw_key_hit((int)id, (int)k) != 0; }
+MSR_FN int64_t msr_win_mouse_x(int64_t id) { return msrw_mouse_x((int)id); }
+MSR_FN int64_t msr_win_mouse_y(int64_t id) { return msrw_mouse_y((int)id); }
+MSR_FN int64_t msr_win_mouse_buttons(int64_t id) { return msrw_mouse_buttons((int)id); }
 #endif
 
 /* ---- --profile: the time spent in each function ---- */

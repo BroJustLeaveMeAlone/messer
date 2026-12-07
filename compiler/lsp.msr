@@ -339,7 +339,7 @@ fn problems_of(d: diag.Diags) -> list[Problem]:
     error or warning before it."""
     var order: list[int] = []
     for it in d.items:
-        o = d.sources[it.src].order if it.src < len(d.sources) else 0
+        o = d.sources[it.sort_src].order if it.sort_src < len(d.sources) else 0
         order.append(((o * 1048576 + it.sort_line) * 4194304 + it.sort_col) * 65536 + it.seq)
     var idx = [i for i in 0..len(d.items)]
     idx.sort(key=fn(i: int) => order[i])

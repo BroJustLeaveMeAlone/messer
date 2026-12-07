@@ -284,7 +284,7 @@ Python's, and the VS Code extension's tests. What's not there yet:
 
 - the native backend on ARM processors (Apple silicon, ARM Linux), which use the C backend;
 - a central package registry (packages are git repositories for now);
-- `window` on macOS (Windows, Linux and WebAssembly have it);
+- `window` on macOS is new and has only been built and type-checked so far, not yet tried on a Mac's screen;
 
 Found a bug or something confusing? [Open an issue](https://github.com/BroJustLeaveMeAlone/messer/issues).
 
