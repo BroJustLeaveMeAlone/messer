@@ -3711,7 +3711,8 @@ struct N:
         for nm in names:
             if c == nm:
                 return true
-        return c.starts_with("msr_net_") or c.starts_with("msr_crypto_") or c.starts_with("msr_sqlite_") or c.starts_with("msr_z_")  # each has its msrn_lib_ wrapper
+        # each has its msrn_lib_ wrapper (msr_win_: in runtime/native_window.c, linked when used)
+        return c.starts_with("msr_net_") or c.starts_with("msr_crypto_") or c.starts_with("msr_sqlite_") or c.starts_with("msr_z_") or c.starts_with("msr_win_")
 
     # ==== Calls, function values, interfaces, print and built-ins ====
     # ---- calls ----
@@ -3766,9 +3767,6 @@ struct N:
             return none_
         if fd.is_extern:
             c = fd.c_name
-            if c.starts_with("msr_win_"):
-                unsupported(x.line, "programs with windows (import window builds through C)")
-                return none_
             if c == "sqrt" and n == 1:  # one instruction, same result as the C function
                 gen_flt(args[0])
                 emit("sqrtsd xmm0, xmm0")

@@ -1582,6 +1582,8 @@ MSRN void msrn_lib_fs_write(const T *path, const T *data, bool append) { msr_fs_
 MSRN void msrn_lib_fs_remove(const T *path) { msr_fs_remove(*path); }
 MSRN bool msrn_lib_fs_exists(const T *path) { return msr_fs_exists(*path); }
 MSRN bool msrn_lib_native_ok(void) { return msr_native_ok(); }
+/* runtime/native_window.c (linked when a program imports window): why the window didn't open */
+void msrn_window_failed(const char *msg) { msr_native_fail("%s", msg); }
 TXT_OUT(native_error, (T *out)) { put_t(out, msr_native_error()); }
 MSRN void msrn_lib_random_seed(int64_t seed) { msr_random_seed(seed); }
 MSRN double msrn_lib_random_float(void) { return msr_random_float(); }

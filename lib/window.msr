@@ -20,7 +20,7 @@
 # "escape", "enter", "shift", "ctrl", "tab", "backspace".
 # Windows (Win32) and Linux (X11, found when the window opens), and with
 # --wasm a page in the browser that Messer's runner serves; one window at a
-# time; programs built through C (not --native).
+# time.
 
 import image
 import time

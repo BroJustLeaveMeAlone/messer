@@ -450,6 +450,19 @@ fn compile_shim(text: txt, release: bool, log: txt) -> (txt, bool):
     return (obj, true)
 
 
+fn add_native_window(var argv: list[txt], release: bool) -> bool:
+    """import window in a native program: runtime/native_window.c (the
+    system side and its wrappers), compiled as it's linked, and the
+    system's libraries."""
+    win, has_win = runtime_source("native_window.c")
+    if not has_win:
+        diag.eprint("messer: the window library's '{win}' is missing; reinstall Messer\n")
+        return false
+    argv += ["-O2" if release else "-O1", "-w", win]
+    argv += ["-lgdi32", "-luser32"] if windows() else ["-ldl"]
+    return true
+
+
 fn assemble(asm_path: txt, exe: txt, release: bool, log: txt) -> bool:
     """Assembly -> executable: NASM, then link with the prebuilt native
     runtime (the C compiler is only the linker here, and compiles the C
@@ -474,6 +487,7 @@ fn assemble(asm_path: txt, exe: txt, release: bool, log: txt) -> bool:
         threads = "; messer: threads" in text  # the program spawns: the threaded runtime
         net = "msrn_lib_net_" in text or "msrn_lib_crypto_" in text
         sql = "msrn_lib_sqlite_" in text
+        win = "msrn_lib_win_" in text
         s, shim_ok = compile_shim(text, release, log)
         shim = s
         ok = shim_ok
@@ -489,7 +503,7 @@ fn assemble(asm_path: txt, exe: txt, release: bool, log: txt) -> bool:
             var largv = [cc, "-o", exe, obj, rt]
             if shim != "":
                 largv.append(shim)
-            if (net and not add_tls_libs(largv)) or (sql and not add_sqlite_libs(largv)):
+            if (net and not add_tls_libs(largv)) or (sql and not add_sqlite_libs(largv)) or (win and not add_native_window(largv, release)):
                 remove(obj)
                 if shim != "":
                     remove(shim)

@@ -31,6 +31,9 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
   exceptions, from the WASI SDK); folders list on Windows too, every drive is
   reachable, and TLS there trusts what Node.js and Windows trust (no
   `SSL_CERT_FILE` needed). No test is skipped as WebAssembly any more.
+- `--native` builds programs that `import window` too (the window's system
+  side is compiled in as the program is linked): every test program now
+  builds with the native backend.
 - `tools/selfhost.msr` runs a file that differs once more before reporting
   it, so a busy machine under `make -j` can't fail the check by itself.
 ## 0.4.0 (2026-12-06)
