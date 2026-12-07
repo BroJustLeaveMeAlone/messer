@@ -21,9 +21,18 @@ reasons: the decision log in [DESIGN.md](DESIGN.md).
 - WebAssembly: crypto (`hash`, `secure`, TLS), `sqlite`, threads (`spawn`,
   channels) and the network (`net`, `http`, `websocket`, through Messer's Node
   runner) now work with `--wasm` (decision 213). `make wasm-libs` builds the
-  libraries for wasm; threads need the WASI SDK (`WASI_SDK_PATH`). Still
-  missing: `window`, `os.run`, raw terminal keys. CI runs the test suite as
-  WebAssembly too (`make test-wasm`).
+  libraries for wasm; threads need the WASI SDK (`WASI_SDK_PATH`). CI runs
+  the test suite as WebAssembly too (`make test-wasm`).
+- WebAssembly has everything now (decision 215): `window` shows its pictures
+  on a page in the browser that the runner serves and opens, with the keys
+  and the mouse coming back; `os.run`, `os.output` and `os.run_args` start
+  programs; `term.read_key()` reads raw keys and `term.size()` works; a panic
+  in a server's request costs only that request (setjmp on WebAssembly's
+  exceptions, from the WASI SDK); folders list on Windows too, every drive is
+  reachable, and TLS there trusts what Node.js and Windows trust (no
+  `SSL_CERT_FILE` needed). No test is skipped as WebAssembly any more.
+- `tools/selfhost.msr` runs a file that differs once more before reporting
+  it, so a busy machine under `make -j` can't fail the check by itself.
 ## 0.4.0 (2026-12-06)
 
 - VS Code extension 0.6.0: rename (F2) across the folder's files, find

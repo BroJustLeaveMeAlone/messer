@@ -230,8 +230,7 @@ fn native_target() -> int:
 
 fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, native_: bool = false, debug: bool = false, bench: bool = false, profile: bool = false, wasm: bool = false) -> Compiled:
     """Source -> C (with native_, NASM assembly). With want_tests, main runs
-    the test function argv[1] names. With wasm, a program that uses what
-    WebAssembly builds lack comes back not_yet."""
+    the test function argv[1] names."""
     var r = Compiled()
     var L, loaded = loader.load_program(path)
     if len(L.tree.modules) == 0:
@@ -278,12 +277,6 @@ fn compile_to_c(path: txt, release: bool, explain: bool, want_tests: bool, nativ
         r.diag += "messer: can't find the runtime (runtime/messer_rt.h, next to lib/); reinstall Messer or set MESSER_LIB\n"
         return r
     c, report = codegen.codegen_c(tree, release, base_name(path), paths, orders, rt, explain, debug, profile)
-    if wasm:
-        what = wasm_missing(c)
-        if what != "":
-            r.diag += "messer: WebAssembly builds can't use {what} yet; build without --wasm\n"
-            r.not_yet = true
-            return r
     r.c = c
     r.report = report
     r.ok = true
@@ -554,11 +547,13 @@ fn wasm_threads_libc() -> bool:
     return not windows() and fs.exists("/usr/lib/wasm32-wasip1-threads/libc.a")
 
 
-fn wasm_missing(c: txt) -> txt:
-    """What the program uses that WebAssembly builds don't have yet ("": nothing)."""
-    if "\n#define MSR_WINDOW 1\n" in c:
-        return "window"
-    return ""
+fn wasm_setjmp(target: txt) -> bool:
+    """Whether wasm_cc's C library has setjmp (libsetjmp, on WebAssembly's
+    exceptions): with it a panic on a server's thread costs only its request."""
+    sdk = env("WASI_SDK_PATH")
+    if sdk != "":
+        return fs.exists("{sdk}/share/wasi-sysroot/lib/{target}/libsetjmp.a")
+    return env("MESSER_WASM_CC") == "" and not windows() and fs.exists("/usr/lib/{target}/libsetjmp.a")
 
 
 fn add_wasm_libs(var argv: list[txt], ctext: txt, mt: bool) -> bool:
@@ -595,8 +590,11 @@ fn compile_wasm(c_path: txt, out: txt, release: bool, log: txt, debug: bool, cte
     # (the WASI SDK names the target wasm32-wasip1; Debian's clang, wasm32-wasi)
     target = "wasm32-wasip1-threads" if mt else "wasm32-wasip1" if env("WASI_SDK_PATH") != "" else "wasm32-wasi"
     argv += ["--target=" + target, "-std=gnu11", "-O0" if debug else "-O3" if release else "-O1", "-w"]
+    sjlj = mt and wasm_setjmp(target)
     if mt:
         argv.append("-pthread")
+    if sjlj:
+        argv += ["-mllvm", "-wasm-enable-sjlj", "-DMSR_WASM_SJLJ"]
     if debug:
         argv.append("-g")
     # the stack below the data: running out of it traps at once instead of
@@ -611,6 +609,14 @@ fn compile_wasm(c_path: txt, out: txt, release: bool, log: txt, debug: bool, cte
         argv.append("-I" + bytes_of(net_h, 0, byte_len(net_h) - byte_len("/messer_wasi_net.h")))
     if not add_wasm_libs(argv, ctext, mt):
         return false
+    if "\n#define MSR_WINDOW 1\n" in ctext:  # import window: a page in the browser, through the runner
+        win, has_win = runtime_source("messer_window.c")
+        if not has_win:
+            diag.eprint("messer: the window library's '{win}' is missing; reinstall Messer\n")
+            return false
+        argv.append(win)
+    if sjlj:
+        argv.append("-lsetjmp")
     argv += ["-lm", "-Wl,-z,stack-size=67108864", "-Wl,--stack-first", "-Wl,--export=__stack_pointer"]
     if mt:  # the runner makes the memory (up to 4 GB) and gives it to every thread
         argv += ["-Wl,--import-memory", "-Wl,--export-memory", "-Wl,--max-memory=4294967296"]
@@ -1009,8 +1015,8 @@ fn cmd_explain(path: txt, release: bool) -> int:
 #   # expect-stderr: <text>   the program's errors must hold this
 #   # expect-explain: <text>  the --explain report must hold this
 #   # expect-exit: <n>        the exit code when it doesn't panic (default 0)
-#   # skip with --wasm: <why>  not run as WebAssembly (it starts programs, say);
-#   # skip with --wasm on windows: <why>   only there (Node.js lists no folders)
+#   # skip with --wasm: <why>  not run as WebAssembly (it needs what WASI lacks, say);
+#   # skip with --wasm on windows: <why>   only there (where Node.js lacks something)
 
 struct Expectations:
     out: txt = ""

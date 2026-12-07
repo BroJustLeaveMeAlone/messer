@@ -185,6 +185,21 @@ static void load_roots(void) {
             return;
         }
     }
+#if defined(__wasi__) && !defined(MSR_WN_NO_HOST)
+    /* none of those (Windows, say): the runner's, which are Node.js's and the system's */
+    int32_t cap = 1 << 20, n = 0;
+    char *pem = malloc((size_t)cap + 1);
+    if (pem && (n = msr_wn_host(MSR_WN_ROOTS, 0, 0, 0, NULL, 0, pem, cap)) > 0 && n <= cap) {
+        pem[n] = 0;
+        if (mbedtls_x509_crt_parse(&roots, (const unsigned char *)pem, (size_t)n + 1) >= 0 && roots.version != 0) {
+            nroots = 1;
+            snprintf(roots_from, sizeof roots_from, "the runner's (Node.js's and the system's)");
+            free(pem);
+            return;
+        }
+    }
+    free(pem);
+#endif
     snprintf(roots_from, sizeof roots_from, "the system (no CA bundle found: set SSL_CERT_FILE)");
 #endif
 }

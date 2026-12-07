@@ -5,7 +5,6 @@
 # request (a 500): the server goes on. On an HTTPS server a client that
 # connects and never starts its handshake holds up nobody else. Run from
 # the repository's folder (tests/certs).
-# skip with --wasm: a panic on a thread ends a WebAssembly program (no setjmp), so a handler's panic can't cost only its request
 import http
 import net
 import time

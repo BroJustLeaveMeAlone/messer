@@ -24,6 +24,13 @@
 #include <wctype.h>
 #ifdef __wasi__
 #include <unistd.h> /* getentropy */
+/* What WASI preview 1 lacks (starting programs, a terminal's keys and size)
+   Messer's runner (runtime/messer_wasi.mjs) gives through one imported
+   function, messer.sys. Only a program that uses them imports it, and such a
+   program runs under that runner only. The same numbers are in the runner. */
+__attribute__((import_module("messer"), import_name("sys"))) int32_t msr_ws_host(int32_t op, int32_t a, const void *in, int32_t inlen,
+                                                                                    void *out, int32_t outcap);
+enum { MSR_WS_RUN = 1, MSR_WS_TAKE, MSR_WS_KEY, MSR_WS_TERM };
 #endif
 
 #ifndef MSR_OVERFLOW_CHECKS
@@ -132,7 +139,12 @@ static void msr_rc_sites_print(void) {
    ends. What the thread held is not released: a panic is still a bug. */
 #ifdef MSR_THREADS
 /* clang has no __builtin_setjmp for arm64 (macOS): the C library's there. */
-#ifdef __wasi__ /* WebAssembly has no setjmp: a panic there ends the whole program */
+#if defined(__wasi__) && defined(MSR_WASM_SJLJ) /* WebAssembly: wasi-libc's, on exception handling (-mllvm -wasm-enable-sjlj) */
+#include <setjmp.h>
+typedef jmp_buf msr_jmp_buf;
+#define MSR_SETJMP(b) setjmp(b)
+#define MSR_LONGJMP(b) longjmp(b, 1)
+#elif defined(__wasi__) /* a C library without setjmp: a panic ends the whole program */
 typedef int msr_jmp_buf;
 #define MSR_SETJMP(b) 0
 #define MSR_LONGJMP(b) __builtin_trap()
@@ -176,7 +188,7 @@ static void msr_panicf(int line, const char *fmt, ...) {
     va_end(ap);
     fputs("\n", stderr);
     msr_print_trace(line);
-#if defined(MSR_THREADS) && !defined(__wasi__)
+#if defined(MSR_THREADS) && (!defined(__wasi__) || defined(MSR_WASM_SJLJ))
     if (msr_guard_jb && msr_guard_conn && msr_guard_end) {
         fputs(msr_guard_answer ? "  (in a request: it got a 500; the server goes on)\n" : "  (in a connection: it was closed; the server goes on)\n", stderr);
         fflush(stderr);
@@ -2241,8 +2253,7 @@ MSR_FN int64_t msr_term_size(bool rows) {
     if (!GetConsoleScreenBufferInfo(GetStdHandle((unsigned long)-11), &i)) return 0;
     return rows ? i.bottom - i.top + 1 : i.right - i.left + 1;
 #elif defined(__wasi__)
-    (void)rows;
-    return 0;
+    return msr_ws_host(MSR_WS_TERM, rows, NULL, 0, NULL, 0);
 #else
     struct winsize w;
     if (ioctl(1, TIOCGWINSZ, &w) != 0) return 0;
@@ -2280,13 +2291,27 @@ MSR_FN msr_txt msr_term_read_key(void) {
     int n = c < 0x80 ? (u[0] = (char)c, 1) : c < 0x800 ? (u[0] = (char)(0xC0 | c >> 6), u[1] = (char)(0x80 | (c & 63)), 2)
                                                         : (u[0] = (char)(0xE0 | c >> 12), u[1] = (char)(0x80 | ((c >> 6) & 63)), u[2] = (char)(0x80 | (c & 63)), 3);
     return msr_txt_from(u, n);
-#elif defined(__wasi__) /* no raw mode: one character as it comes */
-    unsigned char b[4];
-    if (read(0, b, 1) != 1) return MSR_LIT("", 0);
+#elif defined(__wasi__)
+    /* a terminal: the runner reads one key in raw mode, its bytes (a character, or an escape sequence) */
+    unsigned char b[16];
+    int32_t got = msr_ws_host(MSR_WS_KEY, 0, NULL, 0, b, (int32_t)sizeof b);
+    if (got == -2) { /* not a terminal: one character as it comes */
+        if (read(0, b, 1) != 1) return MSR_LIT("", 0);
+        int more = b[0] >= 0xF0 ? 3 : b[0] >= 0xE0 ? 2 : b[0] >= 0xC0 ? 1 : 0;
+        got = 1;
+        while (more-- > 0 && read(0, b + got, 1) == 1) got++;
+    }
+    if (got <= 0) return MSR_LIT("", 0);
+    if (b[0] == 27 && got == 1) return msr_key_name("esc");
+    if (b[0] == 27) {
+        char k = got >= 3 && (b[1] == '[' || b[1] == 'O') ? (char)b[2] : 0;
+        const char *n = k == 'A' ? "up" : k == 'B' ? "down" : k == 'C' ? "right" : k == 'D' ? "left" : k == 'H' ? "home" : k == 'F' ? "end"
+                      : k == '3' ? "delete" : k == '5' ? "page_up" : k == '6' ? "page_down" : k == '1' ? "home" : k == '4' ? "end" : "";
+        return msr_key_name(n);
+    }
     if (b[0] < 32 || b[0] == 127) return msr_key_ctrl(b[0]);
-    int more = b[0] >= 0xF0 ? 3 : b[0] >= 0xE0 ? 2 : b[0] >= 0xC0 ? 1 : 0, n = 1;
-    while (more-- > 0 && read(0, b + n, 1) == 1) n++;
-    return msr_txt_from((const char *)b, n);
+    int n = b[0] >= 0xF0 ? 4 : b[0] >= 0xE0 ? 3 : b[0] >= 0xC0 ? 2 : 1;
+    return msr_txt_from((const char *)b, n < got ? n : got);
 #else
     struct termios old, raw;
     bool tty = tcgetattr(0, &old) == 0;
@@ -4299,13 +4324,59 @@ MSR_FN void msr_os_chdir(msr_txt path) {
     msr_free(p);
 }
 
+/* why the last msr_run_argv refused to start a program ("" if it didn't) */
+static MSR_TLS char msr_run_refused[300];
+
+#ifdef __wasi__
+/* Start a program through the runner (messer.sys): a shell command, or with
+   argv a program and its arguments (NUL between them), in the program's
+   current folder with its environment; to[0], to[1] as msr_run_argv_to's;
+   what it printed into out. Its exit code, -1 if it couldn't start. */
+static int64_t msr_ws_run(bool argv, const char *body, int64_t blen, msr_sb *out, const char *const *to) {
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof cwd)) cwd[0] = 0;
+    msr_sb in = msr_sb_new();
+    msr_sb_putn(&in, cwd, (int64_t)strlen(cwd) + 1);
+    for (int s = 0; s < 2; s++) {
+        const char *t = to && to[s] ? to[s] : "";
+        msr_sb_putn(&in, t, (int64_t)strlen(t) + 1);
+    }
+    extern char **environ; /* the program's, with what it set */
+    for (char **e = environ; e && *e; e++) msr_sb_putn(&in, *e, (int64_t)strlen(*e) + 1);
+    msr_sb_putn(&in, "", 1);
+    msr_sb_putn(&in, body, blen);
+    msr_txt t = msr_sb_finish(&in);
+    int32_t code = msr_ws_host(MSR_WS_RUN, (argv ? 2 : 0) | (out ? 1 : 0), t.ptr, (int32_t)t.len, NULL, 0);
+    msr_txt_release(t);
+    if (code == -3) { /* refused (a batch file's argument cmd.exe would run): why */
+        int32_t n = msr_ws_host(MSR_WS_TAKE, 0, NULL, 0, NULL, 0);
+        char why[sizeof msr_run_refused];
+        if (n > 0 && n < (int32_t)sizeof why) {
+            msr_ws_host(MSR_WS_TAKE, 0, NULL, 0, why, n);
+            why[n] = 0;
+            snprintf(msr_run_refused, sizeof msr_run_refused, "%s", why);
+        }
+        return -1;
+    }
+    if (out) { /* what it printed: its size, then the bytes */
+        int32_t n = msr_ws_host(MSR_WS_TAKE, 0, NULL, 0, NULL, 0);
+        char *b = n > 0 ? malloc((size_t)n) : NULL;
+        if (b) {
+            msr_ws_host(MSR_WS_TAKE, 0, NULL, 0, b, n);
+            msr_sb_putn(out, b, n);
+            free(b);
+        }
+    }
+    return code;
+}
+#endif
+
 /* Run a shell command; its exit code (-1 if it couldn't start). */
 MSR_FN int64_t msr_os_run(msr_txt cmd) {
     fflush(stdout);
     fflush(stderr);
-#ifdef __wasi__ /* WebAssembly programs can't start others */
-    (void)cmd;
-    int r = -1;
+#ifdef __wasi__
+    int r = (int)msr_ws_run(false, cmd.ptr, cmd.len, NULL, NULL);
 #else
     char *c = msr_cstr(cmd);
     int r = system(c);
@@ -4323,9 +4394,17 @@ MSR_FN msr_txt msr_os_output(msr_txt cmd) {
     fflush(stdout);
     char *c = msr_cstr(cmd);
 #ifdef __wasi__
-    FILE *f = NULL;
-    errno = ENOTSUP; /* WebAssembly programs can't start others */
-#elif defined(_WIN32)
+    msr_sb out = msr_sb_new();
+    if (msr_ws_run(false, cmd.ptr, cmd.len, &out, NULL) == -1) {
+        msr_native_fail("can't run '%s': the shell couldn't start", c);
+        msr_free(c);
+        msr_txt_release(msr_sb_finish(&out));
+        return MSR_LIT("", 0);
+    }
+    msr_free(c);
+    return msr_sb_finish(&out);
+#else
+#ifdef _WIN32
     FILE *f = _popen(c, "rb");
 #else
     FILE *f = popen(c, "r");
@@ -4341,13 +4420,12 @@ MSR_FN msr_txt msr_os_output(msr_txt cmd) {
     while ((n = fread(buf, 1, sizeof buf, f)) > 0) msr_sb_putn(&sb, buf, (int64_t)n);
 #ifdef _WIN32
     _pclose(f);
-#elif defined(__wasi__)
-    fclose(f);
 #else
     pclose(f);
 #endif
     msr_free(c);
     return msr_sb_finish(&sb);
+#endif
 }
 
 /* ---- running a program without a shell (os.run_args / os.output_args) ----
@@ -4439,8 +4517,6 @@ static wchar_t *msr_find_program(const wchar_t *name) {
 #include <sys/wait.h>
 #endif
 
-/* why the last msr_run_argv refused to start a program ("" if it didn't) */
-static MSR_TLS char msr_run_refused[300];
 
 /* to[0], to[1]: files the program's output and errors go to (NULL: where
    ours go; the same path twice: one file for both) */
@@ -4535,10 +4611,7 @@ static int64_t msr_run_argv_to(msr_txt joined, msr_sb *out, const char *const *t
     free(wargv);
     return code;
 #elif defined(__wasi__)
-    (void)out;
-    (void)to;
-    snprintf(msr_run_refused, sizeof msr_run_refused, "can't start '%.*s': WebAssembly programs can't start others", (int)(joined.len > 60 ? 60 : joined.len), joined.ptr);
-    return -1;
+    return msr_ws_run(true, joined.ptr, joined.len, out, to);
 #else
     int argc = 1;
     for (int64_t i = 0; i < joined.len; i++) argc += joined.ptr[i] == '\0';
@@ -4830,6 +4903,9 @@ MSR_FN msr_txt msr_os_name(void) {
     return MSR_LIT("macos", 5);
 #elif defined(__linux__)
     return MSR_LIT("linux", 5);
+#elif defined(__wasi__) /* the system the runner runs on: the programs it starts are that system's */
+    const char *s = getenv("MESSER_WASI_OS");
+    return s && *s ? msr_txt_from(s, (int64_t)strlen(s)) : MSR_LIT("unix", 4);
 #else
     return MSR_LIT("unix", 4);
 #endif

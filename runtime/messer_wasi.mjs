@@ -18,15 +18,27 @@
 //    The asking thread waits (Atomics.wait) while the main thread does the
 //    work with Node's net and dgram, then writes the answer to the room
 //    that thread has for it (a SharedArrayBuffer) and wakes it;
+//  - the terminal (messer.sys): a key read in raw mode, the terminal's size;
+//  - a window (messer.win, the window library): a page on this machine that
+//    the main thread serves and opens in the browser; the pictures go to it
+//    over a WebSocket, the keys and the mouse come back;
 //  - the end: the program ending (or any thread calling exit, or trapping)
 //    ends the process with its exit code, and every thread with it.
+// A thread starts other programs (messer.sys: os.run, os.output) itself,
+// waiting for them as a program built for the system would.
 import { readFile } from 'node:fs/promises';
-import { writeSync } from 'node:fs';
+import fs, { writeSync } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
 import { WASI } from 'node:wasi';
 import { Worker, isMainThread, workerData, parentPort } from 'node:worker_threads';
+import { spawn, spawnSync } from 'node:child_process';
 import net from 'node:net';
 import dgram from 'node:dgram';
 import dns from 'node:dns';
+import http from 'node:http';
+import crypto from 'node:crypto';
+import tls from 'node:tls';
 import process from 'node:process';
 
 const STACK_MB = 1024;        // the program's main thread
@@ -52,6 +64,10 @@ async function serve() {
     const preopens = { '/': '/' };
     let cwd = process.cwd();
     if (process.platform === 'win32') {
+        for (let c = 65; c <= 90; c++) { // every drive there is
+            const d = String.fromCharCode(c);
+            if (fs.existsSync(d + ':\\')) preopens['/' + d.toLowerCase()] = d + ':\\';
+        }
         const m = /^([A-Za-z]):[\\/]?(.*)$/.exec(cwd);
         if (m) {
             const d = m[1].toLowerCase();
@@ -59,9 +75,12 @@ async function serve() {
             cwd = '/' + d + '/' + m[2].replace(/\\/g, '/');
         }
     }
-    const env = { ...process.env, MESSER_WASI_CWD: cwd };
+    const system = { win32: 'windows', darwin: 'macos', linux: 'linux' }[process.platform] || 'unix';
+    const env = { ...process.env, MESSER_WASI_CWD: cwd, MESSER_WASI_OS: system };
     const common = { file, args, env, preopens, module, memory, lim: lim && !lim.shared ? lim : null, tids };
     const sockets = new Sockets();
+    const terminal = new Terminal();
+    const screen = new Screen();
     let ended = false;
     const end = (code) => {
         if (ended) return;
@@ -79,6 +98,8 @@ async function serve() {
             if (m.exit !== undefined) end(m.exit);
             else if (m.spawn) start('thread', m.spawn.tid, m.spawn.arg);
             else if (m.net) sockets.call(m.net, room);
+            else if (m.sys) terminal.call(m.sys, room);
+            else if (m.win) screen.call(m.win, room);
         });
         w.on('error', (e) => {
             writeSync(2, `panic: ${e && e.message || e}\n`);
@@ -140,7 +161,7 @@ function importedMemory(b) {
 // The operations and error codes are runtime/messer_wasi_net.h's.
 
 const OP = { SOCKET: 1, CONNECT: 2, BIND: 3, LISTEN: 4, ACCEPT: 5, SEND: 6, RECV: 7, SENDTO: 8, RECVFROM: 9,
-    CLOSE: 10, SHUTDOWN: 11, SOCKNAME: 12, PEERNAME: 13, RESOLVE: 14, POLL: 15, SOERROR: 16, NODELAY: 17 };
+    CLOSE: 10, SHUTDOWN: 11, SOCKNAME: 12, PEERNAME: 13, RESOLVE: 14, POLL: 15, SOERROR: 16, NODELAY: 17, ROOTS: 18 };
 const E = { WOULDBLOCK: 1, INPROGRESS: 2, ADDRINUSE: 3, TIMEDOUT: 4, CONNREFUSED: 5, CONNRESET: 6, ACCES: 7,
     HOSTUNREACH: 8, NETUNREACH: 9, NOTCONN: 10, NOTFOUND: 11, OTHER: 12, ADDRNOTAVAIL: 13, PIPE: 32 };
 const POLLIN = 1, POLLOUT = 4, POLLERR = 8;
@@ -161,6 +182,20 @@ function errCode(e) {
     }
 }
 
+// answers a thread that waits: ret (and the bytes in out, up to what it has room for)
+function answer(room, ret, out, cap) {
+    const ctrl = new Int32Array(room, 0, 4);
+    let n = 0;
+    if (out && out.length) {
+        n = Math.min(out.length, cap, ROOM);
+        new Uint8Array(room, 16, n).set(out.subarray(0, n));
+    }
+    ctrl[1] = ret;
+    ctrl[2] = n;
+    Atomics.store(ctrl, 0, 1);
+    Atomics.notify(ctrl, 0);
+}
+
 const text = (s) => Buffer.from(s);
 function hostPort(data) {
     const t = Buffer.from(data).toString();
@@ -175,18 +210,8 @@ class Sockets {
         this.waiting = new Set(); // polls that wait for something to happen
     }
 
-    // answers a thread: ret (and the bytes in out, up to what it has room for)
     answer(room, ret, out, cap) {
-        const ctrl = new Int32Array(room, 0, 4);
-        let n = 0;
-        if (out && out.length) {
-            n = Math.min(out.length, cap, ROOM);
-            new Uint8Array(room, 16, n).set(out.subarray(0, n));
-        }
-        ctrl[1] = ret;
-        ctrl[2] = n;
-        Atomics.store(ctrl, 0, 1);
-        Atomics.notify(ctrl, 0);
+        answer(room, ret, out, cap);
     }
 
     add(s) {
@@ -406,6 +431,14 @@ class Sockets {
         case OP.NODELAY:
             if (s && s.conn) s.conn.setNoDelay(true);
             return reply(0);
+        case OP.ROOTS: { // the certificate authorities TLS trusts, when the program finds no CA bundle: Node's and the system's
+            const all = new Set(tls.rootCertificates);
+            try {
+                for (const c of tls.getCACertificates('system')) all.add(c);
+            } catch {}
+            const t = text([...all].join('\n'));
+            return reply(t.length, t);
+        }
         default:
             return reply(-E.OTHER);
         }
@@ -417,13 +450,583 @@ function lines(list) {
     return [t.length, t];
 }
 
+// ---- the terminal ----
+// The operations are runtime/messer_rt.h's (MSR_WS_*).
+
+const SYS = { RUN: 1, TAKE: 2, KEY: 3, TERM: 4 };
+
+class Terminal {
+    constructor() {
+        this.buf = Buffer.alloc(0); // keys typed and not yet read (a paste: several)
+        this.waiting = null;
+        this.ended = false;
+        this.listening = false;
+    }
+
+    call(m, room) {
+        if (m.op === SYS.TERM) {
+            const o = process.stdout;
+            return answer(room, o.isTTY ? (m.a ? o.rows : o.columns) || 0 : 0, null, 0);
+        }
+        if (m.op === SYS.KEY) {
+            if (!process.stdin.isTTY && !this.listening) return answer(room, -2, null, 0); // not a terminal: the program reads it itself
+            this.waiting = { room, cap: m.cap };
+            return this.feed();
+        }
+        answer(room, -1, null, 0);
+    }
+
+    // one key's bytes for the thread that waits, once there are some
+    feed() {
+        if (!this.waiting) return;
+        const k = this.take();
+        if (k || this.ended) {
+            const w = this.waiting;
+            this.waiting = null;
+            this.stop();
+            return answer(w.room, k ? k.length : 0, k, w.cap);
+        }
+        const s = process.stdin;
+        if (s.isTTY) s.setRawMode(true);
+        if (!this.listening) {
+            this.listening = true;
+            s.on('data', (d) => {
+                this.buf = Buffer.concat([this.buf, d]);
+                this.feed();
+            });
+            s.on('end', () => {
+                this.ended = true;
+                this.feed();
+            });
+        }
+        s.resume();
+    }
+
+    stop() {
+        const s = process.stdin;
+        if (!this.listening) return;
+        s.pause();
+        if (s.isTTY) s.setRawMode(false);
+    }
+
+    // a character, or an escape sequence (ESC [ ... final), from the front of buf
+    take() {
+        const b = this.buf;
+        if (!b.length) return null;
+        let n;
+        if (b[0] === 27) {
+            n = 1;
+            if (b.length > 1 && (b[1] === 0x5b || b[1] === 0x4f)) {
+                n = 2;
+                while (n < b.length && n < 8) {
+                    const c = b[n++];
+                    if (c >= 0x40 && c <= 0x7e) break;
+                }
+            }
+        } else n = b[0] >= 0xf0 ? 4 : b[0] >= 0xe0 ? 3 : b[0] >= 0xc0 ? 2 : 1;
+        n = Math.min(n, b.length);
+        this.buf = b.subarray(n);
+        return b.subarray(0, n);
+    }
+}
+
+// ---- a window: a page in the browser ----
+// The operations are runtime/messer_window.c's. The page draws each picture
+// on a canvas (scaled, pixels kept sharp) and sends back the keys (the
+// window library's numbers) and the mouse (in picture pixels).
+
+const WIN = { OPEN: 1, POLL: 2, PRESENT: 3, TITLE: 4, CLOSE: 5 };
+
+function wsFrame(op, payload) {
+    const n = payload.length;
+    let head;
+    if (n < 126) head = Buffer.from([0x80 | op, n]);
+    else if (n < 65536) {
+        head = Buffer.alloc(4);
+        head[1] = 126;
+        head.writeUInt16BE(n, 2);
+    } else {
+        head = Buffer.alloc(10);
+        head[1] = 127;
+        head.writeBigUInt64BE(BigInt(n), 2);
+    }
+    head[0] = 0x80 | op;
+    return [head, payload];
+}
+
+function page(w, h, scale, title) {
+    const js = (v) => JSON.stringify(v).replace(/</g, '\\u003c');
+    return `<!doctype html>
+<meta charset="utf-8">
+<title></title>
+<style>
+html, body { margin: 0; height: 100%; background: #111; display: flex; align-items: center; justify-content: center; }
+canvas { image-rendering: pixelated; outline: none; }
+</style>
+<canvas id="c" tabindex="0"></canvas>
+<script>
+const W = ${w}, H = ${h}, S = ${scale};
+document.title = ${js(title)};
+const c = document.getElementById('c');
+c.width = W;
+c.height = H;
+c.style.width = W * S + 'px';
+c.style.height = H * S + 'px';
+c.focus();
+const g = c.getContext('2d');
+const img = g.createImageData(W, H);
+const out = new Uint32Array(img.data.buffer);
+const ws = new WebSocket('ws://' + location.host + '/ws');
+ws.binaryType = 'arraybuffer';
+ws.onmessage = (e) => {
+    if (typeof e.data === 'string') {
+        const m = JSON.parse(e.data);
+        if (m.title !== undefined) document.title = m.title;
+        return;
+    }
+    const px = new Uint32Array(e.data);
+    if (px.length !== W * H) return;
+    for (let i = 0; i < px.length; i++) {
+        const v = px[i]; // 0x00RRGGBB
+        out[i] = 0xff000000 | ((v & 0xff) << 16) | (v & 0xff00) | ((v >> 16) & 0xff);
+    }
+    g.putImageData(img, 0, 0);
+};
+ws.onclose = () => { document.title += ' (ended)'; };
+const send = (o) => ws.readyState === 1 && ws.send(JSON.stringify(o));
+const NAMES = { ArrowLeft: 256, ArrowRight: 257, ArrowUp: 258, ArrowDown: 259, Escape: 260, Enter: 261, NumpadEnter: 261,
+    ShiftLeft: 262, ShiftRight: 262, ControlLeft: 263, ControlRight: 263, Tab: 264, Backspace: 265, Space: 32 };
+function key(e) {
+    if (/^Key[A-Z]$/.test(e.code)) return e.code.charCodeAt(3);
+    if (/^(Digit|Numpad)[0-9]$/.test(e.code)) return e.code.charCodeAt(e.code.length - 1);
+    return NAMES[e.code] ?? -1;
+}
+addEventListener('keydown', (e) => {
+    const k = key(e);
+    if (k < 0 || e.metaKey) return;
+    e.preventDefault();
+    if (!e.repeat) send({ k, d: 1 });
+});
+addEventListener('keyup', (e) => {
+    const k = key(e);
+    if (k < 0) return;
+    e.preventDefault();
+    send({ k, d: 0 });
+});
+addEventListener('blur', () => send({ blur: 1 }));
+function mouse(e) {
+    const r = c.getBoundingClientRect();
+    send({ x: Math.floor((e.clientX - r.left) * W / r.width), y: Math.floor((e.clientY - r.top) * H / r.height), b: e.buttons });
+}
+for (const t of ['mousemove', 'mousedown', 'mouseup']) addEventListener(t, mouse);
+c.addEventListener('contextmenu', (e) => e.preventDefault());
+</script>
+`;
+}
+
+// the page, in the browser: MESSER_WINDOW_BROWSER names the command ("none": only the address is printed)
+function openBrowser(url) {
+    const cmd = process.env.MESSER_WINDOW_BROWSER;
+    if (cmd === 'none' || cmd === '0') return;
+    const [exe, args, opts] = cmd ? [cmd, [url], {}]
+        : process.platform === 'win32' ? ['cmd.exe', ['/d', '/s', '/c', `start "" "${url}"`], { windowsVerbatimArguments: true }]
+        : process.platform === 'darwin' ? ['open', [url], {}]
+        : ['xdg-open', [url], {}];
+    try {
+        const p = spawn(exe, args, { ...opts, detached: true, stdio: 'ignore', windowsHide: true });
+        p.on('error', () => {});
+        p.unref();
+    } catch {}
+}
+
+class Screen {
+    constructor() {
+        this.reset();
+    }
+
+    reset() {
+        this.server = null;
+        this.client = null;
+        this.open = false;
+        this.mx = this.my = this.mb = 0;
+        this.events = [];
+        this.frame = null; // the last picture, for a page that (re)connects
+        this.sent = true;
+        this.title = '';
+        this.lost = null;
+    }
+
+    call(m, room) {
+        const reply = (ret, out) => answer(room, ret, out, m.cap);
+        switch (m.op) {
+        case WIN.OPEN:
+            return this.start(m, reply);
+        case WIN.POLL: {
+            const ev = this.events.splice(0, m.a);
+            const out = new Int32Array(5 + 2 * ev.length);
+            out.set([this.open ? 1 : 0, this.mx, this.my, this.mb, ev.length]);
+            ev.forEach(([k, d], i) => {
+                out[5 + 2 * i] = k;
+                out[6 + 2 * i] = d;
+            });
+            return reply(0, new Uint8Array(out.buffer));
+        }
+        case WIN.PRESENT:
+            if (!m.data) return;
+            this.frame =Buffer.from(m.data.buffer, m.data.byteOffset, m.data.length);
+            this.sent = false;
+            return this.push();
+        case WIN.TITLE:
+            this.title = m.data ? Buffer.from(m.data).toString() : '';
+            if (this.client) this.client.write(Buffer.concat(wsFrame(1, text(JSON.stringify({ title: this.title })))));
+            return;
+        case WIN.CLOSE:
+            this.stop();
+            return reply(0);
+        }
+    }
+
+    start(m, reply) {
+        if (this.server) return reply(-1);
+        const [w, h, scale] = [m.a, m.b, m.c];
+        this.title = m.data ? Buffer.from(m.data).toString() : '';
+        const server = http.createServer((req, res) => {
+            if (req.url !== '/' && req.url !== '/index.html') {
+                res.writeHead(404).end();
+                return;
+            }
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+            res.end(page(w, h, scale, this.title));
+        });
+        server.on('upgrade', (req, sock) => this.connect(req, sock));
+        const failed = (e) => {
+            const t = text(`can't serve the window's page: ${e.message}`);
+            reply(-t.length, t);
+        };
+        server.once('error', failed);
+        server.listen(Number(process.env.MESSER_WINDOW_PORT) || 0, '127.0.0.1', () => {
+            server.off('error', failed);
+            server.on('error', () => {});
+            this.server = server;
+            this.open = true;
+            const url = `http://127.0.0.1:${server.address().port}/`;
+            writeSync(2, `window: "${this.title}" is at ${url}\n`);
+            openBrowser(url);
+            reply(1);
+        });
+    }
+
+    // a page connects: the WebSocket handshake (RFC 6455), then its messages
+    connect(req, sock) {
+        const key = req.headers['sec-websocket-key'];
+        if (req.url !== '/ws' || !key) {
+            sock.destroy();
+            return;
+        }
+        const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+        sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+        sock.setNoDelay(true);
+        if (this.client) this.client.destroy(); // the newest page is the window
+        this.client = sock;
+        clearTimeout(this.lost);
+        let buf = Buffer.alloc(0);
+        sock.on('data', (d) => {
+            buf = Buffer.concat([buf, d]);
+            for (;;) {
+                if (buf.length < 2) return;
+                const op = buf[0] & 15;
+                let n = buf[1] & 127, p = 2;
+                if (n === 126) {
+                    if (buf.length < 4) return;
+                    n = buf.readUInt16BE(2);
+                    p = 4;
+                } else if (n === 127) {
+                    if (buf.length < 10) return;
+                    n = Number(buf.readBigUInt64BE(2));
+                    p = 10;
+                }
+                const masked = (buf[1] & 128) !== 0;
+                if (buf.length < p + (masked ? 4 : 0) + n) return;
+                const mask = masked ? buf.subarray(p, p + 4) : null;
+                if (masked) p += 4;
+                const body = Buffer.from(buf.subarray(p, p + n));
+                if (mask) for (let i = 0; i < n; i++) body[i] ^= mask[i & 3];
+                buf = buf.subarray(p + n);
+                if (op === 1) this.message(body.toString());
+                else if (op === 8) sock.end(Buffer.concat(wsFrame(8, Buffer.alloc(0))));
+                else if (op === 9) sock.write(Buffer.concat(wsFrame(10, body)));
+            }
+        });
+        sock.on('drain', () => this.push());
+        sock.on('error', () => {});
+        sock.on('close', () => {
+            if (this.client !== sock) return;
+            this.client = null;
+            // the page closed: the window did (a reload has a moment to come back)
+            this.lost = setTimeout(() => {
+                if (!this.client) this.open = false;
+            }, 1500);
+        });
+        if (this.frame) {
+            this.sent = false;
+            this.push();
+        }
+    }
+
+    message(t) {
+        let m;
+        try {
+            m = JSON.parse(t);
+        } catch {
+            return;
+        }
+        if (m.k !== undefined) this.events.push([m.k | 0, m.d ? 1 : 0]);
+        else if (m.blur) this.events.push([-1, 0]);
+        else if (m.x !== undefined) {
+            this.mx = m.x | 0;
+            this.my = m.y | 0;
+            this.mb = m.b & 7;
+        }
+        if (this.events.length > 4096) this.events.splice(0, this.events.length - 4096);
+    }
+
+    // the newest picture to the page, unless it hasn't taken the last one yet (then once it has)
+    push() {
+        const c = this.client;
+        if (!c || this.sent || !this.frame || c.writableNeedDrain) return;
+        this.sent = true;
+        const [head, body] = wsFrame(2, this.frame);
+        c.cork();
+        c.write(head);
+        c.write(body);
+        c.uncork();
+    }
+
+    stop() {
+        clearTimeout(this.lost);
+        if (this.client) this.client.end(Buffer.concat(wsFrame(8, Buffer.alloc(0))));
+        if (this.server) this.server.close();
+        this.reset();
+    }
+}
+
+// ---- starting programs (on the thread that asks) ----
+
+// a path the program sees (WASI's: Windows drives are /c, /d, ...) as the system's
+function hostPath(p) {
+    if (process.platform !== 'win32') return p;
+    const m = /^\/([A-Za-z])(\/.*)?$/.exec(p);
+    return m ? m[1].toUpperCase() + ':' + (m[2] || '/').replace(/\//g, '\\') : p;
+}
+
+// a program named without a folder: on PATH (never the current folder, as os.run_args promises)
+function findProgram(name, cwd, env) {
+    const win = process.platform === 'win32';
+    const exts = win ? ['', ...(env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)] : [''];
+    const isFile = (f) => {
+        try {
+            return fs.statSync(f).isFile();
+        } catch {
+            return false;
+        }
+    };
+    const within = (dir, base) => {
+        for (const e of exts) {
+            if (win && !e && !path.extname(base)) continue; // Windows runs only what has an extension
+            const f = path.join(dir, base + e);
+            if (isFile(f)) return f;
+        }
+        return null;
+    };
+    if (/[\\/]/.test(name)) {
+        const f = path.resolve(cwd, name);
+        return within(path.dirname(f), path.basename(f));
+    }
+    const dirs = (env.PATH || env.Path || '').split(path.delimiter).filter(Boolean);
+    for (const d of dirs) {
+        const f = within(d, name);
+        if (f) return f;
+    }
+    return null;
+}
+
+// an argument on a Windows command line, quoted only when it must be (as msr_quote_warg)
+function quoteArg(a) {
+    if (a !== '' && !/[ \t\n\v"]/.test(a)) return a;
+    return '"' + a.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1') + '"';
+}
+
+// what the C sends: the current folder, the output and error files ("": ours),
+// the environment (each ends in NUL, then an empty one), then the command
+function runProgram(mode, data) {
+    const b = Buffer.from(data);
+    let at = 0;
+    const field = () => {
+        const z = b.indexOf(0, at);
+        const s = b.toString('utf8', at, z < 0 ? b.length : z);
+        at = z < 0 ? b.length : z + 1;
+        return s;
+    };
+    const cwdIn = field();
+    const to = [field(), field()];
+    const env = {};
+    for (let e = field(); e !== ''; e = field()) {
+        const eq = e.indexOf('=');
+        if (eq > 0) env[e.slice(0, eq)] = e.slice(eq + 1);
+    }
+    const body = b.subarray(at);
+    const cwd = cwdIn ? hostPath(cwdIn) : process.cwd();
+    delete env.MESSER_WASI_CWD;
+    delete env.MESSER_WASI_OS;
+    const io = ['inherit', 'inherit', 'inherit'];
+    const opened = [];
+    try {
+        for (let s = 0; s < 2; s++) {
+            if (!to[s]) continue;
+            if (s === 1 && to[1] === to[0]) io[2] = io[1];
+            else {
+                io[s + 1] = fs.openSync(path.resolve(cwd, hostPath(to[s])), 'w', 0o600);
+                opened.push(io[s + 1]);
+            }
+        }
+    } catch {
+        opened.forEach((f) => fs.closeSync(f));
+        return { code: -1 };
+    }
+    if (mode & 1) io[1] = 'pipe';
+    const opts = { cwd, env, stdio: io, maxBuffer: 1 << 30, windowsHide: true };
+    let r;
+    try {
+        if (mode & 2) { // a program and its arguments, no shell
+            const args = body.toString().split('\0');
+            const exe = findProgram(args[0], cwd, env);
+            if (!exe) r = { error: true };
+            else if (process.platform === 'win32' && /\.(bat|cmd)$/i.test(exe)) {
+                // cmd.exe reads a batch file's arguments again: only ones it can't take as commands (as msr_run_argv_to)
+                for (const a of args.slice(1)) {
+                    const m = /[&|<>^%!"()\r\n]/.exec(a);
+                    if (m) { // refused: why, for the program to tell (the files close below)
+                        return { code: -3, out: text(`can't pass '${a.slice(0, 60)}' to the batch file '${args[0]}': cmd.exe would read the ${m[0]} in it as part of a command`) };
+                    }
+                }
+                r = spawnSync(env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"${[exe, ...args.slice(1)].map(quoteArg).join(' ')}"`], { ...opts, windowsVerbatimArguments: true });
+            } else r = spawnSync(exe, args.slice(1), { ...opts, argv0: args[0] });
+        } else r = spawnSync(body.toString(), { ...opts, shell: true });
+    } finally {
+        opened.forEach((f) => fs.closeSync(f));
+    }
+    let code = r.error ? -1 : r.status ?? (r.signal ? 128 + (os.constants.signals[r.signal] || 0) : -1);
+    if (mode & 2 && code === 127 && process.platform !== 'win32') code = -1;
+    return { code, out: mode & 1 && !r.error ? r.stdout : null };
+}
+
+// ---- folders, on Windows: Node's WASI there can't list them ----
+// The runner keeps where each folder opened (O_DIRECTORY) is, and lists it
+// itself (fd_readdir) when Node can't; a folder Node won't open at all gets
+// a number of the runner's own.
+
+function folders(W, preopens, mem) {
+    const orig = { ...W };
+    const base = new Map(Object.values(preopens).map((real, i) => [3 + i, path.resolve(real)]));
+    const dirs = new Map();
+    let next = 0x7ff00000;
+    const dv = () => new DataView(mem().buffer);
+    W.path_open = (fd, dirflags, p, plen, oflags, ...rest) => {
+        const r = orig.path_open(fd, dirflags, p, plen, oflags, ...rest);
+        if (!(oflags & 2)) return r;
+        const from = base.get(fd) ?? dirs.get(fd)?.host;
+        if (from === undefined) return r;
+        const host = path.resolve(from, Buffer.from(new Uint8Array(mem().buffer, p, plen)).toString());
+        const out = rest[rest.length - 1];
+        if (r === 0) { // Node's own: kept, for listing it if Node can't
+            dirs.set(dv().getUint32(out, true), { host, list: null, own: false });
+            return 0;
+        }
+        try {
+            if (!fs.statSync(host).isDirectory()) return r;
+        } catch {
+            return r;
+        }
+        const id = next++;
+        dirs.set(id, { host, list: null, own: true });
+        dv().setUint32(out, id, true);
+        return 0;
+    };
+    W.fd_readdir = (fd, buf, len, cookie, usedp) => {
+        const d = dirs.get(fd);
+        if (!d || !d.own) {
+            const r = orig.fd_readdir(fd, buf, len, cookie, usedp);
+            if (r !== 52 || !d) return r; // 52: ENOSYS
+        }
+        if (!d.list) {
+            try {
+                d.list = fs.readdirSync(d.host, { withFileTypes: true });
+            } catch {
+                return 44; // ENOENT
+            }
+        }
+        const m = new Uint8Array(mem().buffer);
+        let at = buf;
+        const end = buf + len;
+        for (let i = Number(cookie); i < d.list.length && at < end; i++) {
+            const e = d.list[i];
+            const name = Buffer.from(e.name);
+            const rec = Buffer.alloc(24 + name.length); // d_next, d_ino, d_namlen, d_type, then the name
+            rec.writeBigUInt64LE(BigInt(i + 1), 0);
+            rec.writeBigUInt64LE(BigInt(i + 1), 8);
+            rec.writeUInt32LE(name.length, 16);
+            rec[20] = e.isDirectory() ? 3 : e.isFile() ? 4 : e.isSymbolicLink() ? 7 : 0;
+            name.copy(rec, 24);
+            const n = Math.min(rec.length, end - at);
+            m.set(rec.subarray(0, n), at);
+            at += n;
+        }
+        dv().setUint32(usedp, at - buf, true);
+        return 0;
+    };
+    W.fd_close = (fd) => {
+        const d = dirs.get(fd);
+        dirs.delete(fd);
+        return d && d.own ? 0 : orig.fd_close(fd);
+    };
+    W.fd_fdstat_get = (fd, p) => {
+        if (!dirs.get(fd)?.own) return orig.fd_fdstat_get(fd, p);
+        const v = dv();
+        v.setUint8(p, 3); // a directory
+        v.setUint16(p + 2, 0, true);
+        v.setBigUint64(p + 8, 0x1fffffffn, true);
+        v.setBigUint64(p + 16, 0x1fffffffn, true);
+        return 0;
+    };
+    W.fd_filestat_get = (fd, p) => {
+        const d = dirs.get(fd);
+        if (!d || !d.own) return orig.fd_filestat_get(fd, p);
+        let st;
+        try {
+            st = fs.statSync(d.host, { bigint: true });
+        } catch {
+            return 44;
+        }
+        const v = dv();
+        v.setBigUint64(p, st.dev, true);
+        v.setBigUint64(p + 8, st.ino, true);
+        v.setUint8(p + 16, 3);
+        v.setBigUint64(p + 24, st.nlink, true);
+        v.setBigUint64(p + 32, st.size, true);
+        v.setBigUint64(p + 40, st.atimeNs, true);
+        v.setBigUint64(p + 48, st.mtimeNs, true);
+        v.setBigUint64(p + 56, st.ctimeNs, true);
+        return 0;
+    };
+}
+
 // ---- a worker: the program's main thread, or one it spawned ----
 
 async function run() {
     const { file, args, env, preopens, module, lim, tids, kind, tid, arg, room } = workerData;
     const memory = workerData.memory || (lim ? new WebAssembly.Memory({ initial: lim.min, maximum: lim.max }) : null);
     const ctrl = new Int32Array(room, 0, 4);
-    const answer = new Uint8Array(room, 16);
+    const back = new Uint8Array(room, 16);
     const wasi = new WASI({
         version: 'preview1',
         args: [file, ...args],
@@ -439,6 +1042,7 @@ async function run() {
     const imports = wasi.getImportObject();
     // exit: thrown up to here (whichever thread calls it), not left to Node
     imports.wasi_snapshot_preview1 = { ...imports.wasi_snapshot_preview1, proc_exit(code) { throw new Exit(code); } };
+    if (process.platform === 'win32') folders(imports.wasi_snapshot_preview1, preopens, mem);
     imports.wasi = {
         'thread-spawn'(startArg) {
             const t = Atomics.add(tids, 0, 1) + 1;
@@ -446,15 +1050,44 @@ async function run() {
             return t;
         },
     };
+    const bytes = (p, n) => (n > 0 ? new Uint8Array(mem().buffer).slice(p, p + n) : null);
+    // the main thread does it; this thread waits for the answer
+    const ask = (kind, m, outPtr) => {
+        Atomics.store(ctrl, 0, 0);
+        parentPort.postMessage({ [kind]: m });
+        Atomics.wait(ctrl, 0, 0);
+        const n = ctrl[2];
+        if (n > 0) new Uint8Array(mem().buffer).set(back.subarray(0, n), outPtr);
+        return ctrl[1];
+    };
+    let printed = null; // what the last program started printed, until it's taken
     imports.messer = {
         net(op, a, b, c, inPtr, inLen, outPtr, outCap) {
-            const data = inLen > 0 ? new Uint8Array(mem().buffer).slice(inPtr, inPtr + inLen) : null;
-            Atomics.store(ctrl, 0, 0);
-            parentPort.postMessage({ net: { op, a, b, c, data, cap: Math.min(outCap, ROOM) } });
-            Atomics.wait(ctrl, 0, 0);
-            const n = ctrl[2];
-            if (n > 0) new Uint8Array(mem().buffer).set(answer.subarray(0, n), outPtr);
-            return ctrl[1];
+            return ask('net', { op, a, b, c, data: bytes(inPtr, inLen), cap: Math.min(outCap, ROOM) }, outPtr);
+        },
+        sys(op, a, inPtr, inLen, outPtr, outCap) {
+            if (op === SYS.RUN) {
+                const r = runProgram(a, bytes(inPtr, inLen) || new Uint8Array(0));
+                printed = r.out;
+                return r.code;
+            }
+            if (op === SYS.TAKE) {
+                const n = printed ? printed.length : 0;
+                if (n && outCap >= n) {
+                    new Uint8Array(mem().buffer).set(printed, outPtr);
+                    printed = null;
+                }
+                return n;
+            }
+            return ask('sys', { op, a, cap: Math.min(outCap, ROOM) }, outPtr);
+        },
+        win(op, a, b, c, inPtr, inLen, outPtr, outCap) {
+            const m = { op, a, b, c, data: bytes(inPtr, inLen), cap: Math.min(outCap, ROOM) };
+            if (op === WIN.PRESENT || op === WIN.TITLE) { // nothing to wait for
+                parentPort.postMessage({ win: m }, m.data ? [m.data.buffer] : []);
+                return 0;
+            }
+            return ask('win', m, outPtr);
         },
     };
     if (memory) imports.env = { memory };

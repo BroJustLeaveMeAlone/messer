@@ -35,7 +35,7 @@ compiler: when a feature lands, it lands here too.
 | `messer check file.msr` | Report errors only; don't compile. Fast. |
 | `messer test dir [filter]` | Run every `.msr` in `dir` against its `# expect` comments (see §19). |
 | `messer test dir --native` | The same with the native backend; programs it can't compile yet are skipped. |
-| `messer test dir --wasm` | The same as WebAssembly, run with Node.js; programs that use what WebAssembly builds lack are skipped. |
+| `messer test dir --wasm` | The same as WebAssembly, run with Node.js; a test file marked `# skip with --wasm` is skipped. |
 | `messer lex file.msr` | Show the tokens (debugging the lexer). |
 | `messer parse file.msr` | Show the syntax tree (debugging the parser). |
 | `messer version` / `messer help` | Version / usage. |
@@ -2456,23 +2456,32 @@ Messer's libraries built as WebAssembly (`make wasm-libs`; the downloads have
 them).
 
 **Threads:** `spawn`, channels and the rest work, on memory the threads share
-(wasi-threads), which `node runtime/messer_wasi.mjs` provides. A panic on a thread
-ends the whole program, also in a server's request (other builds answer that
-request with a 500 and go on).
+(wasi-threads), which `node runtime/messer_wasi.mjs` provides. Built with the
+WASI SDK, a panic in a server's request costs only that request (a 500, and
+the server goes on), as in other builds; with a C library that has no
+`setjmp`, it ends the whole program.
 
-**The network:** WASI preview 1 has no way to open connections, so Messer's
-runner gives the program its sockets (TCP, UDP, TLS, host names; `http`,
-`websocket` and the rest on top). A program that imports `net` runs under that
-runner only: `messer run --wasm` or `node runtime/messer_wasi.mjs`. TLS reads the
-system's CA bundle file; Windows has none, so there set `SSL_CERT_FILE` (or
-pass `ca_file`).
+**What WASI lacks, Messer's runner gives.** WASI preview 1 can't open
+connections, start programs, put the terminal in raw mode or show a window, so
+`node runtime/messer_wasi.mjs` (what `messer run --wasm` uses) does those for
+the program. A program that uses them runs under that runner only (in
+wasmtime it stops before it starts, with the missing import named):
 
-**Not in WebAssembly:** `window`; a program that uses it stops with a clear
-message (`WebAssembly builds can't use window yet; build without --wasm`).
-`os.run` and `os.output` can't start other programs (they fail as when the
-program isn't found), and `term` has no raw keys or terminal size. Node.js on
-Windows can't list folders for WebAssembly (`os.list_dir` fails there; on
-Linux and macOS it works).
+- **The network:** sockets (TCP, UDP, TLS, host names; `http`, `websocket` and
+  the rest on top). TLS trusts the system's CA bundle file, or where there is
+  none (Windows) the certificate authorities Node.js and the system trust.
+- **Other programs:** `os.run`, `os.output`, `os.run_args`, `os.output_args`
+  start them on the computer the runner runs on, in the program's current
+  folder and with its environment; `os.name()` is that computer's system.
+- **The terminal:** `term.read_key()` reads keys in raw mode (arrows, ctrl+c,
+  ...), and `term.size()` is the terminal's.
+- **A window:** `window` shows its pictures on a page in the browser: the
+  runner serves it on this computer (`127.0.0.1`), opens it, and prints its
+  address. The keys and the mouse come back from the page; closing the tab
+  closes the window. `MESSER_WINDOW_BROWSER` names the browser command
+  (`none`: only print the address), `MESSER_WINDOW_PORT` fixes the port.
+
+Folders work on every system, Windows' other drives too (`/d/...`).
 A test file that can't run as WebAssembly says so, and `messer test --wasm`
 skips it: `# skip with --wasm: <why>` (or `# skip with --wasm on windows: <why>`).
 

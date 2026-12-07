@@ -299,7 +299,7 @@ Found a bug or something confusing? [Open an issue](https://github.com/BroJustLe
 | `messer test folder` | run test programs (`# expect:` comments) |
 | `messer doc lib -o docs/api` | documentation as Markdown, from the comments and docstrings (one file: to stdout) |
 | `--native` (with run/build) | Messer's own x86-64 code generator instead of C (Windows, Linux, Intel Macs) |
-| `--wasm` (with run/build/test) | WebAssembly (WASI) through clang and wasi-libc; `run` uses Node.js |
+| `--wasm` (with run/build/test) | WebAssembly (WASI) through clang and wasi-libc; `run` uses Node.js 24+, whose runner adds the network, other programs, raw keys and `window` (in the browser) |
 | `messer bench bench.msr` | time the `bench_` functions, optimized |
 | `--profile` (with run/build) | when the program ends: the time spent in each function |
 | `--debug` (with run/build) | for gdb, lldb or VS Code: breakpoints and stepping on `.msr` lines |

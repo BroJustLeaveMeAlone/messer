@@ -1,4 +1,3 @@
-# skip with --wasm on windows: Node.js's WASI can't list folders there
 # import path (paths as text) and import os (folders, sizes, programs).
 import fs
 import os

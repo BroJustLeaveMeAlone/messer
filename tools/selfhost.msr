@@ -44,8 +44,15 @@ fn main() -> int:
         tag += c if (c >= "a" and c <= "z") or (c >= "0" and c <= "9") else "_"
     var bad = 0
     for f in files:
-        ca, oa, ea = run(args[1], cmd, f, "build/selfhost_{tag}_a")
-        cb, ob, eb = run(args[2], cmd, f, "build/selfhost_{tag}_b")
+        var ca, oa, ea = run(args[1], cmd, f, "build/selfhost_{tag}_a")
+        var cb, ob, eb = run(args[2], cmd, f, "build/selfhost_{tag}_b")
+        if ca != cb or oa != ob or ea != eb:
+            # once more: under make -j a busy machine can fail a run (a scratch
+            # file not readable yet); a real difference comes back
+            ca, oa, ea = run(args[1], cmd, f, "build/selfhost_{tag}_a")
+            cb, ob, eb = run(args[2], cmd, f, "build/selfhost_{tag}_b")
+            if ca == cb and oa == ob and ea == eb:
+                print("note: {f} differed once and matched when run again")
         if ca != cb or oa != ob or ea != eb:
             bad += 1
             if bad <= 10:

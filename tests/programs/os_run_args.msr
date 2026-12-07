@@ -1,4 +1,3 @@
-# skip with --wasm: a WebAssembly program can't start others
 # os.run_args / os.output_args: each argument reaches the program as it is,
 # so text from users can't add commands; os.output goes through the shell.
 import os

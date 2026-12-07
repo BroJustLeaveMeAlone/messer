@@ -4,7 +4,7 @@
 
    Windows: Win32 and GDI (part of every Windows). Linux: X11, loaded when the
    window opens (libX11.so.6), so building needs no X11 headers or libraries.
-   macOS: not yet.
+   WebAssembly: a page in the browser, through Messer's runner. macOS: not yet.
 
    Keys are numbered by msrw_key: letters as their capitals ('A'..'Z'),
    digits '0'..'9', space 32, and the MSRW_* codes below for the rest. */
@@ -356,6 +356,63 @@ void msrw_close(void) {
     free(msrw_last);
     free(msrw_big);
     msrw_last = msrw_big = NULL;
+}
+
+#elif defined(__wasi__)
+/* WebAssembly: the window is a browser page that Messer's runner
+   (runtime/messer_wasi.mjs) serves on this machine and opens; the pictures
+   go to it, the keys and the mouse come back, through messer.win. */
+__attribute__((import_module("messer"), import_name("win"))) int32_t msrw_host(int32_t op, int32_t a, int32_t b, int32_t c,
+                                                                                 const void *in, int32_t inlen, void *out,
+                                                                                 int32_t outcap);
+enum { MSRW_OPEN = 1, MSRW_POLL, MSRW_PRESENT, MSRW_TITLE, MSRW_CLOSE, MSRW_EVENTS = 256 };
+
+int msrw_open(const char *title, int w, int h, int scale, char *err, int errn) {
+    if (msrw_open_) {
+        snprintf(err, (size_t)errn, "a window is already open (one at a time for now)");
+        return 0;
+    }
+    int32_t r = msrw_host(MSRW_OPEN, w, h, scale, title, (int32_t)strlen(title), err, errn - 1);
+    if (r < 0) {
+        err[-r < errn ? -r : errn - 1] = 0;
+        return 0;
+    }
+    msrw_w = w;
+    msrw_h = h;
+    msrw_scale = scale;
+    msrw_open_ = 1;
+    return 1;
+}
+
+int msrw_poll(void) {
+    memset(msrw_hit, 0, sizeof msrw_hit);
+    if (!msrw_open_) return 0;
+    /* what happened: open, mouse x, y, buttons, a key count, then each key and 1 (down) or 0 */
+    int32_t ev[5 + 2 * MSRW_EVENTS];
+    msrw_host(MSRW_POLL, MSRW_EVENTS, 0, 0, NULL, 0, ev, (int32_t)sizeof ev);
+    msrw_open_ = ev[0];
+    msrw_mx = ev[1];
+    msrw_my = ev[2];
+    msrw_mb = ev[3];
+    for (int i = 0; i < ev[4] && i < MSRW_EVENTS; i++) {
+        if (ev[5 + 2 * i] == -1) memset(msrw_down, 0, sizeof msrw_down); /* the page lost the focus */
+        else msrw_press(ev[5 + 2 * i], ev[6 + 2 * i]);
+    }
+    return msrw_open_;
+}
+
+void msrw_present(const uint32_t *px, int w, int h) {
+    if (!msrw_open_ || w != msrw_w || h != msrw_h) return;
+    msrw_host(MSRW_PRESENT, w, h, 0, px, w * h * 4, NULL, 0);
+}
+
+void msrw_set_title(const char *title) {
+    if (msrw_open_) msrw_host(MSRW_TITLE, 0, 0, 0, title, (int32_t)strlen(title), NULL, 0);
+}
+
+void msrw_close(void) {
+    if (msrw_open_) msrw_host(MSRW_CLOSE, 0, 0, 0, NULL, 0, NULL, 0);
+    msrw_open_ = 0;
 }
 
 #else
