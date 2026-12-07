@@ -7226,6 +7226,7 @@ struct Checker:
                 continue
             enter_module(d.mod)
             explain_immutable(d.recv, d.recv_name if d.has_name else "", ax.line, ax.col, "call '{md.name}()' on")
+            enter_module(md.mod)  # the method may be in another file
             note(md.line, md.col, "'{md.name}()' changes the {tree.structs[md.owner].name}")
         # lost changes to copies (warnings)
         if diags.errors == 0:

@@ -35,6 +35,7 @@ struct Diag:
     sort_line: int
     sort_col: int
     src: int               # index into Diags.sources
+    sort_src: int = 0      # the file it sorts under (a note: its error's, which may be another)
 
 
 struct Diags:
@@ -47,10 +48,12 @@ struct Diags:
     fn add(kind: int, line: int, col: int, msg: txt):
         var sl = line
         var sc = col
+        var ss = cur
         if kind == NOTE and len(items) > 0:
             sl = items[len(items) - 1].sort_line
             sc = items[len(items) - 1].sort_col
-        items.append(Diag(line, col, kind, msg, len(items), sl, sc, cur))
+            ss = items[len(items) - 1].sort_src
+        items.append(Diag(line, col, kind, msg, len(items), sl, sc, cur, ss))
         if kind == WARNING:
             warnings += 1
         elif kind == ERROR:
@@ -69,7 +72,7 @@ struct Diags:
         """Everything as diags_print writes it: sorted by file, line, column."""
         var order: list[int] = []
         for d in items:
-            o = sources[d.src].order if d.src < len(sources) else 0
+            o = sources[d.sort_src].order if d.sort_src < len(sources) else 0
             order.append(((o * 1048576 + d.sort_line) * 4194304 + d.sort_col) * 65536 + d.seq)
         var idx = [i for i in 0..len(items)]
         idx.sort(key=fn(i: int) => order[i])

@@ -80,7 +80,7 @@ async function serve() {
     const common = { file, args, env, preopens, module, memory, lim: lim && !lim.shared ? lim : null, tids };
     const sockets = new Sockets();
     const terminal = new Terminal();
-    const screen = new Screen();
+    const screen = new Screens();
     let ended = false;
     const end = (code) => {
         if (ended) return;
@@ -530,8 +530,9 @@ class Terminal {
     }
 }
 
-// ---- a window: a page in the browser ----
-// The operations are runtime/messer_window.c's. The page draws each picture
+// ---- windows: a page in the browser for each ----
+// The operations are runtime/messer_window.c's (the window's number in op's
+// bits above the first 8). The page draws each picture
 // on a canvas (scaled, pixels kept sharp) and sends back the keys (the
 // window library's numbers) and the mouse (in picture pixels).
 
@@ -576,7 +577,7 @@ c.focus();
 const g = c.getContext('2d');
 const img = g.createImageData(W, H);
 const out = new Uint32Array(img.data.buffer);
-const ws = new WebSocket('ws://' + location.host + '/ws');
+const ws = new WebSocket('ws://' + location.host + location.pathname.replace(/(index\.html)?$/, '') + 'ws');
 ws.binaryType = 'arraybuffer';
 ws.onmessage = (e) => {
     if (typeof e.data === 'string') {
@@ -639,28 +640,102 @@ function openBrowser(url) {
     } catch {}
 }
 
-class Screen {
+// One page server for every window, on this machine; window n's page is
+// /n/ and its socket /n/ws (n counts the windows the program opened, so a
+// page left open from a closed window never reaches a newer one).
+class Screens {
     constructor() {
-        this.reset();
-    }
-
-    reset() {
-        this.server = null;
-        this.client = null;
-        this.open = false;
-        this.mx = this.my = this.mb = 0;
-        this.events = [];
-        this.frame = null; // the last picture, for a page that (re)connects
-        this.sent = true;
-        this.title = '';
-        this.lost = null;
+        this.server = null; // a promise of the listening server
+        this.wins = new Map(); // the program's window number -> its Screen
+        this.count = 0;
     }
 
     call(m, room) {
         const reply = (ret, out) => answer(room, ret, out, m.cap);
-        switch (m.op) {
-        case WIN.OPEN:
-            return this.start(m, reply);
+        const id = m.op >> 8, op = m.op & 255;
+        if (op === WIN.OPEN) return this.open(id, m, reply);
+        const s = this.wins.get(id);
+        if (op === WIN.CLOSE) {
+            if (s) {
+                s.stop();
+                this.wins.delete(id);
+                if (!this.wins.size && this.server) {
+                    this.server.then((v) => v.close(), () => {});
+                    this.server = null;
+                }
+            }
+            return reply(0);
+        }
+        if (!s) return op === WIN.POLL ? reply(0, new Uint8Array(20)) : undefined;
+        return s.call(op, m, reply);
+    }
+
+    listen() {
+        if (this.server) return this.server;
+        const server = http.createServer((req, res) => {
+            const s = this.find(req.url, '/');
+            if (!s) {
+                res.writeHead(404).end();
+                return;
+            }
+            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+            res.end(page(s.w, s.h, s.scale, s.title));
+        });
+        server.on('upgrade', (req, sock) => {
+            const s = this.find(req.url, '/ws');
+            if (s) s.connect(req, sock);
+            else sock.destroy();
+        });
+        this.server = new Promise((ok, fail) => {
+            server.once('error', fail);
+            server.listen(Number(process.env.MESSER_WINDOW_PORT) || 0, '127.0.0.1', () => {
+                server.off('error', fail);
+                server.on('error', () => {});
+                ok(server);
+            });
+        });
+        this.server.catch(() => { this.server = null; });
+        return this.server;
+    }
+
+    // the window whose page (or socket) url is: /n then end
+    find(url, end) {
+        const m = /^\/(\d+)(\/.*)$/.exec(url || '');
+        if (!m || (m[2] !== end && !(end === '/' && m[2] === '/index.html'))) return null;
+        for (const s of this.wins.values()) if (s.serial === Number(m[1])) return s;
+        return null;
+    }
+
+    open(id, m, reply) {
+        const s = new Screen(++this.count, m.a, m.b, m.c, m.data ? Buffer.from(m.data).toString() : '');
+        this.listen().then((server) => {
+            this.wins.set(id, s);
+            const url = `http://127.0.0.1:${server.address().port}/${s.serial}/`;
+            writeSync(2, `window: "${s.title}" is at ${url}\n`);
+            openBrowser(url);
+            reply(1);
+        }, (e) => {
+            const t = text(`can't serve the window's page: ${e.message}`);
+            reply(-t.length, t);
+        });
+    }
+}
+
+// one window: its page's socket, what the page sent, and the last picture
+class Screen {
+    constructor(serial, w, h, scale, title) {
+        Object.assign(this, { serial, w, h, scale, title });
+        this.client = null;
+        this.open = true;
+        this.mx = this.my = this.mb = 0;
+        this.events = [];
+        this.frame = null; // the last picture, for a page that (re)connects
+        this.sent = true;
+        this.lost = null;
+    }
+
+    call(op, m, reply) {
+        switch (op) {
         case WIN.POLL: {
             const ev = this.events.splice(0, m.a);
             const out = new Int32Array(5 + 2 * ev.length);
@@ -673,53 +748,20 @@ class Screen {
         }
         case WIN.PRESENT:
             if (!m.data) return;
-            this.frame =Buffer.from(m.data.buffer, m.data.byteOffset, m.data.length);
+            this.frame = Buffer.from(m.data.buffer, m.data.byteOffset, m.data.length);
             this.sent = false;
             return this.push();
         case WIN.TITLE:
             this.title = m.data ? Buffer.from(m.data).toString() : '';
             if (this.client) this.client.write(Buffer.concat(wsFrame(1, text(JSON.stringify({ title: this.title })))));
             return;
-        case WIN.CLOSE:
-            this.stop();
-            return reply(0);
         }
-    }
-
-    start(m, reply) {
-        if (this.server) return reply(-1);
-        const [w, h, scale] = [m.a, m.b, m.c];
-        this.title = m.data ? Buffer.from(m.data).toString() : '';
-        const server = http.createServer((req, res) => {
-            if (req.url !== '/' && req.url !== '/index.html') {
-                res.writeHead(404).end();
-                return;
-            }
-            res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-            res.end(page(w, h, scale, this.title));
-        });
-        server.on('upgrade', (req, sock) => this.connect(req, sock));
-        const failed = (e) => {
-            const t = text(`can't serve the window's page: ${e.message}`);
-            reply(-t.length, t);
-        };
-        server.once('error', failed);
-        server.listen(Number(process.env.MESSER_WINDOW_PORT) || 0, '127.0.0.1', () => {
-            server.off('error', failed);
-            server.on('error', () => {});
-            this.server = server;
-            this.open = true;
-            const url = `http://127.0.0.1:${server.address().port}/`;
-            writeSync(2, `window: "${this.title}" is at ${url}\n`);
-            openBrowser(url);
-            reply(1);
-        });
     }
 
     // a page connects: the WebSocket handshake (RFC 6455), then its messages
     connect(req, sock) {
         const key = req.headers['sec-websocket-key'];
-        if (req.url !== '/ws' || !key) {
+        if (!key) {
             sock.destroy();
             return;
         }
@@ -804,9 +846,9 @@ class Screen {
 
     stop() {
         clearTimeout(this.lost);
+        this.open = false;
         if (this.client) this.client.end(Buffer.concat(wsFrame(8, Buffer.alloc(0))));
-        if (this.server) this.server.close();
-        this.reset();
+        this.client = null;
     }
 }
 
@@ -1083,7 +1125,7 @@ async function run() {
         },
         win(op, a, b, c, inPtr, inLen, outPtr, outCap) {
             const m = { op, a, b, c, data: bytes(inPtr, inLen), cap: Math.min(outCap, ROOM) };
-            if (op === WIN.PRESENT || op === WIN.TITLE) { // nothing to wait for
+            if ((op & 255) === WIN.PRESENT || (op & 255) === WIN.TITLE) { // nothing to wait for
                 parentPort.postMessage({ win: m }, m.data ? [m.data.buffer] : []);
                 return 0;
             }

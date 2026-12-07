@@ -1964,15 +1964,16 @@ win.close()
 
 | Name | Result |
 |---|---|
-| `open(title, w, h, scale=1)` | `Window!`: one window at a time |
+| `open(title, w, h, scale=1)` | `Window!`; up to 16 open at once, each with its own keys and mouse |
 | `win.is_open()` | false once closed; also takes in what happened since the last frame |
 | `win.show(img)` | shows a `w x h` `image.Image` |
 | `win.key(name)`, `win.pressed(name)` | held now / pressed since the last frame: `"a".."z" "0".."9" space left right up down escape enter shift ctrl tab backspace` |
 | `win.mouse()`, `win.mouse_down(button=1)` | `(x, y)` in picture pixels; 1 left, 2 right, 3 middle |
 | `win.wait_frame(fps)`, `win.set_title(t)`, `win.close()` | |
 
-Windows (Win32) and Linux (X11, loaded when the window opens: nothing to
-install to build). Built through C, not `--native`. See `examples/bounce`.
+Windows (Win32), Linux (X11) and macOS (AppKit); X11 and AppKit are loaded
+when the first window opens, so building needs nothing installed. Both
+backends, and `--wasm` (a page in the browser). See `examples/bounce`.
 ## 18. Panics (bugs that stop the program, exit code 101)
 
 | Message | Cause |
@@ -2475,10 +2476,10 @@ wasmtime it stops before it starts, with the missing import named):
   folder and with its environment; `os.name()` is that computer's system.
 - **The terminal:** `term.read_key()` reads keys in raw mode (arrows, ctrl+c,
   ...), and `term.size()` is the terminal's.
-- **A window:** `window` shows its pictures on a page in the browser: the
-  runner serves it on this computer (`127.0.0.1`), opens it, and prints its
-  address. The keys and the mouse come back from the page; closing the tab
-  closes the window. `MESSER_WINDOW_BROWSER` names the browser command
+- **A window:** `window` shows each window's pictures on a page in the
+  browser: the runner serves the pages on this computer (`127.0.0.1`, window
+  n at `/n/`), opens each, and prints its address. The keys and the mouse
+  come back from each page; closing a tab closes its window. `MESSER_WINDOW_BROWSER` names the browser command
   (`none`: only print the address), `MESSER_WINDOW_PORT` fixes the port.
 
 Folders work on every system, Windows' other drives too (`/d/...`).
