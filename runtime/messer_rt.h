@@ -132,7 +132,11 @@ static void msr_rc_sites_print(void) {
    ends. What the thread held is not released: a panic is still a bug. */
 #ifdef MSR_THREADS
 /* clang has no __builtin_setjmp for arm64 (macOS): the C library's there. */
-#if defined(__clang__) && defined(__aarch64__)
+#ifdef __wasi__ /* WebAssembly has no setjmp: a panic there ends the whole program */
+typedef int msr_jmp_buf;
+#define MSR_SETJMP(b) 0
+#define MSR_LONGJMP(b) __builtin_trap()
+#elif defined(__clang__) && defined(__aarch64__)
 #include <setjmp.h>
 typedef jmp_buf msr_jmp_buf;
 #define MSR_SETJMP(b) _setjmp(b)
@@ -172,7 +176,7 @@ static void msr_panicf(int line, const char *fmt, ...) {
     va_end(ap);
     fputs("\n", stderr);
     msr_print_trace(line);
-#ifdef MSR_THREADS
+#if defined(MSR_THREADS) && !defined(__wasi__)
     if (msr_guard_jb && msr_guard_conn && msr_guard_end) {
         fputs(msr_guard_answer ? "  (in a request: it got a 500; the server goes on)\n" : "  (in a connection: it was closed; the server goes on)\n", stderr);
         fflush(stderr);
@@ -2954,11 +2958,7 @@ struct msr_tls_api *msr_tls_hook; /* the TLS library fills it in too (unused wit
 #endif
 static bool msr_crypto_ready(void) {
     if (msr_crypto_hook) return true;
-#ifdef __wasi__
-    msr_native_fail("hashing and encryption aren't available in WebAssembly builds yet");
-#else
     msr_native_fail("hashing and encryption aren't available: this program was linked without Messer's crypto library");
-#endif
     return false;
 }
 static const char *const msr_crypto_names[] = {"MD5", "SHA-1", "SHA-224", "SHA-256", "SHA-384", "SHA-512", "SHA3-256", "SHA3-512"};
@@ -4726,6 +4726,91 @@ MSR_FN msr_txt msr_io_read_stdin(void) {
     while ((n = fread(buf, 1, sizeof buf, stdin)) > 0) msr_sb_putn(&sb, buf, (int64_t)n);
     return msr_sb_finish(&sb);
 }
+
+/* messer lsp reads the editor's messages from stdin: a header line at a time,
+   then exactly n bytes, and asks whether more is waiting (to let the typing
+   settle before checking). Its own buffer over the file descriptor, so what
+   is waiting is known: stdio's buffer would hide it. */
+#if !defined(__wasi__)
+#ifdef _WIN32
+__declspec(dllimport) void *__stdcall GetStdHandle(unsigned long);
+__declspec(dllimport) int __stdcall ReadFile(void *, void *, unsigned long, unsigned long *, void *);
+__declspec(dllimport) int __stdcall PeekNamedPipe(void *, void *, unsigned long, unsigned long *, unsigned long *, unsigned long *);
+__declspec(dllimport) void __stdcall Sleep(unsigned long);
+#else
+#include <poll.h>
+#endif
+static char msr_in_buf[65536];
+static int msr_in_at, msr_in_end;
+static bool msr_in_eof;
+static bool msr_in_fill(void) {
+    if (msr_in_eof) return false;
+#ifdef _WIN32
+    unsigned long n = 0;
+    if (!ReadFile(GetStdHandle((unsigned long)-10 /* STD_INPUT_HANDLE */), msr_in_buf, sizeof msr_in_buf, &n, NULL) || n == 0) {
+        msr_in_eof = true;
+        return false;
+    }
+#else
+    ssize_t n;
+    do n = read(0, msr_in_buf, sizeof msr_in_buf);
+    while (n < 0 && errno == EINTR);
+    if (n <= 0) {
+        msr_in_eof = true;
+        return false;
+    }
+#endif
+    msr_in_at = 0;
+    msr_in_end = (int)n;
+    return true;
+}
+/* a line without its \r\n */
+MSR_FN msr_txt msr_io_stdin_line(void) {
+    msr_sb sb = msr_sb_new();
+    for (;;) {
+        if (msr_in_at == msr_in_end && !msr_in_fill()) break;
+        char c = msr_in_buf[msr_in_at++];
+        if (c == '\n') break;
+        msr_sb_putc(&sb, c);
+    }
+    if (sb.len > 0 && sb.b->data[sb.len - 1] == '\r') sb.len--;
+    return msr_sb_finish(&sb);
+}
+/* n bytes (fewer at the end of the input) */
+MSR_FN msr_txt msr_io_stdin_bytes(int64_t n) {
+    msr_sb sb = msr_sb_new();
+    while (n > 0) {
+        if (msr_in_at == msr_in_end && !msr_in_fill()) break;
+        int64_t k = msr_in_end - msr_in_at;
+        if (k > n) k = n;
+        msr_sb_putn(&sb, msr_in_buf + msr_in_at, k);
+        msr_in_at += (int)k;
+        n -= k;
+    }
+    return msr_sb_finish(&sb);
+}
+MSR_FN bool msr_io_stdin_ended(void) { return msr_in_eof && msr_in_at == msr_in_end; }
+/* whether input comes within ms milliseconds (or the input ended) */
+MSR_FN bool msr_io_stdin_waiting(int64_t ms) {
+    if (msr_in_at < msr_in_end || msr_in_eof) return true;
+#ifdef _WIN32
+    void *h = GetStdHandle((unsigned long)-10);
+    for (int64_t waited = 0;; waited += 10) {
+        unsigned long avail = 0;
+        if (!PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) return true; /* not a pipe, or it closed: let the read say */
+        if (avail > 0) return true;
+        if (waited >= ms) return false;
+        Sleep(10);
+    }
+#else
+    struct pollfd p = {0, POLLIN, 0};
+    int r;
+    do r = poll(&p, 1, (int)ms);
+    while (r < 0 && errno == EINTR);
+    return r != 0;
+#endif
+}
+#endif
 /* The processor the program runs on: "x86_64", "arm64" or "other" (the
    compiler written in Messer checks it before --native, as main.c does) */
 MSR_FN msr_txt msr_os_arch(void) {
@@ -4785,7 +4870,13 @@ static void msr_install_crash_handler(void) {
     AddVectoredExceptionHandler(1, msr_on_exception);
 }
 #elif defined(__wasi__)
-static void msr_install_crash_handler(void) {} /* WebAssembly traps on bad memory by itself */
+/* WebAssembly traps on bad memory by itself. At the start: wasi-libc's
+   current folder is "/", so relative paths would land at the root; the
+   runner says where the program really is (MESSER_WASI_CWD) */
+static void msr_install_crash_handler(void) {
+    const char *d = getenv("MESSER_WASI_CWD");
+    if (d && *d) (void)chdir(d);
+}
 /* for the runner after a trap: what the program printed, still in the buffers */
 __attribute__((export_name("msr_flush"))) void msr_wasi_flush(void) {
     fflush(stdout);
@@ -5230,6 +5321,40 @@ static const char *msr_net_strerror(int e) {
     default: return "network error";
     }
 }
+#elif defined(__wasi__)
+/* WebAssembly: sockets through Messer's runner (runtime/messer_wasi_net.h,
+   found with -I by the compiler) */
+#include "messer_wasi_net.h"
+typedef int msr_sock;
+#define MSR_NO_SOCK (-1)
+#define msr_addrinfo msr_wn_addrinfo
+#define msr_pollfd msr_wn_pollfd
+#define MSR_AF_UNSPEC 0
+#define MSR_AF_INET MSR_WN_AF_INET
+#define MSR_AF_INET6 MSR_WN_AF_INET6
+#define MSR_SOCK_STREAM 1
+#define MSR_SOCK_DGRAM 2
+#define MSR_SOL_SOCKET 1
+#define MSR_SO_REUSEADDR 2
+#define MSR_SO_ERROR 4
+#define MSR_IPPROTO_TCP 6
+#define MSR_TCP_NODELAY 1
+#define MSR_AI_PASSIVE 1
+#define MSR_NI_NUMERIC 0
+#define MSR_POLLIN MSR_WN_POLLIN
+#define MSR_POLLOUT MSR_WN_POLLOUT
+#define MSR_E_WOULDBLOCK MSR_WN_EWOULDBLOCK
+#define MSR_E_INPROGRESS MSR_WN_EINPROGRESS
+#define MSR_E_ADDRINUSE MSR_WN_EADDRINUSE
+#define MSR_E_TIMEDOUT MSR_WN_ETIMEDOUT
+#define MSR_E_REFUSED MSR_WN_ECONNREFUSED
+#define MSR_NET_CALL(f) msr_wn_##f
+#define msr_wn_WSAPoll msr_wn_poll
+static int msr_net_errno(void) { return msr_wn_errno(); }
+static bool msr_net_load(void) { return true; }
+static void msr_net_close_sock(msr_sock s) { msr_wn_close(s); }
+static void msr_net_blocking(msr_sock s, bool on) { (void)s, (void)on; } /* the runner's sockets never block */
+static const char *msr_net_strerror(int e) { return msr_wn_strerror(e); }
 #else
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -5531,7 +5656,7 @@ MSR_FN int64_t msr_net_listen(msr_txt host, int64_t port, int64_t backlog, msr_t
             err = msr_net_errno();
             continue;
         }
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__wasi__)
         int one = 1; /* restart a server right away (Windows' version of this lets others take the port) */
         setsockopt(t, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
 #endif
@@ -5690,7 +5815,9 @@ MSR_FN void msr_net_close(int64_t h) {
         msr_net_tab[i].hs_wait = 0;
     }
     MSR_NET_UNLOCK();
-#ifndef _WIN32
+#ifdef __wasi__
+    if (kind == MSR_NK_LISTEN && s != MSR_NO_SOCK) msr_wn_shutdown(s);
+#elif !defined(_WIN32)
     if (kind == MSR_NK_LISTEN && s != MSR_NO_SOCK) shutdown(s, SHUT_RDWR); /* Linux: wakes threads waiting in accept (Windows' close does) */
 #endif
     if (tls && kind == MSR_NK_LISTEN) msr_tls_hook->free_conf(tls);

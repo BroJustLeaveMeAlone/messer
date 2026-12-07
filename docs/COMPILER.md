@@ -52,7 +52,8 @@ each C file to its port).
 | `runtime/messer_rt.h` | Code every program needs: text, printing, math, panics, files, time, the OS calls the library uses. |
 | `runtime/native_rt.c` | The same runtime as an object file for `--native` programs, plus the `msrn_*` functions their assembly calls. |
 | `lib/*.msr` | The standard library, in Messer (C only through `extern` declarations of runtime functions). |
-| `editors/vscode/` | The VS Code extension (plain JavaScript over `messer ide`). |
+| `compiler/lsp.msr` | `messer lsp`, the language server (§7d2). |
+| `editors/vscode/` | The VS Code extension (a plain JavaScript client of `messer lsp`). |
 
 ---
 
@@ -1758,16 +1759,94 @@ symbol entry:
   their indentation taken off as Python's `inspect.cleandoc` does).
 - `--stdin`: the editor's unsaved text stands in for the file
   (`loader_set_override`), so analysis runs as you type.
-- The VS Code extension (`editors/vscode/extension.js`) runs it after each
-  pause in typing and turns the entries into hover text, go to definition,
-  highlights, the outline, semantic tokens, type hints (a declaration without a
-  written type) and signature help. The editor keeps the first entry for a
-  position (checker rewrites can visit a name twice). References and rename
-  look at every `.msr` file in the folder that contains the name as a word,
-  running `messer ide` on each (four at a time, kept until the file changes),
-  and match entries by their definition (`df`/`dl`/`dc`); a local variable
-  stays in its own file. Quick fixes read the error and its notes.
-  `editors/vscode/test/test.js` (`make test-vscode`) runs it all under Node.
+- Lines are found through a table of where each line starts, made once per
+  module (`Ide.starts`): looking each name's line up from the top made the
+  report quadratic, 8.4 s for the compiler's own source instead of 0.5 s.
+- The language server (§7d2) uses the same report, in-process.
+
+## 7d2. The language server (`lsp.msr`, `messer lsp`)
+
+`messer lsp` speaks the Language Server Protocol on stdin/stdout (JSON-RPC
+messages with a `Content-Length` header), so any editor that has an LSP
+client gets what VS Code gets. It is written in Messer and runs the checker
+in the same process: the compiler keeps no state between runs (no
+module-level globals), so checking again and again is safe, and nothing is
+started per check.
+
+- Reading: the runtime's own stdin functions (`msr_io_stdin_line`,
+  `_bytes`, `_ended`, `_waiting`: a 64 KB buffer over fd 0, `ReadFile` and
+  `PeekNamedPipe` on Windows), so a message is read whole and the loop can
+  ask whether more input is coming.
+- Open files: the editor sends their whole text (`textDocumentSync` 1). A
+  file is checked when it opens, when it is saved, and after an edit once
+  the input has been quiet for 250 ms (`SETTLE_MS`), so a burst of typing
+  costs one check. `initializationOptions.checkAsYouType: false` keeps only
+  the open and save checks.
+- A check (`analyze`) does what `messer ide --stdin` does: load the program
+  with the editor's text standing in for the file, check it, and keep
+  `ide_report`'s names (`info_of_report`, first entry per position) and the
+  problems, sorted as `diag.render` sorts them, each note attached to the
+  error before it. Problems are published per file (an error in an imported
+  module goes to that module's URI) and files that had problems and now
+  have none get an empty list. When the parse fails the last good names
+  stay, so hover keeps working while a line is half typed.
+- Positions: the compiler counts bytes from 1; LSP counts UTF-16 units from
+  0. `u16_col` and `byte_col` convert on each line (`Lines` keeps the line
+  starts of a text, per message).
+- Files that aren't open (references, rename, workspace symbols) are read
+  from disk and checked once, kept until their modification time changes.
+  The folder walk skips `build`, `.messer`, `node_modules`, `.git` and
+  `dist`, and stops at 5000 files.
+- The answers, from the names: hover, definition, document highlights,
+  references and rename (across the folder, matched by definition place; a
+  local stays in its own file; names from the standard library can't be
+  renamed), document and workspace symbols, semantic tokens (legend:
+  `TOKEN_TYPES`/`TOKEN_MODS`), completion (after a dot: a module's names,
+  a struct's fields and methods, an enum's variants, the methods of text,
+  lists and dicts; elsewhere: names in scope, modules, built-ins, keywords),
+  signature help (from the text being typed: the open call, the argument
+  the cursor is in, keyword arguments), inlay type hints, quick fixes (from
+  the error text and its notes) and formatting (`fmt.format_text`, applied
+  only if `fmt.same_program` says the program didn't change). When the
+  editor supports it, the server asks it to refresh colors and hints after a
+  check.
+- Speed: the compiler's own source (37,000 lines in 21 modules) checks in
+  about 0.3 s, so an edit shows its problems about 0.75 s after typing stops;
+  hover and colors answer in under a millisecond.
+- Tests: `editors/vscode/test/test.js` (`make test-vscode`) runs the VS Code
+  extension, a small LSP client in plain JavaScript (`extension.js`), under
+  Node against the real server: every provider, the problems, and the
+  server coming back after it is killed.
+
+Other editors start it the same way. Neovim (0.11):
+
+```lua
+vim.filetype.add({ extension = { msr = "messer" } })
+vim.lsp.config("messer", { cmd = { "messer", "lsp" }, filetypes = { "messer" }, root_markers = { "messer.toml", ".git" } })
+vim.lsp.enable("messer")
+```
+
+Helix (`languages.toml`):
+
+```toml
+[language-server.messer]
+command = "messer"
+args = ["lsp"]
+
+[[language]]
+name = "messer"
+scope = "source.messer"
+file-types = ["msr"]
+roots = ["messer.toml"]
+comment-token = "#"
+indent = { tab-width = 4, unit = "    " }
+language-servers = ["messer"]
+```
+
+Emacs (eglot): `(add-to-list 'eglot-server-programs '(messer-mode "messer" "lsp"))`
+with a `messer-mode` for `.msr` files (a `python-mode` derivative works).
+Sublime Text (LSP package): a client with `"command": ["messer", "lsp"]` and
+`"selector": "source.messer"`.
 ## 8. Runtime (`runtime/messer_rt.h`)
 
 - Failures (C backend): a function that can fail (`T!`) and is called by
@@ -1975,8 +2054,9 @@ names below are the files each port came from.
 | `fmt.msr` | `fmt.c` | `messer fmt`: the same spacing rules, the token-for-token safety check, `--check`, `--stdout`, `--stdin` (raw streams through `msr_io_read_stdin` / `msr_io_write_raw`) |
 | `audit.msr` | `audit.c` | `messer audit`: shell commands, SQL and paths built from data, secrets in the source, `unsafe:` and `extern`, certificate checks off, servers |
 | `ide.msr` | `ide.c` | `messer ide`: every name in the main file with its kind, type, signature, documentation and where it's defined, as JSON; `--stdin` reads the editor's text (`loader.load_program_text`) |
+| `lsp.msr` | (none: written in Messer) | `messer lsp`: the language server, JSON-RPC on stdin/stdout, checking in-process with `ide.msr`'s report |
 | `pkg.msr` | `pkg.c` | projects and packages: `messer.toml` and `messer.lock` (a small TOML reader), fetching with git, `new`, `init`, `add`, `install`, `update`, `remove`, the packages a build needs, a project's main file |
-| `messerc.msr` | `main.c` | the command line: `messerc lex`, `parse`, `check [--dump]`, `emit-c [--release] [--native] [-o file]`, `explain`, `build`, `run`, `test`, `fmt`, `audit`, `ide`, the package commands, `version` and `help`, like the same `messer` commands, with the same messages |
+| `messerc.msr` | `main.c` | the command line: `messerc lex`, `parse`, `check [--dump]`, `emit-c [--release] [--native] [-o file]`, `explain`, `build`, `run`, `test`, `fmt`, `audit`, `ide`, `lsp`, the package commands, `version` and `help`, like the same `messer` commands, with the same messages |
 
 - The source is a `list[int]` of its bytes, read once; positions are byte
   offsets, so columns and token text match the C lexer on any UTF-8 input.

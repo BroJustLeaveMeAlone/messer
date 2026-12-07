@@ -3,6 +3,27 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
+## Unreleased
+
+- `messer lsp`: a language server for any editor that speaks the Language
+  Server Protocol (Neovim, Helix, Emacs, Sublime Text...): problems as you
+  type, hover, go to definition, references and rename across the folder,
+  outline, workspace symbols, semantic colors, completion, signature help,
+  type hints, quick fixes and formatting. It checks in the same process, so
+  an edit to the compiler's own 37,000 lines shows its problems in under a
+  second after typing stops (decision 214). Setup for other editors:
+  docs/COMPILER.md §7d2.
+- VS Code extension 0.7.0 runs on `messer lsp` (no npm packages still), and
+  restarts it if it stops; **Messer: Restart the Language Server** does it
+  by hand.
+- `messer ide` is 16x faster on big files: the compiler's own source takes
+  0.5 s instead of 8.4 s (each name's line was found by reading from the top).
+- WebAssembly: crypto (`hash`, `secure`, TLS), `sqlite`, threads (`spawn`,
+  channels) and the network (`net`, `http`, `websocket`, through Messer's Node
+  runner) now work with `--wasm` (decision 213). `make wasm-libs` builds the
+  libraries for wasm; threads need the WASI SDK (`WASI_SDK_PATH`). Still
+  missing: `window`, `os.run`, raw terminal keys. CI runs the test suite as
+  WebAssembly too (`make test-wasm`).
 ## 0.4.0 (2026-12-06)
 
 - VS Code extension 0.6.0: rename (F2) across the folder's files, find

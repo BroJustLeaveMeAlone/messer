@@ -107,8 +107,9 @@ New to Messer? Start with **[Getting started](docs/GETTING_STARTED.md)**.
   `messer.lock`), `messer test` (test functions, each in its own process),
   `messer fmt`, and stack traces on every panic.
 - **A real editor experience.** The VS Code extension shows types on hover, errors as
-  you type, completion, go to definition, an outline and colors by meaning, all
-  from the compiler itself.
+  you type, completion, go to definition, rename, an outline and colors by meaning,
+  all from the compiler itself, whose language server (`messer lsp`) works in any
+  editor that speaks LSP: Neovim, Helix, Emacs, Sublime Text.
 
 ## A taste
 

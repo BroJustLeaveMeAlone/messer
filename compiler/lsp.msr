@@ -1,0 +1,1769 @@
+# messer lsp: Messer for any editor, through the Language Server Protocol
+# (JSON-RPC on stdin and stdout). VS Code's extension starts it, and so can
+# Neovim, Helix, Zed, Sublime Text, Emacs, JetBrains IDEs and the rest.
+#
+# It keeps the open files' text, checks a file in-process as you type (after
+# a pause of a quarter of a second) and after each save, and answers from
+# what the check found (the names `messer ide` reports, see ide.msr):
+#   errors and warnings       hover                 go to definition
+#   highlights of a name      find references       rename (across files)
+#   outline                   workspace symbols     completion
+#   signature help            type hints            quick fixes
+#   formatting (messer fmt)   semantic colors
+# References and rename look in every .msr file of the editor's folders that
+# names the thing (a local variable stays in its own file); files that aren't
+# open are checked as saved, and remembered until they change.
+#
+# Positions: the editor counts UTF-16 code units, the compiler bytes; each
+# answer converts with the line's text.
+
+import fs
+import json
+import text
+import os
+import path
+import regex
+import ast
+import check
+import diag
+import fmt
+import ide
+import loader
+
+extern "msr_txt_byte_len" fn byte_len(s: txt) -> int
+extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
+extern "msr_bytes_get_int" fn _get(data: txt, pos: int, size: int, big: bool, signed: bool) -> int
+extern "msr_txt_find_byte" fn bfind(s: txt, sub: txt, start: int) -> int
+extern "msr_io_write_raw" fn write_raw(s: txt)
+extern "msr_io_stdin_line" fn stdin_line() -> txt
+extern "msr_io_stdin_bytes" fn stdin_bytes(n: int) -> txt
+extern "msr_io_stdin_ended" fn stdin_ended() -> bool
+extern "msr_io_stdin_waiting" fn stdin_waiting(ms: int) -> bool
+
+const SETTLE_MS = 250     # the pause in typing before a file is checked
+const MAX_FILES = 5000    # .msr files looked at for references and symbols
+
+const KEYWORDS = ["and", "as", "break", "const", "continue", "defer", "elif", "else", "enum", "except", "extern", "false", "fn", "for", "from", "if", "import", "in", "interface", "match", "none", "not", "or", "pass", "raise", "return", "spawn", "struct", "true", "try", "unsafe", "var", "while", "with", "yield"]
+const BUILTINS = ["print", "input", "len", "abs", "min", "max", "sum", "enumerate", "zip", "range", "sorted", "ord", "chr", "assert", "txt", "int", "float", "bool"]
+
+# semantic colors: the legend sent at the start; a name's kind picks one
+const TOKEN_TYPES = ["namespace", "type", "struct", "enum", "interface", "enumMember", "parameter", "variable", "property", "function", "method"]
+const TOKEN_MODS = ["declaration", "readonly", "defaultLibrary", "mutable"]
+
+
+fn byte_at(s: txt, i: int) -> int:
+    return _get(s, i, 1, false, false)
+
+
+fn is_word_byte(c: int) -> bool:
+    return c == 95 or (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c >= 128
+
+
+fn windows() -> bool:
+    return os.name() == "windows"
+
+
+fn builtin_doc(name: txt) -> txt:
+    d = {"print": "print(a, b, ...): the values separated by spaces, then a new line.", "input": "input(prompt): a line typed by the user (txt).", "len": "len(x): characters of a txt, elements of a list, keys of a dict.", "abs": "abs(x): the value without its sign.", "min": "min(a, b) / min(xs): the smaller / the smallest.", "max": "max(a, b) / max(xs): the larger / the largest.", "sum": "sum(xs): the total of a list of numbers.", "enumerate": "enumerate(xs): each element with its position, for i, x in enumerate(xs).", "zip": "zip(xs, ys): pairs, as long as the shorter list.", "range": "range(n) / range(a, b) / range(a, b, step): the same as 0..n / a..b.", "sorted": "sorted(xs, key=..., reverse=...): a sorted copy.", "ord": "ord(ch): a character's Unicode code point.", "chr": "chr(n): the character of a code point.", "assert": "assert cond, msg: stop the program if cond is false.", "append": "xs.append(x): add x at the end.", "pop": "xs.pop(): take out the last element.", "insert": "xs.insert(i, x): put x at position i.", "sort": "xs.sort(key=..., reverse=...): sort in place.", "reverse": "xs.reverse(): reverse in place.", "clear": "clear(): remove every element.", "contains": "contains(x): is x in it?", "get": "d.get(k) / d.get(k, default): the value for k, or none / the default.", "keys": "d.keys(): the keys, in insertion order.", "values": "d.values(): the values, in insertion order.", "items": "d.items(): (key, value) pairs.", "remove": "d.remove(k): take k out.", "map": "xs.map(fn(x) => ...): a new list of the results.", "filter": "xs.filter(fn(x) => ...): the elements that pass.", "upper": "s.upper(): in capitals.", "lower": "s.lower(): in small letters.", "trim": "s.trim(): without spaces at both ends.", "replace": "s.replace(old, new): every old replaced.", "starts_with": "s.starts_with(p)", "ends_with": "s.ends_with(p)", "repeat": "s.repeat(n): n copies joined."}
+    return d.get(name) ?? ""
+
+
+fn builtin_sig(name: txt) -> txt:
+    d = {"print": "print(values...)", "input": "input(prompt: txt) -> txt", "len": "len(x) -> int", "abs": "abs(x)", "min": "min(a, b)", "max": "max(a, b)", "sum": "sum(xs)", "enumerate": "enumerate(xs)", "zip": "zip(xs, ys)", "range": "range(start, stop, step)", "sorted": "sorted(xs, key, reverse)", "ord": "ord(ch: txt) -> int", "chr": "chr(n: int) -> txt", "assert": "assert(cond: bool, msg: txt)"}
+    return d.get(name) ?? ""
+
+
+fn builtin_members(kind: txt) -> list[txt]:
+    if kind == "txt":
+        return ["upper()", "lower()", "trim()", "contains(sub)", "starts_with(prefix)", "ends_with(suffix)", "replace(old, new)", "repeat(n)"]
+    if kind == "list":
+        return ["append(x)", "pop()", "insert(i, x)", "clear()", "reverse()", "sort(key=..., reverse=...)", "contains(x)", "map(fn(x) => ...)", "filter(fn(x) => ...)", "any(fn(x) => ...)", "all(fn(x) => ...)"]
+    if kind == "dict":
+        return ["get(key)", "keys()", "values()", "items()", "remove(key)", "clear()", "contains(key)"]
+    if kind == "channel":
+        return ["send(value)", "recv()", "close()"]
+    if kind == "task":
+        return ["wait()"]
+    return []
+
+
+# ---- paths and URIs ----
+
+fn hexval(c: int) -> int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return -1
+
+
+fn pct_decode(s: txt) -> txt:
+    n = byte_len(s)
+    if bfind(s, "%", 0) < 0:
+        return s
+    var out = ""
+    var last = 0
+    var i = 0
+    while i < n:
+        if byte_at(s, i) == 37 and i + 2 < n:
+            h = hexval(byte_at(s, i + 1))
+            l = hexval(byte_at(s, i + 2))
+            if h >= 0 and l >= 0:
+                out += bytes_of(s, last, i) + _byte_txt(h * 16 + l)
+                i += 3
+                last = i
+                continue
+        i += 1
+    return out + bytes_of(s, last, n)
+
+
+extern "msr_bytes_put_int" fn _from_int(v: int, size: int, big: bool) -> txt
+
+
+fn _byte_txt(b: int) -> txt:
+    return _from_int(b, 1, false)
+
+
+fn uri_to_path(uri: txt) -> txt:
+    var p = uri
+    if p.starts_with("file://"):
+        p = bytes_of(p, 7, byte_len(p))
+    p = pct_decode(p)
+    if windows():
+        # file:///d:/x -> d:/x
+        if byte_len(p) >= 3 and byte_at(p, 0) == 47 and byte_at(p, 2) == 58:
+            p = bytes_of(p, 1, byte_len(p))
+        p = p.replace("\\", "/")
+    return p
+
+
+fn path_to_uri(p: txt) -> txt:
+    var s = p.replace("\\", "/") if windows() else p
+    if not s.starts_with("/"):
+        s = "/" + s
+    var out = "file://"
+    hex = "0123456789ABCDEF"
+    n = byte_len(s)
+    var last = 0
+    for i in 0..n:
+        c = byte_at(s, i)
+        keep = (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 45 or c == 46 or c == 95 or c == 126 or c == 47 or c == 58
+        if not keep:
+            out += bytes_of(s, last, i) + "%" + hex[c // 16] + hex[c % 16]
+            last = i + 1
+    return out + bytes_of(s, last, n)
+
+
+fn absolute(p: txt) -> txt:
+    """The path from the root (the checker reports some relative to the
+    current folder), / as the separator on Windows too."""
+    var q = p.replace("\\", "/") if windows() else p
+    if not path.is_absolute(q):
+        q = path.join(os.cwd(), q)
+        if windows():
+            q = q.replace("\\", "/")
+    return path.normalize(q).replace("\\", "/") if windows() else path.normalize(q)
+
+
+fn key_of(p: txt) -> txt:
+    """Paths compared as the file system does (Windows ignores case)."""
+    a = absolute(p)
+    return a.lower() if windows() else a
+
+
+fn base_name(p: txt) -> txt:
+    return path.name(p.replace("\\", "/"))
+
+
+# ---- a file's lines: bytes to the editor's UTF-16 columns and back ----
+
+struct Lines:
+    text: txt
+    starts: list[int]
+
+    fn count() -> int:
+        return len(starts)
+
+    fn line(i: int) -> txt:
+        """Line i (0-based) without its \\r\\n; "" past the end."""
+        if i < 0 or i >= len(starts):
+            return ""
+        a = starts[i]
+        var e = starts[i + 1] - 1 if i + 1 < len(starts) else byte_len(text)
+        if e > a and byte_at(text, e - 1) == 13:
+            e -= 1
+        return bytes_of(text, a, e)
+
+    fn offset(i: int, byte_col: int) -> int:
+        if i >= len(starts):
+            return byte_len(text)
+        return starts[max(i, 0)] + byte_col
+
+
+fn lines_of(text: txt) -> Lines:
+    var starts = [0]
+    n = byte_len(text)
+    var at = bfind(text, "\n", 0)
+    while at >= 0:
+        starts.append(at + 1)
+        at = bfind(text, "\n", at + 1)
+    if n >= 3 and byte_at(text, 0) == 239 and byte_at(text, 1) == 187 and byte_at(text, 2) == 191:
+        starts[0] = 3  # the byte order mark: the compiler's columns start after it
+    return Lines(text, starts)
+
+
+fn u16_col(line: txt, byte_col: int) -> int:
+    """UTF-16 code units in the first byte_col bytes of line."""
+    var u = 0
+    n = min(byte_col, byte_len(line))
+    for i in 0..n:
+        c = byte_at(line, i)
+        if c < 128 or (c >= 192 and c < 240):
+            u += 1
+        elif c >= 240:
+            u += 2
+    if byte_col > n:
+        u += byte_col - n
+    return u
+
+
+fn byte_col(line: txt, u16: int) -> int:
+    """The byte column of UTF-16 column u16 of line."""
+    n = byte_len(line)
+    var u = 0
+    var i = 0
+    while i < n and u < u16:
+        c = byte_at(line, i)
+        if c < 128:
+            i += 1
+            u += 1
+        elif c < 224:
+            i += 2
+            u += 1
+        elif c < 240:
+            i += 3
+            u += 1
+        else:
+            i += 4
+            u += 2
+    return min(i, n) + max(0, u16 - u)
+
+
+fn position(line: int, character: int) -> json.Json:
+    var p = json.object()
+    p.set("line", json.of_int(line))
+    p.set("character", json.of_int(character))
+    return p
+
+
+fn range_json(l0: int, c0: int, l1: int, c1: int) -> json.Json:
+    var r = json.object()
+    r.set("start", position(l0, c0))
+    r.set("end", position(l1, c1))
+    return r
+
+
+fn span_range(ls: Lines, l: int, c: int, n: int) -> json.Json:
+    """Bytes c..c+n (1-based column) of line l (1-based), as an LSP range."""
+    t = ls.line(l - 1)
+    return range_json(l - 1, u16_col(t, c - 1), l - 1, u16_col(t, c - 1 + n))
+
+
+# ---- what a check found ----
+
+struct Sym:
+    l: int                 # line (1-based)
+    c: int                 # byte column (1-based)
+    n: int                 # bytes
+    k: txt                 # kind: variable, var, parameter, function, method, field, struct...
+    name: txt
+    t: txt = ""            # its type
+    sig: txt = ""          # a function's signature
+    doc: txt = ""
+    df: txt = ""           # the file it's defined in ("": nowhere, a built-in)
+    dl: int = 0
+    dc: int = 0
+    decl: bool = false     # this is where it's declared
+
+
+struct Info:
+    syms: list[Sym] = []
+    types: json.Json = json.Json()     # name -> {fields, methods} or {variants}
+    modules: json.Json = json.Json()   # imported module -> [{name, k, sig, t, doc}]
+
+
+struct Note:
+    file: txt
+    line: int
+    col: int
+    msg: txt
+
+
+struct Problem:
+    file: txt
+    line: int
+    col: int
+    kind: int              # diag.ERROR or diag.WARNING
+    msg: txt
+    notes: list[Note] = []
+
+
+struct Analysis:
+    info: Info = Info()
+    has_info: bool = false   # false: the file didn't load; keep the last names
+    problems: list[Problem] = []
+
+
+fn info_of_report(report: txt) -> Info:
+    var info = Info()
+    j = json.parse(report) except: json.null()
+    var seen: dict[txt, bool] = {}
+    for s in j.get("symbols").items:
+        l = s.get("l").int_or(0)
+        c = s.get("c").int_or(0)
+        k = "{l}:{c}"
+        if k in seen:
+            continue
+        seen[k] = true
+        df = s.get("df").txt_or("")
+        info.syms.append(Sym(l, c, s.get("n").int_or(0), s.get("k").txt_or(""), s.get("name").txt_or(""), t=s.get("t").txt_or(""), sig=s.get("sig").txt_or(""), doc=s.get("doc").txt_or(""), df=absolute(df) if df != "" else "", dl=s.get("dl").int_or(0), dc=s.get("dc").int_or(0), decl=s.get("decl").bool_or(false)))
+    info.types = j.get("types")
+    info.modules = j.get("modules")
+    return info
+
+
+fn problems_of(d: diag.Diags) -> list[Problem]:
+    """The diagnostics in the order messer prints them, each note with the
+    error or warning before it."""
+    var order: list[int] = []
+    for it in d.items:
+        o = d.sources[it.src].order if it.src < len(d.sources) else 0
+        order.append(((o * 1048576 + it.sort_line) * 4194304 + it.sort_col) * 65536 + it.seq)
+    var idx = [i for i in 0..len(d.items)]
+    idx.sort(key=fn(i: int) => order[i])
+    var out: list[Problem] = []
+    for i in idx:
+        it = d.items[i]
+        file = absolute(d.sources[it.src].path) if it.src < len(d.sources) else ""
+        if it.kind == diag.NOTE:
+            if len(out) > 0:
+                var last = out.pop()
+                last.notes.append(Note(file, it.line, it.col, it.msg))
+                out.append(last)
+            continue
+        out.append(Problem(file, it.line, it.col, it.kind, it.msg))
+    return out
+
+
+fn analyze(file: txt, text: txt) -> Analysis:
+    """Check the file (with this text) and everything it imports, as messer
+    ide does."""
+    var a = Analysis()
+    var L, loaded = loader.load_program_text(file, true, text)
+    if len(L.tree.modules) == 0:
+        return a
+    var tree = L.tree
+    var diags = L.diags
+    L.tree = ast.Tree()
+    L.diags = diag.Diags()
+    if loaded:
+        check.check(tree, diags)
+        a.info = info_of_report(ide.ide_report(tree, diags.sources))
+        a.has_info = true
+    a.problems = problems_of(diags)
+    return a
+
+
+fn same_thing(a: Sym, b: Sym) -> bool:
+    return a.df != "" and b.df != "" and key_of(a.df) == key_of(b.df) and a.dl == b.dl and a.dc == b.dc
+
+
+fn is_local(s: Sym) -> bool:
+    """A local variable is only seen in its own file."""
+    return s.k == "variable" or s.k == "var" or s.k == "self"
+
+
+# ---- quick fixes: helpers ----
+
+fn edit_distance(a: txt, b: txt) -> int:
+    """Changes from a to b, a swapped pair of letters counting as one."""
+    na = len(a)
+    nb = len(b)
+    var d: list[list[int]] = []
+    for i in 0..na + 1:
+        var row: list[int] = []
+        for j in 0..nb + 1:
+            row.append(j if i == 0 else i if j == 0 else 0)
+        d.append(row)
+    for i in 1..na + 1:
+        for j in 1..nb + 1:
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            var v = min(min(d[i - 1][j] + 1, d[i][j - 1] + 1), d[i - 1][j - 1] + cost)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                v = min(v, d[i - 2][j - 2] + 1)
+            d[i][j] = v
+    return d[na][nb]
+
+
+fn last_import_line(text: txt) -> int:
+    """The line (0-based) after the last import, where a new one goes."""
+    ls = lines_of(text)
+    var at = 0
+    for i in 0..ls.count():
+        t = ls.line(i)
+        if t.starts_with("import ") or t.starts_with("from "):
+            at = i + 1
+    return at
+
+
+# ---- the server ----
+
+struct Doc:
+    uri: txt
+    file: txt
+    text: txt
+    version: int = 0
+    dirty: bool = true
+    info: Info = Info()
+    has_info: bool = false
+    published: list[txt] = []     # the URIs this file's last check gave problems to
+
+
+struct Kept:
+    mtime: float
+    info: Info
+
+
+struct Server:
+    docs: dict[txt, Doc] = {}          # key_of(path) -> the open file
+    kept: dict[txt, Kept] = {}         # files not open: their last check
+    roots: list[txt] = []              # the editor's folders
+    live: bool = true                  # check as you type (false: on open and save)
+    refresh_tokens: bool = false       # the editor can be asked to fetch colors again
+    refresh_hints: bool = false
+    next_id: int = 1
+    shut: bool = false
+    done: bool = false
+    lines_cache: dict[txt, Lines] = {} # during one message
+
+    # ---- talking to the editor ----
+
+    fn send(m: json.Json):
+        body = json.dump(m)
+        write_raw("Content-Length: {byte_len(body)}\r\n\r\n{body}")
+
+    fn reply(id: json.Json, result: json.Json):
+        var m = json.object()
+        m.set("jsonrpc", json.of_txt("2.0"))
+        m.set("id", id)
+        m.set("result", result)
+        send(m)
+
+    fn fail(id: json.Json, code: int, message: txt):
+        var e = json.object()
+        e.set("code", json.of_int(code))
+        e.set("message", json.of_txt(message))
+        var m = json.object()
+        m.set("jsonrpc", json.of_txt("2.0"))
+        m.set("id", id)
+        m.set("error", e)
+        send(m)
+
+    fn notify(method: txt, params: json.Json):
+        var m = json.object()
+        m.set("jsonrpc", json.of_txt("2.0"))
+        m.set("method", json.of_txt(method))
+        m.set("params", params)
+        send(m)
+
+    fn ask(method: txt):
+        """A request to the editor; its answer is ignored."""
+        var m = json.object()
+        m.set("jsonrpc", json.of_txt("2.0"))
+        m.set("id", json.of_txt("messer-{next_id}"))
+        m.set("method", json.of_txt(method))
+        next_id += 1
+        send(m)
+
+    # ---- files ----
+
+    fn text_of(file: txt) -> txt:
+        k = key_of(file)
+        if k in docs:
+            return docs[k].text
+        return fs.read(file) except: ""
+
+    fn lines(file: txt) -> Lines:
+        k = key_of(file)
+        if k in lines_cache:
+            return lines_cache[k]
+        ls = lines_of(text_of(file))
+        lines_cache[k] = ls
+        return ls
+
+    fn uri_of(file: txt) -> txt:
+        k = key_of(file)
+        if k in docs:
+            return docs[k].uri
+        return path_to_uri(absolute(file))
+
+    fn in_workspace(file: txt) -> bool:
+        f = key_of(file)
+        for r in roots:
+            root = key_of(r)
+            if f == root or f.starts_with(root + "/"):
+                return true
+        return false
+
+    fn workspace_files() -> list[txt]:
+        var out: list[txt] = []
+        for r in roots:
+            collect(absolute(r), out, 0)
+        return out
+
+    fn collect(dir: txt, var out: list[txt], depth: int):
+        if depth > 30 or len(out) >= MAX_FILES:
+            return
+        names = os.list_dir(dir) except: []
+        for n in names:
+            if n == "build" or n == ".messer" or n == "node_modules" or n == ".git" or n == "dist":
+                continue
+            p = dir + "/" + n
+            if n.ends_with(".msr") and os.is_file(p):
+                out.append(p)
+            elif os.is_dir(p):
+                collect(p, out, depth + 1)
+
+    # ---- checking ----
+
+    fn check_doc(k: txt):
+        """Check an open file now and publish its problems."""
+        var d = docs[k]
+        d.dirty = false
+        a = analyze(d.file, d.text)
+        if a.has_info and (len(a.info.syms) > 0 or not d.has_info):
+            d.info = a.info
+            d.has_info = true
+        var by_uri: dict[txt, list[json.Json]] = {}
+        by_uri[d.uri] = []
+        for p in a.problems:
+            u = uri_of(p.file)
+            if not (u in by_uri):
+                by_uri[u] = []
+            var list_ = by_uri[u]
+            list_.append(problem_json(p))
+            by_uri[u] = list_
+        for u in d.published:
+            if not (u in by_uri):
+                by_uri[u] = []
+        var published: list[txt] = []
+        for u in by_uri.keys():
+            var params = json.object()
+            params.set("uri", json.of_txt(u))
+            params.set("diagnostics", json.array(by_uri[u]))
+            notify("textDocument/publishDiagnostics", params)
+            if len(by_uri[u]) > 0:
+                published.append(u)
+        d.published = published
+        docs[k] = d
+        if k in kept:
+            kept.remove(k)
+        if refresh_tokens:
+            ask("workspace/semanticTokens/refresh")
+        if refresh_hints:
+            ask("workspace/inlayHint/refresh")
+
+    fn problem_json(p: Problem) -> json.Json:
+        ls = lines(p.file)
+        t = ls.line(p.line - 1)
+        c = u16_col(t, max(p.col - 1, 0))
+        var d = json.object()
+        d.set("range", range_json(max(p.line - 1, 0), c, max(p.line - 1, 0), c + 1))
+        d.set("severity", json.of_int(1 if p.kind == diag.ERROR else 2))
+        d.set("source", json.of_txt("messer"))
+        d.set("code", json.of_txt("error" if p.kind == diag.ERROR else "warning"))
+        d.set("message", json.of_txt(p.msg))
+        if len(p.notes) > 0:
+            var rel: list[json.Json] = []
+            for n in p.notes:
+                nls = lines(n.file)
+                nt = nls.line(n.line - 1)
+                nc = u16_col(nt, max(n.col - 1, 0))
+                var loc = json.object()
+                loc.set("uri", json.of_txt(uri_of(n.file)))
+                loc.set("range", range_json(max(n.line - 1, 0), nc, max(n.line - 1, 0), nc + 1))
+                var r = json.object()
+                r.set("location", loc)
+                r.set("message", json.of_txt(n.msg))
+                rel.append(r)
+            d.set("relatedInformation", json.array(rel))
+        return d
+
+    fn any_dirty() -> bool:
+        if not live:
+            return false
+        for k in docs.keys():
+            if docs[k].dirty:
+                return true
+        return false
+
+    fn check_dirty():
+        for k in docs.keys():
+            if docs[k].dirty:
+                check_doc(k)
+
+    fn doc_for(params: json.Json) -> txt:
+        """The open file a request is about (checked first if it changed);
+        "" when it isn't open."""
+        k = key_of(uri_to_path(params.get("textDocument").get("uri").txt_or("")))
+        if not (k in docs):
+            return ""
+        if docs[k].dirty:
+            check_doc(k)
+        return k
+
+    fn info_of(file: txt) -> Info?:
+        """The names in a file: an open one's last check, else a check of the
+        file as saved (remembered until it changes)."""
+        k = key_of(file)
+        if k in docs:
+            if docs[k].dirty:
+                check_doc(k)
+            return docs[k].info if docs[k].has_info else none
+        mtime = os.modified(file) except: -1.0
+        if mtime < 0.0:
+            return none
+        if k in kept and kept[k].mtime == mtime:
+            return kept[k].info
+        a = analyze(file, fs.read(file) except: "")
+        if not a.has_info:
+            return none
+        kept[k] = Kept(mtime, a.info)
+        return a.info
+
+    # ---- looking names up ----
+
+    fn sym_at(k: txt, pos: json.Json) -> Sym?:
+        d = docs[k]
+        if not d.has_info:
+            return none
+        line = pos.get("line").int_or(0)
+        t = lines(d.file).line(line)
+        col = byte_col(t, pos.get("character").int_or(0))
+        for s in d.info.syms:
+            if s.l - 1 == line and col >= s.c - 1 and col <= s.c - 1 + s.n:
+                return s
+        return none
+
+    fn sym_range(file: txt, s: Sym) -> json.Json:
+        return span_range(lines(file), s.l, s.c, s.n)
+
+    fn location(file: txt, s: Sym) -> json.Json:
+        var loc = json.object()
+        loc.set("uri", json.of_txt(uri_of(file)))
+        loc.set("range", sym_range(file, s))
+        return loc
+
+    fn places_of(s: Sym, from_: txt) -> (list[txt], list[Sym]):
+        """Every place that names what s names (s seen in file from_)."""
+        var files: list[txt] = []
+        var syms: list[Sym] = []
+        fk = key_of(from_)
+        if s.df == "" or is_local(s):
+            d = docs[fk]
+            for o in d.info.syms:
+                if (o.l == s.l and o.c == s.c) or same_thing(o, s):
+                    files.append(from_)
+                    syms.append(o)
+            return (files, syms)
+        word = "\\b" + s.name + "\\b"
+        var todo: list[txt] = []
+        var have: dict[txt, bool] = {}
+        for f in workspace_files():
+            k = key_of(f)
+            if k == fk or k == key_of(s.df) or regex.test(word, text_of(f)):
+                todo.append(f)
+                have[k] = true
+        if not (fk in have):
+            todo.append(from_)
+        for f in todo:
+            info = info_of(f)
+            if info:
+                for o in info.syms:
+                    if same_thing(o, s):
+                        files.append(f)
+                        syms.append(o)
+        return (files, syms)
+
+    fn renameable(s: Sym?) -> txt:
+        """Why s can't be renamed ("": it can)."""
+        if not s:
+            return "Only names defined in your own code can be renamed."
+        x = s ?? Sym(0, 0, 0, "", "")
+        if x.df == "":
+            return "Only names defined in your own code can be renamed."
+        if x.k == "builtin":
+            return "Can't rename a built-in."
+        if x.k == "type" or x.k == "module" or x.k == "self":
+            return "Can't rename this."
+        if not in_workspace(x.df):
+            return "'{x.name}' is defined in {base_name(x.df)}, outside this folder (the standard library?): it can't be renamed from here."
+        return ""
+
+    # ---- the requests ----
+
+    fn initialize(id: json.Json, params: json.Json):
+        for f in params.get("workspaceFolders").items:
+            roots.append(uri_to_path(f.get("uri").txt_or("")))
+        if len(roots) == 0 and params.get("rootUri").is_txt():
+            roots.append(uri_to_path(params.get("rootUri").txt_or("")))
+        caps = params.get("capabilities").get("workspace")
+        refresh_tokens = caps.get("semanticTokens").get("refreshSupport").bool_or(false)
+        refresh_hints = caps.get("inlayHint").get("refreshSupport").bool_or(false)
+        live = params.get("initializationOptions").get("checkAsYouType").bool_or(true)
+        var c = json.object()
+        var sync = json.object()
+        sync.set("openClose", json.of_bool(true))
+        sync.set("change", json.of_int(1))   # the whole text
+        var save = json.object()
+        save.set("includeText", json.of_bool(false))
+        sync.set("save", save)
+        c.set("textDocumentSync", sync)
+        for p in ["hoverProvider", "definitionProvider", "referencesProvider", "documentHighlightProvider", "documentSymbolProvider", "workspaceSymbolProvider", "documentFormattingProvider", "inlayHintProvider"]:
+            c.set(p, json.of_bool(true))
+        var ren = json.object()
+        ren.set("prepareProvider", json.of_bool(true))
+        c.set("renameProvider", ren)
+        var comp = json.object()
+        comp.set("triggerCharacters", json.of_txts(["."]))
+        c.set("completionProvider", comp)
+        var sh = json.object()
+        sh.set("triggerCharacters", json.of_txts(["(", ","]))
+        sh.set("retriggerCharacters", json.of_txts([")"]))
+        c.set("signatureHelpProvider", sh)
+        var ca = json.object()
+        ca.set("codeActionKinds", json.of_txts(["quickfix"]))
+        c.set("codeActionProvider", ca)
+        var legend = json.object()
+        legend.set("tokenTypes", json.of_txts(TOKEN_TYPES))
+        legend.set("tokenModifiers", json.of_txts(TOKEN_MODS))
+        var st = json.object()
+        st.set("legend", legend)
+        st.set("full", json.of_bool(true))
+        c.set("semanticTokensProvider", st)
+        var info = json.object()
+        info.set("name", json.of_txt("messer"))
+        var r = json.object()
+        r.set("capabilities", c)
+        r.set("serverInfo", info)
+        reply(id, r)
+
+    fn did_open(params: json.Json):
+        td = params.get("textDocument")
+        uri = td.get("uri").txt_or("")
+        if not uri.starts_with("file:"):
+            return
+        file = uri_to_path(uri)
+        docs[key_of(file)] = Doc(uri, file, td.get("text").txt_or(""), td.get("version").int_or(0))
+        check_doc(key_of(file))
+
+    fn did_change(params: json.Json):
+        td = params.get("textDocument")
+        k = key_of(uri_to_path(td.get("uri").txt_or("")))
+        if not (k in docs):
+            return
+        var d = docs[k]
+        changes = params.get("contentChanges")
+        if changes.size() > 0:
+            d.text = changes.at(changes.size() - 1).get("text").txt_or(d.text)
+        d.version = td.get("version").int_or(d.version)
+        d.dirty = true
+        docs[k] = d
+
+    fn did_save(params: json.Json):
+        k = key_of(uri_to_path(params.get("textDocument").get("uri").txt_or("")))
+        if k in docs:
+            check_doc(k)
+
+    fn did_close(params: json.Json):
+        uri = params.get("textDocument").get("uri").txt_or("")
+        k = key_of(uri_to_path(uri))
+        if not (k in docs):
+            return
+        for u in docs[k].published:
+            var p = json.object()
+            p.set("uri", json.of_txt(u))
+            p.set("diagnostics", json.array([]))
+            notify("textDocument/publishDiagnostics", p)
+        docs.remove(k)
+
+    fn hover(id: json.Json, params: json.Json):
+        k = doc_for(params)
+        if k == "":
+            reply(id, json.null())
+            return
+        found = sym_at(k, params.get("position"))
+        if not found:
+            reply(id, json.null())
+            return
+        s = found ?? Sym(0, 0, 0, "", "")
+        var head = ""
+        tt = ": " + s.t if s.t != "" else ""
+        if s.sig != "":
+            head = "(field) {s.sig}{tt}" if s.k == "field" else "({s.k}) {s.sig}"
+        elif s.k == "var":
+            head = "(variable) var {s.name}{tt}"
+        else:
+            label = "variable" if s.k == "var" else "built-in" if s.k == "builtin" else s.k
+            head = "({label}) {s.name}{tt}"
+        var md = "```messer\n{head}\n```\n"
+        var doc = s.doc
+        if (s.k == "builtin" or (s.k == "method" and s.doc == "built-in")) and builtin_doc(s.name) != "":
+            doc = builtin_doc(s.name)
+        if doc != "":
+            md += "\n" + doc.replace("\n", "  \n")
+        if s.df != "" and key_of(s.df) != k:
+            md += "\n\n*{base_name(s.df)}*"
+        var contents = json.object()
+        contents.set("kind", json.of_txt("markdown"))
+        contents.set("value", json.of_txt(md))
+        var r = json.object()
+        r.set("contents", contents)
+        r.set("range", sym_range(docs[k].file, s))
+        reply(id, r)
+
+    fn definition(id: json.Json, params: json.Json):
+        k = doc_for(params)
+        if k == "":
+            reply(id, json.null())
+            return
+        found = sym_at(k, params.get("position"))
+        s = found ?? Sym(0, 0, 0, "", "")
+        if not found or s.df == "":
+            reply(id, json.null())
+            return
+        var loc = json.object()
+        loc.set("uri", json.of_txt(uri_of(s.df)))
+        loc.set("range", span_range(lines(s.df), s.dl, s.dc, s.n))
+        reply(id, loc)
+
+    fn highlights(id: json.Json, params: json.Json):
+        k = doc_for(params)
+        var out: list[json.Json] = []
+        if k != "":
+            found = sym_at(k, params.get("position"))
+            if found:
+                s = found
+                d = docs[k]
+                for o in d.info.syms:
+                    if (o.l == s.l and o.c == s.c) or same_thing(o, s):
+                        var h = json.object()
+                        h.set("range", sym_range(d.file, o))
+                        h.set("kind", json.of_int(3 if o.decl else 2))
+                        out.append(h)
+        reply(id, json.array(out))
+
+    fn references(id: json.Json, params: json.Json):
+        k = doc_for(params)
+        var out: list[json.Json] = []
+        if k != "":
+            found = sym_at(k, params.get("position"))
+            if found:
+                files, syms = places_of(found, docs[k].file)
+                for i in 0..len(files):
+                    out.append(location(files[i], syms[i]))
+        reply(id, json.array(out))
+
+    fn prepare_rename(id: json.Json, params: json.Json):
+        k = doc_for(params)
+        if k == "":
+            reply(id, json.null())
+            return
+        found = sym_at(k, params.get("position"))
+        why = renameable(found)
+        if why != "":
+            fail(id, -32803, why)
+            return
+        s = found ?? Sym(0, 0, 0, "", "")
+        var r = json.object()
+        r.set("range", sym_range(docs[k].file, s))
+        r.set("placeholder", json.of_txt(s.name))
+        reply(id, r)
+
+    fn rename(id: json.Json, params: json.Json):
+        k = doc_for(params)
+        if k == "":
+            reply(id, json.null())
+            return
+        found = sym_at(k, params.get("position"))
+        why = renameable(found)
+        if why != "":
+            fail(id, -32803, why)
+            return
+        s = found ?? Sym(0, 0, 0, "", "")
+        new_name = params.get("newName").txt_or("")
+        if not regex.test(r"^[A-Za-z_][A-Za-z0-9_]*$", new_name):
+            fail(id, -32803, "'{new_name}' isn't a name: letters, digits and _, not starting with a digit.")
+            return
+        if new_name in KEYWORDS:
+            fail(id, -32803, "'{new_name}' is a keyword.")
+            return
+        files, syms = places_of(s, docs[k].file)
+        var changes = json.object()
+        for i in 0..len(files):
+            o = syms[i]
+            ls = lines(files[i])
+            t = ls.line(o.l - 1)
+            # only where the file still says the old name (a check can be a moment behind the text)
+            if bytes_of(t, o.c - 1, min(o.c - 1 + o.n, byte_len(t))) != s.name:
+                continue
+            u = uri_of(files[i])
+            var e = json.object()
+            e.set("range", span_range(ls, o.l, o.c, o.n))
+            e.set("newText", json.of_txt(new_name))
+            var list_ = changes.get(u)
+            list_.append(e)
+            changes.set(u, list_)
+        var r = json.object()
+        r.set("changes", changes)
+        reply(id, r)
+
+    fn outline(id: json.Json, params: json.Json):
+        k = doc_for(params)
+        if k == "" or not docs[k].has_info:
+            reply(id, json.array([]))
+            return
+        d = docs[k]
+        var tops: list[json.Json] = []
+        var top_line: list[int] = []
+        var top_struct: list[bool] = []
+        var methods: dict[int, list[json.Json]] = {}
+        var fields: dict[int, list[json.Json]] = {}
+        var owner = -1
+        for s in d.info.syms:
+            kind = outline_kind(s.k)
+            if not s.decl or kind == 0 or s.k == "field":
+                continue
+            ds = doc_symbol(d.file, s, s.sig if s.sig != "" else s.t, kind)
+            if s.k == "method" and owner >= 0:
+                var ms = methods.get(owner) ?? []
+                ms.append(ds)
+                methods[owner] = ms
+            else:
+                tops.append(ds)
+                top_line.append(s.l)
+                top_struct.append(s.k == "struct")
+            if s.k == "struct" or s.k == "enum" or s.k == "interface":
+                owner = len(tops) - 1
+            elif s.k == "function" or s.k == "constant":
+                owner = -1
+        # fields (where they're declared) go first under their struct
+        for s in d.info.syms:
+            if s.k != "field" or s.df == "" or s.dl != s.l or s.dc != s.c:
+                continue
+            ds = doc_symbol(d.file, s, s.t, 8)
+            var parent = -1
+            for i in 0..len(tops):
+                if top_struct[i] and top_line[i] < s.l:
+                    parent = i
+            if parent < 0:
+                tops.append(ds)
+                top_line.append(s.l)
+                top_struct.append(false)
+                continue
+            var fs_ = fields.get(parent) ?? []
+            fs_.append(ds)
+            fields[parent] = fs_
+        var out: list[json.Json] = []
+        for i in 0..len(tops):
+            var t = tops[i]
+            var kids: list[json.Json] = fields.get(i) ?? []
+            for m in methods.get(i) ?? []:
+                kids.append(m)
+            if len(kids) > 0:
+                t.set("children", json.array(kids))
+            out.append(t)
+        reply(id, json.array(out))
+
+    fn doc_symbol(file: txt, s: Sym, detail: txt, kind: int) -> json.Json:
+        r = sym_range(file, s)
+        var ds = json.object()
+        ds.set("name", json.of_txt(s.name))
+        ds.set("detail", json.of_txt(detail))
+        ds.set("kind", json.of_int(kind))
+        ds.set("range", r)
+        ds.set("selectionRange", r)
+        return ds
+
+    fn workspace_symbols(id: json.Json, params: json.Json):
+        """Ctrl+T: the declarations in every .msr file, read from the text."""
+        q = params.get("query").txt_or("").lower()
+        var out: list[json.Json] = []
+        for f in workspace_files():
+            ls = lines(f)
+            var owner = ""
+            for i in 0..ls.count():
+                t = ls.line(i)
+                m = regex.starts(r"(\s*)(fn|struct|enum|interface|const)\s+([A-Za-z_]\w*)", t)
+                if not m:
+                    continue
+                g = m ?? regex.Match("", "", [])
+                indent = g.group(1)
+                what = g.group(2)
+                name = g.group(3)
+                indented = indent != ""
+                if not indented:
+                    owner = name if what == "struct" or what == "interface" else ""
+                if what == "fn" and indented and owner == "":
+                    continue   # a function inside a function
+                if q != "" and not (q in name.lower()):
+                    continue
+                kind = 6 if what == "fn" and indented else 12 if what == "fn" else 23 if what == "struct" else 10 if what == "enum" else 11 if what == "interface" else 14
+                at = g.spans[6]
+                var loc = json.object()
+                loc.set("uri", json.of_txt(uri_of(f)))
+                loc.set("range", range_json(i, u16_col(t, at), i, u16_col(t, at + byte_len(name))))
+                var si = json.object()
+                si.set("name", json.of_txt(name))
+                si.set("kind", json.of_int(kind))
+                si.set("location", loc)
+                si.set("containerName", json.of_txt(owner if indented else base_name(f)))
+                out.append(si)
+            if len(out) > 2000:
+                break
+            lines_cache = {}
+        reply(id, json.array(out))
+
+    fn semantic_tokens(id: json.Json, params: json.Json):
+        k = doc_for(params)
+        var data: list[int] = []
+        if k != "" and docs[k].has_info:
+            d = docs[k]
+            ls = lines(d.file)
+            var syms = d.info.syms
+            syms.sort(key=fn(s: Sym) => s.l * 1000000 + s.c)
+            var pl = 0
+            var pc = 0
+            for s in syms:
+                tt = token_type(s.k)
+                if tt < 0:
+                    continue
+                var mods = 1 if s.decl else 0
+                if s.k == "type" or s.k == "builtin" or s.k == "self" or (s.k == "method" and s.doc == "built-in"):
+                    mods += 4
+                if s.k == "constant":
+                    mods += 2
+                if s.k == "var":
+                    mods += 8
+                t = ls.line(s.l - 1)
+                l = s.l - 1
+                c = u16_col(t, s.c - 1)
+                n = u16_col(t, s.c - 1 + s.n) - c
+                if l < pl or (l == pl and c < pc and len(data) > 0):
+                    continue
+                data += [l - pl, c - pc if l == pl else c, n, tt, mods]
+                pl = l
+                pc = c
+        var r = json.object()
+        r.set("data", json.of_ints(data))
+        reply(id, r)
+
+    fn completion(id: json.Json, params: json.Json):
+        k = doc_for(params)
+        if k == "" or not docs[k].has_info:
+            reply(id, json.array([]))
+            return
+        d = docs[k]
+        info = d.info
+        pos = params.get("position")
+        line = pos.get("line").int_or(0)
+        t = lines(d.file).line(line)
+        before = bytes_of(t, 0, byte_col(t, pos.get("character").int_or(0)))
+        var out: list[json.Json] = []
+        dotted = regex.search(r"([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\.(\w*)$", before)
+        if dotted:
+            g = dotted
+            var parts = split_dots(g.group(1))
+            first = parts[0]
+            if len(parts) == 1 and info.modules.has(first):
+                for m in info.modules.get(first).items:
+                    mk = m.get("k").txt_or("")
+                    detail = m.get("sig").txt_or("") if m.get("sig").txt_or("") != "" else m.get("t").txt_or("")
+                    out.append(item(m.get("name").txt_or(""), item_kind(mk), detail, m.get("doc").txt_or(""), m.get("name").txt_or("") + "($0)" if mk == "function" else ""))
+                reply(id, json.array(out))
+                return
+            if len(parts) == 1 and info.types.get(first).has("variants"):
+                reply(id, json.array(members_of(info, first)))
+                return
+            var ty = type_of_name(info, first, line)
+            for i in 1..len(parts):
+                if ty == "":
+                    break
+                td = info.types.get(without_q(ty))
+                var next = ""
+                for f in td.get("fields").items:
+                    if f.get("name").txt_or("") == parts[i]:
+                        next = f.get("t").txt_or("")
+                ty = next
+            reply(id, json.array(members_of(info, ty)))
+            return
+        var seen: dict[txt, bool] = {}
+        for s in info.syms:
+            if not s.decl or s.name in seen or s.k == "field" or s.k == "method":
+                continue
+            seen[s.name] = true
+            out.append(item(s.name, item_kind(s.k), s.sig if s.sig != "" else s.t, s.doc, ""))
+        for m in info.modules.keys():
+            if not (m in seen):
+                out.append(item(m, 9, "module", "", ""))
+        for b in BUILTINS:
+            out.append(item(b, 3, "built-in", builtin_doc(b), ""))
+        for w in KEYWORDS:
+            out.append(item(w, 14, "", "", ""))
+        reply(id, json.array(out))
+
+    fn signature_help(id: json.Json, params: json.Json):
+        k = doc_for(params)
+        if k == "" or not docs[k].has_info:
+            reply(id, json.null())
+            return
+        d = docs[k]
+        ls = lines(d.file)
+        pos = params.get("position")
+        line = pos.get("line").int_or(0)
+        first = max(0, line - 30)
+        base = ls.offset(first, 0)
+        upto = ls.offset(line, byte_col(ls.line(line), pos.get("character").int_or(0)))
+        src = bytes_of(d.text, base, min(upto, byte_len(d.text)))
+        at, commas, current = open_call(src)
+        if at < 0:
+            reply(id, json.null())
+            return
+        head = bytes_of(src, 0, at)
+        m = regex.search(r"(?:([A-Za-z_]\w*)\.)?([A-Za-z_]\w*)\s*$", head)
+        if not m:
+            reply(id, json.null())
+            return
+        g = m ?? regex.Match("", "", [])
+        name = g.group(2)
+        qualifier = g.group(1)
+        name_at = base + g.spans[4]
+        var name_line = 0
+        for i in 0..ls.count():
+            if ls.starts[i] <= name_at:
+                name_line = i
+        name_col = name_at - ls.starts[name_line]
+        label, doc = signature_of(d, name_line, name_col, name, qualifier)
+        if label == "":
+            reply(id, json.null())
+            return
+        spans = param_spans(label)
+        var ps: list[json.Json] = []
+        for sp in spans:
+            var p = json.object()
+            p.set("label", json.of_ints([u16_col(label, sp[0]), u16_col(label, sp[1])]))
+            ps.append(p)
+        var active = commas
+        kw = regex.starts(r"\s*([A-Za-z_]\w*)\s*=", current)
+        eq = regex.starts(r"\s*[A-Za-z_]\w*\s*==", current)
+        if kw != none:
+          if eq == none:
+            want = kw.group(1)
+            for i in 0..len(spans):
+                if param_name(bytes_of(label, spans[i][0], spans[i][1])) == want:
+                    active = i
+                    break
+        if len(spans) > 0 and active >= len(spans) and bytes_of(label, spans[len(spans) - 1][0], spans[len(spans) - 1][1]).ends_with("..."):
+            active = len(spans) - 1
+        var si = json.object()
+        si.set("label", json.of_txt(label))
+        if doc != "":
+            var md = json.object()
+            md.set("kind", json.of_txt("markdown"))
+            md.set("value", json.of_txt(doc))
+            si.set("documentation", md)
+        si.set("parameters", json.array(ps))
+        var r = json.object()
+        r.set("signatures", json.array([si]))
+        r.set("activeSignature", json.of_int(0))
+        r.set("activeParameter", json.of_int(active))
+        reply(id, r)
+
+    fn signature_of(d: Doc, line: int, col: int, name: txt, qualifier: txt) -> (txt, txt):
+        info = d.info
+        for s in info.syms:
+            if s.l - 1 == line and col >= s.c - 1 and col <= s.c - 1 + s.n and s.name == name:
+                if s.sig != "" and "(" in s.sig:
+                    return (s.sig, s.doc)
+                if s.k == "struct":
+                    return (struct_signature(info, s.t if s.t != "" else s.name), s.doc)
+                if s.k == "builtin" and builtin_sig(name) != "":
+                    return (builtin_sig(name), builtin_doc(name))
+        # the check is a moment behind the typing: look the name up instead
+        if qualifier != "" and info.modules.has(qualifier):
+            for m in info.modules.get(qualifier).items:
+                if m.get("name").txt_or("") == name:
+                    if m.get("sig").txt_or("") != "":
+                        return (m.get("sig").txt_or(""), m.get("doc").txt_or(""))
+                    if m.get("k").txt_or("") == "struct":
+                        return (struct_signature(info, name), m.get("doc").txt_or(""))
+        if info.types.get(name).has("fields"):
+            return (struct_signature(info, name), "")
+        for s in info.syms:
+            if s.name == name and s.sig != "" and "(" in s.sig:
+                return (s.sig, s.doc)
+        for tn in info.types.keys():
+            for m in info.types.get(tn).get("methods").items:
+                if m.get("name").txt_or("") == name:
+                    return (m.get("sig").txt_or(""), m.get("doc").txt_or(""))
+        if qualifier == "" and builtin_sig(name) != "":
+            return (builtin_sig(name), builtin_doc(name))
+        return ("", "")
+
+    fn inlay_hints(id: json.Json, params: json.Json):
+        k = doc_for(params)
+        var out: list[json.Json] = []
+        if k != "" and docs[k].has_info:
+            d = docs[k]
+            ls = lines(d.file)
+            r = params.get("range")
+            first = r.get("start").get("line").int_or(0)
+            last = r.get("end").get("line").int_or(1000000000)
+            for s in d.info.syms:
+                if not s.decl or not (s.k == "variable" or s.k == "var") or s.t == "":
+                    continue
+                if s.l - 1 < first or s.l - 1 > last:
+                    continue
+                t = ls.line(s.l - 1)
+                if bytes_of(t, s.c - 1, min(s.c - 1 + s.n, byte_len(t))) != s.name:
+                    continue   # the text moved since the check
+                after = bytes_of(t, s.c - 1 + s.n, byte_len(t))
+                if regex.starts(r"\s*:", after) != none:
+                    continue   # its type is written already
+                if regex.starts(r"\s*(=|,|in\b|\))", after) == none and after.trim() != "":
+                    continue
+                var h = json.object()
+                h.set("position", position(s.l - 1, u16_col(t, s.c - 1 + s.n)))
+                h.set("label", json.of_txt(": " + s.t))
+                h.set("kind", json.of_int(1))
+                out.append(h)
+        reply(id, json.array(out))
+
+    fn code_actions(id: json.Json, params: json.Json):
+        k = doc_for(params)
+        var out: list[json.Json] = []
+        if k != "":
+            for dg in params.get("context").get("diagnostics").items:
+                if dg.get("source").txt_or("") == "messer":
+                    for a in fixes_for(k, dg):
+                        out.append(a)
+        reply(id, json.array(out))
+
+    fn fix(title: txt, uri: txt, dg: json.Json, ranges: list[json.Json], texts: list[txt], preferred: bool) -> json.Json:
+        var edits: list[json.Json] = []
+        for i in 0..len(ranges):
+            var e = json.object()
+            e.set("range", ranges[i])
+            e.set("newText", json.of_txt(texts[i]))
+            edits.append(e)
+        var changes = json.object()
+        changes.set(uri, json.array(edits))
+        var we = json.object()
+        we.set("changes", changes)
+        var a = json.object()
+        a.set("title", json.of_txt(title))
+        a.set("kind", json.of_txt("quickfix"))
+        a.set("diagnostics", json.array([dg]))
+        a.set("edit", we)
+        if preferred:
+            a.set("isPreferred", json.of_bool(true))
+        return a
+
+    fn fixes_for(k: txt, dg: json.Json) -> list[json.Json]:
+        d = docs[k]
+        ls = lines(d.file)
+        # the error and its notes (Messer's hints often come as a note)
+        var msg = dg.get("message").txt_or("")
+        for r in dg.get("relatedInformation").items:
+            msg += "\n" + r.get("message").txt_or("")
+        line = dg.get("range").get("start").get("line").int_or(0)
+        t = ls.line(line)
+        col = byte_col(t, dg.get("range").get("start").get("character").int_or(0))
+        var out: list[json.Json] = []
+        # the word at the error
+        var ws = min(col, byte_len(t))
+        while ws > 0 and is_word_byte(byte_at(t, ws - 1)):
+            ws -= 1
+        var we = min(col, byte_len(t))
+        while we < byte_len(t) and is_word_byte(byte_at(t, we)):
+            we += 1
+        word = bytes_of(t, ws, we)
+        wr = range_json(line, u16_col(t, ws), line, u16_col(t, we))
+        at = fn(a: int, b: int) => range_json(line, u16_col(t, a), line, u16_col(t, b))
+        if word != "":
+            var swap = ""
+            if "true and false in lowercase" in msg:
+                swap = "true" if word == "True" else "false" if word == "False" else "none" if word == "None" else ""
+            elif "text type is 'txt'" in msg:
+                swap = "txt" if word == "str" or word == "string" else ""
+            elif "has struct, not class" in msg:
+                swap = "struct" if word == "class" else ""
+            elif "functions start with fn" in msg:
+                swap = "fn" if word == "def" else ""
+            if swap != "":
+                out.append(fix("Change to '{swap}'", d.uri, dg, [wr], [swap], true))
+            called = regex.search(r"Messer calls it (\w+)\(\)", msg)
+            if called:
+                c = called.group(1)
+                out.append(fix("Change to '{c}'", d.uri, dg, [wr], [c], true))
+        if "every Messer string is an f-string already" in msg:
+            fm = regex.search("[fF][\"']", bytes_of(t, 0, min(col + 2, byte_len(t))))
+            if fm:
+                i = fm.spans[0]
+                out.append(fix("Remove the 'f'", d.uri, dg, [at(i, i + 1)], [""], true))
+        if "did you mean '=' to assign" in msg:
+            i = bfind(t, "==", max(0, col - 1))
+            if i >= 0:
+                out.append(fix("Change '==' to '='", d.uri, dg, [at(i, i + 2)], ["="], true))
+        nd = regex.search(r"carries no data; write (?:\w+\.)?(\w+) without \(\)", msg) ?? regex.search(r"carries no data; write just (\w+)", msg)
+        if nd:
+            v = nd.group(1)
+            i = bfind(t, v + "()", max(0, col - 1))
+            if i >= 0:
+                e = i + byte_len(v)
+                out.append(fix("Remove the ()", d.uri, dg, [at(e, e + 2)], [""], true))
+        if "returns nothing has no '->'" in msg:
+            ar = regex.search(r"\s*->\s*[^:#]*?\s*:\s*(#.*)?$", t)
+            if ar:
+                g = ar
+                colon = bfind(t, ":", bfind(t, "->", g.spans[0]))
+                var e = colon
+                while e > g.spans[0] and byte_at(t, e - 1) == 32:
+                    e -= 1
+                out.append(fix("Remove the '->' part", d.uri, dg, [at(g.spans[0], e)], [""], true))
+        um = regex.search(r"unknown module '(\w+)'", msg)
+        if um:
+            name = um.group(1)
+            il = last_import_line(d.text)
+            out.append(fix("Add 'import {name}'", d.uri, dg, [range_json(il, 0, il, 0)], ["import {name}\n"], true))
+        un = regex.search(r"undefined name '(\w+)'", msg)
+        if un != none:
+          if word != "":
+            name = un.group(1)
+            if bytes_of(t, we, byte_len(t)).starts_with("."):
+                # a module used without importing it
+                il = last_import_line(d.text)
+                out.append(fix("Add 'import {name}'", d.uri, dg, [range_json(il, 0, il, 0)], ["import {name}\n"], false))
+            # the names around: the last check (a file with errors has none) and the file's own words
+            var names: dict[txt, bool] = {}
+            for b in BUILTINS:
+                names[b] = true
+            for w in regex.find_all(r"[A-Za-z_]\w*", d.text):
+                if not (w in KEYWORDS):
+                    names[w] = true
+            if d.has_info:
+                for s in d.info.syms:
+                    if s.decl or s.k == "function" or s.k == "struct" or s.k == "constant":
+                        names[s.name] = true
+                for m in d.info.modules.keys():
+                    names[m] = true
+            limit = max(1, min(2, len(name) // 3))
+            var near: list[txt] = []
+            var dist: list[int] = []
+            for n in names.keys():
+                if n == name:
+                    continue
+                e = edit_distance(n.lower(), name.lower())
+                if e <= limit:
+                    near.append(n)
+                    dist.append(e)
+            var idx = [i for i in 0..len(near)]
+            idx.sort(key=fn(i: int) => dist[i] * 1000000 + i)
+            for j in 0..min(3, len(idx)):
+                n = near[idx[j]]
+                out.append(fix("Change to '{n}'", d.uri, dg, [wr], [n], j == 0))
+        return out
+
+    fn formatting(id: json.Json, params: json.Json):
+        k = doc_for(params)
+        if k == "":
+            reply(id, json.array([]))
+            return
+        src = docs[k].text
+        b = fmt.bytes_list(src)
+        out, ok = fmt.format_text(src, b)
+        if not ok or out == src or not fmt.same_program(src, b, out, fmt.bytes_list(out)):
+            reply(id, json.array([]))
+            return
+        ls = lines_of(src)
+        last = ls.count() - 1
+        var e = json.object()
+        e.set("range", range_json(0, 0, last, u16_col(ls.line(last), byte_len(ls.line(last)))))
+        e.set("newText", json.of_txt(out))
+        reply(id, json.array([e]))
+
+    # ---- one message ----
+
+    fn handle(msg: json.Json):
+        lines_cache = {}
+        method = msg.get("method").txt_or("")
+        id = msg.get("id")
+        params = msg.get("params")
+        is_request = msg.has("id")
+        if method == "":
+            return   # the editor's answer to one of our requests
+        if method == "initialize":
+            initialize(id, params)
+            return
+        if method == "shutdown":
+            shut = true
+            reply(id, json.null())
+            return
+        if method == "exit":
+            done = true
+            return
+        if method == "textDocument/didOpen":
+            did_open(params)
+            return
+        if method == "textDocument/didChange":
+            did_change(params)
+            return
+        if method == "textDocument/didSave":
+            did_save(params)
+            return
+        if method == "textDocument/didClose":
+            did_close(params)
+            return
+        if method == "textDocument/hover":
+            hover(id, params)
+            return
+        if method == "textDocument/definition":
+            definition(id, params)
+            return
+        if method == "textDocument/documentHighlight":
+            highlights(id, params)
+            return
+        if method == "textDocument/references":
+            references(id, params)
+            return
+        if method == "textDocument/prepareRename":
+            prepare_rename(id, params)
+            return
+        if method == "textDocument/rename":
+            rename(id, params)
+            return
+        if method == "textDocument/documentSymbol":
+            outline(id, params)
+            return
+        if method == "workspace/symbol":
+            workspace_symbols(id, params)
+            return
+        if method == "textDocument/semanticTokens/full":
+            semantic_tokens(id, params)
+            return
+        if method == "textDocument/completion":
+            completion(id, params)
+            return
+        if method == "textDocument/signatureHelp":
+            signature_help(id, params)
+            return
+        if method == "textDocument/inlayHint":
+            inlay_hints(id, params)
+            return
+        if method == "textDocument/codeAction":
+            code_actions(id, params)
+            return
+        if method == "textDocument/formatting":
+            formatting(id, params)
+            return
+        if method == "workspace/didChangeWorkspaceFolders":
+            for f in params.get("event").get("added").items:
+                roots.append(uri_to_path(f.get("uri").txt_or("")))
+            return
+        if is_request:
+            fail(id, -32601, "messer lsp doesn't answer {method}")
+
+
+fn outline_kind(k: txt) -> int:
+    if k == "function":
+        return 12
+    if k == "method":
+        return 6
+    if k == "struct":
+        return 23
+    if k == "field":
+        return 8
+    if k == "constant":
+        return 14
+    if k == "enum":
+        return 10
+    if k == "variant":
+        return 22
+    if k == "interface":
+        return 11
+    return 0
+
+
+fn token_type(k: txt) -> int:
+    """The name's place in TOKEN_TYPES (-1: not colored)."""
+    if k == "module":
+        return 0
+    if k == "type":
+        return 1
+    if k == "struct":
+        return 2
+    if k == "enum":
+        return 3
+    if k == "interface":
+        return 4
+    if k == "variant":
+        return 5
+    if k == "parameter":
+        return 6
+    if k == "var" or k == "variable" or k == "self" or k == "constant":
+        return 7
+    if k == "field":
+        return 8
+    if k == "function" or k == "builtin":
+        return 9
+    if k == "method":
+        return 10
+    return -1
+
+
+fn item_kind(k: txt) -> int:
+    """LSP's CompletionItemKind for a name's kind."""
+    if k == "function":
+        return 3
+    if k == "method":
+        return 2
+    if k == "field":
+        return 5
+    if k == "struct":
+        return 22
+    if k == "enum":
+        return 13
+    if k == "variant":
+        return 20
+    if k == "constant":
+        return 21
+    if k == "module":
+        return 9
+    if k == "interface":
+        return 8
+    if k == "variable" or k == "var" or k == "parameter":
+        return 6
+    return 12
+
+
+fn item(label: txt, kind: int, detail: txt, doc: txt, snippet: txt) -> json.Json:
+    var it = json.object()
+    it.set("label", json.of_txt(label))
+    it.set("kind", json.of_int(kind))
+    if detail != "":
+        it.set("detail", json.of_txt(detail))
+    if doc != "":
+        var md = json.object()
+        md.set("kind", json.of_txt("markdown"))
+        md.set("value", json.of_txt(doc))
+        it.set("documentation", md)
+    if snippet != "":
+        it.set("insertText", json.of_txt(snippet))
+        it.set("insertTextFormat", json.of_int(2))
+    return it
+
+
+fn without_q(t: txt) -> txt:
+    return bytes_of(t, 0, byte_len(t) - 1) if t.ends_with("?") else t
+
+
+fn split_dots(s: txt) -> list[txt]:
+    var out: list[txt] = []
+    var cur = ""
+    for ch in s:
+        if ch == ".":
+            out.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    out.append(cur)
+    return out
+
+
+fn type_of_name(info: Info, name: txt, line: int) -> txt:
+    """The type of a name at a line: its nearest declaration above, else any use."""
+    var best = -1
+    var best_l = -1
+    for i in 0..len(info.syms):
+        s = info.syms[i]
+        if s.name != name or s.t == "":
+            continue
+        if s.l - 1 <= line and s.l >= best_l:
+            best = i
+            best_l = s.l
+    if best < 0:
+        for i in 0..len(info.syms):
+            if info.syms[i].name == name and info.syms[i].t != "":
+                best = i
+                break
+    return info.syms[best].t if best >= 0 else ""
+
+
+fn members_of(info: Info, t0: txt) -> list[json.Json]:
+    var out: list[json.Json] = []
+    if t0 == "":
+        return out
+    t = without_q(t0)
+    ty = info.types.get(t)
+    for f in ty.get("fields").items:
+        out.append(item(f.get("name").txt_or(""), 5, f.get("t").txt_or(""), f.get("doc").txt_or(""), ""))
+    for m in ty.get("methods").items:
+        n = m.get("name").txt_or("")
+        out.append(item(n, 2, m.get("sig").txt_or(""), m.get("doc").txt_or(""), n + "($0)"))
+    for v in ty.get("variants").items:
+        out.append(item(v.txt_or(""), 20, t, "", ""))
+    kind = "txt" if t == "txt" else "list" if t.starts_with("list[") else "dict" if t.starts_with("dict[") else "channel" if t.starts_with("channel[") else "task" if t.starts_with("task[") else ""
+    for m in builtin_members(kind):
+        n = bytes_of(m, 0, bfind(m, "(", 0))
+        out.append(item(n, 2, m, builtin_doc(n), n + ("()" if m.ends_with("()") else "($0)")))
+    return out
+
+
+fn struct_signature(info: Info, t: txt) -> txt:
+    ty = info.types.get(t)
+    if not ty.has("fields"):
+        return ""
+    var parts: list[txt] = []
+    for f in ty.get("fields").items:
+        ft = f.get("t").txt_or("")
+        n = f.get("name").txt_or("")
+        parts.append("{n}: {ft}" if ft != "" else n)
+    return "{t}(" + text.join(parts, ", ") + ")"
+
+
+fn param_spans(sig: txt) -> list[list[int]]:
+    """The parameters inside a signature's brackets, as byte spans of it."""
+    var spans: list[list[int]] = []
+    open = bfind(sig, "(", 0)
+    if open < 0:
+        return spans
+    n = byte_len(sig)
+    var depth = 0
+    var start = open + 1
+    for i in open + 1..n:
+        ch = byte_at(sig, i)
+        if ch == 40 or ch == 91 or ch == 123:
+            depth += 1
+        elif (ch == 41 or ch == 93 or ch == 125) and depth > 0:
+            depth -= 1
+        elif (ch == 44 or ch == 41) and depth == 0:
+            var a = start
+            var b = i
+            while a < b and byte_at(sig, a) == 32:
+                a += 1
+            while b > a and byte_at(sig, b - 1) == 32:
+                b -= 1
+            if b > a:
+                spans.append([a, b])
+            start = i + 1
+            if ch == 41:
+                break
+    return spans
+
+
+fn param_name(p: txt) -> txt:
+    """A parameter's name: `var x: int = 3` -> x."""
+    var s = p
+    if s.starts_with("var "):
+        s = bytes_of(s, 4, byte_len(s))
+    n = byte_len(s)
+    var e = 0
+    while e < n and is_word_byte(byte_at(s, e)):
+        e += 1
+    return bytes_of(s, 0, e)
+
+
+fn open_call(text: txt) -> (int, int, txt):
+    """The innermost unclosed ( before the end of text (strings and comments
+    skipped): its byte offset, the commas before the cursor, and the current
+    argument's text so far. (-1, 0, "") when there's none."""
+    var kinds: list[int] = []
+    var ats: list[int] = []
+    var commas: list[int] = []
+    var lasts: list[int] = []
+    var quote = 0
+    n = byte_len(text)
+    var i = 0
+    while i < n:
+        ch = byte_at(text, i)
+        if quote != 0:
+            if ch == 92:
+                i += 1
+            elif ch == quote or ch == 10:
+                quote = 0
+        elif ch == 34 or ch == 39:
+            quote = ch
+        elif ch == 35:
+            nl = bfind(text, "\n", i)
+            if nl < 0:
+                break
+            i = nl
+        elif ch == 40 or ch == 91 or ch == 123:
+            kinds.append(ch)
+            ats.append(i)
+            commas.append(0)
+            lasts.append(i + 1)
+        elif ch == 41 or ch == 93 or ch == 125:
+            if len(kinds) > 0:
+                kinds.pop()
+                ats.pop()
+                commas.pop()
+                lasts.pop()
+        elif ch == 44 and len(kinds) > 0:
+            commas[len(commas) - 1] = commas[len(commas) - 1] + 1
+            lasts[len(lasts) - 1] = i + 1
+        i += 1
+    var k = len(kinds) - 1
+    while k >= 0:
+        if kinds[k] == 40:
+            return (ats[k], commas[k], bytes_of(text, lasts[k], n))
+        k -= 1
+    return (-1, 0, "")
+
+
+fn read_message() -> txt:
+    """The next message's body ("" at the end of the input)."""
+    var length = -1
+    while true:
+        h = stdin_line()
+        if h == "":
+            if stdin_ended():
+                return ""
+            if length >= 0:
+                break
+            continue
+        if h.lower().starts_with("content-length:"):
+            length = text.parse_int(bytes_of(h, 15, byte_len(h)).trim()) except: -1
+    return stdin_bytes(length)
+
+
+fn lsp_cmd() -> int:
+    """messer lsp: serve the editor until it says exit (or closes stdin)."""
+    var s = Server()
+    while true:
+        if s.any_dirty() and not stdin_waiting(SETTLE_MS):
+            s.check_dirty()
+            continue
+        body = read_message()
+        if body == "":
+            if stdin_ended():
+                return 0 if s.shut else 1
+            continue
+        msg = json.parse(body) except: json.null()
+        if msg.is_object():
+            s.handle(msg)
+        if s.done:
+            return 0 if s.shut else 1
+    return 0

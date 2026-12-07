@@ -1,5 +1,5 @@
 // Tests for the extension's providers, run by plain Node with a stand-in for
-// the vscode module and the real compiler:
+// the vscode module and the real compiler's language server (messer lsp):
 //   node editors/vscode/test/test.js [path/to/messer]
 const Module = require("module");
 const fs = require("fs");
@@ -118,7 +118,7 @@ function compiles(name) {
     return r.status === 0 ? true : r.stdout + r.stderr;
 }
 
-const throws = f => { try { f(); return false; } catch (e) { return e.message; } };
+const throws = async f => { try { await f(); return false; } catch (e) { return e.message; } };
 const count = (edit, file) => edit.edits.filter(e => path.basename(e.file) === file).length;
 
 async function main() {
@@ -127,7 +127,7 @@ async function main() {
     await open("types.msr");
 
     // hover and definition still work
-    const h = R.hover.provideHover(main_, at(main_, "dist2"));
+    const h = await R.hover.provideHover(main_, at(main_, "dist2"));
     check("hover dist2", h && h.args[0].value.includes("fn dist2(p: Point, q: Point) -> int"), h && h.args[0].value);
 
     // references across files
@@ -140,10 +140,10 @@ async function main() {
     check("rename local", loc.edits.length === 2 && count(loc, "main.msr") === 2, loc.edits.length);
 
     // what can't be renamed
-    check("rename built-in refused", throws(() => R.rename.prepareRename(main_, at(main_, "print"))));
-    check("rename to keyword refused", throws(() => R.rename.provideRenameEdits(main_, at(main_, "total"), "while")));
-    check("rename to non-name refused", throws(() => R.rename.provideRenameEdits(main_, at(main_, "total"), "2x")));
-    const prep = R.rename.prepareRename(main_, at(main_, "Point"));
+    check("rename built-in refused", await throws(() => R.rename.prepareRename(main_, at(main_, "print"))));
+    check("rename to keyword refused", await throws(() => R.rename.provideRenameEdits(main_, at(main_, "total"), "while")));
+    check("rename to non-name refused", await throws(() => R.rename.provideRenameEdits(main_, at(main_, "total"), "2x")));
+    const prep = await R.rename.prepareRename(main_, at(main_, "Point"));
     check("prepareRename", prep.placeholder === "Point", prep);
 
     // rename a struct used in three files, also in types, imports and qualified names; Pt (an alias) stays
@@ -205,7 +205,7 @@ async function main() {
 
     // inferred types as hints; written ones get none
     main_ = await open("main.msr");
-    const hints = R.inlay.provideInlayHints(main_, new vscode.Range(0, 0, 100, 0));
+    const hints = await R.inlay.provideInlayHints(main_, new vscode.Range(0, 0, 100, 0));
     const shown = hints.map(x => `${x.position.line + 1}${x.label}`).sort();
     check("inlay hints", JSON.stringify(shown) === JSON.stringify(["4: Spot", "5: Spot", "6: int", "8: int"]), shown);
 
@@ -213,7 +213,7 @@ async function main() {
     const fixes = async (src, title) => {
         const d = await open("fix.msr", src);
         const diags = vscode.diagnosticsSet.get(d.fileName) || [];
-        const acts = R.codeActions.provideCodeActions(d, null, { diagnostics: diags });
+        const acts = await R.codeActions.provideCodeActions(d, null, { diagnostics: diags });
         const a = acts.find(x => x.title === title);
         if (!a) return { titles: acts.map(x => x.title), errors: diags.map(x => x.message) };
         applyEdits(a.edit);
@@ -242,12 +242,47 @@ async function main() {
     fs.unlinkSync(path.join(ws, "fix.msr"));
     fs.unlinkSync(path.join(ws, "sig.msr"));
 
+    // problems, colors, outline, completion and formatting
+    const bad = await open("bad.msr", "fn main():\n    total = 1\n    print(totl)\n");
+    const probs = vscode.diagnosticsSet.get(bad.fileName) || [];
+    check("diagnostics", probs.length === 1 && probs[0].range.start.line === 2 && /totl/.test(probs[0].message), probs.map(d => d.message));
+    await open("bad.msr", "fn main():\n    total = 1\n    print(total)\n");
+    check("diagnostics cleared", !(vscode.diagnosticsSet.get(bad.fileName) || []).length, vscode.diagnosticsSet.get(bad.fileName));
+    main_ = await open("main.msr");
+    const toks = await R.semantic.provideDocumentSemanticTokens(main_);
+    check("semantic tokens", toks.data.length > 0 && toks.data.length % 5 === 0, toks.data.length);
+    const shapes = await open("shapes.msr");
+    const out = await R.outline.provideDocumentSymbols(shapes);
+    check("outline", out.map(s => s.name).join(",") === "Spot,distance2" && out[0].children.some(c => c.name === "moved"), out.map(s => [s.name, s.children.map(c => c.name)]));
+    const comp = async (src, line, col) => {
+        const d = await open("comp.msr", src);
+        return (await R.completion.provideCompletionItems(d, new vscode.Position(line, col))).map(i => i.label);
+    };
+    let labels = await comp("import shapes\n\nfn main():\n    count = 1\n    print(count)\n", 4, 4);
+    check("completion: locals and keywords", labels.includes("count") && labels.includes("while") && labels.includes("print"), labels.slice(0, 10));
+    labels = await comp("import shapes\n\nfn main():\n    shapes.\n", 3, 11);
+    check("completion: module members", labels.includes("distance2") && labels.includes("Spot"), labels);
+    const ugly = await open("comp.msr", "fn main():\n    x=1+2\n    print( x )\n");
+    const fe = await R.format.provideDocumentFormattingEdits(ugly, { tabSize: 4 });
+    check("formatting", fe.length === 1 && fe[0].newText === "fn main():\n    x = 1 + 2\n    print(x)\n", fe.map(e => e.newText));
+    fs.unlinkSync(path.join(ws, "bad.msr"));
+    fs.unlinkSync(path.join(ws, "comp.msr"));
+
+    // the server comes back if it stops
+    const before = ext._test.server();
+    before.child.kill();
+    await before.exited;
+    await new Promise(r => setTimeout(r, 1500));
+    const again = await R.hover.provideHover(main_, at(main_, "distance2"));
+    check("server restarts", ext._test.server() && ext._test.server() !== before && again && /distance2/.test(again.args[0].value), again && again.args[0].value);
+
     // Ctrl+T
     const syms = await R.workspaceSymbols.provideWorkspaceSymbols("dist");
     check("workspace symbols", syms.length === 1 && syms[0].name === "distance2" && syms[0].location.range.start.character === 3, syms.map(s => s.name));
     const meth = await R.workspaceSymbols.provideWorkspaceSymbols("moved");
     check("workspace symbols: methods", meth.length === 1 && meth[0].containerName === "Spot", meth.map(s => [s.name, s.containerName]));
 
+    await ext._test.stop();
     fs.rmSync(ws, { recursive: true, force: true });
     console.log(`${passed}/${passed + failed} editor checks passed`);
     process.exit(failed ? 1 : 0);

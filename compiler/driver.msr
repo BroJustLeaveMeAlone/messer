@@ -525,7 +525,7 @@ fn build_exe(native_: bool, path: txt, exe: txt, release: bool, log: txt, text: 
     if native_:
         return assemble(path, exe, release, log)
     if wasm:
-        return compile_wasm(path, exe, release, log, debug)
+        return compile_wasm(path, exe, release, log, debug, text)
     return compile_c(path, exe, release, log, text, debug)
 
 
@@ -546,32 +546,74 @@ fn wasm_cc() -> list[txt]:
     return ["clang"]
 
 
+fn wasm_threads_libc() -> bool:
+    """Whether wasm_cc's C library has a build for threads."""
+    sdk = env("WASI_SDK_PATH")
+    if sdk != "":
+        return fs.exists("{sdk}/share/wasi-sysroot/lib/wasm32-wasip1-threads/libc.a")
+    return not windows() and fs.exists("/usr/lib/wasm32-wasip1-threads/libc.a")
+
+
 fn wasm_missing(c: txt) -> txt:
-    """What the program uses that WebAssembly builds don't have yet ("": nothing).
-    crypto is let through (gzip, zip and image import it): its calls fail
-    with an error, as the hook to mbedTLS stays empty."""
-    if "\n#define MSR_THREADS 1 " in c:
-        return "spawn (threads)"
-    if "\n#define MSR_NET 1\n" in c:
-        return "the network (net, http)"
-    if "\n#define MSR_SQLITE 1\n" in c:
-        return "sqlite"
+    """What the program uses that WebAssembly builds don't have yet ("": nothing)."""
     if "\n#define MSR_WINDOW 1\n" in c:
         return "window"
     return ""
 
 
-fn compile_wasm(c_path: txt, out: txt, release: bool, log: txt, debug: bool) -> bool:
+fn add_wasm_libs(var argv: list[txt], ctext: txt, mt: bool) -> bool:
+    """crypto (mbedTLS) and sqlite, built as WebAssembly (make wasm-libs puts
+    them in build/wasm/, and those for programs with threads in
+    build/wasm-mt/), for the programs that use them."""
+    var names: list[txt] = []
+    d = "wasm-mt" if mt else "wasm"
+    if "\n#define MSR_NET 1\n" in ctext:  # the TLS glue with the runner's sockets
+        names += ["{d}/messer_tls_net.o", "{d}/libmesser_mbedtls.a"]
+    elif "\n#define MSR_CRYPTO 1\n" in ctext:
+        names += ["{d}/messer_tls.o", "{d}/libmesser_mbedtls.a"]
+    if "\n#define MSR_SQLITE 1\n" in ctext:
+        names += ["{d}/messer_sqlite.o", "{d}/sqlite3.o"]
+    for n in names:
+        p, has = runtime_file(n)
+        if not has:
+            diag.eprint("messer: the WebAssembly library '{p}' is missing (make wasm-libs builds it)\n")
+            return false
+        argv.append(p)
+    return true
+
+
+fn compile_wasm(c_path: txt, out: txt, release: bool, log: txt, debug: bool, ctext: txt) -> bool:
     """C file -> .wasm, with 64 MB of stack as the other builds have."""
     var argv = wasm_cc()
     cc = argv[0]
-    argv += ["--target=wasm32-wasi", "-std=gnu11", "-O0" if debug else "-O3" if release else "-O1", "-w"]
+    # spawn: threads (wasi-threads), on memory the threads share; the C
+    # library for them comes with the WASI SDK
+    mt = "\n#define MSR_THREADS 1 " in ctext
+    if mt and env("MESSER_WASM_CC") == "" and not wasm_threads_libc():
+        diag.eprint("messer: spawn in WebAssembly needs the WASI SDK's C library for threads (wasm32-wasip1-threads): install the WASI SDK (github.com/WebAssembly/wasi-sdk) and set WASI_SDK_PATH\n")
+        return false
+    # (the WASI SDK names the target wasm32-wasip1; Debian's clang, wasm32-wasi)
+    target = "wasm32-wasip1-threads" if mt else "wasm32-wasip1" if env("WASI_SDK_PATH") != "" else "wasm32-wasi"
+    argv += ["--target=" + target, "-std=gnu11", "-O0" if debug else "-O3" if release else "-O1", "-w"]
+    if mt:
+        argv.append("-pthread")
     if debug:
         argv.append("-g")
     # the stack below the data: running out of it traps at once instead of
     # writing over the program's globals; its pointer exported, so the
     # runner can reset it after a trap and flush what was printed
-    argv += ["-o", out, c_path, "-lm", "-Wl,-z,stack-size=67108864", "-Wl,--stack-first", "-Wl,--export=__stack_pointer"]
+    argv += ["-o", out, c_path]
+    if "\n#define MSR_NET 1\n" in ctext:  # sockets: runtime/messer_wasi_net.h
+        net_h, has_net_h = runtime_source("messer_wasi_net.h")
+        if not has_net_h:
+            diag.eprint("messer: the runtime's '{net_h}' is missing; reinstall Messer\n")
+            return false
+        argv.append("-I" + bytes_of(net_h, 0, byte_len(net_h) - byte_len("/messer_wasi_net.h")))
+    if not add_wasm_libs(argv, ctext, mt):
+        return false
+    argv += ["-lm", "-Wl,-z,stack-size=67108864", "-Wl,--stack-first", "-Wl,--export=__stack_pointer"]
+    if mt:  # the runner makes the memory (up to 4 GB) and gives it to every thread
+        argv += ["-Wl,--import-memory", "-Wl,--export-memory", "-Wl,--max-memory=4294967296"]
     code = run_process(argv, log, log)
     if code == -1:
         diag.eprint("messer: couldn't run '{cc}' to make WebAssembly. Install clang, lld and wasi-libc (or the WASI SDK, and set WASI_SDK_PATH), or set MESSER_WASM_CC.\n")

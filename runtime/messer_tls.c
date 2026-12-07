@@ -40,6 +40,21 @@ static int sock_err(void) { return WSAGetLastError(); }
 #define SOCK_WOULD_BLOCK(e) ((e) == WSAEWOULDBLOCK)
 #define SOCK_INTR(e) 0
 #define POLL WSAPoll
+#elif defined(__wasi__)
+/* WebAssembly: the runner's sockets (messer_wasi_net.h); built without
+   them (MSR_WN_NO_HOST) for programs that only hash and encrypt */
+#include <pthread.h>
+#include "messer_wasi_net.h"
+typedef int tls_sock;
+static int sock_err(void) { return msr_wn_errno(); }
+#define SOCK_WOULD_BLOCK(e) ((e) == MSR_WN_EWOULDBLOCK)
+#define SOCK_INTR(e) 0
+#define POLL msr_wn_poll
+#define pollfd msr_wn_pollfd
+#define POLLIN MSR_WN_POLLIN
+#define POLLOUT MSR_WN_POLLOUT
+#define send msr_wn_send
+#define recv msr_wn_recv
 #else
 #include <poll.h>
 #include <pthread.h>
@@ -49,6 +64,28 @@ static int sock_err(void) { return errno; }
 #define SOCK_WOULD_BLOCK(e) ((e) == EAGAIN || (e) == EWOULDBLOCK)
 #define SOCK_INTR(e) ((e) == EINTR)
 #define POLL poll
+#endif
+#ifdef __wasi__
+#include <unistd.h> /* getentropy */
+/* mbedTLS's randomness in WebAssembly (MBEDTLS_ENTROPY_HARDWARE_ALT in
+   messer_tls_config.h): WASI's random_get, at most 256 bytes a call */
+int mbedtls_hardware_poll(void *data, unsigned char *out, size_t len, size_t *olen) {
+    (void)data;
+    *olen = 0;
+    while (*olen < len) {
+        size_t n = len - *olen > 256 ? 256 : len - *olen;
+        if (getentropy(out + *olen, n) != 0) return -1;
+        *olen += n;
+    }
+    return 0;
+}
+#include "mbedtls/platform_time.h"
+#include <time.h>
+mbedtls_ms_time_t mbedtls_ms_time(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return (mbedtls_ms_time_t)time(NULL) * 1000;
+    return (mbedtls_ms_time_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
 #endif
 #ifdef MSG_NOSIGNAL
 #define SEND_FLAGS MSG_NOSIGNAL

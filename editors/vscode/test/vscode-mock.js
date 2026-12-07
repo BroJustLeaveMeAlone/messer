@@ -88,6 +88,8 @@ const vscode = {
     SnippetString: class { constructor(v) { this.value = v; } },
     SemanticTokensLegend: plain("Legend"),
     SemanticTokensBuilder: class { push() {} build() { return {}; } },
+    SemanticTokens: class { constructor(data) { this.data = data; } },
+    TextEdit: { replace: (range, newText) => ({ range, newText }) },
     SignatureHelp: class { constructor() { this.signatures = []; } },
     SignatureInformation: class { constructor(label, doc) { this.label = label; this.documentation = doc; this.parameters = []; } },
     ParameterInformation: class { constructor(label) { this.label = label; } },

@@ -4,7 +4,10 @@
 
 `.msr` files get the Messer icon in the Explorer and on their tabs.
 
-Everything comes from the compiler itself (`messer ide`), checked as you type:
+Everything comes from the compiler itself: the extension starts `messer lsp`,
+the language server built into the compiler, which checks your code as you type
+(the same server works in any editor that speaks the Language Server Protocol,
+see docs/COMPILER.md):
 
 - **Hover** any name: `(variable) name: txt`, `(var) var age: int`,
   `(parameter) amount: int`, `(field) Player.hp: int`,
@@ -41,10 +44,11 @@ Everything comes from the compiler itself (`messer ide`), checked as you type:
 - Python-style editing: `#` comments (Ctrl+/), indentation after a line ending
   in `:`, folding by indentation, 4 spaces.
 - **Format Document** (Shift+Alt+F, or on save with `editor.formatOnSave`):
-  `messer fmt`, which only changes spacing and leaves strings and comments
+  the compiler's formatter, which only changes spacing and leaves strings and comments
   as they are.
 - **Messer: Run This File** (Ctrl+F5, or ▷ in the editor title), **Run (native
-  backend)**, **Check**, **Explain** (the memory report).
+  backend)**, **Check**, **Explain** (the memory report), and **Restart the
+  Language Server** (it also restarts by itself if it stops).
 - Snippets: `main`, `fn`, `struct`, `enum`, `for`, `fore`, `while`, `if`,
   `match`, `except`, `fnerr`.
 

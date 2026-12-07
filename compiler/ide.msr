@@ -67,6 +67,7 @@ struct Ide:
     first: bool = true
     cur: int = -1              # the module whose code is being walked
     fn_: int = -1              # the function being walked
+    starts: list[list[int]] = []   # per module: where each line starts
 
     fn src_text(m: int) -> txt:
         return sources[tree.modules[m].src].text
@@ -78,14 +79,21 @@ struct Ide:
         """The text of line `line` (1-based) of module m's source."""
         t = src_text(m)
         end = byte_len(t)
-        var p = 0
-        if end >= 3 and _get(t, 0, 1, false, false) == 239 and _get(t, 1, 1, false, false) == 187 and _get(t, 2, 1, false, false) == 191:
-            p = 3  # a byte-order mark: the lexer skips it too
-        var l = 1
-        while l < line and p < end:
-            if _get(t, p, 1, false, false) == 10:
-                l += 1
-            p += 1
+        while len(starts) <= m:
+            starts.append([])
+        if len(starts[m]) == 0:
+            var s: list[int] = []
+            var q = 0
+            if end >= 3 and _get(t, 0, 1, false, false) == 239 and _get(t, 1, 1, false, false) == 187 and _get(t, 2, 1, false, false) == 191:
+                q = 3  # a byte-order mark: the lexer skips it too
+            s.append(q)
+            while q < end:
+                if _get(t, q, 1, false, false) == 10:
+                    s.append(q + 1)
+                q += 1
+            starts[m] = s
+        ls = starts[m]
+        var p = ls[line - 1] if line >= 1 and line <= len(ls) else end
         var e = p
         while e < end and _get(t, e, 1, false, false) != 10:
             e += 1

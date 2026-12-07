@@ -1,8 +1,8 @@
 {
     "name":  "messer",
     "displayName":  "Messer",
-    "description":  "Messer language support: errors as you type, hover, go to definition, rename, signature help, type hints, quick fixes, completion, formatting, run and check commands.",
-    "version":  "0.6.0",
+    "description":  "Messer language support through the compiler's language server: errors as you type, hover, go to definition, rename, signature help, type hints, quick fixes, completion, formatting, run and check commands.",
+    "version":  "0.7.0",
     "publisher":  "messer-lang",
     "license":  "MIT",
     "author":  "BroJustLeaveMeAlone",
@@ -69,6 +69,10 @@
                                          {
                                              "command":  "messer.explain",
                                              "title":  "Messer: Explain This File (memory report)"
+                                         },
+                                         {
+                                             "command":  "messer.restartServer",
+                                             "title":  "Messer: Restart the Language Server"
                                          }
                                      ],
                         "menus":  {
@@ -104,7 +108,12 @@
                                                                                                  "type":  "boolean",
                                                                                                  "default":  true,
                                                                                                  "description":  "Show the type Messer works out for a variable after its name, where the type isn't written (x = 3 shows x: int)."
-                                                                                             }
+                                                                                             },
+                                                                 "messer.traceServer":  {
+                                                                                            "type":  "boolean",
+                                                                                            "default":  false,
+                                                                                            "description":  "Log what the language server (messer lsp) writes to stderr, in the extension host log."
+                                                                                        }
                                                              }
                                           },
                         "configurationDefaults":  {

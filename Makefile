@@ -49,7 +49,7 @@ else
     SHELL_BOOT0  = build/boot0$(EXE)
 endif
 
-.PHONY: all bootstrap test test-programs test-native test-examples test-examples-c test-audit test-fmt test-doc test-bench test-selfhost test-selfhost-native test-bootstrap install uninstall clean
+.PHONY: all wasm-libs test-wasm test-vscode bootstrap test test-programs test-native test-examples test-examples-c test-audit test-fmt test-doc test-bench test-selfhost test-selfhost-native test-bootstrap install uninstall clean
 
 # the native runtime is hardened like the programs that link it (see compile_c in compiler/driver.msr)
 RT_HARDEN = -fstack-protector-strong -D_FORTIFY_SOURCE=2
@@ -153,6 +153,46 @@ endif
 build/messer_tls.o: runtime/messer_tls.c runtime/messer_tls_config.h runtime/messer_tls_pre.h | build
 	$(CC) $(TLS_CFLAGS) -c -o $@ runtime/messer_tls.c
 
+# The same libraries for --wasm programs: WebAssembly, so one build serves
+# every system. build/wasm/ is for programs without threads, build/wasm-mt/
+# for those that spawn (shared memory: the WASI SDK's C library for threads).
+# messer_tls_net.o is the TLS glue with sockets (the runner's: see
+# runtime/messer_wasi_net.h), messer_tls.o the one for hashing only.
+# make all leaves them out; make wasm-libs builds them (clang with wasi-libc,
+# or the WASI SDK at WASI_SDK_PATH, which the -mt ones need).
+WASI_SYSROOT ?= $(if $(WASI_SDK_PATH),$(WASI_SDK_PATH)/share/wasi-sysroot,/usr)
+WASM_CLANG ?= $(if $(WASI_SDK_PATH),$(WASI_SDK_PATH)/bin/clang,clang) --sysroot=$(WASI_SYSROOT)
+# the SDK names it wasm32-wasip1; Debian's and Ubuntu's clang, wasm32-wasi
+WASM_TARGET ?= $(if $(WASI_SDK_PATH),wasm32-wasip1,wasm32-wasi)
+WASM_AR ?= $(if $(WASI_SDK_PATH),$(WASI_SDK_PATH)/bin/llvm-ar,llvm-ar)
+WASM_TLS_CFLAGS = -std=gnu11 -O2 -w -include runtime/messer_tls_pre.h -Iruntime -I$(TLS_DIR)/include -I$(TLS_DIR)/library
+WASM_SQL_CFLAGS = -std=gnu11 -O2 -w -I$(SQL_DIR) -DSQLITE_OMIT_LOAD_EXTENSION \
+	-DSQLITE_DQS=0 -DSQLITE_DEFAULT_FOREIGN_KEYS=1 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS
+WASM_FILES = libmesser_mbedtls.a messer_tls.o messer_tls_net.o sqlite3.o messer_sqlite.o
+WASM_LIBS = $(addprefix build/wasm/,$(WASM_FILES)) $(addprefix build/wasm-mt/,$(WASM_FILES))
+
+wasm-libs: $(WASM_LIBS)
+
+build/wasm build/wasm-mt: | build
+	mkdir -p $@
+
+# $(1): the folder, $(2): the target and its flags
+define WASM_RULES
+$(1)/tls_%.o: $$(TLS_DIR)/library/%.c runtime/messer_tls_config.h runtime/messer_tls_pre.h | $(1)
+	$$(WASM_CLANG) $(2) $$(WASM_TLS_CFLAGS) -c -o $$@ $$<
+$(1)/libmesser_mbedtls.a: $$(patsubst $$(TLS_DIR)/library/%.c,$(1)/tls_%.o,$$(wildcard $$(TLS_DIR)/library/*.c))
+	$$(WASM_AR) rcs $$@ $$^
+$(1)/messer_tls.o: runtime/messer_tls.c runtime/messer_wasi_net.h runtime/messer_tls_config.h runtime/messer_tls_pre.h | $(1)
+	$$(WASM_CLANG) $(2) $$(WASM_TLS_CFLAGS) -DMSR_WN_NO_HOST -c -o $$@ runtime/messer_tls.c
+$(1)/messer_tls_net.o: runtime/messer_tls.c runtime/messer_wasi_net.h runtime/messer_tls_config.h runtime/messer_tls_pre.h | $(1)
+	$$(WASM_CLANG) $(2) $$(WASM_TLS_CFLAGS) -c -o $$@ runtime/messer_tls.c
+$(1)/sqlite3.o: $$(SQL_DIR)/sqlite3.c | $(1)
+	$$(WASM_CLANG) $(2) $$(WASM_SQL_CFLAGS) -c -o $$@ $$(SQL_DIR)/sqlite3.c
+$(1)/messer_sqlite.o: runtime/messer_sqlite.c $$(SQL_DIR)/sqlite3.h | $(1)
+	$$(WASM_CLANG) $(2) $$(WASM_SQL_CFLAGS) -c -o $$@ runtime/messer_sqlite.c
+endef
+$(eval $(call WASM_RULES,build/wasm,--target=$(WASM_TARGET) -DSQLITE_THREADSAFE=0))
+$(eval $(call WASM_RULES,build/wasm-mt,--target=wasm32-wasip1-threads -pthread -DSQLITE_THREADSAFE=1))
 # The runtime for --native programs, prebuilt (with and without overflow checks).
 build/native_rt.o: runtime/native_rt.c runtime/messer_rt.h | build
 	$(CC) -std=gnu11 -O2 -w $(RT_HARDEN) $(RT_ARCH) -Iruntime -c -o $@ runtime/native_rt.c
@@ -210,6 +250,11 @@ test-bench: $(MESSER)
 	$(SHELL_MESSER) run tests/bench/profile.msr --profile > build/profile.out 2> build/profile.err
 	grep -q '17711 332833500' build/profile.out
 	grep -q 'fib (profile.msr:4)' build/profile.err
+
+# The test programs as WebAssembly (needs clang with wasi-libc, or the WASI
+# SDK at WASI_SDK_PATH for those with threads, and Node.js).
+test-wasm: $(MESSER) $(WASM_LIBS)
+	$(SHELL_MESSER) test tests/programs --wasm
 
 # The VS Code extension's hover, rename, signature help, hints and quick fixes,
 # under Node with a stand-in for VS Code (CI runs it; needs Node.js).
@@ -283,8 +328,9 @@ install: $(MESSER) $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB)
 	install -d $(DESTDIR)$(PREFIX)/bin $(DESTDIR)$(PREFIX)/share/messer/lib $(DESTDIR)$(PREFIX)/share/messer/runtime
 	install -m 755 $(MESSER) $(DESTDIR)$(PREFIX)/bin/messer
 	install -m 644 lib/*.msr $(DESTDIR)$(PREFIX)/share/messer/lib/
-	install -m 644 runtime/messer_rt.h runtime/messer_window.c runtime/messer_wasi.mjs $(DESTDIR)$(PREFIX)/share/messer/runtime/
+	install -m 644 runtime/messer_rt.h runtime/messer_window.c runtime/messer_wasi.mjs runtime/messer_wasi_net.h $(DESTDIR)$(PREFIX)/share/messer/runtime/
 	for o in $(NATIVE_RT) $(TLS_LIB) $(SQL_LIB); do install -m 644 $$o $(DESTDIR)$(PREFIX)/share/messer/; done
+	for d in wasm wasm-mt; do if [ -f build/$$d/messer_tls.o ]; then install -d $(DESTDIR)$(PREFIX)/share/messer/$$d && for f in $(WASM_FILES); do install -m 644 build/$$d/$$f $(DESTDIR)$(PREFIX)/share/messer/$$d/; done; fi; done
 
 uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/messer

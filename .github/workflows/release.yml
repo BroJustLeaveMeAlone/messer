@@ -35,8 +35,32 @@ jobs:
           name: vsix
           path: editors/vscode/*.vsix
 
+  # crypto and SQLite as WebAssembly, for --wasm programs: the same files on
+  # every system, so they are built once and go into every download
+  wasm-libs:
+    runs-on: ubuntu-latest
+    env:
+      WASI_SDK_PATH: ${{ github.workspace }}/wasi-sdk
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.TAG }}
+      - name: Install the WASI SDK
+        run: |
+          curl -fsSL --retry 3 -o wasi-sdk.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz
+          echo "b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4  wasi-sdk.tar.gz" | sha256sum -c -
+          mkdir wasi-sdk && tar -xzf wasi-sdk.tar.gz -C wasi-sdk --strip-components=1
+      - name: Build
+        run: make wasm-libs -j4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-libs
+          path: |
+            build/wasm/
+            build/wasm-mt/
+
   build:
-    needs: vsix
+    needs: [vsix, wasm-libs]
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +85,10 @@ jobs:
         with:
           name: vsix
           path: editors/vscode
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasm-libs
+          path: build
       - name: Install NASM (for the native tests)
         if: matrix.platform == 'linux-x64'
         run: sudo apt-get install -y nasm

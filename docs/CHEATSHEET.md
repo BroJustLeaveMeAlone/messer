@@ -30,7 +30,8 @@ compiler: when a feature lands, it lands here too.
 | `messer build file.msr --debug` | Build for a debugger: gdb, lldb and VS Code step through the `.msr` lines (see §18a). Also `messer run file.msr --debug`. |
 | `messer explain file.msr` | Only the `--explain` report (no C compiler needed). |
 | `messer audit file.msr [--all]` | Security report: shell commands and programs to run built from data, files read or changed at paths from data, `random` used for secrets, `unsafe:`, `extern`, secrets in the source, certificate checks off, servers (exit code 1 if any high or medium; see SECURITY.md). |
-| `messer ide file.msr [--stdin]` | Every name in the file with its kind, type, definition and docs, as JSON (what the VS Code extension uses; `--stdin` reads unsaved text). |
+| `messer lsp` | The language server (Language Server Protocol on stdin/stdout): what the VS Code extension uses, and any other editor can (setup: docs/COMPILER.md §7d2). |
+| `messer ide file.msr [--stdin]` | Every name in the file with its kind, type, definition and docs, as JSON (`--stdin` reads unsaved text). |
 | `messer check file.msr` | Report errors only; don't compile. Fast. |
 | `messer test dir [filter]` | Run every `.msr` in `dir` against its `# expect` comments (see §19). |
 | `messer test dir --native` | The same with the native backend; programs it can't compile yet are skipped. |
@@ -2431,7 +2432,7 @@ The C backend stays the default.
 messer build app.msr --wasm            # app.wasm
 messer run app.msr --wasm -- a b       # build it and run it with Node.js
 messer test tests --wasm               # the tests, as WebAssembly
-node runtime/messer_wasi.mjs app.wasm  # run one yourself (Node.js 20 or newer)
+node runtime/messer_wasi.mjs app.wasm  # run one yourself (Node.js 24 or newer: 22's WASI can crash)
 wasmtime --dir=. app.wasm              # or with wasmtime
 ```
 
@@ -2445,21 +2446,33 @@ out, a bad pointer in `unsafe:`) prints `panic:` and exits with 101.
 
 **What you need:** clang with the wasm32 target, `wasm-ld`, and wasi-libc.
 On Debian and Ubuntu: `sudo apt install clang lld wasi-libc libclang-rt-dev-wasm32`
-(Messer finds them by itself). Elsewhere: the WASI SDK
-(github.com/WebAssembly/wasi-sdk), with `WASI_SDK_PATH` set to where it is.
-`MESSER_WASM_CC` names another compiler; `MESSER_WASM_RUN` another runner for
-`messer run --wasm` and `messer test --wasm` (it gets the `.wasm` file and the
-arguments), e.g. `wasmtime`.
+(Messer finds them by itself). Elsewhere, and for programs that `spawn`: the
+WASI SDK (github.com/WebAssembly/wasi-sdk), with `WASI_SDK_PATH` set to where
+it is (its C library has a build for threads). `MESSER_WASM_CC` names another
+compiler; `MESSER_WASM_RUN` another runner for `messer run --wasm` and
+`messer test --wasm` (it gets the `.wasm` file and the arguments), e.g.
+`wasmtime`. Programs that use `crypto`, `hash`, `sqlite` or `net` link
+Messer's libraries built as WebAssembly (`make wasm-libs`; the downloads have
+them).
 
-**Not in WebAssembly yet:** `spawn` (threads), `net`/`http`, `sqlite` and
-`window`; a program that uses one stops with a clear message
-(`WebAssembly builds can't use the network (net, http) yet; build without
---wasm`). `crypto`'s hashes and encryption fail with an error (`gzip`, `zip`
-and `image` work). `os.run` and `os.output` can't start other programs (they
-fail as when the program isn't found), and `term` has no raw keys or terminal
-size. Node.js on Windows can't list folders for WebAssembly (`os.list_dir`
-fails there; on Linux and macOS it works).
+**Threads:** `spawn`, channels and the rest work, on memory the threads share
+(wasi-threads), which `node runtime/messer_wasi.mjs` provides. A panic on a thread
+ends the whole program, also in a server's request (other builds answer that
+request with a 500 and go on).
 
+**The network:** WASI preview 1 has no way to open connections, so Messer's
+runner gives the program its sockets (TCP, UDP, TLS, host names; `http`,
+`websocket` and the rest on top). A program that imports `net` runs under that
+runner only: `messer run --wasm` or `node runtime/messer_wasi.mjs`. TLS reads the
+system's CA bundle file; Windows has none, so there set `SSL_CERT_FILE` (or
+pass `ca_file`).
+
+**Not in WebAssembly:** `window`; a program that uses it stops with a clear
+message (`WebAssembly builds can't use window yet; build without --wasm`).
+`os.run` and `os.output` can't start other programs (they fail as when the
+program isn't found), and `term` has no raw keys or terminal size. Node.js on
+Windows can't list folders for WebAssembly (`os.list_dir` fails there; on
+Linux and macOS it works).
 A test file that can't run as WebAssembly says so, and `messer test --wasm`
 skips it: `# skip with --wasm: <why>` (or `# skip with --wasm on windows: <why>`).
 

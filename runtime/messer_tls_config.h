@@ -18,3 +18,16 @@
 #undef MBEDTLS_SSL_COOKIE_C
 #undef MBEDTLS_SSL_TICKET_C
 #undef MBEDTLS_SSL_CACHE_C
+
+/* WebAssembly (WASI): no threads unless built for them (-pthread), and the
+   randomness from WASI's random_get (getentropy in messer_tls.c), as there is
+   no /dev/urandom to read. */
+#ifdef __wasi__
+#ifndef _REENTRANT
+#undef MBEDTLS_THREADING_C
+#undef MBEDTLS_THREADING_PTHREAD
+#endif
+#define MBEDTLS_NO_PLATFORM_ENTROPY
+#define MBEDTLS_ENTROPY_HARDWARE_ALT
+#define MBEDTLS_PLATFORM_MS_TIME_ALT /* mbedtls_ms_time: in messer_tls.c */
+#endif

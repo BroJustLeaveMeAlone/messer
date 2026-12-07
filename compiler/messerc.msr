@@ -19,6 +19,7 @@ import driver
 import fmt
 import doc
 import pkg
+import lsp
 
 extern "msr_txt_bytes" fn bytes_of(s: txt, a: int, b: int) -> txt
 
@@ -162,6 +163,7 @@ fn usage() -> txt:
         "  messer check <file.msr>            report errors without compiling\n" +
         "  messer check <file.msr> --dump     the checked tree, with each expression's type\n" +
         "  messer ide <file.msr> [--stdin]    names, types and docs as JSON (for editors; --stdin: unsaved text)\n" +
+        "  messer lsp                         a language server on stdin/stdout, for any editor\n" +
         "  messer audit <file.msr> [--all]    security report: shell commands built from data, unsafe, extern, secrets\n" +
         "  messer fmt [files | dirs] [--check | --stdout]\n" +
         "                                     one layout for the code (no files: the whole project)\n" +
@@ -237,6 +239,8 @@ fn main() -> int:
         for i in 1..len(args):
             with_main.append(args[i])
         args = with_main
+    if len(args) >= 1 and args[0] == "lsp":
+        return lsp.lsp_cmd()
     if len(args) >= 1 and args[0] == "test":
         var target = ""
         var filter = ""
