@@ -3,7 +3,7 @@
 What each stage of Messer added. Details: [docs/CHEATSHEET.md](docs/CHEATSHEET.md);
 reasons: the decision log in [DESIGN.md](DESIGN.md).
 
-## Unreleased
+## 0.5.0 (2026-12-07)
 
 - `messer lsp`: a language server for any editor that speaks the Language
   Server Protocol (Neovim, Helix, Emacs, Sublime Text...): problems as you

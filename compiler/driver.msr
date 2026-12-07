@@ -27,7 +27,7 @@ extern "msr_os_temp_path" fn temp_path(suffix: txt) -> txt
 extern "msr_os_make_exe" fn make_exe(path: txt)
 extern "msr_os_arch" fn os_arch() -> txt
 
-const VERSION = "0.4.0"
+const VERSION = "0.5.0"
 const CACHE_KEEP = 64      # the build cache keeps this many executables
 
 
